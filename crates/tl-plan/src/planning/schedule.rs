@@ -41,8 +41,7 @@ pub(crate) fn schedule(
     let wanted = decisions::demand(&keys, &decisions);
     let mut report = keys.report.clone();
     report.warnings.extend(pricing.cross_region.clone());
-    report.est_usd = Some(0.0);
-    report.est_worker_s = Some(0.0);
+    let mut estimates = work::Estimates::default();
     let mut progress = Progress::default();
     let mut propagation = Propagation::new(probe.epoch);
     let mut stages = Vec::new();
@@ -81,16 +80,32 @@ pub(crate) fn schedule(
             let (kind, volume) = progress.assign(node, &step)?;
             let mut state = pending(&step);
             state.canonical_op_hash.clone_from(canonical);
-            let stage = work::stage_for(keys.req.retry.as_ref(), node, &state, step.mask, kind, volume);
-            work::estimate(&stage, node, pricing, &mut report);
+            let mut stage = work::stage_for(keys.req.retry.as_ref(), node, &state, step.mask, kind, volume);
+            if keys.req.cache.is_empty()
+                && keys.req.retry.is_none()
+                && !step.whole_refresh
+                && matches!(stage.mask, tl_work::MaskSpec::None | tl_work::MaskSpec::Pages(_))
+                && canonical == &node.op_hash
+                && let Some(policy) = pricing.policy(node).and_then(|p| p.reuse)
+            {
+                stage.value_policy = work::reuse(node, &keys.req.graph, policy)?;
+            }
+            estimates.add(&stage, node, pricing);
             for actor in work::required_actors(node) {
                 if actors.insert(actor.clone()) {
                     stages.push(StageWork { work: WorkKind::Actor(actor), ..stage.clone() });
                 }
             }
+            if step.whole_refresh {
+                propagation.whole_refresh.insert(stages.len());
+            }
             propagation.register(stages.len(), &stage.volume, node, &progress.resolved);
             stages.push(stage);
             state
+        } else if let Some(seal) = step.seal {
+            // A retained descendant still needs this projected version
+            // when the owner verifies the manifest. No payload is reusable.
+            retained(step.snapshot, seal)
         } else {
             continue;
         };
@@ -101,6 +116,7 @@ pub(crate) fn schedule(
         }
         progress.resolved.nodes.insert(id.clone(), state);
     }
+    estimates.report(&mut report);
     drop(decisions);
     let mut graph = keys.req.graph;
     graph.actors.retain(|id, _| actors.contains(id));
@@ -118,6 +134,7 @@ pub(crate) fn schedule(
         report,
         plan_hash: String::new(),
     };
+    super::retention::apply(&mut plan, pricing)?;
     plan.plan_hash = fingerprint::plan(&keys.binding, &plan, probe);
     if keys.req.expected_plan_hash.is_some_and(|expected| expected != plan.plan_hash) {
         return Err(Error::PlanStale);

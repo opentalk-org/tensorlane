@@ -1,6 +1,6 @@
 use crate::{Observations, TableRoot};
 use tl_core::{Hash, Result, digest, invalid};
-use tl_graph::{InputRef, InvocationScope, NodeId, OpKind, OpNode};
+use tl_graph::{Delivery, InputOrder, InputRef, InvocationScope, NodeId, OpKind, OpNode};
 
 /// Dependency hashes are consumer-specific. A domain slot includes the order
 /// and membership, while an argument or key slot also sees its own values.
@@ -10,6 +10,34 @@ pub struct Projection<'a> {
 }
 
 impl<'a> Projection<'a> {
+    /// The preceding sealed execution commits to the complete state timeline,
+    /// even when the actor returned a constant for every input.
+    pub fn state(execution: &'a str) -> Self {
+        Self { snapshot: execution, root: None }
+    }
+
+    pub fn sealed(parent: &'a crate::ResolvedNode, slot: &str, port: &str) -> Option<Self> {
+        if slot == tl_graph::ACTOR_STATE {
+            return Some(Self::state(parent.execution.as_deref()?));
+        }
+        let root = parent.tables.get(port)?.root.as_ref()?;
+        Some(Self { snapshot: &parent.snapshot_hash, root: Some(root) })
+    }
+
+    /// Ordinals read by an aligned call from one editable source. Row-domain
+    /// slots have no value dependency. The key must be independent of argument order.
+    pub fn fields(node: &OpNode, source: &NodeId) -> Vec<usize> {
+        let mut fields = node
+            .inputs
+            .values()
+            .filter(|input| &input.node == source && input.port.is_none())
+            .filter_map(|input| input.column)
+            .collect::<Vec<_>>();
+        fields.sort_unstable();
+        fields.dedup();
+        fields
+    }
+
     // A single changed row domain permits a compact old/new key union. Multiple
     // domains need a verified union of the changes before we can narrow the work.
     pub fn grouping(node: &OpNode) -> Option<(&NodeId, Vec<usize>)> {
@@ -58,6 +86,14 @@ impl<'a> Projection<'a> {
         for (slot, input, whole) in slots {
             let port = input.port.as_deref().unwrap_or_default();
             let data = lookup(slot, &input.node, port).ok_or_else(|| invalid("unknown input port"))?;
+            if slot == tl_graph::ACTOR_STATE
+                && (data.root.is_some()
+                    || data.snapshot.is_empty()
+                    || input.column.is_some()
+                    || input.port.is_some())
+            {
+                return Err(invalid("invalid actor state dependency"));
+            }
             parts.push(slot);
             let Some(root) = data.root else {
                 parts.push(data.snapshot);
@@ -86,5 +122,27 @@ impl<'a> Projection<'a> {
             }
         }
         Ok(digest("dependencies", parts))
+    }
+}
+
+impl Observations {
+    /// A closed stream admits a compact replay description. Every producer
+    /// has already sealed its ordered input, so ready delivery is the identity
+    /// permutation and the last live row is fixed across all invocations.
+    /// These descriptors are relative to the projected versions in the same
+    /// fingerprint. Neither descriptor can stand in for an input version.
+    pub fn closed(node: &OpNode) -> Option<Self> {
+        let OpKind::Compute { call, .. } = &node.kind else { return None };
+        let mut facts = Self::default();
+        if call.order == InputOrder::Ready {
+            facts.order = Some(digest("closed-input-order-v1", [&node.id.0]));
+        }
+        for slot in node.inputs.keys().filter(|s| s.starts_with("side:")) {
+            if node.input_delivery(slot) == Some(Delivery::Latest) {
+                let sample = digest("closed-last-live-row-v1", [&node.id.0, slot]);
+                facts.samples.insert(slot.clone(), sample);
+            }
+        }
+        (facts.order.is_some() || !facts.samples.is_empty()).then_some(facts)
     }
 }

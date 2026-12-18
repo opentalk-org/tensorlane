@@ -1,9 +1,16 @@
 //! Worker assignments, capacity, leases and ordered progress events.
 //! Validates supplied values without contacting workers or storage.
 #![forbid(unsafe_code)]
+mod actor;
+mod build;
+mod peer;
+mod receipt;
+pub use build::RustSource;
 use serde::{Deserialize, Serialize};
 use tl_core::{Error, Hash, Map, Result, Set, invalid};
-use tl_graph::{ActorId, ActorSpec, OpNode, PersistMode, SlotKey, TargetPort, lineage};
+use tl_graph::{
+    ActorId, ActorSpec, InvocationScope, OpKind, OpNode, PersistMode, SlotKey, TargetPort, lineage,
+};
 use tl_run::{ArtifactId, GitRevision, GitRun, RunId, StoreId};
 use tl_work::{
     BucketKey, CheckpointRef, MaskSpec, StageWork, TelemetrySnapshot, UnitKey, UnitReceipt, WorkKind,
@@ -73,13 +80,34 @@ pub struct JobAssignment {
 impl JobAssignment {
     /// The coordinator uses its captured revision, never a SHA chosen per job.
     pub fn for_run(source: &GitRun, lease: Lease, resources: Capacity, task: JobTask) -> Result<Self> {
-        if source.run_id.is_empty() || source.run_id != lease.run || lease.authorization.is_empty() {
+        if source.run_id != lease.run {
             return Err(invalid("lease does not belong to a captured run"));
         }
-        if let JobTask::Execute(work) = &task {
-            work.validate()?;
+        let job = Self { git_sha: GitRevision::parse(&source.git_sha)?, lease, resources, task };
+        job.validate()?;
+        Ok(job)
+    }
+
+    /// Check the same structural invariants on assignment and after decoding.
+    /// The receiving endpoint must separately verify its live grant and revision.
+    pub fn validate(&self) -> Result<()> {
+        let lease = &self.lease;
+        if lease.authorization.is_empty()
+            || lease.store.0.is_empty()
+            || lease.run.is_empty()
+            || lease.job.0.is_empty()
+            || lease.worker.0.is_empty()
+        {
+            return Err(invalid("incomplete lease identity"));
         }
-        Ok(Self { git_sha: GitRevision::parse(&source.git_sha)?, lease, resources, task })
+        match &self.task {
+            JobTask::Build { build_key, abi } if build_key.is_empty() || abi.is_empty() => {
+                Err(invalid("missing build key or ABI"))
+            }
+            JobTask::StartActor { id, spec } => actor::declaration(id, &spec.call),
+            JobTask::Execute(work) => work.validate(),
+            _ => Ok(()),
+        }
     }
 
     /// Check the live lease, delivery order and output scope before publication.
@@ -88,11 +116,19 @@ impl JobAssignment {
             return false;
         }
         match (&self.task, &event.update) {
+            (JobTask::StartActor { id, .. }, JobUpdate::ActorReady { actor, address }) => {
+                next_sequence == 0 && id == actor && !address.is_empty()
+            }
+            (JobTask::StartActor { .. }, JobUpdate::Finished { failed_rows: 0, segments_root: None, .. }) => {
+                next_sequence == 1
+            }
+            (JobTask::StartActor { .. }, JobUpdate::LeaseLost | JobUpdate::Failed(_)) => true,
+            (JobTask::StartActor { .. }, _) => false,
             (JobTask::Execute(work), JobUpdate::Committed(receipt)) => {
                 work.accepts_receipt(receipt, self.lease.generation)
             }
-            (JobTask::Build { build_key, .. }, JobUpdate::Built { build_key: actual, .. }) => {
-                build_key == actual
+            (JobTask::Build { build_key, .. }, JobUpdate::Built { build_key: actual, binary }) => {
+                build_key == actual && !binary.0.is_empty()
             }
             (JobTask::Execute(work), JobUpdate::Streaming { output, .. }) => work.has_output(output),
             (JobTask::Execute(work), JobUpdate::Checkpoint { bucket, checkpoint }) => {
@@ -139,7 +175,14 @@ pub struct Lease {
 #[serde(deny_unknown_fields)]
 pub enum JobInput {
     Stored(Vec<ArtifactId>),
-    Peer { worker: WorkerId, stream: Hash },
+    /// Restore exactly one journal. Grants never expose the predecessor table.
+    Actor {
+        execution: Hash,
+    },
+    Peer {
+        worker: WorkerId,
+        stream: Hash,
+    },
 }
 
 /// Only the assigned operation and units travel to the worker. The complete
@@ -147,6 +190,8 @@ pub enum JobInput {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Execution {
+    /// Accepted standalone executables keyed by the exact source module.
+    pub binaries: Map<String, ArtifactId>,
     pub operation: OpNode,
     /// Shared by every assigned range and output of this execution.
     pub execution: Hash,
@@ -176,6 +221,7 @@ pub enum JobUpdate {
     Committed(UnitReceipt),
     Checkpoint { bucket: BucketKey, checkpoint: CheckpointRef },
     Built { build_key: Hash, binary: ArtifactId },
+    ActorReady { actor: ActorId, address: String },
     Streaming { output: TargetPort, stream: Hash },
     Finished { metrics: TelemetrySnapshot, failed_rows: u64, segments_root: Option<Hash> },
     Failed(Error),
@@ -191,26 +237,6 @@ impl JobEvent {
 }
 
 impl Execution {
-    fn accepts_receipt(&self, receipt: &UnitReceipt, attempt: u64) -> bool {
-        if self.execution != receipt.execution
-            || self.dependencies != receipt.dependencies
-            || !self.units.contains(&receipt.unit)
-            || !receipt.matches(&self.operation, attempt)
-        {
-            return false;
-        }
-        let count = match (&self.stage.mask, &self.stage.work, &receipt.unit) {
-            (MaskSpec::Changes(units), _, key) => units.iter().find(|u| &u.unit == key).map(|u| u.rows),
-            (_, WorkKind::Chunked(chunks), UnitKey::Chunk(key)) => {
-                chunks.iter().find(|c| &c.hash == key).map(|c| c.rows)
-            }
-            _ => None,
-        };
-        let tl_graph::OpKind::Compute { call, .. } = &self.operation.kind else { return true };
-        let scopes = receipt.coverage.scopes;
-        call.scope != tl_graph::InvocationScope::Row || count == Some(scopes)
-    }
-
     pub fn has_output(&self, target: &TargetPort) -> bool {
         target.node == self.stage.node_id
             && target.port.as_deref() != Some("")
@@ -222,6 +248,15 @@ impl Execution {
     pub fn validate(&self) -> Result<()> {
         let op = &self.operation;
         let stage = &self.stage;
+        let required = RustSource::calls(&op.kind).map(|call| &call.file).collect::<Set<_>>();
+        if self.binaries.keys().ne(required)
+            || self
+                .binaries
+                .values()
+                .any(|id| id.0.len() != 64 || !id.0.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(invalid("expected exactly one accepted binary per assigned Rust module"));
+        }
         if stage.node_id != op.id
             || stage.lineage_hash != op.id.0
             || lineage(&stage.canonical_op_hash, &op.inputs) != op.id
@@ -234,20 +269,52 @@ impl Execution {
         if self.units.iter().any(|unit| !unit.matches(op)) {
             return Err(invalid("assigned unit does not match invocation scope"));
         }
-        if self.inputs.keys().ne(op.inputs.keys()) {
-            return Err(invalid("job input slots differ from the operation"));
+        if matches!(op.kind, OpKind::Loop { .. }) != matches!(stage.work, WorkKind::Loop)
+            || matches!(stage.work, WorkKind::Loop)
+                && (!matches!(stage.volume, WorkVolume::Exact { chunks: 1, .. })
+                    || !matches!(stage.mask, MaskSpec::None)
+                    || self.units.len() != 1
+                    || self.units.first().map(UnitKey::key)
+                        != Some(
+                            tl_core::digest("feedback-unit", [&op.id.0, &op.op_hash, &self.dependencies])
+                                .as_str(),
+                        ))
+        {
+            return Err(invalid("expected one closed feedback assignment"));
+        }
+        self.validate_inputs()?;
+        if matches!(stage.volume, WorkVolume::Dynamic { .. }) {
+            return self.validate_peer();
         }
         if matches!(stage.work, WorkKind::Actor(_) | WorkKind::Dynamic | WorkKind::Blocks(_))
-            || matches!(stage.volume, WorkVolume::Dynamic { .. })
             || matches!(stage.mask, MaskSpec::Pages(_))
             || matches!(stage.work, WorkKind::Selected) && !matches!(stage.mask, MaskSpec::Changes(_))
         {
             return Err(invalid("execution requires a ready stage with assigned units"));
         }
+        if let OpKind::Compute { call, .. } = &op.kind {
+            let grouped = !matches!(call.scope, InvocationScope::Once | InvocationScope::Row);
+            if grouped != matches!(stage.work, WorkKind::Bucketed)
+                || grouped
+                    && matches!(stage.mask, MaskSpec::None)
+                    && (self.units.len() != 1 || !matches!(stage.volume, WorkVolume::Exact { chunks: 1, .. }))
+            {
+                return Err(invalid("grouped assignment differs from invocation scope or work volume"));
+            }
+        }
         for (bucket, cp) in &stage.checkpoints {
             if !self.units.iter().any(|unit| unit.key() == bucket) || !cp.matches(op, cp.attempt) {
                 return Err(invalid("invalid assigned checkpoint"));
             }
+        }
+        if let MaskSpec::PushdownSql(actions) = &stage.mask
+            && (actions.is_empty()
+                || !matches!(op.kind, OpKind::Compute { shape: tl_graph::ComputeShape::Map1To1, .. })
+                || op.outputs.len() != 1
+                || !op.outputs.contains_key("")
+                || !matches!(&stage.work, WorkKind::Chunked(c) if c.len()==1))
+        {
+            return Err(invalid("predicate selection needs an aligned row assignment"));
         }
         if let MaskSpec::Changes(changes) = &stage.mask {
             let WorkVolume::Exact { chunks, rows_upper_bound } = stage.volume else {
@@ -281,4 +348,17 @@ impl Execution {
         }
         Ok(())
     }
+}
+
+/// Admission and cancellation must remain available while jobs run.
+/// The node sends heartbeats and progress independently.
+pub trait Dispatch: Send + Sync {
+    fn assign(&self, job: JobAssignment) -> impl Future<Output = Result<()>> + Send;
+    fn cancel(&self, lease: &Lease) -> impl Future<Output = Result<()>> + Send;
+}
+
+/// Feedback from an assigned node to the owner.
+pub trait WorkerEvents: Send + Sync {
+    fn heartbeat(&self, capabilities: Heartbeat) -> impl Future<Output = Result<()>> + Send;
+    fn report(&self, event: JobEvent) -> impl Future<Output = Result<()>> + Send;
 }

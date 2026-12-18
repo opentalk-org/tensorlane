@@ -113,7 +113,40 @@ export function workbench(url, token, project = '') {
     const extra = action === 'slice' ? { slice } : { keep: node.keep }
     return post('run', { branch: state.branch, commit: state.commit, target, ...extra })
   }
-  return { refresh, live, snapshot, link, preview, run, cancel, get state() { return current }, get checkedAt() { return checkedAt } }
+  async function request(route,payload,signal) {
+    const data=current
+    if(!data?.commit) throw Error('Select a stored Workbench snapshot')
+    let response
+    if(route==='media') {
+      const {ticket,start,end}=payload
+      if(!/^[a-zA-Z0-9_-]+$/.test(ticket)|| !Number.isSafeInteger(start) || !Number.isSafeInteger(end) ||
+        start<0 || end<start || end-start>=(1<<20)) throw Error('Invalid media request')
+      response=await api('media/'+ticket,{signal,headers:{Range:'bytes='+start+'-'+end}})
+      if(response.status!==206) throw Error('Incomplete media response')
+    } else {
+      if(!['rows','sql','trace','diff'].includes(route)) throw Error('Invalid Workbench request')
+      response=await api(route,{signal,method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({...payload,branch:data.branch,commit:data.commit})})
+    }
+    const chunks=[]
+    let size=0
+    for await(const part of response.body) {
+      size+=part.length
+      if(size>(route==='media'?1<<20:8<<20)) throw Error('Workbench result exceeds the preview limit')
+      chunks.push(part)
+    }
+    if(data!==current) throw Error('Workbench snapshot changed')
+    if(route==='media') return chunks.map(b=>Array.from(b,v=>v.toString(16).padStart(2,'0')).join('')).join('')
+    const result=JSON.parse(await new Blob(chunks).text(),(_,v,ctx)=>{
+      if(typeof v!=='number'|| !Number.isInteger(v) || Number.isSafeInteger(v)) return v
+      if(!ctx?.source) throw Error('Integer exceeds host precision')
+      return ctx.source
+    })
+    if((result.commit && result.commit!==data.commit)||(result.branch&&result.branch!==data.branch))
+      throw Error('Wrong Workbench revision')
+    return result
+  }
+  return { refresh, live, snapshot, link, preview, run, cancel, request, get state() { return current }, get checkedAt() { return checkedAt } }
 }
 
 function select({ columns, rows }, column) {

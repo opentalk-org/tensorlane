@@ -43,10 +43,17 @@ impl Pipeline {
         InputRef { node: id, ..Default::default() }
     }
     fn targets(&self, path: &str) -> Result<Vec<TargetPort>> {
-        resolve_targets(&self.graph, &self.map, &[path.into()])
+        resolve_targets(&self.graph, &self.map, &[path.into()], &mut Default::default(), &mut Map::new())
     }
     fn rules(&self, old: &Self, path: &str, commands: &str) -> Result<Vec<CacheRule>> {
-        cache_rules(commands, &self.graph, &self.map, Some((&old.graph, &old.map)), &self.targets(path)?)
+        cache_rules(
+            commands,
+            &self.graph,
+            &self.map,
+            Some((&old.graph, &old.map)),
+            &self.targets(path)?,
+            &mut Default::default(),
+        )
     }
     fn table(&self, path: &str) -> &PortRef {
         &self.map.tables[path]
@@ -114,7 +121,7 @@ fn compilation_binds_targets_and_cache_against_their_own_names() -> Result<()> {
 #[test]
 fn explicit_scope_projects_only_required_ports() {
     let p = pipeline("v1");
-    assert!(resolve_targets(&p.graph, &p.map, &[]).is_err());
+    assert!(resolve_targets(&p.graph, &p.map, &[], &mut Default::default(), &mut Map::new()).is_err());
     for bad in [
         "clips",
         "prep.tlane:",
@@ -157,7 +164,10 @@ fn typed_multi_output_and_alias_projection() {
         assert!(p.rules(&p, "train.tlane:metrics", &rule).is_err());
     }
     let paths = vec!["train.tlane:metrics".into(), "train.tlane:scores".into()];
-    assert_eq!(resolve_targets(&p.graph, &p.map, &paths).unwrap(), [metrics.target()]);
+    assert_eq!(
+        resolve_targets(&p.graph, &p.map, &paths, &mut Default::default(), &mut Map::new()).unwrap(),
+        [metrics.target()]
+    );
     assert!(p.targets("train.tlane:scores[Checkpoint]").is_err());
     assert!(p.targets("train.tlane:events[Missing]").is_err());
 }
@@ -299,4 +309,32 @@ fn keep_uses_key_positions_and_checks_side_delivery() {
     let rules = |mode| pipeline("renamed", mode).rules(&old, "t.tlane:out", "KEEP t.tlane:out");
     assert!(rules(Delivery::Broadcast).is_ok());
     assert!(rules(Delivery::Latest).is_err());
+}
+
+#[test]
+fn terminal_policy_precedes_lineage_deduplication() -> Result<()> {
+    let mut p = Pipeline::default();
+    let equal = p.insert("same-seven", OpKind::Input(InputSpec::Inline(vec![vec!["7".into()]].into())), &[]);
+    let active = p.insert("active", compute(ComputeShape::Map1To1, "twice"), &[&equal]);
+    p.named("main.tlane:local", &equal);
+    p.named("main.tlane:active", &active);
+    p.named("main.tlane:dep.remote", &equal);
+    let imported = p.map.tables.get_mut("main.tlane:dep.remote").unwrap();
+    imported.origins.insert("@dep/".to_owned());
+    let imported = imported.clone();
+    let select = |p: &Pipeline, path: &str| -> Result<_> {
+        let mut selected = Set::new();
+        let ports = resolve_targets(&p.graph, &p.map, &[path.into()], &mut selected, &mut Map::new())?;
+        Ok((ports, selected))
+    };
+    assert!(select(&p, "main.tlane")?.1.is_empty());
+    p.map.tables.insert("main.tlane:remote".into(), imported.clone());
+    let (targets, origins) = select(&p, "main.tlane")?;
+    assert_eq!(origins, imported.origins, "coalescing lost a required terminal");
+    assert_eq!(targets, [active.target()]);
+    assert!(select(&p, "main.tlane:active")?.1.is_empty());
+    let remote = p.map.tables.get_mut("main.tlane:remote").unwrap();
+    remote.ephemeral = true;
+    assert!(select(&p, "main.tlane")?.1.is_empty());
+    Ok(())
 }

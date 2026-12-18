@@ -18,7 +18,7 @@ pub(super) fn emit(write: impl FnOnce(&mut dyn Write) -> io::Result<()>) -> Resu
     }
 }
 
-pub(super) fn run(command: Command, json: bool) -> Result<u8> {
+pub(super) fn run(command: Command, json: bool, locked: bool) -> Result<u8> {
     if let Command::Init { directory } = command {
         let root = tl_repo::init(directory.as_deref().unwrap_or(Path::new(".")))?;
         emit(|out| {
@@ -33,11 +33,18 @@ pub(super) fn run(command: Command, json: bool) -> Result<u8> {
     let dir = env::current_dir().map_err(runtime)?;
     let mut tree = WorkingTree::discover(&dir)?;
     match command {
-        Command::Check { codegen, update_lock, locked, deny_warnings, allow } => {
+        Command::Check { codegen, update_lock, deny_warnings, allow } => {
             if locked && update_lock {
                 return Err(invalid("--locked conflicts with --update-lock"));
             }
-            if allow.iter().any(|name| !tl_lang::WARNINGS.contains(&name.as_str())) {
+            if let Some(name) = allow.iter().find(|name| !tl_lang::WARNINGS.contains(&name.as_str())) {
+                if name.len() <= 64
+                    && name
+                        .split('-')
+                        .all(|word| !word.is_empty() && word.bytes().all(|b| b.is_ascii_lowercase()))
+                {
+                    return Err(invalid(format!("unknown warning in --allow: {name}")));
+                }
                 return Err(invalid("unknown warning in --allow"));
             }
             if update_lock {

@@ -2,10 +2,32 @@
 //! Pool, host and event interfaces grant session, peer and progress access.
 #![doc = include_str!("../tests/boundaries.md")]
 #![forbid(unsafe_code)]
+#[cfg(target_os = "linux")]
+mod assigned;
+mod query;
+pub use query::query_worker;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../tl-job/tests/assignment/mod.rs"]
+mod assignment;
+#[cfg(target_os = "linux")]
+mod build;
+#[cfg(target_os = "linux")]
+mod process;
+#[cfg(target_os = "linux")]
+pub use assigned::launch;
+#[cfg(target_os = "linux")]
+pub use build::build;
+#[cfg(target_os = "linux")]
+pub use process::{ProcessWorker, start_actor};
 use tl_core::{Hash, Result, invalid};
+use tl_exec::{Driver, Progress, Report, Task, WorkerCall};
 use tl_graph::{OpKind, Runtime};
-use tl_job::{Capacity, Execution, Heartbeat, JobAssignment, JobEvent, JobTask, Lease, WorkerId};
+use tl_job::{
+    Capacity, Dispatch, Execution, Heartbeat, JobAssignment, JobTask, Lease, WorkerEvents, WorkerId,
+};
 use tl_net::PeerTicket;
+use tl_run::GitRevision;
+use tl_sql::View;
 
 pub struct WorkerProfile {
     pub runtime: Runtime,
@@ -20,7 +42,10 @@ impl WorkerProfile {
         let JobTask::Execute(work) = &job.task else {
             return Err(invalid("expected execution job"));
         };
-        work.validate()?;
+        job.validate()?;
+        if abi.is_empty() {
+            return Err(invalid("missing worker ABI"));
+        }
         let OpKind::Compute { runtime, .. } = work.operation.kind else {
             return Err(invalid("expected compute operation"));
         };
@@ -35,18 +60,16 @@ impl WorkerProfile {
 /// no new calls. Return an isolated session scoped to the current lease.
 pub trait WorkerPool {
     type Session: Send;
+    /// Reopen the assigned source before serving a call. A revision scopes
+    /// the work, while executable and ABI compatibility govern pool reuse.
     fn acquire(
         &self,
         lease: &Lease,
+        revision: &GitRevision,
         profile: WorkerProfile,
     ) -> impl Future<Output = Result<Self::Session>> + Send;
     fn scale(&self, profile: WorkerProfile, count: u32) -> impl Future<Output = Result<()>> + Send;
     fn drain(&self, profile: WorkerProfile) -> impl Future<Output = Result<()>> + Send;
-}
-
-pub trait WorkerEvents: Send + Sync {
-    fn heartbeat(&self, capabilities: Heartbeat) -> impl Future<Output = Result<()>> + Send;
-    fn report(&self, event: JobEvent) -> impl Future<Output = Result<()>> + Send;
 }
 
 /// Bind a worker event sink at session creation. Local and joined nodes
@@ -56,4 +79,44 @@ pub trait ComputeHost {
     fn bind(&mut self, events: impl WorkerEvents + 'static) -> Result<()>;
     fn capabilities(&self) -> Heartbeat;
     fn connect_peer(&self, ticket: PeerTicket<WorkerId>) -> impl Future<Output = Result<()>> + Send;
+}
+
+/// Bind the progress path before advertising either a local or a joined node.
+/// The returned host is itself a dispatch endpoint.
+pub async fn bind<N: ComputeHost + Dispatch>(
+    mut host: N,
+    events: impl WorkerEvents + Clone + 'static,
+) -> Result<N> {
+    host.bind(events.clone())?;
+    events.heartbeat(host.capabilities()).await?;
+    Ok(host)
+}
+
+/// Acquire and use the session for the same assignment. The session cannot
+/// escape to a later job. Pool selection and validation stay with the node.
+pub async fn execute_compute<P: WorkerPool>(
+    job: &JobAssignment,
+    abi: String,
+    pool: &P,
+    driver: &impl Driver,
+    sql: &impl View,
+    progress: &mut impl Progress,
+) -> Result<Report>
+where
+    P::Session: WorkerCall,
+{
+    let (profile, work) = WorkerProfile::from_compute(job, abi)?;
+    let worker = pool.acquire(&job.lease, &job.git_sha, profile);
+    driver.execute(task(work, &job.lease), |spec, inputs| sql.view(spec, inputs), worker, progress).await
+}
+
+fn task<'a>(work: &'a Execution, lease: &Lease) -> Task<'a> {
+    Task {
+        execution: &work.execution,
+        dependencies: &work.dependencies,
+        attempt: lease.generation,
+        operation: &work.operation,
+        stage: &work.stage,
+        units: &work.units,
+    }
 }

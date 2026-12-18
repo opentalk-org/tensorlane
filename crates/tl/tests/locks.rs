@@ -93,6 +93,123 @@ fn super_repo() -> TempDir {
 }
 
 #[test]
+fn rejected_overrides_never_replace_the_previous_dependency_lock() {
+    let caller = repo();
+    let root = caller.path();
+    let source = super_repo();
+    let local = super_repo();
+    git(
+        root,
+        &[
+            "config",
+            &format!("url.{}.insteadOf", source.path().display()),
+            "https://github.com/example/shared",
+        ],
+    );
+    fs::write(root.join("tl.toml"), "[deps]\nshared={git='https://github.com/example/shared',rev='HEAD'}")
+        .unwrap();
+    fs::write(root.join("main.tlane"), "import \"@shared/input.tlane\" as shared let out=shared.rows")
+        .unwrap();
+    pass(check(root, &["--update-lock"]));
+    let lock = root.join("tl.lock");
+    let original = fs::read_to_string(&lock).unwrap();
+    let kept = format!("# previous lock\n{original}");
+    fs::write(&lock, &kept).unwrap();
+    let settings = root.join("tl.local.toml");
+    let valid = format!("[deps.override]\nshared={{path={:?}}}", local.path());
+    fs::write(
+        local.path().join("tl.toml"),
+        "[deps]\nchild={git='https://github.com/example/child',rev='HEAD'}",
+    )
+    .unwrap();
+    for config in [
+        "deps=7",
+        "[deps.override]\nother={path='.'}",
+        "[deps.override]\nshared={path='missing'}",
+        "[deps.override]\nshared={path=''}",
+        "[deps.override]\nshared={path='.'}",
+        &valid,
+    ] {
+        fs::write(&settings, config).unwrap();
+        let failed = check(root, &["--update-lock"]);
+        assert!(!failed.status.success(), "accepted {config}");
+        assert_eq!(fs::read_to_string(&lock).unwrap(), kept, "replaced lock for {config}");
+    }
+    // The local checkout may have unpinned package edits. Updating the
+    // caller must neither resolve nor write its private package manifests.
+    fs::write(local.path().join("tl.toml"), "").unwrap();
+    fs::write(local.path().join("pyproject.toml"), "[project]\nname='local'\nversion='1.0'").unwrap();
+    pass(check(root, &["--update-lock"]));
+    assert_eq!(fs::read_to_string(lock).unwrap(), original);
+    assert!(!local.path().join("tl.lock").exists());
+    assert!(!local.path().join("uv.lock").exists());
+}
+
+#[test]
+fn nested_update_fetches_the_locked_commit_and_preserves_a_previous_lock_on_failure() {
+    let encode =
+        |alias: &str| format!("[deps.{alias}]\ngit='https://github.com/example/{alias}'\nrev='HEAD'\n");
+    let publish = |root: &Path| {
+        git(root, &["add", "-A"]);
+        git(
+            root,
+            &["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture"],
+        );
+    };
+    let leaf = repo();
+    fs::write(leaf.path().join("data.tlane"), "let original=[2,3]").unwrap();
+    publish(leaf.path());
+    let sha = Command::new("git").current_dir(leaf.path()).args(["rev-parse", "HEAD"]).output().unwrap();
+    assert!(sha.status.success());
+    let sha = String::from_utf8(sha.stdout).unwrap();
+    fs::write(leaf.path().join("data.tlane"), "let replacement=[1]").unwrap();
+    publish(leaf.path());
+
+    let parent = repo();
+    let file = parent.path().join("tl.lock");
+    fs::write(parent.path().join("tl.toml"), encode("leaf")).unwrap();
+    fs::write(&file, format!("{}sha='{}'", encode("leaf"), sha.trim())).unwrap();
+    fs::write(parent.path().join("input.tlane"), "import \"@leaf/data.tlane\" as d let rows=d.original")
+        .unwrap();
+    publish(parent.path());
+    let caller = repo();
+    let root = caller.path();
+    for (name, dir) in [("leaf", leaf.path()), ("parent", parent.path())] {
+        git(
+            root,
+            &[
+                "config",
+                &format!("url.{}.insteadOf", dir.display()),
+                &format!("https://github.com/example/{name}"),
+            ],
+        );
+    }
+    fs::write(root.join("tl.toml"), encode("parent")).unwrap();
+    fs::write(root.join("main.tlane"), "import \"@parent/input.tlane\" as p let out=p.rows").unwrap();
+    pass(check(root, &["--update-lock"]));
+    let before = fs::read_to_string(root.join("tl.lock")).unwrap();
+    assert!(before.contains("deps.parent"));
+    assert!(!before.contains("deps.leaf"));
+    let refs = Command::new("git")
+        .current_dir(root)
+        .args(["for-each-ref", "--format=%(objectname)", "refs/tl/deps"])
+        .output()
+        .unwrap();
+    assert!(refs.status.success());
+    let refs = String::from_utf8(refs.stdout).unwrap();
+    assert_eq!(refs.lines().count(), 2);
+    assert!(refs.lines().any(|id| id == sha.trim()), "missing exact child keep-ref");
+    fs::write(&file, format!("{}sha='{}'", encode("leaf"), "e".repeat(40))).unwrap();
+    publish(parent.path());
+    let rejected = check(root, &["--update-lock"]);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("fetch"));
+    assert_eq!(fs::read_to_string(root.join("tl.lock")).unwrap(), before);
+    drop((leaf, parent));
+    pass(check(root, &["--locked"]));
+}
+
+#[test]
 fn uv_and_script_pins_ignore_python_body_edits() {
     let repo = repo();
     let root = repo.path();

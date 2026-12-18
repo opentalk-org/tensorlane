@@ -138,7 +138,7 @@ impl Blobs {
         Ok(Self { child, output })
     }
 
-    pub fn read(&mut self, oid: &str) -> Result<Vec<u8>> {
+    pub fn copy(&mut self, oid: &str, limit: u64, out: &mut impl Write) -> Result<u64> {
         writeln!(self.child.stdin.as_mut().unwrap(), "{oid}").map_err(runtime)?;
         let mut header = String::new();
         self.output.read_line(&mut header).map_err(runtime)?;
@@ -148,14 +148,16 @@ impl Blobs {
         }
         let size =
             words.next().and_then(|n| n.parse::<u64>().ok()).ok_or_else(|| invalid("invalid blob size"))?;
-        let mut data = Vec::new();
-        self.output.by_ref().take(size).read_to_end(&mut data).map_err(runtime)?;
+        if size > limit {
+            return Err(invalid("Git blob exceeds staging capacity"));
+        }
+        let bytes = std::io::copy(&mut self.output.by_ref().take(size), out).map_err(runtime)?;
         let mut delimiter = [0];
         self.output.read_exact(&mut delimiter).map_err(runtime)?;
-        if delimiter[0] != b'\n' || data.len() as u64 != size {
+        if delimiter[0] != b'\n' || bytes != size {
             return Err(invalid("incomplete Git blob"));
         }
-        Ok(data)
+        Ok(bytes)
     }
 }
 

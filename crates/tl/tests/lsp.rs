@@ -9,16 +9,23 @@ use std::{
 };
 use tempfile::{TempDir, tempdir};
 
+#[path = "lsp/roles.rs"]
+mod roles;
+
 struct Editor {
     dir: TempDir,
     child: Child,
     input: ChildStdin,
     output: Receiver<Value>,
     uri: String,
+    token_types: Value,
 }
 
 impl Editor {
     fn start(setup: impl FnOnce(&std::path::Path, &mut Command)) -> Self {
+        Self::launch(false, setup)
+    }
+    fn launch(watch: bool, setup: impl FnOnce(&std::path::Path, &mut Command)) -> Self {
         let dir = tempdir().unwrap();
         let root = dir.path();
         assert!(Command::new("git").args(["init", "-q"]).current_dir(root).status().unwrap().success());
@@ -49,9 +56,14 @@ impl Editor {
                 }
             }
         });
-        let mut editor = Self { dir, child, input, output, uri };
-        editor.send(json!({"id":1,"method":"initialize"}));
-        assert_eq!(editor.reply(1)["result"]["capabilities"]["textDocumentSync"], 1);
+        let mut editor = Self { dir, child, input, output, uri, token_types: Value::Null };
+        editor.send(json!({"id":1,"method":"initialize","params":{
+            "initializationOptions":{"tensorlane":{"watchFiles":watch}}
+        }}));
+        let reply = editor.reply(1);
+        let capabilities = &reply["result"]["capabilities"];
+        assert_eq!(capabilities["textDocumentSync"], 1);
+        editor.token_types = capabilities["semanticTokensProvider"]["legend"]["tokenTypes"].clone();
         editor
     }
     fn send(&mut self, message: Value) {
@@ -83,7 +95,6 @@ impl Editor {
 
 impl Drop for Editor {
     fn drop(&mut self) {
-        let _ = fs::remove_file(self.dir.path().join("block"));
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -104,16 +115,15 @@ fn editor_uses_unsaved_buffers_and_drops_stale_versions() {
 
 // Hold one real snapshot discovery open, avoiding races against fast compilers.
 #[cfg(unix)]
-fn blocked() -> Editor {
+fn blocked() -> (Editor, fs::File) {
     use std::{env, os::unix::fs::PermissionsExt};
     let mut editor = Editor::start(|root, cmd| {
         let shim = root.join("git");
         fs::write(
             &shim,
             r#"#!/bin/sh
-if test -f block; then
-    touch started
-    while test -f block; do sleep 0.02; done
+if test -p .git/hold; then
+    read -r signal < .git/hold || exit 1
 fi
 PATH="$REAL_PATH" exec git "$@"
 "#,
@@ -127,21 +137,25 @@ PATH="$REAL_PATH" exec git "$@"
         );
     });
     editor.open();
-    fs::write(editor.dir.path().join("block"), "").unwrap();
+    // Opening the write end completes only once the real worker has entered
+    // Git discovery. Unlink the FIFO before releasing this one invocation.
+    let pipe = editor.dir.path().join(".git/hold");
+    assert!(Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+    let (writer, ready) = channel();
+    let path = pipe.clone();
+    thread::spawn(move || {
+        let _ = writer.send(fs::OpenOptions::new().write(true).open(path));
+    });
     editor.diagnostics("2");
-    for _ in 0..400 {
-        if editor.dir.path().join("started").exists() {
-            return editor;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    panic!("worker did not start");
+    let gate = ready.recv_timeout(Duration::from_secs(4)).expect("worker did not start").unwrap();
+    fs::remove_file(pipe).unwrap();
+    (editor, gate)
 }
 
 #[cfg(unix)]
 #[test]
 fn cancel_active_and_queued_requests_while_git_is_blocked() {
-    let mut editor = blocked();
+    let (mut editor, mut gate) = blocked();
     editor.diagnostics(2);
     for id in [json!(2), json!("2")] {
         editor.send(json!({"method":"$/cancelRequest","params":{"id":id}}));
@@ -149,7 +163,7 @@ fn cancel_active_and_queued_requests_while_git_is_blocked() {
     }
     editor.send(json!({"method":"$/cancelRequest","params":{"id":"2"}}));
     editor.diagnostics("2");
-    fs::remove_file(editor.dir.path().join("block")).unwrap();
+    writeln!(gate, "continue").unwrap();
     assert_eq!(editor.reply("2")["result"]["items"][0]["code"], "binding");
     editor.stop();
 }
@@ -157,14 +171,141 @@ fn cancel_active_and_queued_requests_while_git_is_blocked() {
 #[cfg(unix)]
 #[test]
 fn changing_text_withdraws_stale_results_and_keeps_the_latest_version() {
-    let mut editor = blocked();
+    let (mut editor, mut gate) = blocked();
     editor.diagnostics(3);
     editor.edit(3);
     assert_eq!(editor.reply("2")["error"]["code"], -32801);
     assert_eq!(editor.reply(3)["error"]["code"], -32801);
     editor.edit(2);
     editor.diagnostics(4);
-    fs::remove_file(editor.dir.path().join("block")).unwrap();
+    writeln!(gate, "continue").unwrap();
     assert_eq!(editor.reply(4)["result"]["items"], json!([]));
+    editor.stop();
+}
+
+const SQL_SOURCE: &str = r#"let data = [1]
+let out = sql`SELECT value, '${data}' AS literal -- ${data}
+FROM ${data} /* ${data} */`
+"#;
+
+#[test]
+fn sql_references_and_rename_only_touch_interpolated_tables() {
+    let mut editor = Editor::start(|root, _| {
+        fs::write(root.join("main.tlane"), SQL_SOURCE).unwrap();
+    });
+    let cursor = json!({"uri":editor.uri});
+    editor.diagnostics(10);
+    assert_eq!(editor.reply(10)["result"]["items"], json!([]));
+    let params = json!({
+        "textDocument":cursor,
+        "position":{"line":0,"character":5},
+        "context":{"includeDeclaration":true},
+        "newName":"fresh",
+    });
+    editor.send(json!({"id":11,"method":"textDocument/references","params":params}));
+    let refs = editor.reply(11);
+    let locations = refs["result"].as_array().unwrap();
+    assert_eq!(locations.len(), 2, "SQL comment or literal became a reference: {refs}");
+    let expected = [json!({"line":0,"character":4}), json!({"line":2,"character":7})];
+    for position in &expected {
+        assert!(locations.iter().any(|r| r["range"]["start"] == *position), "{refs}");
+    }
+    editor.send(json!({"id":12,"method":"textDocument/rename","params":params}));
+    let edits = editor.reply(12);
+    let changes = edits["result"]["changes"][&editor.uri].as_array().expect("checked rename");
+    assert_eq!(changes.len(), 2, "edited SQL string or comment: {edits}");
+    for position in &expected {
+        assert!(
+            changes.iter().any(|r| r["range"]["start"] == *position && r["newText"] == "fresh"),
+            "{edits}"
+        );
+    }
+    editor.stop();
+}
+
+#[test]
+fn checked_rename_updates_two_import_aliases_in_one_file() {
+    let mut editor = Editor::start(|root, _| {
+        fs::write(root.join("data.tlane"), "let source=[1, 2]").unwrap();
+        fs::write(
+            root.join("main.tlane"),
+            "import \"data.tlane\" as a\nimport \"data.tlane\" as b\nlet one=a.source\nlet two=b.source",
+        )
+        .unwrap();
+    });
+    editor.diagnostics(20);
+    assert_eq!(editor.reply(20)["result"]["items"], json!([]));
+    let params = json!({
+        "textDocument":{"uri":editor.uri},
+        "position":{"line":2,"character":11},
+        "newName":"renamed"
+    });
+    editor.send(json!({"id":21,"method":"textDocument/rename","params":params}));
+    let edits = editor.reply(21);
+    assert!(edits.get("error").is_none(), "multiple aliases blocked a graph-preserving rename: {edits}");
+    let files = edits["result"]["changes"].as_object().unwrap();
+    let declaration = editor.uri.replace("/main.tlane", "/data.tlane");
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[&declaration].as_array().unwrap().len(), 1);
+    let changes = files[&editor.uri].as_array().unwrap();
+    assert_eq!(changes.len(), 2);
+    for line in [2, 3] {
+        assert!(
+            changes.iter().any(|r| r["range"]["start"] == json!({"line":line,"character":10})
+                && r["range"]["end"] == json!({"line":line,"character":16})
+                && r["newText"] == "renamed"),
+            "{edits}"
+        );
+    }
+    editor.stop();
+}
+
+#[test]
+fn sql_literals_and_comments_have_no_live_editor_target() {
+    let mut editor = Editor::start(|root, _| {
+        fs::write(root.join("main.tlane"), SQL_SOURCE).unwrap();
+    });
+    let cursor = json!({"uri":editor.uri});
+    let mut id = 31;
+    for (line, character, linked) in [(2, 8, true), (1, 32, false), (1, 55, false), (2, 19, false)] {
+        let params = json!({"textDocument":cursor,"position":{"line":line,"character":character}});
+        for method in ["textDocument/hover", "textDocument/definition", "tensorlane/target"] {
+            editor.send(json!({"id":id,"method":method,"params":params}));
+            let response = editor.reply(id);
+            let result = response.get("result").expect("editor reply");
+            assert_eq!(!result.is_null(), linked, "{method} at {line}:{character}: {response}");
+            id += 1;
+        }
+    }
+    editor.stop();
+}
+
+#[test]
+fn column_token_ignores_unrelated_binding_before_and_after_diagnostics() {
+    let mut editor = Editor::launch(true, |root, _| {
+        fs::write(root.join("ops.py"), "def inc(x: int) -> int:\n    return x + 1\n").unwrap();
+        fs::write(
+            root.join("main.tlane"),
+            "from \"ops.py\" import inc\nlet value=[2]\nlet rows=[1]\nlet out=inc(rows.value)",
+        )
+        .unwrap();
+    });
+    let params = json!({"textDocument":{"uri":editor.uri}});
+    editor.send(json!({"id":50,"method":"textDocument/semanticTokens/full","params":params}));
+    let before = editor.reply(50);
+    editor.diagnostics(51);
+    assert_eq!(editor.reply(51)["result"]["items"], json!([]));
+    editor.send(json!({"id":52,"method":"textDocument/semanticTokens/full","params":params}));
+    let after = editor.reply(52);
+    for reply in [&before, &after] {
+        let data = reply["result"]["data"].as_array().unwrap();
+        // The last two tokens in inc(rows.value) are the column name and ')'.
+        let tokens = data.as_chunks::<5>().0;
+        let column = &tokens[tokens.len() - 2];
+        assert_eq!(column[2], 5);
+        let role = column[3].as_u64().unwrap() as usize;
+        assert_eq!(editor.token_types[role], "property", "rows.value resolved as a bare binding");
+    }
+    assert_eq!(before["result"], after["result"]);
     editor.stop();
 }

@@ -5,9 +5,13 @@ use tl_lang::{Frontend, generate};
 use tl_source::InMemoryVfs;
 
 fn check(body: &str) -> Result<()> {
+    check_leaf("scores.py", body)
+}
+
+fn check_leaf(file: &str, body: &str) -> Result<()> {
     let mut repo = InMemoryVfs::default();
     repo.add(
-        "ops.py",
+        file,
         "from ops._types import Scores\n\
          def inc(x:int)->int: return x+1\n\
          def read(x:int, s:Scores)->int: return x+s.score\n\
@@ -17,7 +21,7 @@ fn check(body: &str) -> Result<()> {
     repo.add(
         "main.tlane",
         format!(
-            "type Scores {{ score:int }}\nfrom \"ops.py\" import inc, read, add, total\nlet t=[1,2]\n{body}"
+            "type Scores {{ score:int }}\nfrom \"{file}\" import inc, read, add, total\nlet t=[1,2]\n{body}"
         ),
     );
     for (name, data) in generate(&repo)? {
@@ -25,6 +29,14 @@ fn check(body: &str) -> Result<()> {
     }
     Frontend::new(fixtures::no_sql).compile(&repo)?;
     Ok(())
+}
+
+#[test]
+fn leaf_cannot_load_the_generated_package_it_shadows() {
+    let body = "let w=inc(t) tune w {store=\"auto\"} let out=add(t,latest(w))";
+    let error = check_leaf("ops.py", body).unwrap_err();
+    assert!(error.to_string().contains("unresolved repository or locked import ops._types"), "{error}");
+    check(body).unwrap();
 }
 
 #[test]

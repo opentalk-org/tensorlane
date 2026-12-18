@@ -22,11 +22,14 @@ lance-file="15"
 lance-core="15"
 lance-encoding="15"
 arrow-schema="59"
+arrow-buffer = "59"
+base64 = "0.22"
+chrono = {version = "0.4", default-features = false}
 arrow-select="59"
 arrow-row="59"
 blake3.workspace = true
 futures="0.3"
 bytes="1"
-[dev-dependencies]
 tempfile="3"
+[dev-dependencies]
 tokio = {version="1",features=["rt-multi-thread","macros"]}

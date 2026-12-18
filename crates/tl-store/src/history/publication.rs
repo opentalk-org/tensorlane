@@ -1,4 +1,4 @@
-use super::{Entry, advance, check, commit, index, probe};
+use super::{Entry, advance, check, commit, index, proofs};
 use crate::{
     CommitManifest, Head, Publication, PublicationStore, Store,
     db::{Relation, Transaction, encode},
@@ -11,20 +11,46 @@ use tl_run::{CommitId, GitRevision, GitRun};
 use tl_storage::ObjectStore;
 
 #[derive(Serialize, Deserialize)]
-pub(super) struct Run {
-    head: Head,
-    git: GitRun,
+pub(crate) struct Run {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) stats: Option<crate::RunStats>,
+    pub(crate) head: Head,
+    pub(super) git: GitRun,
     pub seed: Option<CommitId>,
     progress: Tree,
+    #[serde(default, skip_serializing_if = "super::retry::empty")]
+    pub(crate) loops: Tree,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) selection: Option<Hash>,
+    #[serde(default, skip_serializing_if = "super::retry::empty")]
+    pub(super) accepted: Tree,
+    #[serde(default, skip_serializing_if = "super::retry::empty")]
+    pub(super) temporary: Tree,
     outstanding: u64,
-    outcome: Option<(Hash, Publication)>,
+    pub(super) outcome: Option<(Hash, Publication)>,
 }
 pub(super) fn run(tx: &dyn Transaction, id: &str) -> Result<Run> {
     tx.get(Relation::Run, id)?.ok_or_else(|| invalid("run not registered"))
 }
-pub(super) fn recover(tx: &dyn Transaction, spec: &ProbeSpec, result: &mut ProbeResult) -> Result<()> {
+pub(super) fn retry(tx: &dyn Transaction, id: &str, term: u64) -> Result<Run> {
+    let saved = run(tx, id)?;
+    // A previous owner may have died before writing a failed ref. Its
+    // term fences that attempt, so its checkpoint is safe to inspect.
+    match saved.outcome {
+        Some((_, Publication::FailedRef { .. })) => Ok(saved),
+        None if saved.head.owner_term < term => Ok(saved),
+        _ => Err(Error::PlanStale),
+    }
+}
+pub(super) fn recover(
+    tx: &dyn Transaction,
+    fence: &crate::owner::Fence,
+    spec: &ProbeSpec,
+    result: &mut ProbeResult,
+) -> Result<()> {
     let Some(id) = &spec.retry else { return Ok(()) };
-    let run = run(tx, id)?;
+    let run = retry(tx, id, fence.term)?;
+    super::retry::accepted(tx, fence, &run, spec, result)?;
     for node in &spec.nodes {
         if let Some(key) = run.progress.get(tx, &index(node))? {
             let saved: Recovery = pages::load(tx, &key)?;
@@ -36,40 +62,40 @@ pub(super) fn recover(tx: &dyn Transaction, spec: &ProbeSpec, result: &mut Probe
     }
     Ok(())
 }
-impl<S: ObjectStore> Store<S> {
-    pub fn begin_run(&self, head: &Head, git: &GitRun, seed: Option<CommitId>) -> Result<()> {
-        let revision = GitRevision::parse(&git.git_sha)?;
-        repo_path(&git.run_id)?;
-        if git.run_id.contains('/') {
-            return Err(invalid("invalid run id"));
-        }
-        self.write(|tx, f| {
-            check(tx, f, head)?;
-            if let Some(id) = &seed {
-                commit(tx, id)?;
-            }
-            if tx.lookup(Relation::Run, &git.run_id)?.is_some() {
-                return Err(invalid("run already registered"));
-            }
-            if tx.lookup(Relation::Revision, revision.as_str())?.is_some() {
-                return Err(invalid("Git revision already belongs to a run"));
-            }
-            tx.put(Relation::Revision, revision.as_str(), &git.run_id)?;
-            tx.save(Relation::Authority, &format!("active:{}", git.run_id), &[])?;
-            tx.put(
-                Relation::Run,
-                &git.run_id,
-                &Run {
-                    head: head.clone(),
-                    git: git.clone(),
-                    seed,
-                    outstanding: 0,
-                    progress: Tree::default(),
-                    outcome: None,
-                },
-            )
-        })
+/// The revision and latest-run index are reserved in the same transaction
+/// as the durable admission. A full hit has no active-work interval.
+pub(super) fn register(
+    tx: &dyn Transaction,
+    head: &Head,
+    git: &GitRun,
+    seed: Option<CommitId>,
+) -> Result<Run> {
+    let revision = GitRevision::parse(&git.git_sha)?;
+    repo_path(&git.run_id)?;
+    if git.run_id.contains('/') {
+        return Err(invalid("invalid run id"));
     }
+    if tx.lookup(Relation::Revision, revision.as_str())?.is_some() {
+        return Err(invalid("Git revision already belongs to a run"));
+    }
+    tx.put(Relation::Revision, revision.as_str(), &git.run_id)?;
+    tx.put(Relation::Authority, &format!("latest:{}", head.branch), &git.run_id)?;
+    Ok(Run {
+        head: head.clone(),
+        git: git.clone(),
+        seed,
+        stats: None,
+        outstanding: 0,
+        progress: Tree::default(),
+        loops: Tree::default(),
+        selection: None,
+        accepted: Tree::default(),
+        temporary: Tree::default(),
+        outcome: None,
+    })
+}
+
+impl<S> Store<S> {
     pub fn checkpoint(&self, run_id: &str, progress: &Recovery) -> Result<()> {
         self.write(|tx, f| {
             let mut r = run(tx, run_id)?;
@@ -100,12 +126,47 @@ impl<S: ObjectStore> Store<S> {
         })
     }
 }
+enum Admission {
+    Active,
+    Cached { seed: Option<CommitId> },
+}
+
 impl<S: ObjectStore> PublicationStore for Store<S> {
-    async fn publish(&self, head: Head, mut manifest: CommitManifest) -> Result<Publication> {
+    async fn publish(&self, head: Head, manifest: CommitManifest) -> Result<Publication> {
+        self.record(head, manifest, Admission::Active)
+    }
+}
+
+impl<S> Store<S> {
+    /// Register and conditionally publish a plan with zero worker stages.
+    /// Reads the same certificates and uses the same fence as an active run.
+    pub fn publish_cached(
+        &self,
+        head: Head,
+        seed: Option<CommitId>,
+        manifest: CommitManifest,
+    ) -> Result<Publication> {
+        self.record(head, manifest, Admission::Cached { seed })
+    }
+
+    fn record(&self, head: Head, mut manifest: CommitManifest, admission: Admission) -> Result<Publication> {
         let run_id = manifest.git.run_id.clone();
         let fingerprint = digest("publication", [encode(&(&head, &manifest))?]);
+        let cached = matches!(admission, Admission::Cached { .. });
         self.write(|tx, f| {
-            let mut r = run(tx, &run_id)?;
+            let mut r: Run = match admission {
+                Admission::Active => run(tx, &run_id)?,
+                Admission::Cached { seed } => {
+                    if head.branch.starts_with("failed/") || manifest.status != "complete" {
+                        return Err(invalid("invalid full-hit destination or outcome"));
+                    }
+                    match tx.get::<Run>(Relation::Run, &run_id)? {
+                        Some(r) if r.outcome.is_some() && r.seed == seed => r,
+                        Some(_) => return Err(Error::PlanStale),
+                        None => register(tx, &head, &manifest.git, seed)?,
+                    }
+                }
+            };
             if let Some((hash, outcome)) = r.outcome {
                 if hash == fingerprint {
                     return Ok(outcome);
@@ -114,13 +175,13 @@ impl<S: ObjectStore> PublicationStore for Store<S> {
             }
             let current = f.head(tx, &head.branch)?;
             if r.head != head
-                || encode(&r.git)? != encode(&manifest.git)?
+                || r.git != manifest.git
                 || manifest.parent != head.expected.clone().or_else(|| r.seed.clone())
                 || manifest.branch != head.branch
-                || manifest.eviction_epoch != f.epoch
-                || head.eviction_epoch != f.epoch
+                || manifest.eviction_epoch != head.eviction_epoch
                 || head.owner_term != f.term
                 || head.authorization != current.authorization
+                || !manifest.versions.is_empty()
             {
                 return Err(Error::PlanStale);
             }
@@ -130,18 +191,34 @@ impl<S: ObjectStore> PublicationStore for Store<S> {
                 "failed" | "partial" | "cancelled" => false,
                 _ => return Err(invalid("unrecognized run outcome")),
             };
+            if head.eviction_epoch != f.epoch {
+                // A failed read can itself revoke the epoch. An authenticated
+                // active admission still needs a durable outcome, but none
+                // of its payload proofs can be published or refreshed here.
+                if cached || head.eviction_epoch > f.epoch {
+                    return Err(Error::PlanStale);
+                }
+                r.stats = manifest.stats.or(r.stats);
+                return super::recovery::close(tx, f, r, fingerprint, true);
+            }
             if complete && r.outstanding != 0 {
                 return Err(invalid("run has outstanding writes"));
             }
+            let mut checkpointed = Set::new();
             if complete {
                 r.progress.visit(tx, &mut |_, key| {
                     let progress: Recovery = pages::load(tx, key)?;
                     let node = manifest.nodes.get(&progress.lineage).ok_or(Error::PlanStale)?;
-                    if node.snapshot_hash != progress.dependencies
+                    // KEEP can preserve lineage across executable changes. Only
+                    // a full completion by the checkpointed operation suffices.
+                    if node.state != NodePlanState::Completed
+                        || manifest.ops.get(&progress.lineage) != Some(&progress.executable)
+                        || node.snapshot_hash != progress.dependencies
                         || node.execution.as_ref() != Some(&progress.execution)
                     {
                         return Err(Error::PlanStale);
                     }
+                    checkpointed.insert(progress.lineage);
                     Ok(())
                 })?;
             }
@@ -153,8 +230,13 @@ impl<S: ObjectStore> PublicationStore for Store<S> {
                 None
             };
             let mut updates = Map::new();
+            let mut sources = Map::new();
+            let mut observed = Vec::new();
             let mut ready = Set::new();
             for (id, node) in &manifest.nodes {
+                if cached && node.state != NodePlanState::Cached {
+                    return Err(invalid("full hit contains a non-cached node"));
+                }
                 if node.lineage_hash != id.0 {
                     return Err(Error::PlanStale);
                 }
@@ -169,16 +251,64 @@ impl<S: ObjectStore> PublicationStore for Store<S> {
                 {
                     return Err(Error::PlanStale);
                 }
-                let entry = Entry { node: node.clone(), op: manifest.ops.remove(id), source, delta: None };
+                // A source hit leaves other branches of the graph untouched.
+                // Keep its evidence until an edit replaces the source. Each
+                // consumer must still match the prior dependency fingerprint.
+                let prior = destination.or(seeded).unwrap_or_default();
+                let mut entry = Entry { node: node.clone(), op: manifest.ops.remove(id), source, ..prior };
                 if matches!(entry.node.state, NodePlanState::Cached | NodePlanState::Completed) {
-                    let proof = probe::proof(tx, f, id, &entry, complete.then_some(&manifest.nodes))?;
-                    for port in proof.available {
+                    if let Some(version) = &node.version {
+                        if source || entry.op.as_ref().is_some_and(|op| *op != node.canonical_op_hash) {
+                            return Err(Error::PlanStale);
+                        }
+                        entry.node.execution = Some(proofs::project(tx, f, id, node, version)?);
+                        for site in &version.sites {
+                            if let Some(fields) = manifest.version_limits.get(site) {
+                                let width = node.tables.get("").ok_or(Error::PlanStale)?.schema.len();
+                                if fields.last().is_some_and(|i| *i >= width) {
+                                    return Err(Error::PlanStale);
+                                }
+                            }
+                            let pin = (version.source.clone(), version.commit.clone());
+                            if manifest.versions.insert(*site, pin).is_some() {
+                                return Err(Error::PlanStale);
+                            }
+                        }
+                    }
+                    let certificate = proofs::read(tx, f, id, &entry.node)?;
+                    // A stored input or historical projection cannot prove
+                    // execution, even if the manifest repeats the claimed op.
+                    if checkpointed.contains(id) && !certificate.is_computed() {
+                        return Err(Error::PlanStale);
+                    }
+                    if node.state == NodePlanState::Completed {
+                        certificate.executed_by(entry.op.as_deref().unwrap_or(&node.canonical_op_hash))?;
+                    }
+                    if complete {
+                        certificate.verify(|id| manifest.nodes.get(id))?;
+                        if let Some((parent, observer)) = certificate.observed() {
+                            observed.push((parent.clone(), id.clone(), observer));
+                        }
+                    }
+                    for port in certificate.proof.available {
                         ready.insert((id.clone(), port));
                     }
                 } else if complete {
                     return Err(invalid("cannot publish incomplete execution"));
                 }
-                updates.insert(index(id), pages::save(tx, &entry)?);
+                if source {
+                    sources.insert(id, entry);
+                } else {
+                    updates.insert(index(id), entry.save(tx)?);
+                }
+            }
+            for (parent, child, observer) in observed {
+                if let Some(source) = sources.get_mut(&parent) {
+                    source.observers.insert(child, observer);
+                }
+            }
+            for (id, source) in sources {
+                updates.insert(index(id), source.save(tx)?);
             }
             if complete
                 && (manifest.targets.is_empty()
@@ -189,8 +319,9 @@ impl<S: ObjectStore> PublicationStore for Store<S> {
             {
                 return Err(invalid("missing sealed target"));
             }
+            super::retry::verify_limits(tx, &r, &manifest)?;
             manifest.nodes.clear();
-            next.nodes.update(tx, updates)?;
+            next.nodes.update_history(tx, updates)?;
             if head_changed {
                 manifest.status = "failed".into();
             }
@@ -205,100 +336,56 @@ impl<S: ObjectStore> PublicationStore for Store<S> {
                     return Err(Error::PlanStale);
                 }
                 advance(tx, &failed, Some(id.clone()), next.header.created_at)?;
+                if matches!(next.header.status.as_str(), "failed" | "partial") {
+                    super::retry::remember(tx, &head.branch, &run_id)?;
+                }
                 Publication::FailedRef { run: run_id.clone(), commit: id, head_changed }
             };
+            r.stats = None;
             r.outcome = Some((fingerprint, result.clone()));
             tx.put(Relation::Run, &run_id, &r)?;
-            tx.remove(Relation::Authority, &format!("active:{run_id}"))?;
+            if !cached {
+                tx.remove(Relation::Authority, &format!("active:{run_id}"))?;
+            }
             Ok(result)
         })
     }
 }
 
-pub(crate) fn active(tx: &dyn Transaction, id: &str) -> Result<Head> {
+pub(crate) fn active(tx: &dyn Transaction, f: &crate::owner::Fence, id: &str) -> Result<Run> {
     let r = run(tx, id)?;
-    if r.outcome.is_some() {
+    let h = &r.head;
+    if r.outcome.is_some()
+        || h.owner_term != f.term
+        || h.eviction_epoch != f.epoch
+        || h.authorization != f.authorization()
+    {
         return Err(Error::PlanStale);
     }
-    Ok(r.head)
+    Ok(r)
 }
 
-pub(crate) fn outstanding(tx: &dyn Transaction, id: &str, start: bool) -> Result<()> {
-    let mut r = run(tx, id)?;
-    r.outstanding = if start { r.outstanding.checked_add(1) } else { r.outstanding.checked_sub(1) }
-        .ok_or(Error::PlanStale)?;
-    tx.put(Relation::Run, id, &r)
-}
-
-impl<S: ObjectStore> Store<S> {
-    // Existing catalogs can predate the active keys. Build them in bounded
-    // transactions. Repeating any page after a crash is idempotent.
-    fn index_active_runs(&self) -> Result<()> {
-        if self.read(|tx, _| Ok(tx.lookup(Relation::Authority, "active-index")?.is_some()))? {
-            return Ok(());
+impl Run {
+    pub(crate) fn issued(mut self, tx: &dyn Transaction, first: bool) -> Result<()> {
+        if first {
+            self.outstanding = self.outstanding.checked_add(1).ok_or(Error::PlanStale)?;
         }
-        let mut after = String::new();
-        loop {
-            let last = self.write(|tx, _| {
-                let keys = tx.page(Relation::Run, "", &after)?;
-                for id in &keys {
-                    if run(tx, id)?.outcome.is_none() {
-                        tx.save(Relation::Authority, &format!("active:{id}"), &[])?;
-                    }
-                }
-                if keys.is_empty() {
-                    tx.save(Relation::Authority, "active-index", &[])?;
-                }
-                Ok(keys.into_iter().last())
-            })?;
-            let Some(key) = last else { return Ok(()) };
-            after = key;
+        if let Some(stats) = &mut self.stats {
+            stats.leases += 1;
+            stats.sequence += 1;
         }
+        tx.put(Relation::Run, &self.git.run_id, &self)
     }
 
-    /// Local workers die with the host. Keep their verified progress for
-    /// explicit retry and atomically close each old lease under a failed ref.
-    /// The active index is updated with admission and terminal publication.
-    pub fn recover_local_runs(&self) -> Result<u64> {
-        self.index_active_runs()?;
-        let mut count = 0;
-        loop {
-            let keys = self.read(|tx, _| tx.page(Relation::Authority, "active:", ""))?;
-            if keys.is_empty() {
-                return Ok(count);
-            }
-            self.write(|tx, fence| {
-                for key in &keys {
-                    let id = key.strip_prefix("active:").ok_or(Error::PlanStale)?;
-                    let mut r = run(tx, id)?;
-                    if r.head.owner_term >= fence.term || r.outcome.is_some() || r.git.run_id != id {
-                        return Err(Error::PlanStale);
-                    }
-                    let failed = fence.head(tx, &format!("failed/{id}"))?;
-                    if failed.expected.is_some() {
-                        return Err(Error::PlanStale);
-                    }
-                    let parent = r.head.expected.clone().or_else(|| r.seed.clone());
-                    let mut next = parent.as_deref().map(|p| commit(tx, p)).transpose()?.unwrap_or_default();
-                    next.header = CommitManifest {
-                        git: r.git.clone(),
-                        status: "failed".into(),
-                        created_at: super::now(),
-                        parent,
-                        eviction_epoch: fence.epoch,
-                        keep_map: next.header.keep_map,
-                        ..Default::default()
-                    };
-                    let commit = next.persist(tx, &r.head.branch, r.head.generation)?;
-                    advance(tx, &failed, Some(commit.clone()), next.header.created_at)?;
-                    let outcome = Publication::FailedRef { run: id.into(), commit, head_changed: false };
-                    r.outcome = Some((digest("interrupted-local-run", [id]), outcome));
-                    tx.put(Relation::Run, id, &r)?;
-                    tx.remove(Relation::Authority, key)?;
-                }
-                Ok(())
-            })?;
-            count += keys.len() as u64;
-        }
+    pub(crate) fn written(mut self, tx: &dyn Transaction) -> Result<()> {
+        self.outstanding = self.outstanding.checked_sub(1).ok_or(Error::PlanStale)?;
+        tx.put(Relation::Run, &self.git.run_id, &self)
+    }
+
+    pub(super) fn completed(mut self, tx: &dyn Transaction, rows: u64, terminal: bool) -> Result<()> {
+        let stats = self.stats.as_mut().ok_or(Error::PlanStale)?;
+        stats.completed_rows = stats.completed_rows.checked_add(rows).ok_or(Error::PlanStale)?;
+        stats.sequence += 1;
+        if terminal { self.written(tx) } else { tx.put(Relation::Run, &self.git.run_id, &self) }
     }
 }

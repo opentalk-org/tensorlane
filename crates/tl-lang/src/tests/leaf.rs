@@ -3,6 +3,9 @@ use crate::leaf::{inspect, validate_sources};
 use tl_graph::TypeSpec;
 use tl_source::InMemoryVfs;
 
+mod boundary;
+mod includes;
+
 fn vfs(files: &[(&str, &str)]) -> InMemoryVfs {
     let mut repo = InMemoryVfs::default();
     for (name, src) in files {
@@ -116,6 +119,9 @@ fn signature_errors() {
         "def f(x)->int: return 1",
         "def f(x:int): return 1",
         "def f(*args:int)->int: return 1",
+        "def f(**kwargs:int)->int: return 1",
+        "def f(x:dict)->int: return 1",
+        "def f(x:dict[str,int])->int: return 1",
         "def f(x:dict[str,Any])->int: return 1",
         "def f(x:list[list[list[int]]])->int: return 1",
         "def f(x:Any)->int: return 1",

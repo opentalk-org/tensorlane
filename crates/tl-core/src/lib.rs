@@ -35,7 +35,7 @@ pub fn digest(domain: &str, values: impl IntoIterator<Item = impl AsRef<[u8]>>) 
     hash.finish()
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Error {
     Definition(#[serde(serialize_with = "serialize_message")] String),
     Schema(#[serde(serialize_with = "serialize_message")] String),
@@ -97,6 +97,12 @@ impl std::fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
+// Result termination and nested diagnostics also use Debug.
+impl std::fmt::Debug for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
 pub fn invalid(msg: impl Into<String>) -> Error {
     Error::Definition(msg.into())
 }

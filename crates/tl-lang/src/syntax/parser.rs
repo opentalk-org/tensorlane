@@ -1,6 +1,6 @@
 use super::{
-    Binding, Error, Expr, ExternalSchema, Field, Item, Kind, Layout, Parser, Result, Schema, TypeSpec, lex,
-    lexer,
+    Binding, Error, Expr, ExternalSchema, Field, Item, Kind, Layout, Parser, Result, Schema, Set, TypeSpec,
+    lex, lexer,
 };
 
 pub(super) fn primitive(name: &str) -> Option<TypeSpec> {
@@ -15,6 +15,17 @@ pub(super) fn primitive(name: &str) -> Option<TypeSpec> {
         "bytes" => Bytes,
         "timestamp" => Timestamp,
         _ => return None,
+    })
+}
+
+// Keep the full dtype in Tensor. Only its scalar category is needed for
+// annotations in languages without a distinct type for each numeric width.
+pub(crate) fn tensor_element(dtype: &str) -> Result<TypeSpec> {
+    Ok(match dtype {
+        "bool" => TypeSpec::Bool,
+        "f16" | "f32" | "f64" => TypeSpec::Float,
+        "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" => TypeSpec::Int,
+        _ => return Err(super::invalid(format!("unsupported tensor element type {dtype}"))),
     })
 }
 
@@ -57,7 +68,7 @@ fn reserved(name: &str) -> bool {
 impl<'s> Parser<'s> {
     pub(super) fn new(src: &'s str) -> Result<Self> {
         let tokens: Vec<_> = lex(src)?.into_iter().filter(|t| t.kind != Kind::Comment).collect();
-        Ok(Self { src, tokens, pos: 0, depth: 0, layout: Layout::default() })
+        Ok(Self { src, tokens, pos: 0, depth: 0, layout: Layout::default(), projection: None })
     }
     pub(super) fn look(&self, n: usize) -> &'s str {
         self.tokens.get(self.pos + n).map_or("", |t| t.text)
@@ -111,10 +122,10 @@ impl<'s> Parser<'s> {
         self.pos += 1;
         Ok(value)
     }
-    pub(super) fn dotted(&mut self, mut name: String) -> Result<String> {
+    pub(super) fn dotted(&mut self, mut name: String, wildcard: bool) -> Result<String> {
         while self.eat(".") {
             name.push('.');
-            if self.eat("*") {
+            if wildcard && self.eat("*") {
                 name.push('*');
             } else {
                 name.push_str(&self.ident()?);
@@ -157,20 +168,22 @@ impl<'s> Parser<'s> {
                 ExternalSchema::Inline(fields)
             } else {
                 let first = self.name()?;
-                ExternalSchema::Named(self.dotted(first)?)
+                ExternalSchema::Named(self.dotted(first, false)?)
             };
             return Ok(Item::External(name, schema));
         }
         if self.eat("import") {
+            let offset = self.at();
             let path = self.string()?;
             let alias = self.eat("as").then(|| self.name()).transpose()?;
             if !path.ends_with(".tlane") || (path.contains('*') && alias.is_none()) {
                 return Err(self.err("expected a .tlane module or aliased glob"));
             }
-            return Ok(Item::Import { path, alias, names: vec![] });
+            return Ok(Item::Import { path, offset, alias, names: vec![] });
         }
         if self.eat("from") {
             let pkg = self.eat("pkg");
+            let offset = self.at();
             let mut path = self.string()?;
             if pkg {
                 path.insert_str(0, "pkg:");
@@ -192,7 +205,7 @@ impl<'s> Parser<'s> {
             if parens {
                 self.close(start, ")")?;
             }
-            return Ok(Item::Import { path, alias: None, names });
+            return Ok(Item::Import { path, offset, alias: None, names });
         }
         if self.eat("type") {
             let name = self.name()?;
@@ -214,7 +227,7 @@ impl<'s> Parser<'s> {
         }
         if self.eat("fn") {
             let name = self.name()?;
-            let args = self.names(None)?;
+            let args = self.names(("(", ")"), |_, _| Ok(()))?;
             let (body, result) = self.body(&args)?;
             return Ok(Item::Fn(name, args, body, result.ok_or_else(|| self.err("missing fn return"))?));
         }
@@ -225,7 +238,7 @@ impl<'s> Parser<'s> {
             } else {
                 loop {
                     let name = self.name()?;
-                    targets.push(self.dotted(name)?);
+                    targets.push(self.dotted(name, true)?);
                     if !self.eat(",") {
                         break;
                     }
@@ -264,33 +277,39 @@ impl<'s> Parser<'s> {
         self.expect("}")?;
         Ok((items, result))
     }
-    fn names(&mut self, mut variants: Option<&mut Vec<String>>) -> Result<Vec<String>> {
+    pub(super) fn names(
+        &mut self,
+        (open, close): (&str, &str),
+        mut suffix: impl FnMut(&mut Self, &str) -> Result<()>,
+    ) -> Result<Vec<String>> {
         let start = self.at();
-        self.expect("(")?;
+        self.expect(open)?;
         let mut names = vec![];
-        while self.peek() != ")" {
+        let mut seen = Set::new();
+        while self.peek() != close {
+            if !seen.insert(self.peek()) {
+                return Err(self.err(&format!("duplicate name {}", self.peek())));
+            }
             let name = self.name()?;
-            if names.contains(&name) {
-                return Err(self.err(&format!("duplicate name {name}")));
-            }
-            if let Some(types) = variants.as_mut()
-                && self.eat(":")
-            {
-                let first = self.name()?;
-                types.push(self.dotted(first)?);
-            }
+            suffix(self, &name)?;
             names.push(name);
             if !self.eat(",") {
                 break;
             }
         }
-        self.close(start, ")")?;
+        self.close(start, close)?;
         Ok(names)
     }
     pub(super) fn binding(&mut self, temp: bool) -> Result<Binding> {
         let mut variants = vec![];
         let (names, ty) = if self.peek() == "(" {
-            let names = self.names(Some(&mut variants))?;
+            let names = self.names(("(", ")"), |p, _| {
+                if p.eat(":") {
+                    let first = p.name()?;
+                    variants.push(p.dotted(first, false)?);
+                }
+                Ok(())
+            })?;
             if !variants.is_empty() && variants.len() != names.len() {
                 return Err(self.err("type every union binding or leave every positional binding untyped"));
             }
@@ -320,11 +339,16 @@ impl<'s> Parser<'s> {
         } else if let Some(primitive) = primitive(name) {
             self.pos += 1;
             if name == "tensor" && self.eat("[") {
-                let mut args = vec![self.ident()?];
+                let offset = self.at();
+                let dtype = self.ident()?;
+                tensor_element(&dtype).map_err(|e| lexer::error(self.src, offset, &e.to_string()))?;
+                let mut args = vec![dtype];
                 self.expect(",")?;
                 loop {
                     let size = self.peek().replace('_', "");
-                    if size.parse::<u64>().unwrap_or(0) == 0 {
+                    if !self.tokens.get(self.pos).is_some_and(|t| t.kind == Kind::Number)
+                        || size.parse::<u64>().unwrap_or(0) == 0
+                    {
                         return Err(self.err("expected positive tensor dimension"));
                     }
                     args.push(size);

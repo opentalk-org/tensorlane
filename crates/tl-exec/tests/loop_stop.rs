@@ -55,6 +55,7 @@ fn iteration_requires_one_non_null_boolean_when_until_is_present() {
 
 fn stage(op: &OpNode) -> StageWork {
     StageWork {
+        value_policy: None,
         node_id: op.id.clone(),
         lineage_hash: "loop".into(),
         canonical_op_hash: "executable".into(),

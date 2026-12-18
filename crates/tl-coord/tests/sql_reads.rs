@@ -1,6 +1,6 @@
 //! Exercise the real scoped reader with SQLite metadata and local Lance payloads.
 use arrow_array::{
-    ArrayRef, FixedSizeBinaryArray, FixedSizeListArray, Int64Array, RecordBatch, types::Float32Type,
+    Array, ArrayRef, FixedSizeBinaryArray, FixedSizeListArray, Int64Array, RecordBatch, types::Float32Type,
 };
 use futures::TryStreamExt;
 use std::sync::Arc;
@@ -59,6 +59,8 @@ async fn projection_explain_and_drop_use_the_real_reader() -> Result<()> {
     let mut values = Vec::new();
     while let Some(batch) = rows.try_next().await? {
         let x = batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(x.null_count(), 0);
+        assert_eq!(batch.num_columns(), 1);
         values.extend(x.values().iter().copied());
     }
     assert_eq!(values, (8176..8192).collect::<Vec<_>>());
@@ -67,6 +69,8 @@ async fn projection_explain_and_drop_use_the_real_reader() -> Result<()> {
     let total = both.try_next().await?.unwrap();
     let expected = (0..8192i64).map(|k| 10000 + 2 * k).sum::<i64>();
     assert_eq!(total.column(0).as_ref(), &Int64Array::from(vec![expected]));
+    assert!(both.try_next().await?.is_none());
+    assert_eq!(total.num_columns(), 1);
     let all = store.traffic();
     assert!(one.bytes_read - stopped.bytes_read < all.bytes_read - one.bytes_read);
     assert_eq!(all.puts, before.puts);
@@ -155,6 +159,8 @@ async fn joins_windows_and_empty_sources_use_the_bound_snapshot() -> Result<()> 
     let mut values = Vec::new();
     while let Some(data) = running.try_next().await? {
         let subtotals = data.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(subtotals.null_count(), 0);
+        assert_eq!(data.num_columns(), 1);
         values.extend(subtotals.values().iter().copied());
     }
     assert_eq!(values, vec![3, 7, 10, 14, 7]);

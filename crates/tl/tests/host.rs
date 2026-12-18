@@ -256,7 +256,7 @@ async fn protected_published_table_survives_interrupted_run_and_source_edits() -
     let root = db.ingest(node, &table.schema, &data).await?;
     db.put_source(&db.head("main")?, node, &root)?;
     let head = db.head("main")?;
-    db.begin_run(&head, &git, head.expected.clone())?;
+    db.begin_run(&head, &git, head.expected.clone(), None)?;
     let manifest = CommitManifest {
         nodes: db.snapshot("main")?.nodes,
         targets: vec![TargetPort { node: node.clone(), port: None }],
@@ -269,7 +269,7 @@ async fn protected_published_table_survives_interrupted_run_and_source_edits() -
     };
     assert!(matches!(db.publish(head, manifest).await?, Publication::Advanced(_)));
     let head = db.head("main")?;
-    db.begin_run(&head, &interrupted, head.expected.clone())?;
+    db.begin_run(&head, &interrupted, head.expected.clone(), None)?;
     drop(db);
     let preview = plan::plan(&host, &["pipeline.tlane:samples", "--branch", "feature", "--from", "main"]);
     assert_eq!(preview["seed"].as_str(), head.expected.as_deref());
@@ -325,3 +325,6 @@ fn launcher_refuses_unsafe_or_incomplete_storage_without_replacing_it() {
 
 #[path = "host/plan.rs"]
 mod plan;
+
+#[path = "host/read.rs"]
+mod read;

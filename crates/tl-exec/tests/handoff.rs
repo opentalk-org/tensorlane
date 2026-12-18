@@ -19,13 +19,17 @@ fn bind_only_the_assigned_batches_and_actor() -> Result<()> {
         let (op, _, _) = branch::task(shape);
         let op = &op;
         let values: ArrayRef = Arc::new(Int64Array::from(vec![1, 2]));
-        let batch = RecordBatch::try_from_iter([("value", values)]).unwrap();
-        let mut batches: Map<_, _> = op.inputs.keys().map(|k| (k.clone(), batch.clone())).collect();
+        let batch = RecordBatch::try_from_iter([("pos:0", values)]).unwrap();
+        let mut batches: Map<_, _> = op
+            .inputs
+            .keys()
+            .map(|k| (k.clone(), if k == "pos:0" { batch.clone() } else { batch.project(&[]).unwrap() }))
+            .collect();
         let call = Invocation::bind(op, None, batches.clone())?;
-        assert_eq!(call.runtime, Runtime::Python);
-        assert_eq!(call.call.file, "ops.py");
-        assert_eq!(call.batches.len(), 2);
-        assert!(call.batches.contains_key("pos:0"));
+        assert_eq!(call.runtime(), Runtime::Python);
+        assert_eq!(call.call().file, "ops.py");
+        assert_eq!(call.batches().len(), 2);
+        assert!(call.batches().contains_key("pos:0"));
         assert!(Invocation::bind(op, None, Map::new()).is_err());
         assert!(Invocation::bind(op, Some(&"stranger".into()), batches.clone()).is_err());
         batches.insert("extra".into(), batch);
@@ -131,12 +135,13 @@ fn vectorized_worker_receives_width_and_all_schemas() -> Result<()> {
         .keys()
         .map(|k| {
             let data: ArrayRef = Arc::new(arrow_array::StringArray::from(vec!["first", "second"]));
-            (k.clone(), RecordBatch::try_from_iter([("value", data)]).unwrap())
+            let page = RecordBatch::try_from_iter([("pos:0", data)]).unwrap();
+            (k.clone(), if k == "pos:0" { page } else { page.project(&[]).unwrap() })
         })
         .collect();
     let input = Invocation::bind(&op, None, batches.clone())?;
-    assert_eq!(input.outputs, &op.outputs);
-    assert_eq!(input.batch, Some(op.hints["batch"].parse().unwrap()));
+    assert_eq!(input.outputs(), &op.outputs);
+    assert_eq!(input.width(), Some(op.hints["batch"].parse().unwrap()));
     op.hints.remove("batch");
     assert!(Invocation::bind(&op, None, batches).is_err());
     Ok(())

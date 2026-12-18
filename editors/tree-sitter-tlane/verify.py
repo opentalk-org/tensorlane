@@ -4,9 +4,61 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
+
+
+def verify_sql(cli, grammar, sample):
+    # Even fragments belong to SQL. Odd fragments belong to Tensorlane.
+    captures = sample.with_suffix(".scm")
+    captures.write_text((grammar / "queries/injections.scm").read_text() + "\n(interpolation) @expr\n")
+    span = re.compile(r"capture: \d+ - (\S+), start: \((\d+), (\d+)\), end: \((\d+), (\d+)\)")
+    failures = []
+    for parts in json.loads((grammar / "test/sql.json").read_text()):
+        src = b"let view=sql`"
+        expected = []
+        for i, part in enumerate(parts):
+            start = (src.count(b"\n"), len(src.rsplit(b"\n", 1)[-1]))
+            src += part.encode()
+            end = (src.count(b"\n"), len(src.rsplit(b"\n", 1)[-1]))
+            expected.append(("expr" if i % 2 else "injection.content", *start, *end))
+        sample.write_bytes(src + b"`\n")
+        out = cli("query", "--captures", captures, sample, capture_output=True)
+        actual = [(name, *map(int, coords)) for name, *coords in span.findall(out.stdout)]
+        if actual != expected:
+            failures.append((parts, expected, actual))
+        else:
+            cli("parse", "--quiet", sample)
+    assert not failures, f"incorrect SQL injection ranges: {failures}"
+
+
+def verify_projection(cli, sample):
+    source = ("let pick = omit(rows.pick) pick { title, omit, } omit { omit }\n"
+              "let omit = pick(pick)\n")
+    sample.write_text(source)
+    html = cli("highlight", "--html", "--css-classes", sample, capture_output=True).stdout
+    for name in ("pick", "omit"):
+        for role in ("keyword", "function", "variable"):
+            capture = f"<span class='{role}'>{name}</span>"
+            assert capture in html, (capture, html)
+    for name in ("title", "pick", "omit"):
+        capture = f"<span class='property'>{name}</span>"
+        assert capture in html, (capture, html)
+    cli("parse", "--quiet", sample, "--edits", f"{source.index('pick {')} 4 omit")
+    # Repeated field names have syntax. The compiler diagnoses duplicates.
+    sample.write_text("let x = rows pick { id, id }\n")
+    cli("parse", "--quiet", sample)
+    sample.write_text("let x = [...a, ...b] pick { id, id? }\n")
+    cli("parse", "--quiet", sample)
+    source = "let x = [...a, ...b] pick { id, aug?, text }\n"
+    sample.write_text(source)
+    html = cli("highlight", "--html", "--css-classes", sample, capture_output=True).stdout
+    assert "<span class='property'>aug</span><span class='operator'>?</span>" in html, html
+    edited = cli("parse", sample, "--edits", f"{source.index('?')} 1 ", capture_output=True)
+    sample.write_text(source.replace("?", ""))
+    assert edited.stdout == cli("parse", sample, capture_output=True).stdout
 
 
 def verify(tmp, neovim):
@@ -15,6 +67,8 @@ def verify(tmp, neovim):
     grammar.mkdir()
     for name in ("package.json", "tree-sitter.json", "grammar.js"):
         shutil.copy(here / name, grammar)
+    (grammar / "src").mkdir()
+    shutil.copy(here / "src/scanner.c", grammar / "src")
     for name in ("queries", "test"):
         shutil.copytree(here / name, grammar / name)
     config = tmp / "config.json"
@@ -30,6 +84,10 @@ def verify(tmp, neovim):
     run("tree-sitter", "generate", "--abi", "14")
     cli("test")
     sample = tmp / "sample.tlane"
+    for expr in ['secret("KEY",)', '2E+2ms', '1.0e-3s',
+                 r'f(t, @order="\u0069nput")', r'f(t, @order="re\u0061dy")']:
+        sample.write_text(f"let value = {expr}\n")
+        cli("parse", "--quiet", sample)
     sample.write_text('import "lib.tlane" as lib\nfrom "ops.py" import Score\nop score = Score()\n')
     output = cli("highlight", "--html", "--css-classes", sample, capture_output=True)
     for capture in ("<span class='module'>lib</span>", "<span class='function'>Score</span>"):
@@ -40,6 +98,8 @@ def verify(tmp, neovim):
     assert output.stdout.count("injection.content") == 3, output.stdout
     for sql in ("SELECT id FROM ", " WHERE x > ", " ORDER BY id"):
         assert f"text: `{sql}`" in output.stdout, output.stdout
+    verify_projection(cli, sample)
+    verify_sql(cli, grammar, sample)
     sample.write_text('let x=sql`SELECT ${oops}\n')
     try:
         cli("parse", sample, capture_output=True)
@@ -47,13 +107,24 @@ def verify(tmp, neovim):
         assert "ERROR" in error.stdout or "MISSING" in error.stdout, error
     else:
         raise AssertionError("Unterminated SQL accepted")
+    invalid = json.loads((here / "test/invalid.json").read_text())
+    accepted = []
+    for source in invalid:
+        sample.write_text(source)
+        try:
+            cli("parse", sample, capture_output=True)
+        except subprocess.CalledProcessError as error:
+            assert "ERROR" in error.stdout or "MISSING" in error.stdout, error
+        else:
+            accepted.append(source)
+    assert not accepted, f"invalid syntax accepted by native parser: {accepted}"
     print("Highlighting, SQL injections, incremental edits and error handling passed")
 
     if neovim:
         runtime = tmp / "runtime"
         (runtime / "parser").mkdir(parents=True)
         shutil.copytree(grammar / "queries", runtime / "queries/tlane")
-        run("cc", "-O2", "-shared", "-fPIC", "-Isrc", "src/parser.c",
+        run("cc", "-O2", "-shared", "-fPIC", "-Isrc", "src/parser.c", "src/scanner.c",
             "-o", runtime / "parser/tlane.so")
         project = tmp / "project"
         project.mkdir()

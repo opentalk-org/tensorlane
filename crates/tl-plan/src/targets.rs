@@ -23,12 +23,16 @@ fn file(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn projected(table: &PortRef) -> impl Iterator<Item = TargetPort> + '_ {
-    std::iter::once(table.row.target())
-        .chain(table.columns.iter().filter(|(name, _)| !table.temp.contains(*name)).map(|(_, r)| r.target()))
+fn projected(table: &PortRef) -> impl Iterator<Item = &InputRef> {
+    std::iter::once(&table.row)
+        .chain(table.columns.iter().filter(|(name, _)| !table.temp.contains(*name)).map(|(_, r)| r))
 }
 
-fn named(map: &SourceMap, path: &str) -> Result<Vec<TargetPort>> {
+fn table_origins(t: &PortRef, origins: &mut Set<String>) {
+    t.collect_origins(origins, t.column_origins.keys().filter(|n| !t.temp.contains(*n)).map(String::as_str));
+}
+
+fn named<'a>(map: &'a SourceMap, path: &str, origins: &mut Set<String>) -> Result<Vec<&'a InputRef>> {
     let Some((module, item)) = path.split_once(':') else {
         return Err(error("expected file.tlane:table"));
     };
@@ -36,14 +40,30 @@ fn named(map: &SourceMap, path: &str) -> Result<Vec<TargetPort>> {
     if item.is_empty() || item.contains([':', '*', '?', '[', ']']) {
         return Err(error("expected an explicit table name"));
     }
-    map.target(path)
-        .map(|refs| refs.map(InputRef::target).collect())
-        .ok_or_else(|| error(format!("unknown table or column {path}")))
+    let mut refs: Vec<_> =
+        map.target(path).ok_or_else(|| error(format!("unknown table or column {path}")))?.collect();
+    if let Some(t) = map.tables.get(path) {
+        table_origins(t, origins);
+    } else if let Some((parent, name)) = path.rsplit_once('.') {
+        let table = &map.tables[parent];
+        table.collect_origins(origins, [name]);
+        // A computed historical field has a separate pin. Its row domain
+        // must remain addressable even when selected as the sole target.
+        if map.historical.contains_key(&table.row.node) && table.columns[name].node != table.row.node {
+            refs.push(&table.row);
+        }
+    }
+    Ok(refs)
 }
 
 // Determine sinks relative to a file, so an imported sub-pipeline can also
 // be run on its own. Imported namespaces and loop fields are not new roots.
-fn terminal(graph: &DesiredGraph, map: &SourceMap, module: &str) -> Result<Vec<TargetPort>> {
+fn terminal<'a>(
+    graph: &DesiredGraph,
+    map: &'a SourceMap,
+    module: &str,
+    origins: &mut Set<String>,
+) -> Result<Vec<&'a InputRef>> {
     file(module)?;
     let prefix = format!("{module}:");
     let tables: Vec<_> = map
@@ -56,21 +76,25 @@ fn terminal(graph: &DesiredGraph, map: &SourceMap, module: &str) -> Result<Vec<T
                 && map.definitions.get(*path).is_none_or(|(owner, _)| owner == module)
         })
         .map(|(_, t)| t)
+        // Every public projection is either terminal or feeds another
+        // terminal. Collect access requirements before collapsing equal
+        // nodes, since consuming one alias can hide an independent sink.
+        .inspect(|t| table_origins(t, origins))
         .collect();
-    let roots: Vec<_> = tables.iter().flat_map(|t| projected(t)).collect();
+    let roots: Vec<_> = tables.iter().flat_map(|t| projected(t)).map(InputRef::target).collect();
     if roots.is_empty() {
         return Err(error(format!("no terminal tables in {module}")));
     }
     let mut consumed = Set::new();
     for id in crate::planning::closure(graph, &roots)? {
         for input in graph.nodes[&id].inputs.values() {
-            consumed.insert((input.node.clone(), input.port.clone()));
-            consumed.insert((input.node.clone(), None));
+            consumed.insert((&input.node, input.port.as_ref()));
+            consumed.insert((&input.node, None));
         }
     }
     Ok(tables
         .into_iter()
-        .filter(|t| projected(t).any(|p| !consumed.contains(&(p.node, p.port))))
+        .filter(|t| projected(t).any(|p| !consumed.contains(&(&p.node, p.port.as_ref()))))
         .flat_map(projected)
         .collect())
 }
@@ -81,11 +105,17 @@ pub(super) fn resolve_targets(
     graph: &DesiredGraph,
     map: &SourceMap,
     paths: &[String],
+    origins: &mut Set<String>,
+    columns: &mut Map<NodeId, Set<usize>>,
 ) -> Result<Vec<TargetPort>> {
     let mut out = Vec::new();
     let mut seen = Set::new();
     for path in paths {
-        let selections = if path.contains(':') { named(map, path)? } else { terminal(graph, map, path)? };
+        let selections = if path.contains(':') {
+            named(map, path, origins)?
+        } else {
+            terminal(graph, map, path, origins)?
+        };
         if selections.is_empty() {
             return Err(error(format!("no targets selected by {path}")));
         }
@@ -96,8 +126,13 @@ pub(super) fn resolve_targets(
             if t.port.as_ref().is_some_and(|p| !n.outputs.contains_key(p)) {
                 return Err(error(format!("unknown port at {path}")));
             }
-            if seen.insert((t.node.clone(), t.port.clone())) {
-                out.push(t);
+            if let Some(i) = t.column
+                && matches!(n.kind, OpKind::Input(tl_graph::InputSpec::Version { .. }))
+            {
+                columns.entry(t.node.clone()).or_default().insert(i);
+            }
+            if seen.insert((&t.node, &t.port)) {
+                out.push(t.target());
             }
         }
     }

@@ -7,6 +7,7 @@ mod sql;
 fn record_usage(ty: &crate::leaf::Annotation, used: &mut Set<String>) {
     use crate::leaf::Annotation::*;
     match ty {
+        Service => (),
         Cell(t) => {
             let mut field = t;
             while let TypeSpec::Nullable(inner) | TypeSpec::List(inner) = field {
@@ -40,7 +41,6 @@ pub(super) fn check(
         }
         let text = vfs.text(file)?;
         let mut uses = Set::new();
-        let mut imports = Map::new();
         let mut previous = "";
         for t in syntax::lex(text)? {
             if t.kind == syntax::Kind::Comment {
@@ -54,11 +54,6 @@ pub(super) fn check(
                 && offsets.get(&key(file, t.text)) != Some(&t.start)
             {
                 uses.insert(t.text.to_string());
-            } else if t.kind == syntax::Kind::String
-                && previous == "import"
-                && let Ok(path) = serde_json::from_str::<String>(t.text)
-            {
-                imports.insert(path, t.start);
             }
             previous = t.text;
         }
@@ -71,8 +66,8 @@ pub(super) fn check(
                 record_usage(&param.ty, &mut uses);
             }
         }
-        for item in items {
-            let Item::Import { path, alias, names } = item else { continue };
+        for item in *items {
+            let Item::Import { path, alias, names, offset } = item else { continue };
             if alias.is_none() && names.is_empty() {
                 if let Some(defs) = modules.get(path)
                     && !defs
@@ -81,12 +76,7 @@ pub(super) fn check(
                         .flat_map(crate::names)
                         .any(|n| uses.contains(&n))
                 {
-                    out.warn(
-                        file,
-                        *imports.get(path).unwrap_or(&0),
-                        "unused-import",
-                        format!("unused import {path}"),
-                    );
+                    out.warn(file, *offset, "unused-import", format!("unused import {path}"));
                 }
             } else {
                 for name in alias.iter().chain(names.iter().map(|(_, n)| n)) {
@@ -153,7 +143,7 @@ fn graph(c: &Compiler<'_>, offsets: &Map<String, usize>, out: &mut Diagnostics) 
                 out.warn(file, *at, "unused-temp", format!("temporary column {name}.{col} has no consumers"));
             }
         }
-        if matches!(binding.value.source(), crate::Expr::Ref(_)) {
+        if matches!(binding.value.producer(), crate::Expr::Ref(_)) {
             continue;
         }
         let Some(node) = c.graph.nodes.get(origin.0) else { continue };

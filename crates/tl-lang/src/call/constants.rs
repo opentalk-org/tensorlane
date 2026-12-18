@@ -1,6 +1,12 @@
 use crate::{Arg, Binding, Compiler, Expr, Item, Map, Result, TypeSpec, invalid, strip, value};
 impl Compiler<'_> {
-    pub(crate) fn constant(&mut self, file: &str, expr: &Expr, ty: &TypeSpec) -> Result<Arg> {
+    pub(crate) fn constant(
+        &mut self,
+        file: &str,
+        expr: &Expr,
+        ty: &TypeSpec,
+        origins: &mut crate::Set<String>,
+    ) -> Result<Arg> {
         use TypeSpec::Str;
         let secret = match expr {
             Expr::Ref(n) => match self.idx.defs.get(&self.idx.resolve(file, n)) {
@@ -21,10 +27,12 @@ impl Compiler<'_> {
             }
             return Err(invalid("expected secret name and string type"));
         }
-        if let Some(record) = self.container(file, expr, ty, |c, e, ty, _| c.constant(file, e, ty))? {
+        if let Some(record) =
+            self.container(file, expr, ty, |c, e, ty, _| c.constant(file, e, ty, origins))?
+        {
             return Ok(record);
         }
-        let v = self.literal(file, expr)?;
+        let v = self.fold(file, expr, origins, None)?;
         if v.is_array() || v.is_object() || !value::check(&v, ty) {
             return Err(invalid("constant type mismatch"));
         }
@@ -48,18 +56,19 @@ impl Compiler<'_> {
                 Ok(Some(Arg::List(args)))
             }
             (Expr::Record(items), TypeSpec::Named(name)) => {
-                let schema = self.idx.record(file, name)?;
-                if items.len() != schema.len() {
-                    return Err(invalid(format!("expected record {name}")));
-                }
+                let schema = self.idx.leaf_record(file, name)?;
                 let mut fields = Map::new();
                 for f in schema {
-                    let (_, e) = items
-                        .iter()
-                        .find(|(k, _)| *k == f.name)
-                        .ok_or_else(|| invalid(format!("missing field {}", f.name)))?;
-                    let arg = field(self, e, &f.ty, &f.name)?;
+                    let arg = match items.iter().find(|(k, _)| *k == f.name) {
+                        Some((_, e)) => field(self, e, &f.ty, &f.name)?,
+                        // Canonicalize omission and explicit none before hashing the call.
+                        None if matches!(f.ty, TypeSpec::Nullable(_)) => Arg::Literal("null".into()),
+                        None => return Err(invalid(format!("missing field {}", f.name))),
+                    };
                     fields.insert(f.name, arg);
+                }
+                if let Some((key, _)) = items.iter().find(|(key, _)| !fields.contains_key(key)) {
+                    return Err(invalid(format!("unknown field {key} in record {name}")));
                 }
                 Ok(Some(Arg::Record(name.clone(), fields)))
             }

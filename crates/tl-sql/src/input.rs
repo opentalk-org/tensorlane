@@ -32,29 +32,39 @@ pub(super) type Reader = Arc<dyn Fn(Scan<'_>) -> Input + Send + Sync>;
 
 enum Source {
     Stored { root: Hash, fields: Schema, read: Reader },
+    Aligned { layout: Arc<super::aligned::Aligned>, read: Reader },
     Pipeline(Mutex<super::replay::Pipeline>),
 }
 
 pub(super) struct Table {
+    pub(super) native: SchemaRef,
     schema: SchemaRef,
     source: Arc<Source>,
 }
 
 impl Table {
-    pub fn stored(root: &Hash, fields: &InputSchema, read: Reader) -> Result<Self> {
+    pub fn stored(root: &Hash, fields: &InputSchema, read: Reader, common_blobs: bool) -> Result<Self> {
         if root.is_empty() {
             return Err(invalid("missing SQL input root"));
         }
+        let native = types::bound(fields)?;
         Ok(Self {
-            schema: types::bound(fields)?,
-            source: Arc::new(Source::Stored { root: root.clone(), fields: fields.fields.clone(), read }),
+            schema: super::blobs::bind(fields, &native, common_blobs)?,
+            native,
+            source: Arc::new(match &fields.aligned {
+                Some(layout) if layout.root() == root => Source::Aligned { layout: layout.clone(), read },
+                Some(_) => return Err(invalid("wrong SQL row root")),
+                None => Source::Stored { root: root.clone(), fields: fields.fields.clone(), read },
+            }),
         })
     }
-    pub fn pipeline(fields: InputSchema, stream: Input) -> Result<Self> {
-        let schema = types::bound(&fields)?;
+    pub fn pipeline(fields: InputSchema, stream: Input, common_blobs: bool) -> Result<Self> {
+        let native = types::bound(&fields)?;
+        let schema = super::blobs::bind(&fields, &native, common_blobs)?;
         types::require_layout(&schema)?;
         Ok(Self {
             schema,
+            native,
             source: Arc::new(Source::Pipeline(Mutex::new(super::replay::Pipeline::new(stream)))),
         })
     }
@@ -119,6 +129,10 @@ impl PartitionStream for Partition {
                 // Empty projections preserve cardinality without downloading any payload.
                 read(Scan { root, schema: fields, projection: &columns })
             }
+            Source::Aligned { layout, read } => match layout.open(&schema, &columns, read) {
+                Ok(input) => input,
+                Err(e) => return error(schema, e),
+            },
             Source::Pipeline(stream) => {
                 match stream
                     .lock()
@@ -138,7 +152,7 @@ impl PartitionStream for Partition {
             } else {
                 batch
             };
-            types::rebind(projected, &schema, false).map_err(external)
+            types::rebind(projected, &schema, &types::Mode::Native).map_err(external)
         });
         Box::pin(RecordBatchStreamAdapter::new(self.schema.clone(), batches))
     }

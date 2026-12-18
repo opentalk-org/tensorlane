@@ -2964,6 +2964,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
+name = "memmap2"
+version = "0.9.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "mime"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3917,6 +3926,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "rs-worker"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-ipc",
+ "arrow-schema",
+ "arrow-select",
+ "bytes",
+ "half",
+ "memmap2",
+ "rs-worker-derive",
+ "rustix",
+ "serde_json",
+]
+
+[[package]]
+name = "rs-worker-derive"
+version = "0.1.0"
+dependencies = [
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "rsqlite-vfs"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4623,15 +4657,21 @@ name = "tl"
 version = "0.1.0"
 dependencies = [
  "arrow-array",
- "clap",
+ "futures-core",
  "serde_json",
  "tempfile",
  "tl-api",
+ "tl-catalog",
  "tl-cli",
+ "tl-coord",
  "tl-core",
+ "tl-gc",
  "tl-graph",
+ "tl-job",
  "tl-lang",
  "tl-net",
+ "tl-node",
+ "tl-plan",
  "tl-repo",
  "tl-run",
  "tl-server",
@@ -4639,6 +4679,7 @@ dependencies = [
  "tl-sql",
  "tl-storage",
  "tl-store",
+ "tl-work",
  "tokio",
 ]
 
@@ -4673,29 +4714,19 @@ dependencies = [
  "arrow-csv",
  "arrow-ipc",
  "arrow-json",
- "futures-core",
+ "clap",
  "rustix",
  "serde",
  "serde_json",
+ "tempfile",
  "tl-api",
- "tl-catalog",
- "tl-coord",
  "tl-core",
- "tl-exec",
- "tl-gc",
- "tl-graph",
- "tl-job",
  "tl-lang",
  "tl-net",
- "tl-node",
- "tl-plan",
  "tl-repo",
  "tl-run",
- "tl-server",
  "tl-source",
  "tl-sql",
- "tl-store",
- "tl-work",
  "tokio",
  "toml",
  "url",
@@ -4706,6 +4737,7 @@ name = "tl-coord"
 version = "0.1.0"
 dependencies = [
  "arrow-array",
+ "arrow-schema",
  "futures",
  "futures-core",
  "serde_json",
@@ -4716,14 +4748,17 @@ dependencies = [
  "tl-graph",
  "tl-job",
  "tl-lang",
+ "tl-node",
  "tl-plan",
  "tl-repo",
  "tl-run",
+ "tl-source",
  "tl-sql",
  "tl-storage",
  "tl-store",
  "tl-work",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -4740,7 +4775,12 @@ name = "tl-exec"
 version = "0.1.0"
 dependencies = [
  "arrow-array",
+ "arrow-cast",
+ "arrow-schema",
+ "arrow-select",
  "futures-core",
+ "futures-util",
+ "serde_json",
  "tl-core",
  "tl-graph",
  "tl-run",
@@ -4812,12 +4852,31 @@ dependencies = [
 name = "tl-node"
 version = "0.1.0"
 dependencies = [
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-ipc",
+ "arrow-schema",
+ "arrow-select",
+ "bytes",
+ "futures",
+ "futures-core",
+ "memmap2",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
  "tl-core",
+ "tl-exec",
  "tl-graph",
  "tl-job",
  "tl-net",
+ "tl-repo",
  "tl-run",
+ "tl-source",
+ "tl-sql",
+ "tl-store",
  "tl-work",
+ "tokio",
 ]
 
 [[package]]
@@ -4856,20 +4915,24 @@ dependencies = [
 name = "tl-server"
 version = "0.1.0"
 dependencies = [
+ "arrow-array",
  "arrow-ipc",
+ "arrow-schema",
+ "base64 0.22.1",
+ "chrono",
  "futures",
  "rustix",
+ "serde",
  "serde_json",
  "tempfile",
  "tl-api",
  "tl-coord",
  "tl-core",
- "tl-graph",
  "tl-job",
  "tl-net",
+ "tl-node",
  "tl-repo",
  "tl-run",
- "tl-source",
  "tl-storage",
  "tl-store",
  "tokio",
@@ -4916,11 +4979,14 @@ name = "tl-store"
 version = "0.1.0"
 dependencies = [
  "arrow-array",
+ "arrow-buffer",
  "arrow-row",
  "arrow-schema",
  "arrow-select",
+ "base64 0.22.1",
  "blake3",
  "bytes",
+ "chrono",
  "futures",
  "futures-core",
  "lance-core",

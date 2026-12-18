@@ -11,9 +11,12 @@ use tl_work::{WorkKind, WorkVolume};
 fn labels(names: &SourceMap) -> Map<&NodeId, Set<String>> {
     let mut paths: Map<&NodeId, Set<String>> = Map::new();
     for (name, table) in &names.tables {
+        if names.unresolved.contains(name) {
+            continue;
+        }
         paths.entry(&table.row.node).or_default().insert(name.clone());
         for (field, input) in &table.columns {
-            if input.node != table.row.node {
+            if input.node != table.row.node && !names.unresolved.contains(&format!("{name}.{field}")) {
                 paths.entry(&input.node).or_default().insert(format!("{name}.{field}"));
             }
         }

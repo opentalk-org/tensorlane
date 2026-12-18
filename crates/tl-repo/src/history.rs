@@ -9,9 +9,10 @@ use crate::{
     git::{
         check_ref, command, direct, git, input, revision, tree_id, update, utf8, verify_objects, verify_type,
     },
+    snapshot::Assignment,
 };
 
-const MAX_UNTRACKED: u64 = 10 * 1024 * 1024;
+pub(super) const MAX_UNTRACKED: u64 = 10 * 1024 * 1024;
 const TRAILER: &str = "\n\nTensorlane-Run: ";
 
 pub(super) fn run_ref(root: &Path, run: &str) -> Result<String> {
@@ -69,7 +70,7 @@ fn replay(root: &Path, request: &Capture, sha: &GitRevision) -> Result<GitRun> {
     Ok(run)
 }
 
-fn commit(root: &Path, snapshot: &GitVfs, request: &Capture) -> Result<GitRevision> {
+pub(super) fn commit(root: &Path, snapshot: &GitVfs, message: &str) -> Result<GitRevision> {
     let mut cmd = command(root);
     for role in ["AUTHOR", "COMMITTER"] {
         cmd.env(format!("GIT_{role}_NAME"), "Tensorlane")
@@ -79,20 +80,16 @@ fn commit(root: &Path, snapshot: &GitVfs, request: &Capture) -> Result<GitRevisi
     if let Some(base) = &snapshot.base {
         cmd.args(["-p", base.as_str()]);
     }
-    let message = format!(
-        "{}{TRAILER}{}\nTensorlane-Dirty: {}\nTensorlane-Overrides: {}\n",
-        request.message, request.run, snapshot.dirty, request.deps_overridden,
-    );
     let out = input(&mut cmd, message.as_bytes())?;
     if !out.status.success() {
-        return Err(invalid("cannot create Git run commit"));
+        return Err(invalid("cannot create Git commit"));
     }
     revision(&out.stdout)
 }
 
 impl RunHistory for GitRepository {
     fn capture(&mut self, snapshot: &GitVfs, request: Capture) -> Result<GitRun> {
-        if snapshot.view.root != self.root || snapshot.preview_only {
+        if snapshot.view.root != self.root || snapshot.assignment != Assignment::Run {
             return Err(invalid("expected an assigned source snapshot from this repository"));
         }
         let reference = run_ref(&self.root, &request.run)?;
@@ -110,7 +107,11 @@ impl RunHistory for GitRepository {
             return Err(invalid("invalid run message"));
         }
         verify_objects(&self.root, &snapshot.tree, false)?;
-        let sha = commit(&self.root, snapshot, &request)?;
+        let message = format!(
+            "{}{TRAILER}{}\nTensorlane-Dirty: {}\nTensorlane-Overrides: {}\n",
+            request.message, request.run, snapshot.dirty, request.deps_overridden,
+        );
+        let sha = commit(&self.root, snapshot, &message)?;
         // Create-only CAS. Concurrent callers may have built different
         // candidate commits. Only the winner is ever visible to a reader.
         if let Err(e) = update(&self.root, &reference, None, Some(&sha)) {
@@ -197,5 +198,21 @@ impl GitRepository {
         let _guard = self.retention_lock()?;
         self.verify_protection(watermark, sha)?;
         update(&self.root, &protection(watermark, sha)?, Some(sha), None)
+    }
+}
+
+impl GitRepository {
+    /// Retain the mounted view compiled for admission. A replayed capture
+    /// must refer to that exact tree before it can back a worker checkout.
+    pub fn capture_assigned(&mut self, mut view: GitVfs, request: Capture) -> Result<(GitRun, GitVfs)> {
+        let git = self.capture(&view, request)?;
+        let revision = GitRevision::parse(&git.git_sha)?;
+        if tree_id(&self.root, &revision)? != view.tree {
+            return Err(tl_core::Error::PlanStale);
+        }
+        view.base = Some(revision);
+        view.dirty = false;
+        view.assignment = Assignment::Preview;
+        Ok((git, view))
     }
 }

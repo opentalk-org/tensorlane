@@ -27,7 +27,7 @@ async fn source(s: &Store<Local>) -> Result<LineageId> {
 fn proposal(s: &Store<Local>, id: &LineageId, run: &str) -> Result<CommitManifest> {
     let head = s.head("main")?;
     let git = git(run);
-    s.begin_run(&head, &git, head.expected.clone())?;
+    s.begin_run(&head, &git, head.expected.clone(), None)?;
     let base = s.snapshot("main")?;
     Ok(CommitManifest {
         nodes: base.nodes,
@@ -91,6 +91,32 @@ async fn incomplete_or_wrong_git_cannot_replace_success() -> Result<()> {
     ));
     assert_eq!(s.head("main")?, head);
     assert_eq!(s.snapshot("failed/run")?.status, "partial");
+    Ok(())
+}
+#[tokio::test]
+async fn source_seal_cannot_supersede_a_computation() -> Result<()> {
+    let (_root, s) = store();
+    let id = source(&s).await?;
+    let head = s.head("main")?;
+    let mut manifest = proposal(&s, &id, "partial")?;
+    let node = &manifest.nodes[&id];
+    // Both records can claim the same operation. The stored source proof
+    // still carries no evidence of a computation by that executable.
+    let progress = Recovery {
+        lineage: id.clone(),
+        execution: node.execution.clone().unwrap(),
+        dependencies: node.snapshot_hash.clone(),
+        executable: "arbitrary executable".into(),
+        remaining: s.index_changes([(UnitKey::Chunk("batch".into()), vec![0])])?,
+        checked_epoch: head.eviction_epoch,
+    };
+    s.checkpoint("partial", &progress)?;
+    manifest.ops.insert(id, progress.executable);
+    let requests = s.traffic().requests;
+    let result = s.publish(head.clone(), manifest).await;
+    assert_eq!(result, Err(Error::PlanStale), "source proof accepted as a computed seal");
+    assert_eq!(head, s.head("main")?);
+    assert_eq!(s.traffic().requests, requests);
     Ok(())
 }
 #[tokio::test]
@@ -169,7 +195,7 @@ async fn separate_seed_preserves_destination_siblings_and_parent() -> Result<()>
     s.put_source(&s.head("main")?, &sibling, &r)?;
     let head = s.head("main")?;
     let git = git("seeded");
-    s.begin_run(&head, &git, Some(seed.clone()))?;
+    s.begin_run(&head, &git, Some(seed.clone()), None)?;
     let manifest = CommitManifest {
         nodes: s.snapshot(&seed)?.nodes,
         targets: vec![TargetPort { node: id, port: None }],
@@ -298,9 +324,9 @@ fn each_run_requires_its_own_revision() {
     let (_root, s) = store();
     let head = s.head("main").unwrap();
     let first = git("a");
-    s.begin_run(&head, &first, None).unwrap();
+    s.begin_run(&head, &first, None, None).unwrap();
     let other = GitRun { run_id: "b".into(), ..first };
-    assert!(s.begin_run(&head, &other, None).is_err());
+    assert!(s.begin_run(&head, &other, None, None).is_err());
 }
 
 #[tokio::test]
@@ -314,3 +340,25 @@ async fn revocation_also_fences_a_snapshot_on_the_renewed_owner() -> Result<()> 
     assert_eq!(s.read_tables(&s.read_branch("main")?, &nodes)?.len(), 1);
     Ok(())
 }
+
+#[path = "publication/assigned.rs"]
+mod assigned;
+#[path = "publication/cached.rs"]
+mod cached;
+#[path = "publication/receipts.rs"]
+mod receipts;
+
+#[path = "publication/literal.rs"]
+mod literal;
+
+#[path = "publication/refs.rs"]
+mod refs;
+
+#[path = "publication/growth.rs"]
+mod growth;
+
+#[path = "publication/outputs.rs"]
+mod outputs;
+
+#[path = "publication/loss.rs"]
+mod loss;

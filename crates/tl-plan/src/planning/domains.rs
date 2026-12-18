@@ -4,9 +4,9 @@
 use super::decisions::Decision;
 use crate::work;
 use tl_catalog::{ResolvedGraph, TableRoot};
-use tl_core::{Hash, Map, Result, Set, invalid};
+use tl_core::{Error, Hash, Map, Result, Set, digest, invalid};
 use tl_graph::{ComputeShape, InputRef, InputSpec, NodeId, OpKind, OpNode};
-use tl_work::{ChunkVersion, MaskSpec, WorkKind, WorkVolume};
+use tl_work::{ChunkVersion, MaskSpec, StageWork, WorkKind, WorkVolume};
 
 #[derive(Clone, Default)]
 struct Layout {
@@ -45,8 +45,9 @@ impl Progress {
             self.dynamic.insert(node.id.clone());
             return Ok((WorkKind::Source, WorkVolume::Dynamic { blocked_by: Vec::new() }));
         }
+        let local_file = loop_file(node)?;
         let compare = step.reuse.is_some() && matches!(step.mask, MaskSpec::None);
-        if compare || node.inputs.values().any(|r| self.dynamic.contains(&r.node)) {
+        if local_file || compare || node.inputs.values().any(|r| self.dynamic.contains(&r.node)) {
             // Include other unfinished parents at fan-in. Count a parent only
             // once, even when several projections refer to the same table.
             let waiting: Set<_> = node
@@ -57,17 +58,18 @@ impl Progress {
                 })
                 .map(|r| r.node.clone())
                 .collect();
-            if !waiting.is_empty() {
+            if local_file || !waiting.is_empty() {
                 self.dynamic.insert(node.id.clone());
-                return Ok((
-                    WorkKind::Dynamic,
-                    WorkVolume::Dynamic { blocked_by: waiting.into_iter().collect() },
-                ));
+                let kind = if waiting.is_empty() { WorkKind::Loop } else { WorkKind::Dynamic };
+                return Ok((kind, WorkVolume::Dynamic { blocked_by: waiting.into_iter().collect() }));
             }
         }
         let layout = if let Some(root) = &step.source {
             let mut data = Layout::from(root);
             if matches!(node.kind, OpKind::Input(InputSpec::Inline(_))) {
+                // An empty inline source still supplies one logical domain
+                // closure, even though its table contains no stored blocks.
+                data.blocks = data.blocks.max(1);
                 data.literal = Some(node.id.0.clone());
             }
             data
@@ -93,8 +95,24 @@ pub(super) fn resolved<'a>(
     mask: &MaskSpec,
     root: impl Fn(&InputRef) -> Option<&'a TableRoot>,
 ) -> Result<(WorkKind, WorkVolume)> {
+    if loop_file(node)? {
+        return Ok((WorkKind::Loop, WorkVolume::Dynamic { blocked_by: Vec::new() }));
+    }
     let data = layout(node, |r| root(r).map(Layout::from))?;
     Ok(size(node, mask, data))
+}
+
+// A pinned file version has no row count. The loop itself reads the file,
+// so the inner source can never be a stage that releases an outer blocker.
+fn loop_file(node: &OpNode) -> Result<bool> {
+    let mut found = false;
+    if matches!(node.kind, OpKind::Loop { .. }) {
+        super::files(node, &mut |_, _, _| {
+            found = true;
+            Ok(())
+        })?;
+    }
+    Ok(found)
 }
 
 fn size(node: &OpNode, mask: &MaskSpec, mut layout: Layout) -> (WorkKind, WorkVolume) {
@@ -108,7 +126,7 @@ fn size(node: &OpNode, mask: &MaskSpec, mut layout: Layout) -> (WorkKind, WorkVo
         OpKind::Compute { shape: Source | Once, .. } | OpKind::Input(_) => WorkKind::Source,
         OpKind::Compute { shape: Reduce | ManyToMany, .. } => WorkKind::Bucketed,
         _ => match layout.literal.take() {
-            Some(hash) if !matches!(mask, MaskSpec::Pages(_)) => {
+            Some(hash) if chunks == 1 && !matches!(mask, MaskSpec::Pages(_)) => {
                 WorkKind::Chunked(vec![ChunkVersion { hash, rows: layout.rows, ..Default::default() }])
             }
             _ => WorkKind::Blocks(layout.roots),
@@ -117,8 +135,39 @@ fn size(node: &OpNode, mask: &MaskSpec, mut layout: Layout) -> (WorkKind, WorkVo
     (kind, WorkVolume::Exact { chunks, rows_upper_bound })
 }
 
+/// The full ordered domain is one streaming unit starting at logical zero.
+/// Inline and retained sources use the same key regardless of storage layout.
+pub(super) fn assign_rows(stage: &mut StageWork, root: &TableRoot) -> Result<()> {
+    let WorkVolume::Exact { chunks, rows_upper_bound } = stage.volume else {
+        return Err(Error::PlanStale);
+    };
+    if rows_upper_bound != root.rows {
+        return Err(Error::PlanStale);
+    }
+    let key = || digest("assigned-block", [root.domain.as_str(), "0"]);
+    match &mut stage.work {
+        WorkKind::Blocks(roots)
+            if chunks == root.blocks && roots.as_slice() == std::slice::from_ref(&root.domain) =>
+        {
+            let unit = ChunkVersion { hash: key(), rows: root.rows, ..Default::default() };
+            stage.work = WorkKind::Chunked(vec![unit]);
+        }
+        WorkKind::Chunked(literal)
+            if chunks == 1 && root.blocks <= 1 && literal.len() == 1 && literal[0].rows == root.rows =>
+        {
+            literal[0].hash = key();
+        }
+        _ => return Err(Error::PlanStale),
+    }
+    stage.volume = WorkVolume::Exact { chunks: 1, rows_upper_bound };
+    Ok(())
+}
+
 fn layout(node: &OpNode, lookup: impl Fn(&InputRef) -> Option<Layout>) -> Result<Layout> {
     let mut drivers = vec![];
+    let projections_only =
+        matches!(node.kind, OpKind::Loop { .. }) && node.inputs.values().all(|r| r.column.is_some());
+    let mut projected = Set::new();
     for (slot, r) in &node.inputs {
         let position = match &node.kind {
             OpKind::Compute { call, .. } if slot == "row" || call.participants().any(|d| d == slot) => {
@@ -127,7 +176,14 @@ fn layout(node: &OpNode, lookup: impl Fn(&InputRef) -> Option<Layout>) -> Result
             OpKind::Union | OpKind::Sql(_) if !slot.contains('.') => {
                 slot.trim_start_matches("$in").parse::<usize>().unwrap_or(drivers.len())
             }
-            OpKind::Loop { .. } if drivers.is_empty() => 0,
+            // LoopBindings::captures already coalesces repeated row slots.
+            // A projected field may come from a different aligned producer.
+            // Count its supplying port only when no row slot crosses the boundary.
+            OpKind::Loop { .. }
+                if r.column.is_none() || projections_only && projected.insert((&r.node, &r.port)) =>
+            {
+                drivers.len()
+            }
             _ => continue,
         };
         drivers.push((position, r));

@@ -5,6 +5,10 @@ use super::{
 };
 
 impl Index {
+    pub(crate) fn check_argument(&self, file: &str, value: &Expr) -> Result<()> {
+        Check { index: self, file, calls: Set::new() }.expr(&Set::new(), value)
+    }
+
     pub fn check_functions(&self) -> Result<()> {
         let mut waiting = Map::new();
         let mut dependents: Map<String, Vec<String>> = Map::new();
@@ -96,6 +100,9 @@ impl Check<'_> {
             }
         }
         let full = self.index.resolve(self.file, name);
+        if self.index.leaves.contains_key(&full) {
+            return Ok(());
+        }
         let mut prefix = full.as_str();
         while let Some((_, local)) = prefix.split_once(':') {
             if let Some(item) = self.index.defs.get(prefix)
@@ -159,7 +166,9 @@ impl Check<'_> {
                 self.expr(scope, left)?;
                 self.expr(scope, right)?;
             }
-            Spread(inner) | Version(inner, _) => self.expr(scope, inner)?,
+            Spread(inner) | Version(inner, _) | Expr::Project { source: inner, .. } => {
+                self.expr(scope, inner)?
+            }
             Record(fields) => {
                 for (_, v) in fields {
                     self.expr(scope, v)?;

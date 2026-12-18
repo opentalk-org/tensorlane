@@ -1,13 +1,10 @@
-//! Authorize sessions, check provenance and select the owning project.
+//! Authorize sessions and select the owning project.
 //! Host interfaces scope repository reads, uploads and recovery. No worker execution.
 #![doc = include_str!("../tests/boundaries.md")]
 #![forbid(unsafe_code)]
-use tl_core::{Map, Result};
-use tl_graph::Compilation;
+use tl_core::Result;
 use tl_job::Lease;
-use tl_repo::{Dependency, Repository};
-use tl_run::{ArtifactId, Caller, GitRevision, GitRun, RunId, StoreId};
-use tl_source::Vfs;
+use tl_run::{ArtifactId, Caller, RunId, StoreId};
 use tl_storage::Part;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,51 +33,6 @@ pub trait Registry {
         store: &StoreId,
         permission: Permission,
     ) -> Result<Authorized<'_, Self::Owner>>;
-}
-
-pub struct Provenance<'a> {
-    pub reference: &'a str,
-    pub revision: &'a GitRevision,
-    pub dirty_worktree: bool,
-    pub deps_overridden: bool,
-    pub locks_current: bool,
-    pub promoted_tip: Option<&'a GitRun>,
-}
-
-impl Provenance<'_> {
-    /// Use for protected refs after resolving the actual revision and locks.
-    pub fn clean(&self) -> bool {
-        self.locks_current
-            && !self.dirty_worktree
-            && !self.deps_overridden
-            && self.promoted_tip.is_none_or(|tip| {
-                !tip.dirty_worktree && !tip.deps_overridden && tip.git_sha == self.revision.as_str()
-            })
-    }
-}
-
-/// Installed once per project. Both hosted and historical compilation use
-/// the same caller-owned compiler. The server never chooses a SQL validator.
-pub trait CompilerHook {
-    fn compile(&mut self, snapshot: &dyn Vfs) -> Result<Compilation>;
-}
-
-pub trait SourcePolicy {
-    /// Check the submitted source and promoted tip. Use only a verified
-    /// snapshot and the compiler injected by the binary assembly layer.
-    fn verify(&self, source: Provenance<'_>) -> Result<()>;
-    fn compile_at(
-        &self,
-        source: Provenance<'_>,
-        repo: &impl Repository,
-        dependencies: &Map<String, Dependency>,
-        compiler: &mut dyn CompilerHook,
-    ) -> Result<Compilation> {
-        let revision = source.revision;
-        self.verify(source)?;
-        let snapshot = repo.at_commit(revision, dependencies)?;
-        compiler.compile(&snapshot)
-    }
 }
 
 pub struct UploadScope {

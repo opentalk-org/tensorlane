@@ -44,9 +44,82 @@ for (const pattern of ['(a: A, b)', '(a, b: B)']) {
   assert(tree.rootNode.hasError, pattern)
   tree.delete()
 }
+const projected = parser.parse('let x = t pick { a, b, } extend { c = f(t.a) } omit { b }')
+assert.equal(projected.rootNode.hasError, false, projected.rootNode.toString())
+const omit = projected.rootNode.firstNamedChild.childForFieldName('value')
+assert.equal(omit.childForFieldName('operator').text, 'omit')
+const extend = omit.childForFieldName('source')
+assert.equal(extend.type, 'extend')
+const pick = extend.childForFieldName('source')
+assert.equal(pick.childForFieldName('operator').text, 'pick')
+assert.deepEqual(pick.childrenForFieldName('column').map(n => n.text), ['a', 'b'])
+projected.delete()
+const spread = parser.parse('let x = [...a, ...b] pick { id, aug?, text, omit?, }')
+assert.equal(spread.rootNode.hasError, false, spread.rootNode.toString())
+const shared = spread.rootNode.firstNamedChild.childForFieldName('value')
+assert.deepEqual(shared.childrenForFieldName('column').map(n => n.text), ['id', 'aug', 'text', 'omit'])
+assert.deepEqual(shared.childrenForFieldName('optional').map(n => n.previousSibling.text), ['aug', 'omit'])
+assert.deepEqual(query.captures(shared).filter(({name, node}) =>
+  name === 'property' || (name === 'operator' && node.text === '?')).map(({node}) => node.text),
+  ['id', 'aug', '?', 'text', 'omit', '?'])
+spread.delete()
+for (const op of ['pick', 'omit']) {
+  for (const fields of ['', 'a b', ',a', 'a,,b', 't.a', 'a = b']) {
+    const source = `let x = t ${op} { ${fields} }`
+    const tree = parser.parse(source)
+    assert(tree.rootNode.hasError, source)
+    tree.delete()
+  }
+}
+const contextual = parser.parse('let x=t extend { a=f(t) pick=omit(t) omit=pick(t) } pick { pick, omit }')
+assert.equal(contextual.rootNode.hasError, false, contextual.rootNode.toString())
+const captures = query.captures(contextual.rootNode)
+for (const [kind, words] of [['keyword', ['pick']], ['function', ['omit', 'pick']],
+  ['property', ['pick', 'omit', 'pick', 'omit']]]) {
+  assert.deepEqual(captures.filter(({name, node}) => name === kind && /^(pick|omit)$/.test(node.text))
+    .map(({node}) => node.text), words, kind)
+}
+contextual.delete()
+const invalid = JSON.parse(readFileSync(file('../../editors/tree-sitter-tlane/test/invalid.json'), 'utf8'))
+const accepted = invalid.filter(source => {
+  const tree = parser.parse(source)
+  const valid = !tree.rootNode.hasError
+  tree.delete()
+  return valid
+})
+assert.deepEqual(accepted, [], 'invalid syntax accepted by the shipped parser')
+const grammar = file('../../editors/tree-sitter-tlane/')
+const injections = new Query(language, readFileSync(new URL('queries/injections.scm', grammar), 'utf8') +
+  '\n(interpolation) @expr')
+const misplaced = []
+for (const parts of JSON.parse(readFileSync(new URL('test/sql.json', grammar), 'utf8'))) {
+  const tree = parser.parse('let view=sql`' + parts.join('') + '`')
+  const got = injections.captures(tree.rootNode).map(({ name, node }) => [name, node.text])
+  const want = parts.map((s, i) => [i % 2 ? 'expr' : 'injection.content', s])
+  if (tree.rootNode.hasError || JSON.stringify(got) !== JSON.stringify(want)) misplaced.push({ got, want })
+  tree.delete()
+}
+injections.delete()
+assert.deepEqual(misplaced, [], 'incorrect SQL injection ranges')
 const builtins = new Set()
 const keywords = new Set()
 const snippets = [
+  'let x = t extend { score = 1+2*3 omit: int = -1 pick = f(t) }',
+  'let pick = omit(t) let omit = pick(t) let other = pick.omit',
+  'let combined = [...train pick { id, value }, ...test omit { label, }]',
+  'let x = rows omit { a } pick { b, c } omit { c } extend { d = f(rows.b) }',
+  'let token = secret("KEY",)',
+  'let r = f(a.x, b.c, group=2, by=3, @batch=4,)',
+  'let z = f(scale=1, other=warm.v,)',
+  'let bound = loop(max_iters=8,) until high.value > 7 { let high=f(t) return high }',
+  'let bounded = loop until p.done {let p=f(t)}',
+  'let y = f(t, latest(a.b.c), broadcast(t.x))',
+  'type Named { vectors:list[tensor[f32,2,3]?]? other:Type? }',
+  'let prior = pipeline.rows@main@"branch/name"',
+  'let x = f(t, @order="\\u0069nput")',
+  'let y = f(t, @order="re\\u0061dy")',
+  'let delay = 1.0e-3s',
+  'tune f { timeout = 2E+2ms }',
   'external t: { key id: int } let u = t extend { v = f(t.id) }',
   'let x = f(t, broadcast(a), latest(b), secret("X"), @batch<=4)',
   'let y = f(t group all, @order="ready")',
@@ -63,5 +136,5 @@ for (const source of snippets) {
   tree.delete()
 }
 for (const name of ['broadcast', 'latest', 'secret']) assert(builtins.has(name), name)
-for (const name of ['external', 'extend', 'all', 'by', 'group', 'cogroup', 'and', 'batch', 'ranks', 'key', 'order']) assert(keywords.has(name), name)
+for (const name of ['external', 'extend', 'pick', 'omit', 'all', 'by', 'group', 'cogroup', 'and', 'batch', 'ranks', 'key', 'order']) assert(keywords.has(name), name)
 console.log('Workbench grammar and highlights passed for', snippets.length, 'syntax samples')

@@ -7,7 +7,45 @@ use tl_run::{Caller, CommitId, GitRun, RunId, StoreId};
 use tl_work::TelemetrySnapshot;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RunStats {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_assignment: Option<tl_catalog::FailedAssignment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_of: Option<RunId>,
+    pub plan_hash: Hash,
+    pub leases: u64,
+    pub cached: usize,
+    pub sequence: u64,
+    pub completed_rows: u64,
+    pub failed_rows: u64,
+    pub error: Option<tl_core::Error>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RunSelection {
+    /// Frozen before dispatch. Absence of a node here forbids an automatic drop.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub auto_drops: Map<NodeId, Hash>,
+    pub paths: Vec<String>,
+    pub cache: Option<String>,
+    pub locked: bool,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub versions: Map<u64, (TargetPort, CommitId)>,
+    /// Visible physical ordinals only for historical views narrower than their port.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub version_limits: Map<u64, Set<usize>>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CommitManifest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats: Option<RunStats>,
+    /// Historical producers in this Git revision, indexed by source occurrence.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub versions: Map<u64, (TargetPort, CommitId)>,
+    /// Visible physical ordinals only for historical views narrower than their port.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub version_limits: Map<u64, Set<usize>>,
     pub blobs_root: Option<Hash>,
     pub id: CommitId,
     pub parent: Option<CommitId>,
@@ -55,6 +93,19 @@ pub struct PlanningBase {
 }
 
 impl PlanningBase {
+    /// Build a publication fence from this authorized snapshot. Reopening
+    /// the named branch here could substitute a different generation.
+    pub fn head(&self, branch: String) -> Head {
+        Head {
+            authorization: self.authorization.clone(),
+            branch,
+            expected: self.destination.clone(),
+            generation: self.generation,
+            owner_term: self.owner_term,
+            eviction_epoch: self.eviction_epoch,
+        }
+    }
+
     pub fn snapshot(&self) -> BaseSnapshot<'_> {
         BaseSnapshot {
             authorization: &self.authorization,
@@ -123,7 +174,7 @@ pub enum Publication {
 
 pub enum RefEdit {
     Branch { head: Head, from: CommitId },
-    Reset { head: Head, to: CommitId },
+    Reset { head: Head, to: String },
     Delete { head: Head },
     Pin(PinEntry),
     Unpin(String),
@@ -142,4 +193,10 @@ pub enum Edit<Batch> {
     Append(Batch),
     Upsert(Batch),
     DeleteKeys(Batch),
+}
+
+pub struct FailedRun {
+    pub git: GitRun,
+    pub selection: RunSelection,
+    pub failed: Option<tl_catalog::FailedAssignment>,
 }

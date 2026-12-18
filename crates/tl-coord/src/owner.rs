@@ -60,7 +60,7 @@ pub(super) async fn finish(
     let (keys, mut spec) = tl_plan::derive_keys(request, &base.snapshot())?;
     if let Some(context) = bindings.as_mut() {
         keys.resolve_names(&request.graph, context.names)?;
-        context.pin(catalog, &base, request, &mut spec).await?;
+        spec.nodes.extend(context.lookups.iter().map(|(node, _)| node.clone()));
     }
     let (mut probe, inputs) = catalog.probe(&base, &spec).await?;
     if probe.epoch != base.eviction_epoch {
@@ -68,16 +68,11 @@ pub(super) async fn finish(
     }
     if let Some(context) = bindings {
         context.verify(&spec, &mut probe)?;
+        // Project's scheduler starts a consumer only after every input seals.
+        keys.bind_closed_inputs(&mut probe)?;
     }
     let plan = tl_plan::finalize_plan(keys, &probe, &inputs, &base.pricing)?;
-    let head = Head {
-        authorization: base.authorization.clone(),
-        branch: branch.clone(),
-        expected: base.destination.clone(),
-        generation: base.generation,
-        owner_term: base.owner_term,
-        eviction_epoch: probe.epoch,
-    };
+    let head = base.head(branch.clone());
     Ok((plan, head, base))
 }
 
@@ -150,9 +145,7 @@ impl RunScope {
 
     pub(super) fn check_assignment(&self, job: &JobAssignment) -> Result<()> {
         self.check_lease(&job.lease)?;
-        if let tl_job::JobTask::Execute(work) = &job.task {
-            work.validate()?;
-        }
+        job.validate()?;
         if !job.git_sha.as_str().eq_ignore_ascii_case(&self.source.git_sha) {
             return Err(Error::PermissionDenied("wrong source revision".into()));
         }
@@ -166,7 +159,13 @@ impl ActiveJob {
             tl_job::JobTask::Execute(work) => work.stage.checkpoints.clone(),
             _ => Default::default(),
         };
-        Self { assignment, next_sequence: Some(0), committed: Default::default(), checkpoints }
+        Self {
+            assignment: std::sync::Arc::new(assignment),
+            next_sequence: Some(0),
+            built: false,
+            committed: Default::default(),
+            checkpoints,
+        }
     }
 
     pub(super) fn admit(&mut self, live_epoch: u64, event: JobEvent) -> Result<AcceptedEvent> {
@@ -180,7 +179,16 @@ impl ActiveJob {
                     return Err(invalid("unit already committed on this lease"));
                 }
             }
+            JobUpdate::Built { .. } => {
+                if self.built {
+                    return Err(invalid("build already produced a binary"));
+                }
+                self.built = true;
+            }
             JobUpdate::Finished { failed_rows: 0, .. } => {
+                if matches!(self.assignment.task, tl_job::JobTask::Build { .. }) && !self.built {
+                    return Err(invalid("build finished without a binary"));
+                }
                 if let tl_job::JobTask::Execute(work) = &self.assignment.task
                     && work.operation.persist != tl_graph::PersistMode::Ephemeral
                     && self.committed.len() != work.units.len()
@@ -212,7 +220,7 @@ pub(super) fn published(outcome: &super::Outcome, result: tl_store::Publication)
     match (outcome, result) {
         (Outcome::Complete, Advanced(commit)) if !commit.is_empty() => Ok(RunState::Succeeded(commit)),
         (_, Advanced(_)) => Err(invalid("invalid branch advance for run outcome")),
-        (Outcome::Cancelled, FailedRef { .. }) => Ok(RunState::Cancelled),
+        (Outcome::Cancelled, FailedRef { head_changed: false, .. }) => Ok(RunState::Cancelled),
         (Outcome::Partial, FailedRef { commit, head_changed: false, .. }) if !commit.is_empty() => {
             Ok(RunState::Partial(commit))
         }
@@ -247,5 +255,16 @@ mod tests {
         base.destination = Some("advanced".into());
         assert!(validate_seed(&base, false).is_err());
         assert!(validate_seed(&base, true).is_ok());
+    }
+}
+
+#[test]
+fn branch_conflict_wins_over_concurrent_cancellation() {
+    use crate::{Outcome, RunState};
+    for head_changed in [false, true] {
+        let reply =
+            tl_store::Publication::FailedRef { commit: "kept".into(), run: "cancelled".into(), head_changed };
+        let observed = Outcome::Cancelled.published(reply).unwrap();
+        assert_eq!(observed, if head_changed { RunState::Failed } else { RunState::Cancelled });
     }
 }

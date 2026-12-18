@@ -1,21 +1,233 @@
 {
+  "name": "Tensorlane",
   "scopeName": "source.tlane",
+  "fileTypes": ["tlane"],
   "patterns": [
-    { "include": "#comment" },
-    { "include": "#string" },
-    { "begin": "`", "end": "`", "contentName": "meta.embedded.block.sql",
-      "patterns": [
-        { "begin": "\\$\\{", "end": "\\}", "contentName": "variable.other.tlane" },
-        { "include": "source.sql" }
-      ]
-    }
+    {"include": "#comments"},
+    {"include": "#sql-template"},
+    {"include": "#imports"},
+    {"include": "#declarations"},
+    {"include": "#version-tag"},
+    {"include": "#strings"},
+    {"include": "#options"},
+    {"include": "#member-access"},
+    {"include": "#projection"},
+    {"include": "#builtins"},
+    {"include": "#parameters"},
+    {"include": "#field"},
+    {"include": "#keywords"},
+    {"include": "#unit-literals"},
+    {"include": "#numbers"},
+    {"include": "#type-identifiers"},
+    {"include": "#function-calls"},
+    {"include": "#operators"},
+    {"include": "#punctuation"},
+    {"include": "#reference"}
   ],
   "repository": {
-    "comment": { "patterns": [
-      { "name": "comment.line.double-slash.tlane", "match": "//.*$" },
-      { "name": "comment.block.tlane", "begin": "/\\*", "end": "\\*/" }
-    ] },
-    "string": { "name": "string.quoted.double.tlane", "begin": "\"", "end": "\"",
-      "patterns": [{ "name": "constant.character.escape.tlane", "match": "\\\\." }] }
+    "comments": {
+      "patterns": [
+        {"name": "comment.line.double-slash.tlane", "match": "//.*$"},
+        {
+          "name": "comment.block.tlane",
+          "begin": "/\\*",
+          "beginCaptures": {"0": {"name": "punctuation.definition.comment.begin.tlane"}},
+          "end": "\\*/",
+          "endCaptures": {"0": {"name": "punctuation.definition.comment.end.tlane"}}
+        }
+      ]
+    },
+    "sql-template": {
+      "name": "meta.template.sql.tlane",
+      "begin": "\\b(sql)\\s*(`)",
+      "beginCaptures": {"1": {"name": "keyword.other.sql.tlane"}, "2": {"name": "punctuation.definition.string.template.begin.tlane"}},
+      "end": "`",
+      "endCaptures": {"0": {"name": "punctuation.definition.string.template.end.tlane"}},
+      "contentName": "meta.embedded.block.sql source.sql",
+      "patterns": [{"include": "#sql-content"}]
+    },
+    "sql-interpolation": {
+      "name": "meta.interpolation.tlane",
+      "begin": "\\$\\{",
+      "beginCaptures": {"0": {"name": "punctuation.definition.template-expression.begin.tlane"}},
+      "end": "\\}",
+      "endCaptures": {"0": {"name": "punctuation.definition.template-expression.end.tlane"}},
+      "patterns": [{"include": "#strings"}, {"include": "#numbers"}, {"include": "#member-access"}, {"include": "#builtins"}, {"include": "#reference"}],
+      "contentName": "meta.embedded.inline.tlane"
+    },
+    "sql-content": {
+      "patterns": [
+        {"include": "#sql-interpolation"},
+        {
+          "name": "string.quoted.double.sql",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [{"match": "\"\"", "name": "constant.character.escape.sql"}]
+        },
+        {"include": "#sql-comments"},
+        {"include": "#sql-strings"},
+        {"include": "#sql-keywords"},
+        {"include": "#sql-functions"},
+        {"include": "#numbers"},
+        {"include": "source.sql"}
+      ]
+    },
+    "sql-comments": {
+      "patterns": [{"name": "comment.line.double-dash.sql", "match": "--.*$"}, {"name": "comment.block.sql", "begin": "/\\*", "end": "\\*/"}]
+    },
+    "sql-strings": {"name": "string.quoted.single.sql", "begin": "'", "end": "'", "patterns": [{"name": "constant.character.escape.sql", "match": "''"}]},
+    "sql-keywords": {
+      "patterns": [
+        {
+          "name": "keyword.other.DML.sql",
+          "match": "(?i)\\b(?:UNION\\s+ALL|GROUP\\s+BY|ORDER\\s+BY|PARTITION\\s+BY|LEFT\\s+OUTER\\s+JOIN|RIGHT\\s+OUTER\\s+JOIN|FULL\\s+OUTER\\s+JOIN|LEFT\\s+JOIN|RIGHT\\s+JOIN|INNER\\s+JOIN|OUTER\\s+JOIN|FULL\\s+JOIN|CROSS\\s+JOIN|IS\\s+NOT\\s+NULL|IS\\s+NULL|NOT\\s+IN|NOT\\s+LIKE|NOT\\s+EXISTS)\\b"
+        },
+        {
+          "name": "keyword.other.DML.sql",
+          "match": "(?i)\\b(?:SELECT|FROM|JOIN|WHERE|UNION|ALL|AS|ON|AND|OR|NOT|IN|IS|CASE|WHEN|THEN|ELSE|END|LIMIT|OFFSET|DISTINCT|HAVING|CAST|WITH|OVER|ASC|DESC|BETWEEN|LIKE|ILIKE|EXISTS|USING|VALUES|INTO|FILTER|QUALIFY|WINDOW|ROWS|RANGE|UNBOUNDED|PRECEDING|FOLLOWING|CURRENT|ROW|BY|GROUP|ORDER|LEFT|RIGHT|INNER|OUTER|FULL|CROSS|NATURAL|EXCEPT|INTERSECT|LATERAL|UNNEST)\\b"
+        },
+        {"name": "constant.language.sql", "match": "(?i)\\b(?:NULL|TRUE|FALSE)\\b"}
+      ]
+    },
+    "sql-functions": {"match": "\\b([a-zA-Z_][a-zA-Z0-9_]*)\\s*(?=\\()", "captures": {"1": {"name": "support.function.sql"}}},
+    "declarations": {
+      "patterns": [
+        {
+          "match": "\\b(tune|until)\\s+((?:[\\w.*]+\\s*,\\s*)*(?:pick|omit))(?=\\s*\\{)",
+          "captures": {
+            "1": {"name": "keyword.control.flow.tlane"},
+            "2": {"patterns": [{"include": "#member-access"}, {"include": "#reference"}, {"include": "#punctuation"}]}
+          }
+        },
+        {
+          "match": "\\b(fn)\\s+([a-zA-Z_][a-zA-Z0-9_]*)\\b",
+          "captures": {"1": {"name": "storage.type.function.tlane"}, "2": {"name": "entity.name.function.tlane"}}
+        },
+        {
+          "match": "\\b(type)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b",
+          "captures": {"1": {"name": "storage.type.tlane keyword.declaration.type.tlane"}, "2": {"name": "entity.name.type.tlane"}}
+        },
+        {
+          "match": "\\b(op|actor)\\s+([a-zA-Z_][a-zA-Z0-9_]*)\\b",
+          "captures": {"1": {"name": "storage.type.tlane"}, "2": {"name": "entity.name.function.tlane"}}
+        },
+        {
+          "match": "\\b(let|external)\\s+([a-zA-Z_][a-zA-Z0-9_]*)",
+          "captures": {"1": {"name": "storage.type.tlane"}, "2": {"name": "entity.name.class.tlane"}}
+        },
+        {
+          "match": "\\b(as)\\s+([a-zA-Z_][a-zA-Z0-9_]*)",
+          "captures": {"1": {"name": "keyword.control.import.tlane"}, "2": {"name": "entity.name.namespace.tlane"}}
+        }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.tlane",
+      "begin": "\"",
+      "beginCaptures": {"0": {"name": "punctuation.definition.string.begin.tlane"}},
+      "end": "\"",
+      "endCaptures": {"0": {"name": "punctuation.definition.string.end.tlane"}},
+      "patterns": [{"name": "constant.character.escape.tlane", "match": "\\\\(?:[\"/\\\\bfnrt]|u[0-9a-fA-F]{4}|.)"}]
+    },
+    "version-tag": {
+      "name": "meta.version-tag.tlane",
+      "match": "(@)(\")((?:[^\"\\\\]|\\\\.)*)(\")",
+      "captures": {
+        "1": {"name": "keyword.operator.version-tag.tlane"},
+        "2": {"name": "punctuation.definition.string.begin.tlane"},
+        "3": {"name": "entity.name.tag.version.tlane"},
+        "4": {"name": "punctuation.definition.string.end.tlane"}
+      }
+    },
+    "options": {
+      "match": "(@)(order|key|batch|ranks)\\b(?=\\s*<?=)",
+      "captures": {"1": {"name": "punctuation.definition.annotation.tlane"}, "2": {"name": "entity.name.function.decorator.tlane"}}
+    },
+    "member-access": {
+      "patterns": [
+        {"match": "(\\.)(\\*)", "captures": {"1": {"name": "punctuation.accessor.tlane"}, "2": {"name": "keyword.operator.glob.tlane"}}},
+        {
+          "match": "(\\.)(return)\\b",
+          "captures": {"1": {"name": "punctuation.accessor.tlane"}, "2": {"name": "support.variable.property.tlane"}}
+        },
+        {
+          "match": "(\\.)([a-z_][a-zA-Z0-9_]*)\\s*(?=\\()",
+          "captures": {"1": {"name": "punctuation.accessor.tlane"}, "2": {"name": "entity.name.function.call.tlane"}}
+        },
+        {
+          "match": "(\\.)([a-z_][a-zA-Z0-9_]*)",
+          "captures": {"1": {"name": "punctuation.accessor.tlane"}, "2": {"name": "variable.other.property.tlane"}}
+        }
+      ]
+    },
+    "projection": {
+      "name": "meta.projection.tlane",
+      "begin": "\\b(pick|omit)\\s*(\\{)",
+      "beginCaptures": {"1": {"name": "keyword.control.flow.tlane"}, "2": {"name": "punctuation.section.braces.begin.tlane"}},
+      "end": "\\}",
+      "endCaptures": {"0": {"name": "punctuation.section.braces.end.tlane"}},
+      "patterns": [
+        {"include": "#comments"},
+        {"name": "variable.other.property.tlane", "match": "\\b[a-zA-Z_][a-zA-Z0-9_]*\\b"},
+        {"name": "keyword.operator.tlane", "match": "\\?"},
+        {"include": "#punctuation"}
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {"name": "keyword.control.import.tlane", "match": "\\b(?:from|import|as|pkg)\\b"},
+        {"name": "keyword.control.flow.tlane", "match": "\\b(?:return|loop|until|tune|extend|deterministic|temp)\\b"},
+        {"name": "storage.type.tlane", "match": "\\b(?:let|external|op|actor|type|fn|key)\\b"},
+        {"name": "keyword.control.group.tlane", "match": "\\b(?:co)?group(?=\\s+(?:by|all)\\b)|\\b(?:all|and|by)\\b(?!\\s*=)"},
+        {"name": "keyword.other.tlane", "match": "\\bsql\\b"}
+      ]
+    },
+    "builtins": {
+      "patterns": [
+        {"name": "constant.language.tlane", "match": "\\b(?:true|false|none)\\b"},
+        {"name": "support.function.builtin.tlane", "match": "\\b(?:secret|broadcast|latest)(?=\\s*\\()"},
+        {"name": "support.type.primitive.tlane", "match": "\\b(?:str|int|float|bool|bytes|blob|tensor|timestamp|list)\\b"}
+      ]
+    },
+    "unit-literals": {"name": "constant.numeric.unit.tlane", "match": "\\b\\d[\\d_]*(?:\\.\\d[\\d_]*)?(?:[eE][+-]?\\d[\\d_]*)?(?:ms|s|m|h|KB|MB|GB)\\b"},
+    "parameters": {"name": "variable.parameter.tlane", "match": "\\b([a-zA-Z_][a-zA-Z0-9_]*)(?=\\s*=(?!=))"},
+    "field": {"name": "variable.other.property.tlane", "match": "\\b([a-zA-Z_][a-zA-Z0-9_]*)(?=\\s*:)"},
+    "operators": {"name": "keyword.operator.tlane", "match": "\\.\\.\\.|[+*/?!<>=|&@-]+"},
+    "reference": {"name": "entity.name.class.tlane", "match": "\\b([a-zA-Z_][a-zA-Z0-9_]*)\\b"},
+    "numbers": {
+      "patterns": [
+        {"name": "constant.numeric.float.tlane", "match": "\\b\\d+(?:_\\d+)*\\.\\d+(?:_\\d+)*(?:[eE][+-]?\\d+)?\\b"},
+        {"name": "constant.numeric.float.tlane", "match": "\\b\\d+(?:_\\d+)*[eE][+-]?\\d+\\b"},
+        {"name": "constant.numeric.integer.tlane", "match": "\\b\\d+(?:_\\d+)*\\b"}
+      ]
+    },
+    "type-identifiers": {"name": "entity.name.type.tlane", "match": "\\b[A-Z][a-zA-Z0-9_]*\\b"},
+    "function-calls": {"match": "\\b([a-z_][a-zA-Z0-9_]*)\\s*(?=\\()", "captures": {"1": {"name": "entity.name.function.call.tlane"}}},
+    "punctuation": {
+      "patterns": [
+        {"name": "punctuation.section.braces.begin.tlane", "match": "\\{"},
+        {"name": "punctuation.section.braces.end.tlane", "match": "\\}"},
+        {"name": "punctuation.section.brackets.begin.tlane", "match": "\\["},
+        {"name": "punctuation.section.brackets.end.tlane", "match": "\\]"},
+        {"name": "punctuation.section.parens.begin.tlane", "match": "\\("},
+        {"name": "punctuation.section.parens.end.tlane", "match": "\\)"},
+        {"name": "punctuation.separator.comma.tlane", "match": ","},
+        {"name": "keyword.operator.type.union.tlane", "match": "\\|"}
+      ]
+    },
+    "imports": {
+      "begin": "\\b(import)\\s+(?=[(A-Za-z_])",
+      "beginCaptures": {"1": {"name": "keyword.control.import.tlane"}},
+      "end": "(?=$)",
+      "patterns": [{"begin": "\\(", "end": "\\)", "patterns": [{"include": "#import-items"}]}, {"include": "#import-items"}]
+    },
+    "import-items": {
+      "patterns": [
+        {"include": "#comments"},
+        {"name": "keyword.control.import.tlane", "match": "\\bas\\b"},
+        {"include": "#type-identifiers"},
+        {"name": "entity.name.function.tlane", "match": "\\b([a-zA-Z_][a-zA-Z0-9_]*)\\b"}
+      ]
+    }
   }
 }

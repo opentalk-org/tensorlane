@@ -52,6 +52,7 @@ fn assignments_follow_refined_roots_and_reject_pages_from_different_results() ->
             .map(|slot| (slot.clone(), JobInput::Peer { worker: Default::default(), stream: "row".into() }))
             .collect::<Map<_, _>>();
         Execution {
+            binaries: Default::default(),
             stage,
             operation,
             inputs,

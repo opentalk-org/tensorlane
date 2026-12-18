@@ -1,5 +1,7 @@
 [workspace]
 members = [
+    "crates/rs-worker",
+    "crates/rs-worker-derive",
     "crates/tl",
     "crates/tl-core",
     "crates/tl-api",

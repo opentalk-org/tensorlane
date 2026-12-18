@@ -54,27 +54,34 @@ impl Frame {
         self.arrow(py)?.call_method1("__arrow_c_stream__", (requested_schema,))
     }
 
-    /// The callback borrows the descriptor only for the duration of sendmsg.
-    fn transfer(&self, py: Python<'_>, shared: bool, send: &Bound<'_, PyAny>) -> PyResult<()> {
-        #[cfg(target_os = "linux")]
+    /// Count only the batch sent successfully. The descriptor is borrowed during sendmsg.
+    fn transfer(&self, py: Python<'_>, shared: bool, send: &Bound<'_, PyAny>) -> PyResult<(String, usize)> {
+        let port =
+            self.batch.schema_ref().metadata().get("tl.port").ok_or_else(|| invalid("missing port"))?;
         if shared {
-            use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
-            use std::{fs::File, os::fd::AsRawFd};
-            if let Ok(fd) = memfd_create("tl-arrow", MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING) {
+            #[cfg(not(target_os = "linux"))]
+            return Err(invalid("sealed worker descriptors require Linux"));
+            #[cfg(target_os = "linux")]
+            {
+                use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
+                use std::{fs::File, os::fd::AsRawFd};
+                let failure = |e: rustix::io::Errno| {
+                    pyo3::exceptions::PyOSError::new_err((e.raw_os_error(), e.to_string()))
+                };
+                let fd = memfd_create("tl-arrow", MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING)
+                    .map_err(failure)?;
                 let file = File::from(fd);
                 py.detach(|| self.encode(&file))?;
                 let seals = SealFlags::WRITE | SealFlags::GROW | SealFlags::SHRINK | SealFlags::SEAL;
-                fcntl_add_seals(&file, seals).map_err(io::Error::from)?;
+                fcntl_add_seals(&file, seals).map_err(failure)?;
                 send.call1((file.as_raw_fd(),))?;
-                return Ok(());
             }
+        } else {
+            let mut data = Vec::new();
+            py.detach(|| self.encode(&mut data))?;
+            send.call1((PyBytes::new(py, &data),))?;
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = shared;
-        let mut data = Vec::new();
-        py.detach(|| self.encode(&mut data))?;
-        send.call1((PyBytes::new(py, &data),))?;
-        Ok(())
+        Ok((port.clone(), self.batch.num_rows()))
     }
 }
 

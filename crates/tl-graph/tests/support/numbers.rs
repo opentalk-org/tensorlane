@@ -14,7 +14,7 @@ const TOTAL: &str = "d035eddf5cdcf9ec9c8c3b03a7cef8856017c72186dcc9ec6e2ba26e8de
 pub fn input() -> OpNode {
     OpNode {
         id: lineage(SOURCE, &Map::new()),
-        kind: OpKind::Input(InputSpec::Inline(vec![vec!["2".into()], vec!["4".into()]])),
+        kind: OpKind::Input(InputSpec::Inline(vec![vec!["2".into()], vec!["4".into()]].into())),
         op_hash: SOURCE.into(),
         inputs: Map::new(),
         outputs: Map::from([(String::new(), vec![Field::new("value", TypeSpec::Int)])]),

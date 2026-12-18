@@ -105,6 +105,8 @@ pub enum RowFilter {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StageWork {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_policy: Option<ValuePolicy>,
     pub node_id: NodeId,
     pub lineage_hash: Hash,
     pub canonical_op_hash: Hash,
@@ -143,7 +145,7 @@ pub struct UnitReceipt {
     pub ports: Map<PortId, PortReceipt>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PortReceipt {
     pub rows: u64,
@@ -155,7 +157,7 @@ pub struct PortReceipt {
 
 /// Root of the parent completion bits, exceptions and per-port offsets.
 /// A verified prefix is never interchangeable with a sealed bundle.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Coverage {
     pub root: Hash,
@@ -190,6 +192,8 @@ pub struct WorkIndex {
 pub struct Scan<'a> {
     pub root: &'a Hash,
     /// Empty selects cardinality only. Preserve row counts in zero-column batches.
+    /// When the bound schema ends with the optional tl_graph::ROW_COLUMNS
+    /// suffix, those two ordinals select stored positions and IDs.
     pub projection: &'a [usize],
     pub schema: &'a Schema,
 }
@@ -208,3 +212,19 @@ pub struct UnitPage {
 }
 mod pairs;
 type ResolvedUnits = Map<(Option<PortId>, UnitKey), ArtifactId>;
+
+/// Owner authorization for exact value reuse at one pure executable version.
+/// Absence of a policy disables hashing, probing and filling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValuePolicy {
+    pub probe: ValueMode,
+    pub fill: ValueMode,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ValueMode {
+    Auto,
+    Off,
+    Force,
+}

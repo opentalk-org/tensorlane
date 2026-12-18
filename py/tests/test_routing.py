@@ -136,3 +136,11 @@ def combine(x: int, n: int) -> int:
     assert list(frames(worker)) == [("", None, {"value": [43, 44]})]
     send(worker, op, {"pos:0": [1, 2], "pos:1": [42, 43]})
     assert "invalid Value input" in response(worker)
+
+
+def test_scoped_union_preserves_interleaved_occurrences(worker, tmp_path):
+    op = operation(tmp_path, "alternatives", "List", {p: schema(id="Int") for p in "BA"})
+    send(worker, op, {"pos:0": [3]}, metadata={b"tl.scoped": b"1"})
+    assert list(frames(worker)) == [
+        ("A", b"0", {"id": [3]}), ("B", b"0", {"id": [3]}), ("A", b"0", {"id": [4]})
+    ]

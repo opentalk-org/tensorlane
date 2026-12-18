@@ -1,7 +1,7 @@
 const vscode = require('vscode')
 const { LanguageClient } = require('vscode-languageclient/node')
-const { window, workspace, commands, languages, Uri } = vscode
-const { show } = require('./graph')
+const { window, workspace, commands, Uri } = vscode
+const { project } = require('./src/project')
 const { attach } = require('./runtime')
 const { executable, projectRoot, contains } = require('./launch')
 const path = require('node:path')
@@ -11,8 +11,16 @@ exports.activate = async context => {
   await commands.executeCommand('setContext', 'tensorlane.active', true)
   const changed = new vscode.EventEmitter()
   const shared = await import('./media/shared/editor.js')
+  const ide = Object.assign({},...await Promise.all(['client','plan','data'].map(name=>import('./media/shared/ide/'+name+'.js'))))
   const active = () => window.activeTextEditor?.document
-  const report = e => { if (e.name !== 'AbortError') window.showErrorMessage('Tensorlane · ' + e.message) }
+  const report = e => {
+    if(e.name==='AbortError') return
+    if(!e.show) return window.showErrorMessage('Tensorlane · ' + e.message)
+    window.showErrorMessage(e.message,'Go to error','Problems').then(choice=>{
+      if(choice==='Go to error') return e.show()
+      if(choice==='Problems') return commands.executeCommand('workbench.actions.view.problems')
+    }).catch(report)
+  }
   const register = (name, action) => context.subscriptions.push(
     commands.registerCommand('tensorlane.' + name, async (...args) => {
       try { return await action(...args) } catch (e) { report(e) }
@@ -77,13 +85,33 @@ exports.activate = async context => {
       { command: binary, args: ['lsp'], options: { cwd: root.fsPath } },
       { workspaceFolder: folder, documentSelector: [selector],
         initializationOptions: { tensorlane: { watchFiles: true, graphCommand: true } },
-        middleware: { provideCodeLenses: (...args) => runtime.lenses(...args) }
+        middleware: {
+          provideCodeLenses: (...args) => runtime.lenses(...args),
+          async provideHover(doc,position,token,next) {
+            if(owner(doc.uri)!==entry) return
+            const version=doc.version
+            const [symbol,live]=await Promise.all([next(doc,position,token),
+              runtime.hover(doc,position,token).catch(e=>{ if(!token.isCancellationRequested) report(e) })])
+            if(token.isCancellationRequested || doc.version!==version || owner(doc.uri)!==entry) return
+            if(!live || !symbol) return symbol || live
+            // Keep compiler Markdown and data outside the command allowlist.
+            const [header,...preview]=live.contents
+            if(!local.enabled) return new vscode.Hover([header,...symbol.contents,...preview],symbol.range)
+            const description=symbol.contents.map(m=>m.value).join('\n\n')
+            // The first section is the declaration. Explain carries the operation details.
+            const [schema]=description.split('\n\n---\n\n')
+            // The live header already names the table above its typed declaration.
+            const declaration=schema.replace(/^\*\*table\*\* [^\n]+\n\n(?=```)/,'')
+            return new vscode.Hover([header,new vscode.MarkdownString(declaration),...preview],symbol.range)
+          }
+        }
       })
-    const runtime = attach(vscode, folder, binary, client, shared, changed, root)
+    const local=project(vscode,context,root,client,binary,ide,()=>runtime.notify(),report)
+    const runtime = attach(vscode, folder, binary, client, shared, changed, root, local)
     const watcher = workspace.createFileSystemWatcher(new vscode.RelativePattern(root,
       '**/{*.tlane,*.py,*.pyi,*.rs,*.toml,*.lock,.gitignore,.git/HEAD,.git/index}'))
     const resources = [watcher, runtime, client]
-    const entry = { root, folder, runtime, client, dispose() {
+    const entry = { root, folder, runtime, client, local, dispose() {
       if (sessions.get(id) !== entry) return
       sessions.delete(id)
       for (const resource of resources) resource.dispose()
@@ -92,12 +120,12 @@ exports.activate = async context => {
     sessions.set(id, entry)
     for (const [event, type] of [['onDidCreate',1], ['onDidChange',2], ['onDidDelete',3]]) {
       resources.push(watcher[event](uri => {
+        if (owner(uri)!==entry) return
         runtime.invalidate()
         if (client.isRunning()) client.sendNotification('workspace/didChangeWatchedFiles',
           { changes: [{ uri: uri.toString(), type }] }).catch(report)
       }))
     }
-    resources.push(languages.registerHoverProvider(selector, { provideHover: (...args) => runtime.hover(...args) }))
     try {
       await client.start()
       if (sessions.get(id) !== entry) return
@@ -118,14 +146,42 @@ exports.activate = async context => {
     return openDocuments()
   }
   register('restart', restart)
+  register('openChange',async (uri,key,hash)=>(await session(uri)).local.changes.review(key,hash))
+  register('runChanges',async item=>{
+    const uri=typeof item==='string'?item:item?.rootUri?.toString()
+    return (await session(uri)).local.changes.run()
+  })
+  register('replan',async item=>(await session(item?.rootUri?.toString())).local.refresh(true))
   register('graph', async (key, node, uri) => {
     const doc = uri ? await workspace.openTextDocument(Uri.parse(uri)) : active()
     if (doc?.languageId !== 'tlane') throw Error('Open a .tlane file first')
-    const version = doc.version
-    const { client } = await session(doc.uri.toString())
-    const graph = await client.sendRequest('tensorlane/graph', { textDocument: { uri: doc.uri.toString() } })
-    if (!doc.isClosed && version === doc.version) show(context, doc, graph, node)
+    const { local } = await session(doc.uri.toString())
+    return local.panels.graph(doc,node)
   })
+  register('diff',async uri=>(await session(uri)).local.panels.plan())
+  register('reveal',async (uri,file,range)=>(await session(uri)).local.reveal(file,range))
+  register('snapshot',async (uri,commit)=>(await session(uri)).local.snapshot(commit))
+  register('execution',async (uri,id)=>(await session(uri)).local.panels.execution(id))
+  register('open',async()=>{
+    const [uri]=await window.showOpenDialog({canSelectMany:false,filters:{Tensorlane:['tlane']}})||[]
+    if(uri) await window.showTextDocument(uri)
+  })
+  for(const name of ['inspectTable','planTable','runTable','keep','slice','force','seed'])
+    register(name,async item=>{
+      const {local}=await session(item?.root)
+      const key=item?.target
+      if(item?.hash && local.state()?.plan?.plan_hash!==item.hash) throw Error('Plan changed. Refresh the pipeline.')
+      if(!key) throw Error('Select a stored table in Pipelines')
+      if(name==='inspectTable') return local.panels.inspect(key)
+      if(name==='planTable') return local.panels.plan(item.decision||key)
+      if(item.hash && name==='runTable') return local.changes.run(key)
+      if(name==='seed') {
+        const from=await window.showInputBox({prompt:'Seed branch or commit'})
+        if(from) return local.run(key,'run',from)
+        return
+      }
+      return local.run(key,({force:'refresh',runTable:'run'})[name]||name)
+    })
   for (const action of ['connect','disconnect','refresh','select','inspect','task','submit'])
     register(action, async (uri, ...args) => (await session(uri)).runtime[action](...args))
   for (const action of ['check','codegen','sql','plan','run','retry','cancel'])
@@ -135,10 +191,8 @@ exports.activate = async context => {
       if (['sql','plan','run'].includes(action)) {
         const doc = active()
         if (doc?.languageId !== 'tlane') throw Error('Select a pipeline first')
-        const graph = await current.client.sendRequest('tensorlane/graph', {
-          textDocument: { uri: doc.uri.toString() }
-        })
-        target = await window.showQuickPick(graph.tables.filter(t => !t.temp).map(t => t.name))
+        const graph = await current.local.graph(doc)
+        target = await window.showQuickPick([...graph.tables.filter(t => !t.temp).map(t => t.name),...(action==='sql'?[]:[graph.file,...graph.presets])])
         if (!target) return
       }
       if (action === 'cancel' || action === 'retry') {
@@ -149,15 +203,37 @@ exports.activate = async context => {
     })
   context.subscriptions.push(changed, { dispose() {
     for (const entry of sessions.values()) entry.dispose()
-  } }, window.registerTreeDataProvider('tensorlane.project', {
-    onDidChangeTreeData: changed.event, getTreeItem: item => item,
-    getChildren: () => [...sessions.values()].flatMap(s => s.runtime.tree())
-  }), workspace.onDidChangeWorkspaceFolders(() => {
+  } },require('./src/history').history(vscode,context,sessions,changed,report),
+  ...['project','pipelines','jobs','workers'].map(view=>window.registerTreeDataProvider('tensorlane.'+view,{
+    onDidChangeTreeData:changed.event,getTreeItem:item=>item,
+    getChildren:item=>item?.children || (item?[]:[...sessions.values()].flatMap(s=>{
+      const root=s.local.tree(view)
+      return ['pipelines','jobs','workers'].includes(view)&&sessions.size===1?root.children||[]:[root]
+    }))
+  })),workspace.registerTextDocumentContentProvider('tensorlane-run',{
+    provideTextDocumentContent:async uri=>{
+      const file=uri.with({scheme:'file',query:''})
+      const entry=owner(file)
+      if(!entry?.local.enabled || !uri.query) throw Error('Select the local project for this run')
+      const target=path.relative(entry.root.fsPath,file.fsPath).split(path.sep).join('/')
+      return entry.local.reader.source(uri.query,target)
+    }
+  }),workspace.registerTextDocumentContentProvider('tensorlane-source',{
+    provideTextDocumentContent:async uri=>{
+      const file=uri.with({scheme:'file'})
+      const entry=owner(file)
+      const doc=entry?.local.active()
+      if(!doc) throw Error('Open the importing pipeline first')
+      const target=path.relative(entry.root.fsPath,file.fsPath).split(path.sep).join('/')
+      return entry.client.sendRequest('tensorlane/source',{textDocument:{uri:doc.uri.toString()},path:target})
+    }
+  }),workspace.onDidSaveTextDocument(doc=>owner(doc.uri)?.runtime.invalidate()),
+  workspace.onDidCloseTextDocument(doc=>owner(doc.uri)?.local.close(doc)),workspace.onDidChangeWorkspaceFolders(() => {
     for (const entry of sessions.values())
       if (workspace.getWorkspaceFolder(entry.root)?.uri.toString() !== entry.folder.uri.toString()) entry.dispose()
     return openDocuments()
   }), workspace.onDidChangeConfiguration(event => {
-    if (event.affectsConfiguration('tensorlane.executable')) return restart()
+    if (event.affectsConfiguration('tensorlane')) return restart()
   }), workspace.onDidOpenTextDocument(open),
   workspace.onDidChangeTextDocument(({ document }) => owner(document.uri)?.runtime.invalidate()))
   const local = await import('./media/local.mjs')

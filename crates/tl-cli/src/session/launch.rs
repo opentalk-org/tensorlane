@@ -93,7 +93,7 @@ pub(super) async fn connect(
     if !dir.is_dir() || dir.uid() != uid || dir.mode() & 0o022 != 0 {
         return Err(invalid("store must be an owner-controlled directory"));
     }
-    let socket = root.join("host.sock");
+    let socket = tl_net::HostSocket::new(root)?;
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut launched = None;
     let mut child: Option<oneshot::Receiver<Result<()>>> = None;

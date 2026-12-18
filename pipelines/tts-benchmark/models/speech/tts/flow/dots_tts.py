@@ -18,7 +18,7 @@ from ....common.runtime import (
     gpu_inference_guard,
     resolve_device_dtype,
 )
-from .dots_flow import _solve_fm_step_batched
+from .dots_flow import _prefill_history, _solve_fm_step_batched
 
 _MAX_REF_CACHE = 64
 _SUPPORTED_PRECISIONS: tuple[Literal["bf16", "fp16", "fp32"], ...] = (
@@ -150,70 +150,20 @@ class DotsTTS:
         b = len(group)
         patch_size = int(core.latent_patch_size)
 
-        # 1. Batched left-padded LLM prefill.
-        pref_lens = [int(item["prefill_embeds"].shape[0]) for item in group]
-        max_pref = max(pref_lens)
-        llm_dim = int(group[0]["prefill_embeds"].shape[1])
-        padded_pref = torch.zeros((b, max_pref, llm_dim), dtype=dtype, device=device)
-        attn_mask = torch.zeros((b, max_pref), dtype=torch.long, device=device)
-        for i, (item, plen) in enumerate(zip(group, pref_lens, strict=True)):
-            padded_pref[i, max_pref - plen :] = item["prefill_embeds"].to(dtype)
-            attn_mask[i, max_pref - plen :] = 1
-
-        llm_out = core._llm_base_model()(
-            inputs_embeds=padded_pref,
-            attention_mask=attn_mask,
-            use_cache=True,
-            return_dict=True,
+        attn_mask, llm_cache, last_hidden, fm_seqs, fm_cfg_seqs = _prefill_history(
+            model, core, group, audio_placeholder_ids, device, dtype
         )
-        llm_hiddens_all = core._last_hidden_state(llm_out)
-        llm_cache = llm_out.past_key_values
-        last_hidden = llm_hiddens_all[:, -1, :]
-
-        # 2. Build per-row initial FM history sequences from prefill hiddens + prompt patches.
-        fm_seqs: list[torch.Tensor] = []
-        fm_cfg_seqs: list[torch.Tensor] = []
-        for i, (item, plen) in enumerate(zip(group, pref_lens, strict=True)):
-            offset = max_pref - plen
-            row_h = llm_hiddens_all[i : i + 1, offset : offset + plen, :]
-            chunks_c: list[torch.Tensor] = []
-            chunks_u: list[torch.Tensor] = []
-            cursor = 0
-            for p_idx, span_pos in enumerate(item["prompt_span_positions"].tolist()):
-                if span_pos > cursor:
-                    h_slice = row_h[:, span_pos - 1 : span_pos, :]
-                    chunks_c.append(core.hidden_proj(h_slice)[0])
-                    chunks_u.append(core.hidden_proj(torch.zeros_like(h_slice))[0])
-                hist = core.latent_proj(item["p_patches"][:, p_idx])[0]
-                chunks_c.append(hist)
-                chunks_u.append(hist)
-                if model._next_token_is_audio_span(
-                    item["schedule"],
-                    position=span_pos,
-                    audio_placeholder_ids=audio_placeholder_ids,
-                ):
-                    h_slice = row_h[:, span_pos : span_pos + 1, :]
-                    chunks_c.append(core.hidden_proj(h_slice)[0])
-                    chunks_u.append(core.hidden_proj(torch.zeros_like(h_slice))[0])
-                cursor = span_pos + 1
-            if item["prefill_end"] > cursor:
-                h_slice = row_h[:, item["prefill_end"] - 1 : item["prefill_end"], :]
-                chunks_c.append(core.hidden_proj(h_slice)[0])
-                chunks_u.append(core.hidden_proj(torch.zeros_like(h_slice))[0])
-            fm_seqs.append(torch.cat(chunks_c, dim=0))
-            fm_cfg_seqs.append(torch.cat(chunks_u, dim=0))
-
         g_cond_batch = (
             torch.cat([item["g_cond"] for item in group], dim=0) if group[0]["g_cond"] is not None else None
         )
 
-        # 3. Uniform unpadded prompt latent history for causal patch_encoder (all rows share p_lat_len).
+        # Uniform unpadded prompt latent history for causal patch_encoder (all rows share p_lat_len).
         if group[0]["p_latents"] is not None and group[0]["p_latents"].shape[1] > 0:
             lat_hist = torch.cat([item["p_latents"] for item in group], dim=0)
         else:
             lat_hist = torch.zeros((b, 0, core.latent_dim), dtype=dtype, device=device)
 
-        # 4. Batched continuous autoregressive decode loop (never runs FM on already-finished rows).
+        # Batched continuous autoregressive decode loop (never runs FM on already-finished rows).
         max_steps = min(
             max(item["max_decode_steps"] for item in group),
             int(runtime.max_generate_length),
@@ -286,7 +236,7 @@ class DotsTTS:
                     fm_seqs[i] = torch.cat([fm_seqs[i], hist_proj[i], hid_proj[i]], dim=0)
                     fm_cfg_seqs[i] = torch.cat([fm_cfg_seqs[i], hist_proj[i], null_hid_proj[i]], dim=0)
 
-        # 5. Collect per-row payload latents (dropping regenerated prompt tail if prefilled).
+        # Collect per-row payload latents (dropping regenerated prompt tail if prefilled).
         row_latents: list[tuple[dict, torch.Tensor]] = []
         for i, item in enumerate(group):
             start_step = 1 if item["has_prefill"] else 0

@@ -4,17 +4,18 @@ use super::decisions::scope_matches;
 use super::versions::{self, Projection};
 use super::{domains, sparse};
 use crate::{ExecutionPlan, StageCompletion};
-use tl_catalog::{Completion, NodePlanState, ResolvedNode, TableRoot};
+use tl_catalog::{Changes, Completion, NodePlanState, ResolvedNode, TableRoot};
 use tl_core::{Error, Hash, Map, Result, invalid};
-use tl_graph::{NodeId, PortId};
-use tl_work::{MaskSpec, StageWork, WorkIndex, WorkKind, WorkVolume};
+use tl_graph::{ComputeShape, NodeId, OpKind, PortId};
+use tl_work::{MaskSpec, StageWork, WorkKind, WorkVolume};
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Propagation {
     epoch: u64,
+    pub(super) whole_refresh: tl_core::Set<usize>,
     children: Map<NodeId, Vec<usize>>,
     remaining: Map<usize, usize>,
-    changes: Map<NodeId, Map<PortId, WorkIndex>>,
+    changes: Map<NodeId, Map<PortId, Changes>>,
 }
 
 impl Propagation {
@@ -65,22 +66,123 @@ fn root<'a>(plan: &'a ExecutionPlan, id: &NodeId, port: &str) -> Option<&'a Tabl
     plan.resolved.nodes.get(id)?.tables.get(port)?.root.as_ref()
 }
 
+fn active(plan: &ExecutionPlan, index: usize) -> Result<&StageWork> {
+    let stage = plan.stages.get(index).ok_or_else(|| invalid("unknown stage"))?;
+    let id = &stage.node_id;
+    if plan.propagation.remaining.get(&index).is_some_and(|count| *count != 0)
+        || matches!(stage.work, WorkKind::Dynamic | WorkKind::Actor(_))
+        || matches!(plan.resolved.nodes[id].state, NodePlanState::Cached | NodePlanState::Completed)
+        || plan.report.pending.contains(id)
+    {
+        return Err(Error::PlanStale);
+    }
+    Ok(stage)
+}
+
+impl ExecutionPlan {
+    /// Only a new, unmasked stage can start from provisional input. A
+    /// previous result may still absorb an upstream change at closure.
+    pub fn stream_stage(&self, index: usize) -> Option<StageWork> {
+        let stage = self.stages.get(index)?;
+        let id = &stage.node_id;
+        let op = &self.graph.nodes[id];
+        let blocked_by = match &stage.volume {
+            WorkVolume::Dynamic { blocked_by } => blocked_by.as_slice(),
+            WorkVolume::Exact { .. } => {
+                // A known length still requires a subscription when there
+                // is no stored payload. pulls_from checks every input slot.
+                let parent = &op.inputs.values().next()?.node;
+                if self.graph.nodes.get(parent)?.persist != tl_graph::PersistMode::Ephemeral {
+                    return None;
+                }
+                std::slice::from_ref(parent)
+            }
+        };
+        if self.reuse.contains_key(id)
+            || self.report.pending.contains(id)
+            || !matches!(stage.mask, MaskSpec::None)
+            || !stage.checkpoints.is_empty()
+            || !op.pulls_from(blocked_by)
+        {
+            return None;
+        }
+        let mut provisional = stage.clone();
+        if matches!(stage.volume, WorkVolume::Exact { .. }) {
+            provisional.volume = WorkVolume::Dynamic { blocked_by: blocked_by.to_vec() };
+        }
+        provisional.work = match op.kind {
+            OpKind::Sql(_) | OpKind::Compute { shape: ComputeShape::Map1To1, .. } => WorkKind::Dynamic,
+            _ => WorkKind::Bucketed,
+        };
+        Some(provisional)
+    }
+    /// Keep the logical mask for admission and propagation. A forced whole
+    /// stage can execute over its full assigned domain without a SQL filter.
+    pub fn assignment_stage(&self, index: usize) -> Result<StageWork> {
+        let mut stage = active(self, index)?.clone();
+        if self.propagation.whole_refresh.contains(&index) && matches!(stage.volume, WorkVolume::Exact { .. })
+        {
+            stage.mask = MaskSpec::None;
+        }
+        let op = &self.graph.nodes[&stage.node_id];
+        if matches!(op.kind, OpKind::Loop { .. })
+            && matches!(stage.work, WorkKind::Loop)
+            && let WorkVolume::Exact { chunks, .. } = &mut stage.volume
+        {
+            *chunks = 1;
+        }
+        let OpKind::Compute { shape, .. } = op.kind else { return Ok(stage) };
+        let single_map = op.actors.is_empty()
+            && shape == ComputeShape::Map1To1
+            && op.outputs.len() == 1
+            && op.outputs.contains_key("");
+        if matches!(stage.mask, MaskSpec::Pages(_)) && !single_map {
+            // A driving-row index is not an output offset index. The aligned
+            // single-port writer alone can patch positions in place. Keep the
+            // admitted selection but assign the complete domain for other bundles.
+            stage.mask = MaskSpec::None;
+            (stage.work, stage.volume) = domains::resolved(op, &stage.mask, |input| {
+                root(self, &input.node, input.port.as_deref().unwrap_or_default())
+            })?;
+        }
+        if matches!(stage.mask, MaskSpec::None)
+            || single_map && matches!(stage.mask, MaskSpec::PushdownSql(_)) && self.reuse.contains_key(&op.id)
+        {
+            match shape {
+                ComputeShape::Map1To1 | ComputeShape::Expand1ToN => {
+                    let input = op.inputs.get("row").ok_or(Error::PlanStale)?;
+                    let domain = root(self, &input.node, input.port.as_deref().unwrap_or_default());
+                    domains::assign_rows(&mut stage, domain.ok_or(Error::PlanStale)?)?;
+                }
+                ComputeShape::Reduce | ComputeShape::ManyToMany => {
+                    let WorkVolume::Exact { chunks, .. } = &mut stage.volume else {
+                        return Err(Error::PlanStale);
+                    };
+                    *chunks = 1;
+                }
+                _ => {}
+            }
+        }
+        Ok(stage)
+    }
+}
+
 fn validate(plan: &ExecutionPlan, result: &StageCompletion) -> Result<()> {
-    let stage = plan.stages.get(result.stage).ok_or_else(|| invalid("unknown stage"))?;
+    let stage = active(plan, result.stage)?;
     let id = &stage.node_id;
     let node = &plan.graph.nodes[id];
     let state = &plan.resolved.nodes[id];
     let proof = &result.proof;
     if plan.plan_hash != result.plan_hash
-        || plan.propagation.remaining.get(&result.stage).is_some_and(|count| *count != 0)
         || proof.checked_epoch != plan.propagation.epoch
-        || matches!(stage.work, WorkKind::Dynamic | WorkKind::Actor(_))
-        || matches!(state.state, NodePlanState::Cached | NodePlanState::Completed)
-        || plan.report.pending.contains(id)
         || proof.dependencies != state.snapshot_hash
         || state.execution.as_ref().is_some_and(|e| e != &proof.execution)
         || !proof.matches(node)
-        || proof.available.len() != proof.ports.len()
+        || if node.persist == tl_graph::PersistMode::Ephemeral {
+            !proof.available.is_empty()
+        } else {
+            proof.available.len() != proof.ports.len()
+        }
         || !scope_matches(node, proof, |id, port| root(plan, id, port))
         || proof.ports.iter().any(|(port, after)| root(plan, id, port).is_some_and(|r| r != after))
     {
@@ -102,7 +204,7 @@ struct Release {
 struct Frontier<'a> {
     plan: &'a ExecutionPlan,
     producer: &'a NodeId,
-    changes: &'a Map<PortId, WorkIndex>,
+    changes: &'a Map<PortId, Changes>,
     sealed: Map<&'a NodeId, &'a Completion>,
 }
 
@@ -114,11 +216,10 @@ impl<'a> Frontier<'a> {
         }
     }
 
-    fn index(&self, id: &NodeId, port: &str) -> Option<(&WorkIndex, &TableRoot)> {
-        let previous = self.plan.reuse.get(id)?.ports.get(port)?;
+    fn change(&self, id: &NodeId, port: &str) -> Option<&Changes> {
         let changes =
             if id == self.producer { self.changes } else { self.plan.propagation.changes.get(id)? };
-        Some((changes.get(port)?, previous))
+        changes.get(port)
     }
 
     fn resolve(&self, i: usize, next: &mut Release) -> Result<Option<&'a Completion>> {
@@ -128,7 +229,15 @@ impl<'a> Frontier<'a> {
         let node = &plan.graph.nodes[id];
         let snapshot = versions::dependencies(
             node,
-            |_, id, port| {
+            |slot, id, port| {
+                if slot == tl_graph::ACTOR_STATE {
+                    let execution = self
+                        .sealed
+                        .get(id)
+                        .map(|p| &p.execution)
+                        .or_else(|| plan.resolved.nodes.get(id)?.execution.as_ref())?;
+                    return Some(Projection::state(execution));
+                }
                 let root = self.root(id, port)?;
                 Some(Projection { snapshot: &root.content, root: Some(root) })
             },
@@ -149,8 +258,12 @@ impl<'a> Frontier<'a> {
         }
         let mut stage = stage.clone();
         if let Some(prior) = prior
-            && let Some(index) =
-                sparse::aligned(node, prior, |id, port| Some((self.root(id, port)?, self.index(id, port))))
+            && let Some(index) = sparse::aligned(node, prior, |id, port| {
+                let change = self.change(id, port);
+                let previous = self.plan.reuse.get(id).and_then(|p| p.ports.get(port));
+                let delta = change.map(|c| &c.selection).zip(previous);
+                Some(sparse::projected(node, id, (self.root(id, port)?, delta), change))
+            })
         {
             stage.mask = MaskSpec::Pages(index);
         }
@@ -204,7 +317,7 @@ pub(crate) fn complete(plan: &mut ExecutionPlan, result: StageCompletion) -> Res
         &stage.mask,
         plan.reuse.get(id),
         &result.proof,
-        &result.changes,
+        result.changes,
     )?;
     let next = Frontier { plan, producer: id, changes: &changes, sealed: Map::from([(id, &result.proof)]) }
         .release()?;

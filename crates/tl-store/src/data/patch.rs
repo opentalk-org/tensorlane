@@ -1,0 +1,249 @@
+//! A planned sparse map owns one immutable block-relative position page.
+//! Decode it on the node on first use and share it with all input slots
+//! and the output writer. Only immutable indexes return to the owner.
+use super::{BLOCK, Table, edits::ChangedPage, positions::Positions, table};
+use crate::{Store, db::Transaction, pages, selections};
+use std::sync::{Arc, OnceLock};
+use tl_catalog::{Changes, TableRoot};
+use tl_core::{Error, Map, Result, invalid};
+use tl_graph::{NodeId, Schema};
+use tl_work::{ChangedUnit, UnitKey};
+
+pub(super) enum Delta {
+    Projected(ChangedPage),
+    Filtered { emitted: u64, pages: Vec<(UnitKey, ChangedPage)> },
+}
+
+pub(super) struct Patch {
+    pub filter: Option<super::filter::selected::Selection>,
+    pub prior: TableRoot,
+    pub append: bool,
+    pub refresh: Option<Arc<Positions>>,
+    final_domain: Option<tl_core::Hash>,
+    previous: Option<Changes>,
+    multi: bool,
+    last: bool,
+    pub continuation: bool,
+    pub block: u64,
+    pub change: ChangedUnit,
+    rows: OnceLock<Result<Arc<[u64]>>>,
+}
+
+impl Patch {
+    pub fn bind(
+        driver: &TableRoot,
+        unit: &UnitKey,
+        page: &super::MapStep,
+        prior: TableRoot,
+        previous: Option<Changes>,
+        filtered: Option<&TableRoot>,
+    ) -> Result<Self> {
+        let change = page.change();
+        let UnitKey::Chunk(key) = unit else { return Err(Error::PlanStale) };
+        let block = u64::from_str_radix(key, 16).map_err(|_| Error::PlanStale)?;
+        // A growth selection may replace old positions first. Every
+        // new block follows the last durable ordinal, without gaps.
+        let growing =
+            prior.rows < driver.rows && prior.blocks < driver.blocks && prior.domain != driver.domain;
+        let append = filtered.is_none()
+            && growing
+            && block == prior.blocks
+            && match prior.rows.checked_add(change.rows) {
+                Some(end) if page.more() => end < driver.rows && prior.blocks + 1 < driver.blocks,
+                Some(end) => end == driver.rows && prior.blocks + 1 == driver.blocks,
+                None => false,
+            };
+        let replace = block < prior.blocks
+            && (growing && page.more()
+                || prior.domain == driver.domain
+                    && prior.rows == driver.rows
+                    && prior.blocks == driver.blocks);
+        if *key != pages::ordinal(block)
+            || block >= driver.blocks
+            || unit != &change.unit
+            || change.rows == 0
+            || change.rows > BLOCK as u64
+            || !(append || replace || filtered.is_some())
+        {
+            return Err(invalid("selected map lacks an aligned previous result"));
+        }
+        Ok(Self {
+            prior,
+            previous,
+            append,
+            refresh: None,
+            filter: filtered.map(|initial| super::filter::selected::Selection {
+                parent: driver.clone(),
+                domain: initial.domain.clone(),
+            }),
+            multi: page.multiple(),
+            last: !page.more(),
+            continuation: page.continuation(),
+            final_domain: (append && !page.more()).then(|| driver.domain.clone()),
+            block,
+            change: change.clone(),
+            rows: OnceLock::new(),
+        })
+    }
+    pub fn refresh(prior: TableRoot, unit: UnitKey, positions: Positions) -> Result<Self> {
+        let change = ChangedUnit { unit, rows: positions.rows, positions: positions.id()? };
+        Ok(Self {
+            prior,
+            append: false,
+            filter: None,
+            refresh: Some(Arc::new(positions)),
+            final_domain: None,
+            previous: None,
+            multi: false,
+            last: true,
+            continuation: false,
+            block: 0,
+            change,
+            rows: OnceLock::new(),
+        })
+    }
+
+    pub fn rows<S>(&self, store: &Store<S>) -> Result<Arc<[u64]>> {
+        self.rows
+            .get_or_init(|| {
+                store.read(|tx, _| {
+                    let rows = selections::page(tx, &self.change, 0)?;
+                    let valid = if self.append {
+                        rows.iter().copied().eq(0..self.change.rows)
+                    } else {
+                        rows.windows(2).all(|p| p[0] < p[1]) && rows.last().is_some_and(|&r| r < BLOCK as u64)
+                    };
+                    if !valid {
+                        return Err(invalid("invalid assigned row positions"));
+                    }
+                    Ok(rows.into())
+                })
+            })
+            .clone()
+    }
+    pub fn open<S>(&self, store: &Store<S>, schema: &Schema) -> Result<Table> {
+        let t = store.read(|tx, _| table(tx, &self.prior.content))?;
+        let physical = |field: &tl_graph::Field| (field.ty.clone(), field.key);
+        if t.root != self.prior || t.schema.iter().map(physical).ne(schema.iter().map(physical)) {
+            return Err(Error::PlanStale);
+        }
+        Ok(t)
+    }
+    pub fn changes(
+        &self,
+        tx: &dyn Transaction,
+        node: &NodeId,
+        root: &TableRoot,
+        epoch: u64,
+        changed: Delta,
+    ) -> Result<Option<Changes>> {
+        // Verify the domain built from the old prefix and newly allocated
+        // IDs. Never substitute the desired membership for the actual one.
+        if self.final_domain.as_ref().is_some_and(|domain| root.domain != *domain) {
+            return Err(Error::PlanStale);
+        }
+        // The lease key covers both replacements and restores. Publishing
+        // just the computed subset as a change index would miss the latter.
+        if self.refresh.is_some() {
+            return Ok(None);
+        }
+        let pages = match (changed, &self.filter) {
+            (Delta::Projected(page), None) => vec![(self.change.unit.clone(), page)],
+            (Delta::Filtered { pages, .. }, Some(selection)) => {
+                if selection.domain != root.domain {
+                    return Ok(None);
+                }
+                pages
+            }
+            _ => return Err(Error::PlanStale),
+        };
+        let mut result = self.previous.clone();
+        let mut updated = false;
+        for (unit, page) in pages {
+            if !self.append && page.rows.is_empty() {
+                continue;
+            }
+            result = self.extend(tx, root, epoch, &unit, page, result.as_ref())?;
+            updated = true;
+        }
+        if !updated && self.prior.content != root.content {
+            return Err(Error::PlanStale);
+        }
+        if self.last
+            && let Some(changes) = result.as_mut()
+        {
+            finish_columns(tx, node, changes)?;
+        }
+        Ok(result)
+    }
+
+    fn extend(
+        &self,
+        tx: &dyn Transaction,
+        root: &TableRoot,
+        epoch: u64,
+        unit_key: &UnitKey,
+        changed: ChangedPage,
+        prior: Option<&Changes>,
+    ) -> Result<Option<Changes>> {
+        let delta = if self.append {
+            if !self.multi {
+                return Ok(None);
+            }
+            self.change.clone()
+        } else {
+            selections::unit(tx, unit_key.clone(), changed.rows)?
+        };
+        let total = prior.map(|p| &p.selection);
+        let count = delta.rows;
+        let selection = selections::extend(tx, total, delta, epoch, self.filter.is_some())?;
+        let mut columns = Map::new();
+        // Keep full-width masks in private prefixes. Another block may
+        // subsequently change a different field. Never restart a dropped index.
+        if !self.append && !changed.fields.is_empty() && prior.is_none_or(|p| !p.columns.is_empty()) {
+            if let Some(old) = prior {
+                columns.clone_from(&old.columns);
+            }
+            for (field, rows) in changed.fields {
+                let key = vec![field];
+                let prior = columns.get(&key);
+                let index = if rows.len() as u64 == count && prior == total {
+                    selection.clone()
+                } else {
+                    let unit = selections::unit(tx, unit_key.clone(), rows)?;
+                    selections::extend(tx, prior, unit, epoch, self.filter.is_some())?
+                };
+                columns.insert(key, index);
+            }
+        }
+        let previous = prior.map_or_else(|| self.prior.content.clone(), |p| p.previous.clone());
+        Ok(Some(Changes { previous, current: root.content.clone(), selection, columns }))
+    }
+}
+
+/// Combine requested multi-field projections only after seeing the last
+/// block. Never infer that an untracked field was unchanged.
+fn finish_columns(tx: &dyn Transaction, node: &NodeId, changes: &mut Changes) -> Result<()> {
+    let columns = &mut changes.columns;
+    let all = changes.selection.rows;
+    let sets = crate::history::groups::field_sets(tx, node, columns.len(), |&col| {
+        columns.contains_key([col].as_slice())
+    })?;
+    'sets: for fields in sets {
+        let mut selected = columns[[fields[0]].as_slice()].clone();
+        for &field in &fields[1..] {
+            let next = &columns[[field].as_slice()];
+            if selected.rows == all || next.rows == all {
+                continue 'sets;
+            }
+            // The same bounded union used for cumulative source edits.
+            let Some(merged) = selections::union(tx, &selected, next)? else {
+                continue 'sets;
+            };
+            selected = merged;
+        }
+        columns.insert(fields, selected);
+    }
+    columns.retain(|_, index| index.rows < all);
+    Ok(())
+}

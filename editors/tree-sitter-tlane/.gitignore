@@ -1,3 +1,4 @@
-/src/
+/src/*
+!/src/scanner.c
 /build/
 /node_modules/

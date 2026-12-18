@@ -101,7 +101,9 @@ fn changed_writer_invalidates_sql_even_with_identical_bytes() -> Result<()> {
             query: "SELECT _source FROM t".into(),
             columns: vec![vec![]],
             incremental: true,
+            computed_filter: false,
             mask: false,
+            aligned: false,
         }),
         "sql".into(),
     );
@@ -145,3 +147,130 @@ fn keep_projects_the_same_historical_port_after_rekeying() -> Result<()> {
 
 #[path = "../../tl-catalog/tests/support/mod.rs"]
 mod catalog;
+// RQ0121, RT0013.5. Version projections may widen a stored source after a type edit.
+#[test]
+fn historical_widening_cannot_replay_an_integer_probe() -> Result<()> {
+    let source = TargetPort { node: LineageId("flow.tlane:editable".into()), port: None };
+    let mut before = PlanRequest::default();
+    let id = version(&mut before, source);
+    let mut renamed = before.clone();
+    renamed.graph.nodes.get_mut(&id).unwrap().outputs.get_mut("").unwrap()[0].name = "shown".into();
+    let mut after = before.clone();
+    after.graph.nodes.get_mut(&id).unwrap().outputs.get_mut("").unwrap()[0].ty = TypeSpec::Float;
+    let owner = Base::default();
+    let base = (&owner).into();
+    let (keys, spec) = derive_keys(&before, &base)?;
+    let (renamed_keys, names) = derive_keys(&renamed, &base)?;
+    let (new_keys, current) = derive_keys(&after, &base)?;
+    assert_eq!(spec.binding, names.binding, "display rename changed version binding");
+    assert_eq!(spec.versions, current.versions, "a type edit changed the underlying historical source");
+    let values = Map::from([("".into(), historical("projection", "source"))]);
+    let facts = ProbeResult {
+        binding: spec.binding,
+        versions: Map::from([(id.clone(), pinned("commit", values))]),
+        ..Default::default()
+    };
+    let finish = |keys, facts| finalize_plan(keys, facts, &Map::new(), &Pricing::default());
+    let original = finish(keys, &facts)?;
+    let display = finish(renamed_keys, &facts)?;
+    assert_eq!(original.plan_hash, display.plan_hash);
+    assert!(original.stages.is_empty());
+    let fresh = ProbeResult { binding: current.binding, ..facts.clone() };
+    let widened = finish(new_keys, &fresh)?;
+    assert!(widened.stages.is_empty());
+    assert_eq!(widened.resolved.nodes[&id].tables[""].schema[0].ty, TypeSpec::Float);
+    let (again, _) = derive_keys(&after, &base)?;
+    assert!(matches!(finish(again, &facts), Err(Error::PlanStale)), "historical schema replay succeeded");
+    assert_ne!(original.plan_hash, widened.plan_hash);
+    Ok(())
+}
+
+#[test]
+fn archived_ports_are_bound_before_the_probe_and_fenced_by_commit() -> Result<()> {
+    use tl_graph::SourceMap;
+    let mut request = PlanRequest::default();
+    let source = TargetPort { node: LineageId("current".into()), port: None };
+    let slot = version(&mut request, source);
+    let archived = TargetPort { node: LineageId("old".into()), port: None };
+    let id = lineage(&archived.version_hash("v1"), &Map::new());
+    let bound = |commit: &str| {
+        request
+            .clone()
+            .bind_versions(
+                SourceMap::default(),
+                Map::from([(slot.clone(), (archived.clone(), commit.into()))]),
+            )
+            .map(|bound| PlanRequest {
+                graph: bound.graph,
+                targets: vec![TargetPort { node: id.clone(), port: None }],
+                ..Default::default()
+            })
+    };
+    let old = bound("old-commit")?;
+    let new = bound("new-commit")?;
+    let owner = Base::default();
+    let base = (&owner).into();
+    let (_, first) = derive_keys(&old, &base)?;
+    let (keys, spec) = derive_keys(&new, &base)?;
+    assert_ne!(first.binding, spec.binding, "commits shared the same probe");
+    assert_eq!(spec.versions[&id], (archived.clone(), "new-commit".into()));
+    let response = |commit: &str| ProbeResult {
+        binding: spec.binding.clone(),
+        versions: Map::from([(
+            id.clone(),
+            pinned(commit, Map::from([("".into(), historical("projection", "source"))])),
+        )]),
+        ..Default::default()
+    };
+    let finish = |k, commit: &str| finalize_plan(k, &response(commit), &Map::new(), &Pricing::default());
+    assert!(
+        matches!(finish(keys, "old-commit"), Err(Error::PlanStale)),
+        "accepted an archived proof for another commit"
+    );
+    let (keys, _) = derive_keys(&new, &base)?;
+    let plan = finish(keys, "new-commit")?;
+    assert!(plan.stages.is_empty());
+    assert_eq!(plan.resolved.nodes[&id].tables[""].root, Some(historical("projection", "source").1));
+    Ok(())
+}
+
+#[test]
+fn proposal_slots_cannot_reach_the_catalog_or_probe() -> Result<()> {
+    let source = TargetPort { node: LineageId("current".into()), port: None };
+    let kind = OpKind::Input(InputSpec::Version { source, reference: "v1".into() });
+    let mut request = PlanRequest::default();
+    let slot = request.graph.insert(node(kind, "unresolved occurrence".into()))?;
+    request.targets.push(TargetPort { node: slot.clone(), port: None });
+    let owner = Base::default();
+    let base = (&owner).into();
+    assert_eq!(request.selected_versions()?.references["v1"][0].0, slot);
+    assert!(
+        matches!(request.clone().bind_versions(Default::default(), Map::new()), Err(Error::PlanStale)),
+        "dropped an unresolved reference"
+    );
+    assert!(matches!(request.base_nodes(), Err(Error::PlanStale)), "slot sent to catalog");
+    assert!(matches!(derive_keys(&request, &base), Err(Error::PlanStale)), "slot sent to probe");
+    Ok(())
+}
+
+#[test]
+fn an_unselected_alias_cannot_install_an_archived_binding() -> Result<()> {
+    let source = TargetPort { node: LineageId("current".into()), port: None };
+    let mut request = PlanRequest::default();
+    let mut pins = Map::new();
+    for label in ["first", "other"] {
+        let version = OpKind::Input(InputSpec::Version { source: source.clone(), reference: "v1".into() });
+        let slot = request.graph.insert(node(version, label.into()))?;
+        if label == "first" {
+            request.targets.push(TargetPort { node: slot.clone(), port: None });
+        }
+        let archived = TargetPort { node: LineageId(label.into()), port: None };
+        pins.insert(slot, (archived, "commit".into()));
+    }
+    assert_eq!(request.selected_versions()?.references["v1"].len(), 1);
+    assert!(
+        matches!(request.bind_versions(Default::default(), pins), Err(Error::PlanStale)),
+        "unselected alias installed a binding"
+    );
+    Ok(())
+}

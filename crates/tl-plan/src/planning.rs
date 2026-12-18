@@ -11,13 +11,12 @@ mod decisions;
 mod domains;
 mod fingerprint;
 mod propagation;
+mod retention;
 mod schedule;
 mod sparse;
 pub(super) use propagation::{Propagation, complete};
 mod versions;
 pub(super) use schedule::schedule;
-#[cfg(test)]
-pub(super) use versions::snapshot_hash;
 
 /// Traverse the selected ports iteratively. A generated chain can be much
 /// deeper than the caller's stack. Feedback edges live inside the loop node.
@@ -154,6 +153,9 @@ pub(super) fn prepare<'a>(
             node.actors.clear();
         }
         let old = imports.get(id).copied().or_else(|| base.nodes.get(id));
+        if probe.retry.is_some() {
+            probe.retry_ops.insert(id.clone(), node.op_hash.clone());
+        }
         if let Some(record) = probe_node(&mut probe, node, old)? {
             probe.roots.insert(id.clone(), record.snapshot_hash.clone());
         }
@@ -191,7 +193,9 @@ pub(super) fn prepare<'a>(
     // Unselected consumers must not change the cost of the selected pipeline.
     constrain_storage(&mut selected, &mut targets.iter().map(|t| &t.node));
     let req = PlanRequest {
+        version_columns: Map::new(),
         graph: selected,
+        origins: Set::new(),
         targets,
         cache,
         retry: request.retry.clone(),
@@ -266,7 +270,10 @@ fn probe_node<'a>(
     prior: Option<&'a ResolvedNode>,
 ) -> Result<Option<&'a ResolvedNode>> {
     match &node.kind {
-        OpKind::Input(InputSpec::Version { source, reference }) => {
+        OpKind::Input(
+            InputSpec::Version { source, reference }
+            | InputSpec::PinnedVersion { source, commit: reference, .. },
+        ) => {
             probe.versions.insert(node.id.clone(), (source.clone(), reference.clone()));
             return Ok(None);
         }
@@ -296,7 +303,7 @@ fn probe_node<'a>(
     if matches!(node.kind, OpKind::Input(InputSpec::Editable | InputSpec::External { .. }))
         && let (Some(table), Some(schema)) = (old.tables.get(""), node.outputs.get(""))
         && !schema.is_empty()
-        && !keys::can_widen(&table.schema, schema)
+        && !tl_graph::can_widen(&table.schema, schema)
     {
         return Err(Error::Schema("incompatible input schema".into()));
     }

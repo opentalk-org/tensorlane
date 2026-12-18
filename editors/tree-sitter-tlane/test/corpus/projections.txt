@@ -1,0 +1,187 @@
+==================
+Ordered pick and omit interleave with extend
+==================
+
+let result = rows pick { id, text, } extend { score = grade(result.text) } omit { text } pick { score, id }
+
+---
+
+(source_file
+  (let_binding
+    (pattern (identifier))
+    (projection
+      (projection
+        (extend
+          (projection
+            (identifier)
+            (identifier)
+            (identifier))
+          (column
+            (pattern (identifier))
+            (call
+              (identifier)
+              (arguments
+                (member (identifier) (identifier))))))
+        (identifier))
+      (identifier)
+      (identifier))))
+
+==================
+Each spread writer can select its own fields
+==================
+
+let all = [...sources.*.events pick { id, ts }, ...load() omit { hidden, }] omit { ts }
+
+---
+
+(source_file
+  (let_binding
+    (pattern (identifier))
+    (projection
+      (list
+        (spread
+          (projection
+            (member (member (identifier)) (identifier))
+            (identifier)
+            (identifier)))
+        (spread
+          (projection
+            (call (identifier) (arguments))
+            (identifier))))
+      (identifier))))
+
+==================
+Contextual operator names remain identifiers and calls
+==================
+
+from "ops.py" import pick, omit
+let pick = omit(rows.pick)
+let omit = pick(pick) pick { omit, pick } omit { pick }
+
+---
+
+(source_file
+  (op_import
+    (string)
+    (import_name (identifier))
+    (import_name (identifier)))
+  (let_binding
+    (pattern (identifier))
+    (call (identifier) (arguments (member (identifier) (identifier)))))
+  (let_binding
+    (pattern (identifier))
+    (projection
+      (projection
+        (call (identifier) (arguments (identifier)))
+        (identifier)
+        (identifier))
+      (identifier))))
+
+==================
+Adjacent definitions can use contextual names
+==================
+
+let x = t extend { a = f(t) pick = omit(t) omit = pick(t) } pick { pick, omit }
+tune f { memory=1GB pick=1 omit=2 }
+
+---
+
+(source_file
+  (let_binding
+    (pattern (identifier))
+    (projection
+      (extend
+        (identifier)
+        (column
+          (pattern (identifier))
+          (call (identifier) (arguments (identifier))))
+        (column
+          (pattern (identifier))
+          (call (identifier) (arguments (identifier))))
+        (column
+          (pattern (identifier))
+          (call (identifier) (arguments (identifier)))))
+      (identifier)
+      (identifier)))
+  (tune
+    (target (identifier))
+    (option (identifier) (size))
+    (option (identifier) (integer))
+    (option (identifier) (integer))))
+
+==================
+Postfix operations bind before unary and binary expressions
+==================
+
+let x = t extend { score = 1+2*3 omit: int = -1 pick = f(t) }
+tune f { x = 1+2 pick=3 }
+let selection = a + -b pick { id } omit { score }
+
+---
+
+(source_file
+  (let_binding
+    (pattern (identifier))
+    (extend
+      (identifier)
+      (column
+        (pattern (identifier))
+        (binary (integer) (binary (integer) (integer))))
+      (column
+        (pattern (identifier) (type (primitive_type)))
+        (unary (integer)))
+      (column
+        (pattern (identifier))
+        (call (identifier) (arguments (identifier))))))
+  (tune
+    (target (identifier))
+    (option (identifier) (binary (integer) (integer)))
+    (option (identifier) (integer)))
+  (let_binding
+    (pattern (identifier))
+    (binary
+      (identifier)
+      (unary
+        (projection
+          (projection (identifier) (identifier))
+          (identifier))))))
+
+==================
+Optional fields in a shared pick retain order
+==================
+
+let shared = [...a, ...b] pick { id, aug?, text, } omit { text }
+
+---
+
+(source_file
+  (let_binding
+    (pattern (identifier))
+    (projection
+      (projection
+        (list
+          (spread (identifier))
+          (spread (identifier)))
+        (identifier)
+        (identifier)
+        (identifier))
+      (identifier))))
+
+==================
+Contextual names with optional markers
+==================
+
+let shared = [...models.*.rows] pick { pick?, id, omit? }
+
+---
+
+(source_file
+  (let_binding
+    (pattern (identifier))
+    (projection
+      (list
+        (spread
+          (member (member (identifier)) (identifier))))
+      (identifier)
+      (identifier)
+      (identifier))))

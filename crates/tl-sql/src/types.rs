@@ -8,7 +8,7 @@ use std::sync::Arc;
 use tl_core::{Error, Result, invalid};
 use tl_graph::{Field, Schema, TypeSpec as Ty};
 
-pub(super) fn arrow(schema: &Schema) -> Result<SchemaRef> {
+pub fn arrow(schema: &Schema) -> Result<SchemaRef> {
     let fields = schema.iter().map(|f| column(&f.name, &f.ty)).collect::<Result<Vec<_>>>()?;
     Ok(Arc::new(ArrowSchema::new(fields)))
 }
@@ -119,7 +119,7 @@ pub(super) fn bound(binding: &InputSchema) -> Result<SchemaRef> {
             ty => ty,
         };
         let ok = match (ty, actual.data_type()) {
-            (Ty::Blob, Arrow::Binary) => true,
+            (ty, actual) if ty.contains_blob() => super::blobs::compatible(expected.data_type(), actual),
             (Ty::Tensor(args), Arrow::FixedSizeList(item, n)) => {
                 *n > 0
                     && (args.is_empty() || dtype(&args[0])? == *item.data_type())
@@ -147,16 +147,31 @@ pub(super) fn require_layout(schema: &ArrowSchema) -> Result<()> {
     Ok(())
 }
 
+pub(super) enum Mode {
+    Native,
+    View,
+    Filtered(String),
+}
+
 /// Convert DataFusion's integer widths, string views and other expression
 /// results to the graph's storage types. Keep opaque projections verbatim.
-pub(super) fn output(schema: &SchemaRef) -> Result<SchemaRef> {
-    let logical = fields(schema)?;
+pub(super) fn output(schema: &SchemaRef, mode: &Mode) -> Result<SchemaRef> {
+    let mut logical = fields(schema)?;
+    if let Mode::Filtered(name) = mode {
+        let last = logical
+            .last_mut()
+            .filter(|f| f.name == *name && f.ty == Ty::Int)
+            .ok_or_else(|| invalid("missing SQL filter ordinal"))?;
+        last.name = super::ordinal::POSITION.into();
+    }
     let fields = schema
         .fields
         .iter()
         .zip(&logical)
         .map(|(field, f)| {
-            if field.metadata().contains_key("tensorlane.type") {
+            // A list carries the blob tag on its child. Reconstructing it
+            // from the logical type would turn inline items into handles.
+            if field.metadata().contains_key("tensorlane.type") || f.ty.contains_blob() {
                 Ok(field.clone())
             } else {
                 Ok(Arc::new(column(&f.name, &f.ty)?))
@@ -168,7 +183,8 @@ pub(super) fn output(schema: &SchemaRef) -> Result<SchemaRef> {
 
 /// Storage can mark a whole column nullable even for a non-nullable graph
 /// field. Validate values before rebinding. Never coerce stale input types.
-pub(super) fn rebind(batch: RecordBatch, schema: &SchemaRef, output: bool) -> Result<RecordBatch> {
+pub(super) fn rebind(batch: RecordBatch, schema: &SchemaRef, mode: &Mode) -> Result<RecordBatch> {
+    let output = !matches!(mode, Mode::Native);
     if batch.schema_ref() == schema {
         return Ok(batch);
     }
@@ -176,7 +192,13 @@ pub(super) fn rebind(batch: RecordBatch, schema: &SchemaRef, output: bool) -> Re
         return Err(invalid("wrong SQL column count"));
     }
     let (source, mut arrays, rows) = batch.into_parts();
-    for ((actual, column), field) in source.fields.iter().zip(&mut arrays).zip(&schema.fields) {
+    for (i, ((actual, column), field)) in
+        source.fields.iter().zip(&mut arrays).zip(&schema.fields).enumerate()
+    {
+        let name = match mode {
+            Mode::Filtered(name) if i + 1 == schema.fields.len() => name,
+            _ => field.name(),
+        };
         let mismatch = || {
             Error::Schema(format!(
                 "SQL schema mismatch for {}: expected {}, got {}",
@@ -185,10 +207,14 @@ pub(super) fn rebind(batch: RecordBatch, schema: &SchemaRef, output: bool) -> Re
                 actual.data_type()
             ))
         };
-        if actual.name() != field.name() || (!field.is_nullable() && column.null_count() > 0) {
+        if actual.name() != name || (!field.is_nullable() && column.null_count() > 0) {
             return Err(mismatch());
         }
         if column.data_type() == field.data_type() {
+            continue;
+        }
+        if let Some(rebound) = super::blobs::mixed_column(column, field)? {
+            *column = rebound;
             continue;
         }
         match (column.data_type(), field.data_type()) {

@@ -1,7 +1,7 @@
 use super::{Map, Result, Set, Sources, python};
 use crate::{Diagnostics, Index};
 use rustpython_ast::{Expr, Ranged, Stmt};
-use syn::{FnArg, Item, Pat, visit::Visit};
+use syn::{FnArg, Item, Pat, ext::IdentExt, visit::Visit};
 
 pub(crate) fn warnings(vfs: &Sources<'_>, idx: &Index, out: &mut Diagnostics) -> Result<()> {
     let mut files = Map::<_, Set<_>>::new();
@@ -105,7 +105,7 @@ fn python_warnings(module: &python::Module, file: &str, ops: &Set<&str>, out: &m
 struct Uses(Set<String>);
 impl<'ast> Visit<'ast> for Uses {
     fn visit_ident(&mut self, ident: &syn::Ident) {
-        self.0.insert(ident.to_string());
+        self.0.insert(ident.unraw().to_string());
     }
     fn visit_macro(&mut self, value: &syn::Macro) {
         self.0.extend(
@@ -117,23 +117,21 @@ impl<'ast> Visit<'ast> for Uses {
 fn rust_warnings(module: &syn::File, text: &str, file: &str, ops: &Set<&str>, out: &mut Diagnostics) {
     for item in &module.items {
         let Item::Fn(f) = item else { continue };
-        let name = f.sig.ident.to_string();
+        let name = f.sig.ident.unraw().to_string();
         if !ops.contains(name.as_str()) {
             continue;
         }
         let mut used = Uses::default();
         used.visit_block(&f.block);
+        let mut offset = None;
         for arg in &f.sig.inputs {
             let FnArg::Typed(arg) = arg else { continue };
             let Pat::Ident(i) = &*arg.pat else { continue };
-            let id = i.ident.to_string();
+            let id = i.ident.unraw().to_string();
             if !id.starts_with('_') && !used.0.contains(&id) {
-                out.warn(
-                    file,
-                    text.find(&format!("fn {name}")).unwrap_or(0),
-                    "unused-parameter",
-                    format!("unused parameter {id} in {name}"),
-                );
+                let at = offset
+                    .get_or_insert_with(|| super::rust::symbol_offset(module, text, &name).unwrap_or(0));
+                out.warn(file, *at, "unused-parameter", format!("unused parameter {id} in {name}"));
             }
         }
     }

@@ -1,27 +1,9 @@
 //! Bind immutable sources and compute projected input identities independently
 //! from the decision to schedule work.
-use crate::keys::can_widen;
-use std::borrow::Cow;
-use tl_catalog::{Observations, ProbeResult, ResolvedNode, ResolvedTable, TableRoot};
+use tl_catalog::{InputSnapshots, Observations, ProbeResult, ResolvedNode, ResolvedTable, TableRoot};
 use tl_core::{Error, Hash, Map, Result, digest, invalid};
-use tl_graph::{Delivery, InputOrder, NodeId, OpKind, OpNode, TargetPort};
-use tl_work::ChunkVersion;
-
-pub(crate) fn snapshot_hash(id: &NodeId, chunks: &[ChunkVersion]) -> Hash {
-    let start = std::iter::once(Cow::Borrowed(id.0.as_bytes()));
-    let parts = chunks.iter().flat_map(|c| {
-        [
-            Cow::Borrowed(c.hash.as_bytes()),
-            Cow::Owned(c.rows.to_le_bytes().to_vec()),
-            Cow::Owned(c.writer.as_ref().map(|w| format!("writer:{w}").into_bytes()).unwrap_or_default()),
-            Cow::Owned(digest("selection", [&c.selection]).into_bytes()),
-            Cow::Borrowed(c.mask.as_ref().map_or("", |m| m.0.as_str()).as_bytes()),
-            Cow::Borrowed(c.overlay.as_ref().map_or("", |o| o.mask.0.as_str()).as_bytes()),
-            Cow::Borrowed(c.overlay.as_ref().map_or("", |o| o.delta.0.as_str()).as_bytes()),
-        ]
-    });
-    digest("snapshot", start.chain(parts))
-}
+use tl_graph::can_widen;
+use tl_graph::{Delivery, InputOrder, InputSpec, NodeId, OpKind, OpNode, TargetPort};
 
 pub(super) fn check_import(node: &OpNode, prior: &ResolvedNode) -> Result<()> {
     if !prior.origin.as_ref().is_some_and(|o| !o.commit.is_empty() && !o.store.0.is_empty()) {
@@ -37,6 +19,28 @@ pub(super) fn check_import(node: &OpNode, prior: &ResolvedNode) -> Result<()> {
         return Err(invalid("incomplete dependency output"));
     }
     Ok(())
+}
+
+/// A mutable source has at most one authority. A historical projection
+/// or foreign root must instead arrive with its own immutable proof.
+pub(super) fn source(
+    node: &OpNode,
+    probe: &ProbeResult,
+    inputs: &InputSnapshots,
+    imported: bool,
+) -> Result<Option<TableRoot>> {
+    let pinned = probe.sources.get(&node.id);
+    let supplied = inputs.get(&node.id);
+    if pinned.is_none() && supplied.is_none() {
+        return Ok(None);
+    }
+    if pinned.is_some() && supplied.is_some()
+        || imported
+        || !matches!(node.kind, OpKind::Input(InputSpec::Editable | InputSpec::External { .. }))
+    {
+        return Err(invalid("conflicting source versions"));
+    }
+    Ok(pinned.or(supplied).cloned())
 }
 
 pub(super) fn imported(node: &OpNode, prior: &ResolvedNode, probe: &ProbeResult) -> Result<ResolvedNode> {
@@ -79,6 +83,11 @@ pub(super) fn historical(
 ) -> Result<ResolvedNode> {
     let gone = || Error::VersionGone(reference.into());
     let version = probe.versions.get(&node.id).ok_or_else(gone)?;
+    if let OpKind::Input(InputSpec::PinnedVersion { commit, .. }) = &node.kind
+        && version.commit != *commit
+    {
+        return Err(Error::PlanStale);
+    }
     let proof = &version.proof;
     let port = source.port.as_deref().unwrap_or_default();
     if version.commit.is_empty()
@@ -98,18 +107,21 @@ pub(super) fn historical(
     }
     let table = ResolvedTable { root: Some(root.clone()), schema: schema.clone() };
     Ok(ResolvedNode {
+        version: Some(tl_catalog::HistoricalInput {
+            source: source.clone(),
+            reference: reference.to_owned(),
+            commit: version.commit.clone(),
+            sites: match &node.kind {
+                OpKind::Input(InputSpec::PinnedVersion { sites, .. }) => sites.clone(),
+                _ => Default::default(),
+            },
+        }),
         snapshot_hash: root.content.clone(),
         execution: Some(proof.execution.clone()),
         overrides: proof.overrides,
         tables: Map::from([(String::new(), table)]),
         ..Default::default()
     })
-}
-
-pub(super) fn inline(id: &NodeId, rows: u64) -> TableRoot {
-    let chunk = ChunkVersion { hash: id.0.clone(), rows, ..Default::default() };
-    let content = snapshot_hash(id, &[chunk]);
-    TableRoot { domain: content.clone(), content, columns: vec![], rows, blocks: 1 }
 }
 
 pub(super) use tl_catalog::Projection;

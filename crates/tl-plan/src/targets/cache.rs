@@ -39,7 +39,7 @@ impl<'a> Scope<'a> {
         let mut sites: Map<NodeId, Set<String>> = Map::new();
         for (name, t) in &map.tables {
             let mut add = |path: String, r: &InputRef| {
-                if nodes.contains_key(&r.node) {
+                if !map.unresolved.contains(&path) && nodes.contains_key(&r.node) {
                     paths.entry(path.clone()).or_default().insert(r.node.clone());
                     sites.entry(r.node.clone()).or_default().insert(path);
                 }
@@ -239,6 +239,7 @@ pub(crate) fn cache_rules(
     map: &SourceMap,
     base: Option<(&DesiredGraph, &SourceMap)>,
     targets: &[TargetPort],
+    origins: &mut Set<String>,
 ) -> Result<Vec<CacheRule>> {
     let statements = statements::split(src)?;
     let ids: Set<_> = crate::planning::closure(graph, targets)?.into_iter().collect();
@@ -256,8 +257,11 @@ pub(crate) fn cache_rules(
             }
             Statement::Refresh { target: "*", .. } => out.push(CacheRule::UnrefreshAll),
             Statement::Refresh { undo, target, predicate } => {
-                let matches: Set<_> =
-                    named(map, target)?.into_iter().map(|t| t.node).filter(|n| ids.contains(n)).collect();
+                let matches: Set<_> = named(map, target, origins)?
+                    .into_iter()
+                    .map(|t| t.node.clone())
+                    .filter(|n| ids.contains(n))
+                    .collect();
                 if matches.is_empty() {
                     return Err(error(format!("{target} is outside the selected targets")));
                 }

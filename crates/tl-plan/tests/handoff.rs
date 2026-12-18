@@ -108,3 +108,194 @@ fn feedback_stays_inside_one_loop_stage() -> Result<()> {
 
 #[path = "../../tl-catalog/tests/support/mod.rs"]
 mod catalog;
+
+// RQ0121, RT0024. The union's exact input count includes A twice. Do not
+// accept a complete-looking output that omitted or added one writer row.
+fn repeated_spread() -> Result<(PlanRequest, tl_graph::NodeId)> {
+    let mut req = PlanRequest::default();
+    let a = req.graph.insert(numbers::input())?;
+    let b = req.graph.insert(OpNode {
+        op_hash: "single".into(),
+        kind: OpKind::Input(InputSpec::Inline(vec![vec!["7".into()]].into())),
+        ..numbers::input()
+    })?;
+    let mut inputs = Map::new();
+    for (i, node) in [a.clone(), b, a].into_iter().enumerate() {
+        let row = InputRef { node, ..Default::default() };
+        inputs.insert(format!("{i}.0"), row.at(0));
+        inputs.insert(i.to_string(), row);
+    }
+    let id = req.graph.insert(OpNode {
+        op_hash: "spread".into(),
+        kind: OpKind::Union,
+        inputs,
+        ..numbers::input()
+    })?;
+    req.targets.push(TargetPort { node: id.clone(), port: None });
+    Ok((req, id))
+}
+fn union_proof(snapshot: &str, rows: u64) -> tl_catalog::Completion {
+    let table = tl_catalog::TableRoot {
+        content: format!("spread-{rows}"),
+        domain: "combined".into(),
+        columns: vec!["values".into()],
+        rows,
+        blocks: 3,
+    };
+    tl_catalog::Completion {
+        execution: "spread-run".into(),
+        dependencies: snapshot.into(),
+        generation: 1,
+        checked_epoch: 0,
+        coverage: tl_work::Coverage {
+            root: "sealed".into(),
+            order: "writers".into(),
+            scopes: rows,
+            completed: rows,
+            routes: None,
+        },
+        available: [String::new()].into(),
+        overrides: false,
+        ports: Map::from([(String::new(), table)]),
+    }
+}
+#[test]
+fn spreading_a_b_a_cannot_complete_with_a_contradictory_row_count() -> Result<()> {
+    let (req, id) = repeated_spread()?;
+    for rows in [5, 4, 6] {
+        let (_, mut p) = plan(&req, &Base::default(), 0)?;
+        let stage = &p.stages[2];
+        assert_eq!(stage.node_id, id);
+        assert!(matches!(stage.volume, tl_work::WorkVolume::Exact { chunks: 3, rows_upper_bound: 5 }));
+        let result = tl_plan::StageCompletion {
+            stage: 2,
+            plan_hash: p.plan_hash.clone(),
+            proof: union_proof(&p.resolved.nodes[&id].snapshot_hash, rows),
+            changes: Map::new(),
+        };
+        let success = p.complete_stage(result);
+        assert_eq!(success.is_ok(), rows == 5, "A,B,A completion rows={rows} {success:?}");
+    }
+    Ok(())
+}
+#[test]
+fn a_contradictory_union_seal_cannot_be_a_cache_hit() -> Result<()> {
+    let (req, id) = repeated_spread()?;
+    let (_, cold) = plan(&req, &Base::default(), 0)?;
+    let base = Base::default();
+    for rows in [5, 4, 6] {
+        let (keys, spec) = derive_keys(&req, &(&base).into())?;
+        let mut probe = catalog::sealed(&spec, &cold.resolved.nodes, 0);
+        probe.certificates.insert(id.clone(), union_proof(&cold.resolved.nodes[&id].snapshot_hash, rows));
+        let result = finalize_plan(keys, &probe, &Map::new(), &Pricing::default());
+        let hit = result.as_ref().is_ok_and(|p| p.stages.is_empty() && p.reuse.contains_key(&id));
+        assert_eq!(hit, rows == 5, "A,B,A cache rows={rows}");
+    }
+    Ok(())
+}
+
+#[test]
+fn rejected_union_proof_leaves_the_same_stage_retryable() -> Result<()> {
+    let (req, id) = repeated_spread()?;
+    let (_, mut p) = plan(&req, &Base::default(), 0)?;
+    let valid = tl_plan::StageCompletion {
+        stage: 2,
+        plan_hash: p.plan_hash.clone(),
+        proof: union_proof(&p.resolved.nodes[&id].snapshot_hash, 5),
+        changes: Map::new(),
+    };
+    for rows in [4, 6] {
+        let mut bad = valid.clone();
+        bad.proof.ports.get_mut("").unwrap().rows = rows;
+        assert_eq!(
+            p.complete_stage(bad),
+            Err(Error::PlanStale),
+            "mismatched union output with full coverage"
+        );
+        assert!(p.resolved.nodes[&id].execution.is_none());
+    }
+    assert!(p.complete_stage(valid)?.is_empty());
+    assert_eq!(p.resolved.nodes[&id].tables[""].root.as_ref().unwrap().rows, 5);
+    Ok(())
+}
+
+#[test]
+fn a_wrapped_sum_must_not_justify_a_cached_spread() -> Result<()> {
+    let (mut req, id) = repeated_spread()?;
+    let first = req.graph.nodes[&id].inputs["0"].node.clone();
+    req.graph.nodes.get_mut(&first).unwrap().kind = OpKind::Input(InputSpec::Editable);
+    let base = Base::default();
+    let (keys, spec) = derive_keys(&req, &(&base).into())?;
+    let mut facts = tl_catalog::ProbeResult { binding: spec.binding, ..Default::default() };
+    let input = union_proof("seed", 2).ports.remove("").unwrap();
+    facts.sources.insert(first.clone(), input.clone());
+    let cold = finalize_plan(keys, &facts, &Map::new(), &Pricing::default())?;
+
+    // Keep the advertised roots and versions but supply contradictory counts.
+    // MAX + 1 + MAX would wrap back to MAX with unchecked arithmetic.
+    let (keys, spec) = derive_keys(&req, &(&base).into())?;
+    let mut probe = catalog::sealed(&spec, &cold.resolved.nodes, 0);
+    let large = tl_catalog::TableRoot { rows: u64::MAX, ..input };
+    let prior = probe.certificates.get_mut(&first).unwrap();
+    prior.coverage.completed = u64::MAX;
+    prior.coverage.scopes = u64::MAX;
+    prior.ports.insert(String::new(), large.clone());
+    probe.sources.insert(first, large);
+    probe.certificates.insert(id.clone(), union_proof(&cold.resolved.nodes[&id].snapshot_hash, u64::MAX));
+    let outcome = finalize_plan(keys, &probe, &Map::new(), &Pricing::default());
+    assert!(outcome.unwrap_err().to_string().contains("row count overflow"));
+    Ok(())
+}
+
+// RT0014.2, RT0022.2, RT0034.1. Physical concurrency fences the
+// selected executable even inside loops, without changing semantic keys.
+fn restricted_map(depth: u32, concurrency: &str) -> Result<PlanRequest> {
+    let mut req = PlanRequest::default();
+    req.graph.insert(numbers::input())?;
+    let mut op = numbers::compute(ComputeShape::Map1To1);
+    op.hints.insert("concurrency".into(), concurrency.into());
+    let mut port = None;
+    for _ in 0..depth {
+        let mut body = DesiredGraph::default();
+        let row = InputRef { node: body.insert(op)?, port, column: None };
+        let export = LoopExport { columns: vec![row.at(0)], row };
+        let bindings = LoopBindings { exports: Map::from([("0".into(), export)]), ..Default::default() };
+        let max_iters = Some(3);
+        op = OpNode {
+            inputs: bindings.captures(&body),
+            op_hash: bindings.hash(max_iters, None),
+            kind: OpKind::Loop { body: Box::new(body), bindings, stop_cond: None, max_iters },
+            outputs: Map::from([("0".into(), numbers::input().outputs.remove("").unwrap())]),
+            ..numbers::input()
+        };
+        port = Some("0".into());
+    }
+    req.targets.push(TargetPort { node: req.graph.insert(op)?, port });
+    Ok(req)
+}
+
+#[test]
+fn nested_physical_settings_fence_admission_without_changing_lineage() -> Result<()> {
+    for depth in [0, 1, 2] {
+        let base = Base::default();
+        let before = restricted_map(depth, "8")?;
+        let mut after = restricted_map(depth, "1")?;
+        let (original, p) = plan(&before, &base, 0)?;
+        let (changed, q) = plan(&after, &base, 0)?;
+        assert_eq!(json!(p.targets), json!(q.targets));
+        assert_eq!(json!(p.stages), json!(q.stages));
+        let target = &p.targets[0].node;
+        assert_eq!(p.resolved.nodes[target].snapshot_hash, q.resolved.nodes[target].snapshot_hash);
+        after.expected_plan_hash = Some(p.plan_hash.clone());
+        assert_eq!(
+            plan(&after, &base, 0).err(),
+            Some(Error::PlanStale),
+            "stale concurrency accepted at loop depth {depth}"
+        );
+        assert_ne!(original.binding, changed.binding);
+        assert_ne!(p.plan_hash, q.plan_hash);
+        after.expected_plan_hash = Some(q.plan_hash.clone());
+        assert_eq!(plan(&after, &base, 0)?.1.plan_hash, q.plan_hash);
+    }
+    Ok(())
+}

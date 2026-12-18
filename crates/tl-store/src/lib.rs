@@ -6,13 +6,13 @@ use arrow_array::RecordBatch;
 use futures_core::Stream;
 mod catalog;
 pub use catalog::{
-    Catalog, CommitManifest, Edit, Head, PinEntry, PlanningBase, Publication, RefEdit, RefEntry, Scoped,
-    Transfer,
+    Catalog, CommitManifest, Edit, FailedRun, Head, PinEntry, PlanningBase, Publication, RefEdit, RefEntry,
+    RunSelection, RunStats, Scoped, Transfer,
 };
 use tl_core::{Map, Result, Set};
-use tl_graph::TargetPort;
+use tl_graph::{PortId, TargetPort};
 use tl_run::{ArtifactId, CommitId, GcPlan, LiveObjectGraph, Reclaimed, StoreId};
-use tl_work::{Destination, PortReceipt, Scan};
+use tl_work::{Destination, PortReceipt, Scan, UnitKey};
 
 /// A scan is lazy. Polling the returned stream supplies backpressure.
 /// Return read errors on the stream, and end it after the first error.
@@ -30,6 +30,70 @@ pub trait ArtifactWriter: Sync {
         destination: Destination,
         batches: impl Stream<Item = Result<RecordBatch>> + Send,
     ) -> impl Future<Output = Result<PortReceipt>> + Send;
+}
+
+/// A parent ordinal is absolute within the assignment. Repeated frames
+/// for the same parent extend its range. A zero-row batch closes an empty leg.
+/// Dense tuple columns can omit ordinals. Only clean EOF after Closed seals them.
+pub enum OutputFrame {
+    Batch {
+        port: PortId,
+        parent: Option<u64>,
+        /// The checked typed key and optional window on a keyed parent's first frame.
+        group: Option<tl_core::Hash>,
+        batch: RecordBatch,
+    },
+    Closed {
+        scopes: u64,
+    },
+}
+
+/// Only named input slots and the assigned outputs are available to the job.
+/// Literal data comes from the immutable grant, never from supplied batches.
+pub trait AssignedStreams: ArtifactWriter {
+    /// Resume one verified nonterminal snapshot under this run and lease.
+    fn loop_snapshot(&self) -> impl Future<Output = Result<Option<(u32, Map<PortId, RecordBatch>)>>> + Send;
+    /// Seal all iteration ports together. Only a terminal seal yields receipts.
+    fn seal_iteration(
+        &self,
+        iteration: u32,
+        snapshot: &Map<PortId, RecordBatch>,
+        stop: bool,
+    ) -> impl Future<Output = Result<Option<Map<PortId, PortReceipt>>>> + Send;
+    /// Decode an inline source from the assigned body.
+    fn loop_literal(&self, id: &tl_graph::NodeId) -> Result<RecordBatch>;
+    /// Evaluate only the assigned predicate on its immutable starting view.
+    fn selection_input(
+        &self,
+        actions: &[tl_work::SliceAction],
+        projection: &[usize],
+    ) -> Result<futures::stream::BoxStream<'static, Result<RecordBatch>>>;
+    /// One decision per position, in order. Positive refreshes, negative
+    /// restores, zero preserves the starting value.
+    fn select(
+        &mut self,
+        decisions: futures::stream::BoxStream<'_, Result<Vec<i8>>>,
+    ) -> impl Future<Output = Result<tl_work::ChangedUnit>> + Send;
+    /// Last snapshot from the single authorized predecessor. Empty means
+    /// that no call has yet instantiated the actor.
+    fn actor_state(
+        &self,
+        actor: &tl_graph::ActorId,
+        execution: &str,
+    ) -> impl Future<Output = Result<Vec<u8>>> + Send;
+    /// Record one complete state timeline for the leased actor, before closing its output.
+    fn actor_states(&self, scopes: u64, states: Vec<u8>) -> impl Future<Output = Result<()>> + Send;
+    fn persist_outputs(
+        &self,
+        unit: UnitKey,
+        frames: impl Stream<Item = Result<OutputFrame>> + Send,
+    ) -> impl Future<Output = Result<Map<PortId, PortReceipt>>> + Send;
+    fn input(
+        &self,
+        slot: &str,
+        unit: &tl_work::UnitKey,
+    ) -> Result<futures::stream::BoxStream<'static, Result<RecordBatch>>>;
+    fn literal(&self, destination: Destination) -> impl Future<Output = Result<PortReceipt>> + Send;
 }
 
 /// Only the store owner can advance refs.
@@ -67,11 +131,22 @@ pub trait Maintenance: Scoped {
 pub trait References {
     fn resolve(&self, reference: &str) -> impl Future<Output = Result<CommitManifest>> + Send;
     fn pins(&self) -> impl Future<Output = Result<Vec<PinEntry>>> + Send;
-    fn refs(&self) -> impl Future<Output = Result<Map<String, RefEntry>>> + Send;
-    fn edit_ref(&self, edit: RefEdit) -> impl Future<Output = Result<()>> + Send;
+    fn refs(&self, cursor: &mut RefCursor) -> Result<Option<Map<String, RefEntry>>>;
+    /// Return the resulting branch tip on creation or reset.
+    fn edit_ref(&self, edit: RefEdit) -> impl Future<Output = Result<Option<CommitId>>> + Send;
 }
 
 pub trait Editable {
+    /// Stage a finite, typed edit. Only the original head can publish it.
+    fn stage_edit(
+        &self,
+        head: Head,
+        target: TargetPort,
+        schema: tl_graph::Schema,
+        change: Edit<impl Stream<Item = Result<RecordBatch>> + Send>,
+    ) -> impl Future<Output = Result<StagedEdit>> + Send;
+    fn publish_edit(&self, edit: StagedEdit, source: tl_run::GitRun) -> Result<CommitId>;
+
     fn edit(
         &self,
         head: Head,
@@ -106,6 +181,8 @@ pub async fn apply_gc(store: &impl Maintenance, plan: GcPlan) -> Result<Reclaime
     Ok(Reclaimed { deleted_bytes, release_runs: plan.release_runs })
 }
 
+mod actor;
+pub use actor::service::{ActorActivation, ActorCall, ActorJournal, ActorLog};
 mod db;
 mod owner;
 pub use db::DatabaseStats;
@@ -118,5 +195,5 @@ pub use blobs::Blob;
 mod availability;
 mod data;
 mod history;
-pub use data::DenseWriter;
-pub use history::ReadSnapshot;
+pub use data::{DenseWriter, JobAccess, JobBase, JobGrant, MapPrefix, MapStep, StagedEdit};
+pub use history::{BuildGrant, JobResult, QueryAccess, ReadSnapshot, ReadTable, RefCursor, RowLink};

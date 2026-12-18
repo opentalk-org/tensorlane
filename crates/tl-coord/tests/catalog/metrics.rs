@@ -87,7 +87,7 @@ async fn persisted_operations() -> Result<()> {
         let p = prepare(&s, &req).await?;
         let head = s.head("main")?;
         let git = git(i);
-        s.begin_run(&head, &git, head.expected.clone())?;
+        s.begin_run(&head, &git, head.expected.clone(), None)?;
         let m = CommitManifest {
             nodes: p.resolved.nodes,
             targets: p.targets,

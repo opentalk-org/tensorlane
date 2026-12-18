@@ -1,28 +1,38 @@
 use super::{Item, Map, Result, Schema, Set, TypeSpec, invalid, leaf, repo_path, syntax};
 
-pub type Modules = Map<String, Vec<Item>>;
-#[cfg(test)]
-pub fn parse_repo(vfs: &dyn tl_source::Vfs) -> Result<Modules> {
-    Ok(parse_in(&leaf::Sources::new(vfs)?)?.0)
+pub type Modules<'a> = Map<String, &'a [Item]>;
+
+pub(crate) struct Module {
+    items: Vec<Item>,
+    offsets: Vec<std::ops::Range<usize>>,
 }
 
-pub(crate) fn parse_in(vfs: &leaf::Sources<'_>) -> Result<(Modules, Map<String, usize>)> {
+impl Module {
+    pub(crate) fn parse(text: &str) -> Result<Self> {
+        let mut offsets = Vec::new();
+        let items = syntax::parse_indexed(text, |name, offset| offsets.push(offset..offset + name.len()))?;
+        Ok(Self { items, offsets })
+    }
+}
+
+pub(crate) fn parse_in<'a>(vfs: &'a leaf::Sources<'_>) -> Result<(Modules<'a>, Map<String, usize>)> {
     parse_diagnostics(vfs, &mut crate::Diagnostics::default())
 }
-pub(crate) fn parse_diagnostics(
-    vfs: &leaf::Sources<'_>,
+pub(crate) fn parse_diagnostics<'a>(
+    vfs: &'a leaf::Sources<'_>,
     out: &mut crate::Diagnostics,
-) -> Result<(Modules, Map<String, usize>)> {
+) -> Result<(Modules<'a>, Map<String, usize>)> {
     let mut modules = Map::new();
     let mut offsets = Map::new();
     for path in vfs.paths().filter(|p| p.ends_with(".tlane")) {
         vfs.ensure_current()?;
         let text = vfs.text(path)?;
-        match syntax::parse_indexed(text, |name, offset| {
-            offsets.insert(key(path, name), offset);
-        }) {
-            Ok(items) => {
-                modules.insert(path.clone(), items);
+        match vfs.pipeline(path) {
+            Ok(module) => {
+                for range in &module.offsets {
+                    offsets.insert(key(path, &text[range.clone()]), range.start);
+                }
+                modules.insert(path.clone(), module.items.as_slice());
             }
             Err(err) => out.error(
                 path,
@@ -54,6 +64,35 @@ pub fn key(file: &str, name: &str) -> String {
 }
 pub fn split(k: &str) -> (&str, &str) {
     k.rsplit_once(':').expect("indexed symbol")
+}
+
+// Keep the mount on package imports too. It selects the Python environment
+// for both signature lookup and the worker's CallSpec.
+pub(crate) fn import_path(file: &str, path: &str) -> Result<String> {
+    if let Some(external) = path.strip_prefix('@') {
+        let (_, local) = external.split_once('/').ok_or_else(|| invalid("missing dependency path"))?;
+        if local.starts_with('@') {
+            return Err(invalid("import must name a direct dependency"));
+        }
+    }
+    if !path.starts_with("pkg:") {
+        repo_path(path)?;
+    }
+    Ok(format!("{}{path}", leaf::root(file)))
+}
+
+/// Keep editor and compiler module namespaces identical, including glob imports.
+pub(crate) fn namespace(pattern: &glob::Pattern, alias: Option<&str>, file: &str) -> Option<String> {
+    let options = glob::MatchOptions { require_literal_separator: true, ..Default::default() };
+    if leaf::root(pattern.as_str()) != leaf::root(file) || !pattern.matches_with(file, options) {
+        return None;
+    }
+    if pattern.as_str().contains('*') {
+        let stem = file.rsplit('/').next()?.trim_end_matches(".tlane");
+        Some(format!("{}.{stem}", alias?))
+    } else {
+        Some(alias.unwrap_or_default().into())
+    }
 }
 #[derive(Default)]
 pub struct Index {
@@ -98,28 +137,32 @@ impl Index {
         for (file, items) in modules {
             idx.declare(file, items)?;
         }
+        // Validate mounted project metadata once per repository using the
+        // compiler's existing source listing, including Python-only mounts.
+        let mut mounted = Map::new();
+        for file in vfs.paths().filter(|file| file.starts_with('@')) {
+            let prefix = leaf::root(file);
+            if !prefix.is_empty() && !mounted.contains_key(prefix) {
+                let (project, _) = crate::config::project_at(vfs, prefix).map_err(|e| e.context(prefix))?;
+                mounted.insert(prefix, project);
+            }
+        }
         let mut signatures = Map::new();
         for (file, items) in modules {
-            let root = if file.starts_with('@') {
-                file.split_once('/').map_or("", |(n, _)| &file[..=n.len()])
-            } else {
-                ""
-            };
-            for item in items {
-                let Item::Import { path, alias, names } = item else { continue };
-                let mut src = path.clone();
+            let prefix = leaf::root(file);
+            let project = mounted.get(prefix).unwrap_or(cfg);
+            for item in *items {
+                let Item::Import { path, offset, alias, names } = item else { continue };
+                let src = import_path(file, path)?;
                 if let Some(rest) = path.strip_prefix('@') {
-                    let dep = rest.split_once('/').ok_or_else(|| invalid("missing dependency path"))?.0;
-                    let decl =
-                        cfg.deps.get(dep).ok_or_else(|| invalid(format!("undeclared dependency {dep}")))?;
+                    let dep = rest.split('/').next().unwrap();
+                    let decl = project
+                        .deps
+                        .get(dep)
+                        .ok_or_else(|| invalid(format!("{file}: undeclared dependency {dep}")))?;
                     if !matches!(decl.store, None | Some(crate::DependencyStore::Enabled(false))) {
-                        idx.readonly.insert(format!("@{dep}/"));
+                        idx.readonly.insert(format!("{prefix}@{dep}/"));
                     }
-                } else if !path.starts_with("pkg:") {
-                    src = format!("{root}{path}");
-                }
-                if !src.starts_with("pkg:") {
-                    repo_path(&src)?;
                 }
                 if !names.is_empty() {
                     for (orig, local) in names {
@@ -132,14 +175,10 @@ impl Index {
                                 }
                                 Err(e) => {
                                     let (source, at) = if vfs.contains(&src) {
-                                        let text = vfs.text(&src)?;
-                                        let at = ["def ", "class ", "fn "]
-                                            .into_iter()
-                                            .find_map(|prefix| text.find(&format!("{prefix}{orig}")))
-                                            .unwrap_or(0);
+                                        let at = leaf::symbol_offset(vfs, &src, orig).unwrap_or(0);
                                         (src.as_str(), at)
                                     } else {
-                                        (file.as_str(), vfs.text(file)?.find(path).unwrap_or(0))
+                                        (file.as_str(), *offset)
                                     };
                                     out.error(source, at, "operation", e.context(&key(&src, orig)));
                                     continue;
@@ -157,24 +196,14 @@ impl Index {
                 }
                 let pat = glob::Pattern::new(&src).map_err(|_| invalid("bad import pattern"))?;
                 let mut found = false;
-                for (other, defs) in modules.iter().filter(|(p, _)| {
-                    pat.matches_with(
-                        p,
-                        glob::MatchOptions { require_literal_separator: true, ..Default::default() },
-                    )
-                }) {
+                for (other, defs) in modules {
+                    let Some(ns) = namespace(&pat, alias.as_deref(), other) else { continue };
                     found = true;
-                    let stem = other.rsplit('/').next().unwrap().trim_end_matches(".tlane");
-                    let ns = match alias {
-                        Some(a) if glob => format!("{a}.{stem}"),
-                        Some(a) => a.clone(),
-                        None => String::new(),
-                    };
                     idx.imported
                         .entry(file.clone())
                         .or_default()
                         .insert(if ns.is_empty() { format!(":{other}") } else { ns.clone() }, other.clone());
-                    for def in defs {
+                    for def in *defs {
                         if matches!(def, Item::Import { .. }) {
                             continue;
                         }
@@ -193,12 +222,7 @@ impl Index {
                     }
                 }
                 if !found {
-                    out.error(
-                        file,
-                        vfs.text(file)?.find(path).unwrap_or(0),
-                        "import",
-                        invalid(format!("missing module {src}")),
-                    );
+                    out.error(file, *offset, "import", invalid(format!("missing module {src}")));
                 }
             }
         }
@@ -238,10 +262,33 @@ impl Index {
         Ok(())
     }
     pub fn record(&self, file: &str, n: &str) -> Result<Schema> {
+        Ok(self.record_definition(file, n)?.1.clone())
+    }
+
+    pub fn record_definition(&self, file: &str, n: &str) -> Result<(&String, &Schema)> {
         match self.defs.get(&self.resolve(file, n)) {
-            Some(Item::Record(_, s)) => Ok(s.clone()),
+            Some(Item::Record(name, schema)) => Ok((name, schema)),
             _ => Err(invalid(format!("{file}: unknown or non-record type {n}"))),
         }
+    }
+
+    // Leaf annotations name the exported class or struct, not the local
+    // module alias. Search only declarations in this file and direct imports.
+    // Explicit .tlane references always go through record_definition.
+    pub fn leaf_record(&self, file: &str, name: &str) -> Result<Schema> {
+        let file = crate::physical(file);
+        let imports = self.imported.get(file).into_iter().flat_map(|m| m.values().map(String::as_str));
+        let mut candidates = std::iter::once(file).chain(imports).filter_map(|module| {
+            match self.defs.get(&key(module, name)) {
+                Some(Item::Record(_, schema)) => Some(schema),
+                _ => None,
+            }
+        });
+        let schema = candidates.next().ok_or_else(|| invalid(format!("{file}: unknown record {name}")))?;
+        if candidates.any(|other| other != schema) {
+            return Err(invalid(format!("{file}: ambiguous generated record {name}")));
+        }
+        Ok(schema.clone())
     }
 }
 pub fn strip(t: &TypeSpec) -> &TypeSpec {

@@ -3,6 +3,8 @@ use super::{Repo, Result, TypeSpec, invalid, list};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Annotation {
+    /// A class with named RPC methods and no table-producing call.
+    Service,
     Cell(TypeSpec),
     List(Box<Self>),
     Iterator(Box<Self>),
@@ -37,6 +39,7 @@ impl Annotation {
 
     pub(super) fn resolve(&mut self, repo: &Repo<'_>) -> Result<()> {
         match self {
+            Self::Service => (),
             Self::Tuple(items) => {
                 if items.len() < 2 {
                     return Err(invalid("expected at least two tuple members"));

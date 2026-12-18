@@ -131,3 +131,45 @@ mod receipt;
 #[path = "../../tl-job/tests/assignment/mod.rs"]
 mod assignment;
 use assignment::{assignment, branch::numbers};
+
+#[path = "handoff/provenance.rs"]
+mod provenance;
+
+#[test]
+fn build_requires_one_matching_binary_before_success() -> Result<()> {
+    let scope = run_scope();
+    let mut job = assignment(ComputeShape::Expand1ToN);
+    job.task = tl_job::JobTask::Build { build_key: "build".into(), abi: "linux".into() };
+    let event = |sequence, update| JobEvent { lease: job.lease.clone(), sequence, update };
+    let finish = || JobUpdate::Finished { metrics: Default::default(), failed_rows: 0, segments_root: None };
+    let built = |id: &str| JobUpdate::Built { build_key: "build".into(), binary: ArtifactId(id.into()) };
+    let mut active = scope.track(job.clone())?;
+    let epoch = job.lease.eviction_epoch;
+    assert!(active.accept(epoch, event(0, finish())).is_err(), "missing binary accepted");
+    assert!(active.accept(epoch, event(0, built(""))).is_err(), "empty binary accepted");
+    active.accept(epoch, event(0, built("bin-1")))?;
+    assert!(active.accept(epoch, event(1, built("bin-2"))).is_err(), "duplicate binary accepted");
+    active.accept(epoch, event(1, finish()))?;
+    assert!(active.accept(epoch, event(2, finish())).is_err());
+    Ok(())
+}
+
+#[test]
+fn assigned_and_received_jobs_require_the_same_identity() {
+    let scope = run_scope();
+    for field in ["worker", "job", "key", "abi"] {
+        let mut job = assignment(ComputeShape::Reduce);
+        let mut build_key = String::from("build");
+        let mut abi = String::from("linux");
+        match field {
+            "worker" => job.lease.worker.0.clear(),
+            "job" => job.lease.job.0.clear(),
+            "key" => build_key.clear(),
+            _ => abi.clear(),
+        }
+        job.task = tl_job::JobTask::Build { build_key, abi };
+        assert!(scope.track(job.clone()).is_err(), "tracked a job without a {field}");
+        let result = scope.assign(job.lease.job, job.lease.worker, 0, job.resources, job.task);
+        assert!(result.is_err(), "assigned a job without a {field}");
+    }
+}

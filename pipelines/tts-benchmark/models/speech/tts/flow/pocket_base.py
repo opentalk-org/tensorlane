@@ -13,7 +13,6 @@ from __future__ import annotations
 import inspect
 import tempfile
 from collections import defaultdict
-from functools import partial
 from pathlib import Path
 from typing import Literal
 
@@ -25,93 +24,13 @@ from ....common.runtime import (
     gpu_inference_guard,
     resolve_device_dtype,
 )
+from ..decoding.pocket_flow import _decode_flow_batch, _sample_per_row_noise
 from ..provider_batches import by_shape
+from .pocket_config import _rewrite_config_paths_local
 
 PocketPrecision = Literal["bf16", "fp16", "fp32"]
 _SUPPORTED_PRECISIONS = ("bf16", "fp16", "fp32")
 _STOP_CHECK_INTERVAL = 8
-
-
-def _rewrite_config_paths_local(obj: object, model_dir: Path, config_dir: Path) -> object:
-    """Resolve/rewrite any weight or tokenizer paths in `config.yaml` strictly inside `model_dir`."""
-    if isinstance(obj, dict):
-        return {k: _rewrite_config_paths_local(v, model_dir, config_dir) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [_rewrite_config_paths_local(v, model_dir, config_dir) for v in obj]
-    if isinstance(obj, str):
-        if obj.startswith(("hf://", "http://", "https://")):
-            stripped = obj.split("@", 1)[0]
-            rel_name = Path(stripped).name
-            candidates = [model_dir / rel_name, config_dir / rel_name]
-            matches = [p for p in candidates if p.is_file()]
-            if not matches:
-                matches = [p for p in model_dir.rglob(rel_name) if p.is_file()]
-            if not matches:
-                raise FileNotFoundError(
-                    f"Pocket TTS config references remote URI {obj!r}, "
-                    f"but local file {rel_name!r} was not found under {model_dir}"
-                )
-            return str(matches[0].resolve())
-        if any(obj.endswith(ext) for ext in (".safetensors", ".pt", ".pth", ".bin", ".model", ".json")):
-            candidate = Path(obj)
-            if not candidate.is_absolute():
-                for base in (config_dir, model_dir):
-                    resolved = (base / candidate).resolve()
-                    if resolved.is_file():
-                        return str(resolved)
-                raise FileNotFoundError(
-                    f"Pocket TTS config references local file {obj!r}, not found under {model_dir}"
-                )
-            if not candidate.is_file():
-                raise FileNotFoundError(f"Pocket TTS config references missing file: {candidate}")
-    return obj
-
-
-def _sample_per_row_noise(
-    ldim: int,
-    std: float,
-    noise_clamp: float | None,
-    generators: list,
-    device,
-):
-    """Sample `[B, ldim]` float32 noise using isolated per-row `torch.Generator`s."""
-    import torch
-
-    rows = []
-    for gen in generators:
-        row = torch.empty((1, ldim), dtype=torch.float32, device=device)
-        if noise_clamp is None:
-            row.normal_(mean=0.0, std=std, generator=gen)
-        else:
-            torch.nn.init.trunc_normal_(row, mean=0.0, std=std, a=-noise_clamp, b=noise_clamp, generator=gen)
-        rows.append(row)
-    return torch.cat(rows, dim=0)
-
-
-def _decode_flow_batch(flow_lm, cond, noise, num_steps: int):
-    """Run Pocket TTS flow decoding on `[B, ldim]`."""
-    from pocket_tts.models.flow_lm import (
-        drifting_decode,
-        lsd_decode,
-        ot_decode,
-        pointwise_decode,
-    )
-
-    flow_dtype = next(flow_lm.flow_net.parameters()).dtype
-    conditioned = partial(flow_lm.flow_net, cond.to(flow_dtype))
-    x0 = noise.to(flow_dtype)
-    flow_type = getattr(flow_lm, "flow_type", "lsd")
-    if flow_type == "lsd":
-        out = lsd_decode(conditioned, x0, num_steps)
-    elif flow_type == "flow_matching":
-        out = ot_decode(conditioned, x0, num_steps)
-    elif flow_type == "drifting":
-        out = drifting_decode(conditioned, x0, num_steps)
-    elif flow_type == "pointwise":
-        out = pointwise_decode(conditioned, x0, num_steps)
-    else:
-        raise ValueError(f"Unsupported Pocket TTS flow_type {flow_type!r}")
-    return out.float()
 
 
 class PocketBase:

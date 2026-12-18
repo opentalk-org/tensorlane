@@ -43,7 +43,10 @@ fn the_same_graph_has_bounded_hit_edit_and_recovery_metadata() -> Result<()> {
         let full = plan(&req, &base, facts.clone())?;
         let current = full.resolved.nodes[&id].snapshot_hash.clone();
         let selection = WorkIndex { root: "last-position".into(), generation: 1, units: 1, rows: 1 };
-        facts.changes.insert(id.clone(), Changes { previous, current: current.clone(), selection });
+        facts.changes.insert(
+            id.clone(),
+            Changes { columns: Default::default(), previous, current: current.clone(), selection },
+        );
         let sparse = plan(&req, &base, facts.clone())?;
         assert_eq!(sparse.stages.len(), 1);
         assert!(matches!(sparse.stages[0].volume, WorkVolume::Exact { chunks: 1, rows_upper_bound: 1 }));

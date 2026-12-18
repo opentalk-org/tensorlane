@@ -9,29 +9,14 @@ import { connection } from './session.js'
 
 const token = new URLSearchParams(location.hash.slice(1)).get('token')
 if (token) history.replaceState(null, '', location.pathname + location.search)
-let session = connection('/api/', token), clock, serial = 0
+let session = connection('/api/', token), serial = 0
 export const api = (route, init) => session.api(route, init)
 export const post = (route, body, signal) =>
   session.post(route, { branch: S.data.branch, commit: S.data.commit || undefined, ...body }, signal)
 
-export function notify(message) {
-  const el = $('#notice')
-  el.textContent = message
-  el.hidden = false
-  clearTimeout(clock)
-  clock = setTimeout(() => { el.hidden = true }, 6500)
-}
-export function modal(title, content, popover = false) {
-  const d = $('#dialog')
-  if (d.open) d.close()
-  d.classList.toggle('popover', popover)
-  d.innerHTML = `<div class="toolbar"><h2>${esc(title)}</h2><div class="flex"></div>
-    <button id="dismiss" title="Close">${icon('close')}</button></div><div class="body">${content}</div>`
-  $('#dismiss').onclick = () => d.close()
-  d.onclick = e => { if (e.target === d) d.close() }
-  d.showModal()
-  return d
-}
+import { bindServices, modal, notify } from './ide/services.js'
+export { modal, notify }
+bindServices({api, post, choose})
 
 function when(seconds) {
   const date = new Date(seconds * 1000)

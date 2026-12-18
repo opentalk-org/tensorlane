@@ -1,5 +1,8 @@
 //! Commit headers reference a shared path-copying map. A selected base only
 //! touches its own entries, even if a branch has many unrelated outputs.
+mod entry;
+pub(crate) mod groups;
+mod pending;
 mod probe;
 mod proofs;
 use crate::{
@@ -7,15 +10,28 @@ use crate::{
     data::table,
     db::{Relation, Transaction, encode},
     owner::{Branch, Fence},
-    pages::{self, Tree},
+    pages::Tree,
 };
 use serde::{Deserialize, Serialize};
-use tl_catalog::{NodePlanState, ResolvedNode, ResolvedTable, TableRoot};
+use tl_catalog::{GroupProjection, NodePlanState, ResolvedNode, ResolvedTable, TableRoot};
 use tl_core::{Error, Hash, Map, Result, Set, digest, invalid};
 use tl_graph::{LineageId, NodeId};
 use tl_run::CommitId;
 use tl_storage::ObjectStore;
 use tl_work::WorkIndex;
+
+pub(crate) fn actor_checkpoint(
+    tx: &dyn Transaction,
+    fence: &Fence,
+    id: &NodeId,
+    execution: &str,
+) -> Result<crate::actor::Checkpoint> {
+    let proof = proofs::by_execution(tx, fence, id, execution)?.proof;
+    if !proof.available.contains("") {
+        return Err(Error::PlanStale);
+    }
+    crate::pages::load(tx, &proof.coverage.order)
+}
 
 #[derive(Default, Serialize, Deserialize)]
 struct Commit {
@@ -28,13 +44,28 @@ struct Entry {
     op: Option<Hash>,
     source: bool,
     delta: Option<Delta>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    retained: bool,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    observers: Map<NodeId, pending::Observer>,
 }
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Delta {
     pub before: TableRoot,
     pub selection: WorkIndex,
     pub append: bool,
+    /// A growing upsert changes old cells and appends complete new blocks.
+    /// Combine these positions per observer before persisting the entry.
+    #[serde(skip)]
+    pub tail: Option<(Set<usize>, WorkIndex)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub columns: Vec<(Vec<usize>, WorkIndex)>,
     pub groups: Vec<(Vec<usize>, WorkIndex)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projected_groups: Vec<(GroupProjection, WorkIndex)>,
+    /// Short-lived inputs to pending observers during this edit only.
+    #[serde(skip)]
+    pub patch: Option<groups::Patch>,
 }
 fn index(id: &NodeId) -> Hash {
     digest("manifest-slot", [&id.0])
@@ -55,7 +86,7 @@ fn resolve_id(tx: &dyn Transaction, name: &str) -> Result<CommitId> {
 }
 impl Commit {
     fn entry(&self, tx: &dyn Transaction, id: &NodeId) -> Result<Option<Entry>> {
-        self.nodes.get(tx, &index(id))?.map(|h| pages::load(tx, &h)).transpose()
+        self.nodes.get(tx, &index(id))?.map(|h| Entry::load(tx, &h)).transpose()
     }
     fn manifest(self, tx: &dyn Transaction, selected: Option<&Set<NodeId>>) -> Result<CommitManifest> {
         let mut manifest = self.header;
@@ -69,12 +100,12 @@ impl Commit {
         if let Some(nodes) = selected {
             for id in nodes {
                 if let Some(h) = self.nodes.get(tx, &index(id))? {
-                    add(pages::load(tx, &h)?)
+                    add(Entry::load(tx, &h)?)
                 }
             }
         } else {
             self.nodes.visit(tx, &mut |_, h| {
-                add(pages::load(tx, h)?);
+                add(Entry::load(tx, h)?);
                 Ok(())
             })?
         }
@@ -94,7 +125,7 @@ fn advance(tx: &dyn Transaction, head: &Head, commit: Option<CommitId>, time: u6
     let generation = head.generation.checked_add(1).ok_or(Error::PlanStale)?;
     tx.put(Relation::Branch, &head.branch, &Branch { commit, generation, updated_at: time })
 }
-fn check(tx: &dyn Transaction, f: &Fence, head: &Head) -> Result<()> {
+pub(crate) fn check(tx: &dyn Transaction, f: &Fence, head: &Head) -> Result<()> {
     if head.branch.starts_with("failed/") {
         return Err(invalid("reserved ref"));
     }
@@ -109,7 +140,7 @@ fn now() -> u64 {
 impl<S: ObjectStore> Store<S> {
     /// Materialize an editable input under a checked branch head.
     pub fn put_source(&self, head: &Head, id: &NodeId, root: &TableRoot) -> Result<CommitId> {
-        self.commit_source(head, id, root, None)
+        self.commit_source(head, id, root, None, None)
     }
     pub(crate) fn commit_source(
         &self,
@@ -117,6 +148,7 @@ impl<S: ObjectStore> Store<S> {
         id: &NodeId,
         root: &TableRoot,
         delta: Option<Delta>,
+        source: Option<tl_run::GitRun>,
     ) -> Result<CommitId> {
         self.write(|tx, f| {
             check(tx, f, head)?;
@@ -126,8 +158,23 @@ impl<S: ObjectStore> Store<S> {
             }
             let mut current =
                 head.expected.as_deref().map(|id| commit(tx, id)).transpose()?.unwrap_or_default();
-            if current.entry(tx, id)?.is_some_and(|e| !e.source) {
+            let previous = current.entry(tx, id)?;
+            if previous.as_ref().is_some_and(|e| !e.source) {
                 return Err(invalid("cannot edit computed output"));
+            }
+            let mut observers = Map::new();
+            let mut delta = delta;
+            let mut retained = false;
+            if let Some(old) = previous {
+                observers = old.observers;
+                if old.node.snapshot_hash == root.content {
+                    // A no-op is not a new edit. The earlier mask can
+                    // still be needed by a consumer that has not run yet.
+                    delta = old.delta;
+                    retained = delta.is_some();
+                } else {
+                    pending::advance(tx, &mut observers, delta.as_ref(), root)?;
+                }
             }
             let proof = proofs::source(tx, f, id, root)?;
             let node = ResolvedNode {
@@ -141,14 +188,25 @@ impl<S: ObjectStore> Store<S> {
                 )]),
                 ..Default::default()
             };
-            let hash = pages::save(tx, &Entry { source: true, node, delta, op: None })?;
-            current.nodes.update(tx, Map::from([(index(id), hash)]))?;
+            let hash = Entry { source: true, node, delta, retained, op: None, observers }.save(tx)?;
+            current.nodes.update_history(tx, Map::from([(index(id), hash)]))?;
+            // Historical slots are indexed by occurrence in one archived
+            // program. Never relabel another program's historical bindings.
+            if let Some(source) = source {
+                if source.git_sha != current.header.git.git_sha {
+                    current.header.versions.clear();
+                    current.header.version_limits.clear();
+                }
+                current.header.git = source;
+            }
             current.header = CommitManifest {
                 parent: head.expected.clone(),
                 created_at: now(),
                 status: "edit".into(),
                 eviction_epoch: f.epoch,
                 keep_map: current.header.keep_map,
+                versions: current.header.versions,
+                version_limits: current.header.version_limits,
                 // Edits retain the source binding without impersonating its run.
                 git: tl_run::GitRun {
                     run_id: String::new(),
@@ -164,24 +222,36 @@ impl<S: ObjectStore> Store<S> {
             Ok(id)
         })
     }
-    pub(crate) fn source(&self, head: &Head, id: &NodeId) -> Result<TableRoot> {
+    pub(crate) fn source(&self, head: &Head, id: &NodeId) -> Result<Option<TableRoot>> {
         self.read(|tx, f| {
             check(tx, f, head)?;
-            let c = commit(tx, head.expected.as_ref().ok_or(Error::PlanStale)?)?;
-            c.entry(tx, id)?
-                .filter(|e| e.source)
-                .and_then(|e| e.node.tables.get("")?.root.clone())
-                .ok_or_else(|| invalid("missing editable source"))
+            let Some(parent) = &head.expected else { return Ok(None) };
+            let Some(entry) = commit(tx, parent)?.entry(tx, id)? else { return Ok(None) };
+            if !entry.source {
+                return Err(invalid("cannot edit computed output"));
+            }
+            entry.node.tables.get("").and_then(|t| t.root.clone()).map(Some).ok_or(Error::PlanStale)
         })
     }
     pub fn snapshot(&self, reference: &str) -> Result<CommitManifest> {
         self.read(|tx, _| commit(tx, &resolve_id(tx, reference)?)?.manifest(tx, None))
     }
 }
+mod observation;
+pub use observation::BuildGrant;
 mod publication;
 mod reads;
+mod recovery;
 mod refs;
-pub use reads::ReadSnapshot;
+mod retry;
+pub use refs::RefCursor;
+mod seal;
+pub use reads::{QueryAccess, ReadSnapshot, ReadTable, RowLink};
+pub use seal::JobResult;
 
-pub(crate) use proofs::cached_root;
-pub(crate) use publication::{active, outstanding};
+pub(crate) use proofs::{bundle_coverage, cached_root, coverage, refresh_base};
+pub(crate) use publication::{Run, active};
+
+#[cfg(test)]
+#[path = "../tests/entries.rs"]
+mod entries;

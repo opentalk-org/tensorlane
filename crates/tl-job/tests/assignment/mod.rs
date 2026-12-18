@@ -33,6 +33,7 @@ pub fn assignment(shape: ComputeShape) -> JobAssignment {
         git_sha: GitRevision::parse(REVISION).unwrap(),
         resources: Capacity { cpu_millis: 1000, ram_bytes: 16 << 20, ..Default::default() },
         task: JobTask::Execute(Box::new(Execution {
+            binaries: Default::default(),
             operation,
             execution: format!("{name}-result"),
             dependencies: "selection".into(),

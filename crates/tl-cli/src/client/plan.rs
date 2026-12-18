@@ -25,21 +25,22 @@ fn target(root: &Path, cwd: &Path, raw: String, mut names: Vec<String>) -> Resul
     Ok(Target::File { path: path.into(), names })
 }
 
-pub fn local_plan(
+pub(super) fn prepare(
     store: Option<String>,
     branch: Option<String>,
     args: (String, Vec<String>),
     from_ref: Option<String>,
     cache: Option<String>,
     locked: bool,
-    json: bool,
-) -> Result<u8> {
+) -> Result<(std::path::PathBuf, std::path::PathBuf, Plan)> {
     let cwd = env::current_dir().map_err(runtime)?;
     let repo = GitRepository::open(&cwd).map_err(|_| invalid("expected a Git working tree"))?;
     let root = repo.root();
     let target = target(root, &cwd, args.0, args.1)?;
     let settings = configuration(root, store, branch)?;
-    let (source, overrides) = repo.proposal(&settings.store)?;
+    let (source, overrides) = repo.proposal(&settings.store, locked, |view| {
+        Ok(tl_lang::project_manifest(view, None)?.deps.into_keys().collect())
+    })?;
     let request = Plan {
         source,
         overrides,
@@ -49,14 +50,33 @@ pub fn local_plan(
         user_branch: settings.user_branch,
         locked,
     };
+    Ok((settings.store, root.to_path_buf(), request))
+}
+
+pub(super) fn submit<T, F: std::future::Future<Output = Result<T>>>(
+    store: &Path,
+    root: &Path,
+    send: impl FnOnce(Session) -> F,
+) -> Result<T> {
     let binary = env::current_exe().map_err(runtime)?;
-    let view =
-        tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(runtime)?.block_on(
-            async {
-                let session = Session::connect_in(&settings.store, Some(&binary), Some(root)).await?;
-                session.plan(request).await
-            },
-        )?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(runtime)?
+        .block_on(async { send(Session::connect_in(store, Some(&binary), Some(root)).await?).await })
+}
+
+pub fn local_plan(
+    store: Option<String>,
+    branch: Option<String>,
+    args: (String, Vec<String>),
+    from_ref: Option<String>,
+    cache: Option<String>,
+    locked: bool,
+    json: bool,
+) -> Result<u8> {
+    let (store, root, request) = prepare(store, branch, args, from_ref, cache, locked)?;
+    let view = submit(&store, &root, |session| async move { session.plan(request).await })?;
     crate::tools::emit(|out| {
         if json {
             serde_json::to_writer(&mut *out, &view)?;
@@ -107,4 +127,30 @@ fn display(out: &mut dyn Write, plan: &PlanSummary) -> io::Result<()> {
         writeln!(out, "Warning  {warning}")?;
     }
     writeln!(out, "plan_hash {}", plan.plan_hash)
+}
+
+pub struct RunOptions {
+    pub store: Option<String>,
+    pub branch: Option<String>,
+    pub from_ref: Option<String>,
+    pub cache: Option<String>,
+    pub expected: Option<String>,
+    pub message: Option<String>,
+    pub detach: bool,
+    pub locked: bool,
+    pub json: bool,
+}
+
+pub fn local_run(args: (String, Vec<String>), options: RunOptions) -> Result<u8> {
+    let (store, root, plan) =
+        prepare(options.store, options.branch, args, options.from_ref, options.cache, options.locked)?;
+    let run = tl_api::Run {
+        plan,
+        expected_plan_hash: options.expected,
+        message: options.message.unwrap_or_default(),
+        detach: options.detach,
+    };
+    let info = submit(&store, &root, |session| async move { session.run(run).await })?;
+    super::observation::display(&info, options.json, false, false, false)?;
+    Ok(crate::wait_exit(&info.progress.state, false).unwrap_or(0))
 }

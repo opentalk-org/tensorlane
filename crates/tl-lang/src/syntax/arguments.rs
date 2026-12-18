@@ -41,6 +41,21 @@ impl Parser<'_> {
         let start = self.at();
         self.expect("(")?;
         let mut call = Arguments::default();
+        if matches!(name, "secret" | "broadcast" | "latest") {
+            let value = if name == "secret" {
+                if !self.tokens.get(self.pos).is_some_and(|t| t.kind == Kind::String) {
+                    return Err(self.err("expected a quoted secret name"));
+                }
+                self.atom()?
+            } else {
+                let first = self.name()?;
+                Expr::Ref(self.dotted(first, false)?)
+            };
+            call.args.push((String::new(), value));
+            self.eat(",");
+            self.close(start, ")")?;
+            return Ok(Box::new(call));
+        }
         let mut named = Set::new();
         let mut options = Set::new();
         while self.peek() != ")" {
@@ -78,14 +93,8 @@ impl Parser<'_> {
         if call.batch_limit.is_some() && call.scope != Clause::Rows {
             return Err(self.err("@batch<=N requires independent rows"));
         }
-        match name {
-            "broadcast" | "latest" if !matches!(call.plain()?, [(k, Expr::Ref(_))] if k.is_empty()) => {
-                return Err(self.err("expected one table or column reference"));
-            }
-            "secret" | "parquet" | "jsonl" => {
-                call.plain()?;
-            }
-            _ => (),
+        if matches!(name, "parquet" | "jsonl") {
+            call.plain()?;
         }
         Ok(Box::new(call))
     }
@@ -141,7 +150,7 @@ impl Parser<'_> {
         Ok(fields)
     }
 
-    fn context_word(&mut self, word: &str) -> bool {
+    pub(super) fn context_word(&mut self, word: &str) -> bool {
         if self.peek() != word {
             return false;
         }
@@ -150,7 +159,7 @@ impl Parser<'_> {
         true
     }
 
-    fn size(&mut self) -> Result<u32> {
+    pub(super) fn size(&mut self) -> Result<u32> {
         let n = self
             .tokens
             .get(self.pos)

@@ -238,3 +238,141 @@ fn scope_is_contextual_and_options_must_come_last() {
         assert!(parse(&format!("let out=f({args})")).is_err(), "{args}");
     }
 }
+
+#[test]
+fn projections_bind_to_the_immediate_source_in_order() {
+    let node = rhs("t@main extend { b = f(t.a) } pick { b, a, } omit { a } extend { a = g(b) }");
+    let Expr::Extend { source, cols } = &node else { panic!() };
+    assert_eq!(cols[0].names, ["a"]);
+    let (base, steps) = source.projections();
+    assert_eq!(base, &rhs("t@main extend { b = f(t.a) }"));
+    assert_eq!(steps.len(), 2);
+    let Expr::Project { fields, omit: false, .. } = steps[0] else { panic!() };
+    assert_eq!(fields.as_slice(), ["b", "a"]);
+    let Expr::Project { fields, omit: true, .. } = steps[1] else { panic!() };
+    assert_eq!(fields.as_slice(), ["a"]);
+    assert_eq!(rhs("m + f(t) pick { x } * n"), rhs("m + (f(t) pick { x }) * n"));
+    let Expr::Project { source, omit: true, .. } = rhs("[...a pick {id}, ...b] omit {x}") else { panic!() };
+    let Expr::List(parts) = *source else { panic!() };
+    assert_eq!(parts, [Expr::Spread(Box::new(rhs("a pick {id}"))), Expr::Spread(Box::new(rhs("b")))]);
+}
+
+#[test]
+fn projection_fields_must_be_distinct_identifiers() {
+    for word in ["pick", "omit"] {
+        let result = parse(&format!("let bad=t {word} {{}}\nlet good=t"));
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("1:11:"), "{error}");
+    }
+    for word in ["pick", "omit"] {
+        for fields in
+            ["", ",", "x,x", "a,b,a,", "x y", "x,,", "p.x", "*", "_pos", "int", "1", "f()", "x: a", r#""a""#]
+        {
+            let text = format!("let out = t {word} {{ {fields} }}");
+            assert!(parse(&text).is_err(), "{text}");
+            assert!(format(&text).is_err(), "{text}");
+        }
+    }
+    assert!(parse(&format!("let out = t{}", " pick { x }".repeat(500))).is_err());
+}
+
+#[test]
+fn projection_keywords_remain_contextual_in_bindings_and_arguments() {
+    let src = "let pick=omit let omit=pick(pick, omit=omit) extend { a=pick pick=omit omit=a } pick{omit,pick}omit{omit}";
+    let mut keywords = tl_core::Set::new();
+    let items = crate::syntax::sections(src, &mut keywords).unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(keywords, tl_core::Set::from([src.find("pick{").unwrap(), src.find("omit{").unwrap()]));
+    assert_eq!(parse(src).unwrap(), parse(&format(src).unwrap()).unwrap());
+}
+
+#[test]
+fn incomplete_projection_keeps_the_input_for_editor_queries() {
+    let src = "let t=[1] let out=t pick { value } omit {";
+    let mut inputs = vec![];
+    let mut keywords = tl_core::Set::new();
+    let items = crate::syntax::inspect(src, &mut keywords, |offset, source| {
+        inputs.push((offset, source.clone()));
+    })
+    .unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(
+        inputs,
+        [(src.find("pick").unwrap(), rhs("t")), (src.find("omit").unwrap(), rhs("t pick { value }"))]
+    );
+}
+
+#[test]
+fn format_projection_lists_and_comments() {
+    let flat = "let view=[...a pick{id,text,},...b]omit{private}";
+    assert_eq!(format(flat).unwrap(), "let view = [...a pick { id, text, }, ...b] omit { private }\n");
+    let comments = "let view=t pick{id,// identifier\ntext}omit{/* hidden */private}";
+    let formatted = format(comments).unwrap();
+    assert!(formatted.contains("  id, // identifier\n  text,\n} omit {"), "{formatted}");
+    assert!(formatted.contains("/* hidden */"), "{formatted}");
+    assert_eq!(parse(comments).unwrap(), parse(&formatted).unwrap());
+    assert_eq!(format(&formatted).unwrap(), formatted);
+    let wide = format!(
+        "let result = source pick {{ {} }}",
+        (0..40).map(|i| format!("f{i}")).collect::<Vec<_>>().join(",")
+    );
+    let formatted = format(&wide).unwrap();
+    assert!(formatted.contains("  f39,\n}"));
+    assert_eq!(parse(&wide).unwrap(), parse(&formatted).unwrap());
+    assert_eq!(format(&formatted).unwrap(), formatted);
+}
+
+#[test]
+fn shared_pick_marks_individual_fields_before_and_after_other_projections() {
+    let source = "[...a pick {id, debug}, ...b] pick {debug?, id, tag?,} omit {tag} pick {id, debug?}";
+    let value = rhs(source);
+    let (base, steps) = value.projections();
+    assert_eq!(base, &rhs("[...a pick {id, debug}, ...b]"));
+    assert_eq!(steps.len(), 3);
+    let Expr::Project { fields, optional, .. } = steps[0] else { panic!() };
+    assert_eq!(fields.as_slice(), ["debug", "id", "tag"]);
+    assert_eq!(optional, &tl_core::Set::from(["debug".to_owned(), "tag".to_owned()]));
+    let Expr::Project { omit: true, optional, .. } = steps[1] else { panic!() };
+    assert!(optional.is_empty());
+    let Expr::Project { fields, optional, .. } = steps[2] else { panic!() };
+    assert_eq!(fields.as_slice(), ["id", "debug"]);
+    assert_eq!(optional, &tl_core::Set::from(["debug".to_owned()]));
+    assert_eq!(rhs("([...m.*.rows] omit {x}) pick {y?}"), rhs("[...m.*.rows] omit {x} pick {y?}"));
+}
+
+#[test]
+fn reject_optional_names_outside_shared_pick_and_duplicate_markers() {
+    for expr in [
+        "a pick {x?}",
+        "a omit {x?}",
+        "f(a) pick {x?}",
+        "[{x:1}] pick {x?}",
+        "[] pick {x?}",
+        "[...a, {x:1}] pick {x?}",
+        "[...a pick {x?}, ...b]",
+        "[...a, ...b omit {x?}]",
+        "[...a, ...b] omit {x?}",
+        "[...a, ...b] extend {y=f(a.x)} pick {x?}",
+        "[...a, ...b] pick {x, x?}",
+        "[...a] pick {x?, x}",
+        "[...a] pick {x?, x?}",
+        "[...a] pick {x??}",
+        "[...a] pick {?x}",
+        "[...a] pick {x}?",
+    ] {
+        let src = format!("let out = {expr}");
+        assert!(parse(&src).is_err(), "{expr}");
+        assert!(format(&src).is_err(), "{expr}");
+    }
+}
+
+#[test]
+fn format_optional_pick_preserves_comments_and_trailing_commas() {
+    let src = "let t=[...a,...b]pick{id,note ?,}";
+    assert_eq!(format(src).unwrap(), "let t = [...a, ...b] pick { id, note?, }\n");
+    let src = "let t=[...a,...b]pick{id,// same\nnote ?, tag?}";
+    let formatted = format(src).unwrap();
+    assert!(formatted.contains("  id, // same\n  note?,\n  tag?,\n}"), "{formatted}");
+    assert_eq!(parse(src).unwrap(), parse(&formatted).unwrap());
+    assert_eq!(formatted, format(&formatted).unwrap());
+}

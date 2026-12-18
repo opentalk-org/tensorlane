@@ -34,12 +34,15 @@ impl VisitorMut for Rewrite<'_, '_> {
                 _ => return ControlFlow::Break(invalid(format!("invalid SQL column {e}"))),
             },
             Expr::Function(f) => {
-                let name = f.name.to_string().to_ascii_lowercase();
-                if name == "unnest" {
+                let name = match f.name.0.as_slice() {
+                    [ObjectNamePart::Identifier(id)] => id.value.as_str(),
+                    _ => "",
+                };
+                if name.eq_ignore_ascii_case("unnest") || name.eq_ignore_ascii_case("unnest_outer") {
                     return ControlFlow::Break(invalid("use a 1-to-N generator instead of UNNEST"));
                 }
                 self.analysis.complex = true;
-                self.analysis.global |= name == "median"
+                self.analysis.global |= name.eq_ignore_ascii_case("median")
                     || match &f.over {
                         Some(WindowType::WindowSpec(w)) => {
                             w.partition_by.is_empty()

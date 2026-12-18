@@ -1,7 +1,10 @@
 //! Immutable, logical facts exchanged between the planner and store.
 #![doc = include_str!("../tests/boundaries.md")]
 #![forbid(unsafe_code)]
+mod coverage;
+mod inline;
 mod projection;
+pub use coverage::ParentCoverage;
 pub use projection::Projection;
 use serde::{Deserialize, Serialize};
 use tl_core::{Hash, Map, Set};
@@ -50,6 +53,9 @@ pub struct Changes {
     pub previous: Hash,
     pub current: Hash,
     pub selection: WorkIndex,
+    /// Optional narrower positions indexed by sorted changed field ordinals.
+    /// Omission always leaves the aggregate selection valid.
+    pub columns: Map<Vec<usize>, WorkIndex>,
 }
 
 /// Verified against the catalog fence. Retain the failed execution separately
@@ -73,7 +79,8 @@ pub struct Pinned {
 
 /// Actual replay facts, scoped to this probe. Each sample is a version root
 /// over the invocations of one latest() slot, never a worker-local index.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Observations {
     /// Versions read by sources declared inside an iteration body.
     pub files: Map<NodeId, Hash>,
@@ -87,6 +94,17 @@ pub struct Origin {
     pub commit: CommitId,
 }
 
+/// Pinned producer of a historical projection. Sites identify occurrences
+/// within this exact Git revision, independently of anonymous lineage.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoricalInput {
+    pub source: TargetPort,
+    pub commit: CommitId,
+    pub reference: String,
+    pub sites: Set<u64>,
+}
+
 /// One metadata request. The catalog resolves the selected roots and sparse
 /// exceptions under one read fence. No lists of physical artifacts cross it.
 #[derive(Default, Debug)]
@@ -95,6 +113,7 @@ pub struct ProbeSpec {
     pub binding: Hash,
     /// Resolve original input versions and recorded replay facts under this run.
     pub retry: Option<RunId>,
+    pub retry_ops: Map<NodeId, Hash>,
     pub roots: Map<NodeId, Hash>,
     pub columns: Map<NodeId, Map<PortId, Set<usize>>>,
     pub targets: Vec<TargetPort>,
@@ -104,6 +123,10 @@ pub struct ProbeSpec {
     pub versions: Map<NodeId, (TargetPort, String)>,
     pub nodes: Set<NodeId>,
 }
+
+/// Ordered grouping ordinals and sorted projected fields, including the keys.
+pub type GroupProjection = (Vec<usize>, Vec<usize>);
+
 #[derive(Clone, Default, Debug)]
 pub struct ProbeResult {
     /// Source versions immediately preceding a persisted edit. The current
@@ -111,13 +134,21 @@ pub struct ProbeResult {
     pub previous_sources: Map<NodeId, TableRoot>,
     /// Changed key buckets, indexed by source and ordered grouping ordinals.
     pub buckets: Map<NodeId, Map<Vec<usize>, WorkIndex>>,
+    /// Narrower buckets by ordered grouping ordinals and sorted projected fields.
+    pub projected_buckets: Map<NodeId, Map<GroupProjection, WorkIndex>>,
     pub binding: Hash,
     pub epoch: u64,
     pub sources: Map<NodeId, TableRoot>,
     /// Verified external versions whose row counts require a worker scan.
     pub external_versions: Map<NodeId, Hash>,
     pub certificates: Map<NodeId, Completion>,
+    /// Complete assignments of a failed run, independent of the original seed.
+    pub accepted: Map<NodeId, Completion>,
     pub changes: Map<NodeId, Changes>,
+    /// Earlier projected baselines and cumulative position proofs by consumer.
+    pub accumulated: Map<NodeId, (NodeId, TableRoot, WorkIndex)>,
+    /// Earlier projected baselines and cumulative key buckets by consumer.
+    pub accumulated_buckets: Map<NodeId, (NodeId, TableRoot, WorkIndex)>,
     /// Proven source prefix and its disjoint tail of new positions.
     pub appends: Map<NodeId, Changes>,
     pub observations: Map<NodeId, Observations>,
@@ -152,8 +183,59 @@ pub struct BaseSnapshot<'a> {
     pub imports: Option<&'a Map<NodeId, ResolvedNode>>,
 }
 
+/// Authorized site prices and recovery estimates per replayable row.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetentionPrice {
+    pub worker_usd_per_s: f64,
+    pub storage_usd_per_gb_day: f64,
+    pub input_usd: f64,
+    pub expected_reuses: f64,
+    pub recovery_savings_usd: f64,
+    pub restore_usd: f64,
+    pub write_usd: f64,
+    pub retention_days: f64,
+    pub maintenance_usd: f64,
+}
+
+impl RetentionPrice {
+    pub fn valid(&self) -> bool {
+        [
+            self.worker_usd_per_s,
+            self.storage_usd_per_gb_day,
+            self.input_usd,
+            self.expected_reuses,
+            self.recovery_savings_usd,
+            self.restore_usd,
+            self.write_usd,
+            self.retention_days,
+            self.maintenance_usd,
+        ]
+        .iter()
+        .all(|n| n.is_finite() && *n >= 0.0)
+    }
+}
+
+/// Store-owner authorization scoped to an exact executable hash and runtime.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperationPolicy {
+    pub runtime: tl_graph::Runtime,
+    pub retention: Option<RetentionPrice>,
+    pub reuse: Option<tl_work::ValuePolicy>,
+}
+
+impl Pricing {
+    pub fn policy(&self, node: &OpNode) -> Option<&OperationPolicy> {
+        let OpKind::Compute { runtime, .. } = &node.kind else { return None };
+        self.policies.get(&node.op_hash).filter(|p| p.runtime == *runtime)
+    }
+}
+
 #[derive(Default, Debug)]
 pub struct Pricing {
+    pub retry_drops: Option<Map<NodeId, Hash>>,
+    pub policies: std::sync::Arc<Map<Hash, OperationPolicy>>,
     pub history: Map<Hash, TelemetrySnapshot>,
     pub cross_region: Vec<String>,
 }
@@ -173,6 +255,8 @@ pub struct ResolvedGraph {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResolvedNode {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<HistoricalInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<Origin>,
     pub canonical_op_hash: Hash,
@@ -247,4 +331,13 @@ impl Completion {
             || call.output == OutputDelivery::Independent
             || roots.all(|r| r.domain == first.domain)
     }
+}
+
+/// The worker terminated before committing any of this full-domain
+/// assignment. It cannot describe a partially accepted selection.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FailedAssignment {
+    pub node: NodeId,
+    pub operation: Hash,
+    pub dependencies: Hash,
 }

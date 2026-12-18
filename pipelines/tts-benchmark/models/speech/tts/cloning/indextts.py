@@ -23,9 +23,9 @@ from ....common.runtime import (
     resolve_device_dtype,
 )
 from ..inference import exact_groups
+from ._inference.index_gpt import _batched_gpt_generate, _gpt_latents_batch
 from .index_inference import (
     SAMPLE_RATE,
-    _batched_gpt_generate,
     _bigvgan_batch,
     _cfm_batch,
     _insert_interval_silence,
@@ -203,69 +203,6 @@ class IndexTTS2:
             mel_fn=mel_fn,
         )
 
-    def _gpt_latents_batch(self, voices: list[SimpleNamespace], tokens: list[list[int]], codes: list):
-        """Batched masked `UnifiedVoice` latent extraction without cross-row padding leakage."""
-        import torch
-        import torch.nn.functional as F
-
-        gpt = self._model.gpt
-        device = self._device
-        batch_size = len(tokens)
-        text_lens = [len(row) for row in tokens]
-        mel_lens = [int(row.numel()) for row in codes]
-        max_text = max(text_lens)
-        max_mel = max(mel_lens)
-
-        text_inputs = torch.full((batch_size, max_text), gpt.stop_text_token, dtype=torch.long, device=device)
-        mel_codes = torch.full((batch_size, max_mel), gpt.stop_mel_token, dtype=torch.long, device=device)
-        for b, (tok, code) in enumerate(zip(tokens, codes, strict=True)):
-            text_inputs[b, : len(tok)] = torch.tensor(tok, dtype=torch.long, device=device)
-            mel_codes[b, : code.numel()] = code
-
-        with autocast_ctx(device, self._dtype):
-            zeros = torch.zeros(batch_size, dtype=torch.long, device=device)
-            latents = torch.cat(
-                [voice.conditioning + voice.vector.unsqueeze(1) for voice in voices],
-                dim=0,
-            )
-            conds = torch.cat(
-                [
-                    latents,
-                    gpt.speed_emb(zeros + 1).unsqueeze(1),
-                    gpt.speed_emb(zeros).unsqueeze(1),
-                ],
-                dim=1,
-            )
-            text_padded = F.pad(text_inputs, (0, 1), value=gpt.stop_text_token)
-            text_aligned, _ = gpt.build_aligned_inputs_and_targets(
-                text_padded, gpt.start_text_token, gpt.stop_text_token
-            )
-            text_emb = gpt.text_embedding(text_aligned) + gpt.text_pos_embedding(text_aligned)
-
-            mel_padded = F.pad(mel_codes, (0, 1), value=gpt.stop_mel_token)
-            mel_aligned, _ = gpt.build_aligned_inputs_and_targets(
-                mel_padded, gpt.start_mel_token, gpt.stop_mel_token
-            )
-            mel_emb = gpt.mel_embedding(mel_aligned) + gpt.mel_pos_embedding(mel_aligned)
-
-            cond_len = conds.size(1)
-            text_seq_len = text_emb.size(1)
-            mel_seq_len = mel_emb.size(1)
-            attn_mask = torch.zeros(
-                (batch_size, cond_len + text_seq_len + mel_seq_len),
-                dtype=torch.long,
-                device=device,
-            )
-            attn_mask[:, :cond_len] = 1
-            for b, (t_len, m_len) in enumerate(zip(text_lens, mel_lens, strict=True)):
-                attn_mask[b, cond_len : cond_len + t_len + 2] = 1
-                attn_mask[b, cond_len + text_seq_len : cond_len + text_seq_len + m_len + 2] = 1
-
-            emb = torch.cat([conds, text_emb, mel_emb], dim=1)
-            gpt_out = gpt.gpt(inputs_embeds=emb, attention_mask=attn_mask, return_dict=True)
-            enc = gpt.final_norm(gpt_out.last_hidden_state[:, cond_len:])
-            return enc[:, -mel_seq_len:][:, :-2]
-
     def __call__(
         self,
         text: list[str],
@@ -357,7 +294,7 @@ class IndexTTS2:
             if any(row.numel() == 0 for row in codes):
                 raise RuntimeError("IndexTTS-2 generated empty mel token sequence")
 
-            gpt_latents = self._gpt_latents_batch(seg_voices, seg_tokens, codes)
+            gpt_latents = _gpt_latents_batch(self, seg_voices, seg_tokens, codes)
             gpt_layer = model.s2mel.models["gpt_layer"]
             vq2emb = model.semantic_codec.quantizer.vq2emb
 

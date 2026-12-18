@@ -6,10 +6,7 @@
 use arrow_array::RecordBatch;
 use futures_core::Stream;
 use tl_core::{Error, Hash, Map, Result, Set, digest, invalid};
-use tl_graph::{
-    ActorId, CallSpec, ComputeShape, InputOrder, InvocationScope, OpKind, OpNode, PersistMode, PortId,
-    Runtime, Schema, SlotKey, SqlSpec,
-};
+use tl_graph::{InputOrder, InvocationScope, OpKind, OpNode, PersistMode, PortId, Schema, SlotKey, SqlSpec};
 use tl_run::ArtifactId;
 use tl_work::{
     BucketKey, CheckpointRef, Destination, PortReceipt, StageWork, TelemetrySnapshot, UnitKey, UnitReceipt,
@@ -91,7 +88,21 @@ pub trait Machine: Sized {
     fn step(&mut self, event: InputEvent) -> Result<Vec<Action>>;
 }
 
+mod batch;
+mod cursors;
+mod driver;
+mod groups;
+mod values;
+mod windows;
+pub use cursors::Cursors;
+mod projection;
+use projection::Projection;
+mod relational;
+pub use relational::relational;
 mod feedback;
+pub use batch::worker_fields;
+pub use driver::{execute, literal};
+pub use feedback::Iteration;
 
 /// A bound loop body supplies snapshot handles and its evaluated stop column.
 /// The first call uses the seeds in the graph. Later calls borrow only the
@@ -134,6 +145,17 @@ impl<'a, S: Send + Sync> LoopDriver<'a, S> {
         feedback::start(task)
     }
 
+    /// Restore the last sealed, non-terminal iteration of this exact lease.
+    pub fn resume(&mut self, completed: u32, previous: S) -> Result<()> {
+        let OpKind::Loop { max_iters, .. } = &self.task.operation.kind else { unreachable!() };
+        if completed == 0 || self.completed != 0 || max_iters.is_some_and(|max| completed >= max) {
+            return Err(invalid("unexpected sealed loop position"));
+        }
+        self.completed = completed;
+        self.previous = Some(previous);
+        Ok(())
+    }
+
     /// A failed evaluation or seal leaves the last completed iteration
     /// unchanged. Calling run again retries from that boundary.
     pub async fn run(&mut self, body: &mut impl LoopBody<Snapshot = S>) -> Result<&S> {
@@ -141,58 +163,14 @@ impl<'a, S: Send + Sync> LoopDriver<'a, S> {
     }
 }
 
-pub struct Invocation<'a> {
-    pub runtime: Runtime,
-    pub shape: ComputeShape,
-    pub call: &'a CallSpec,
-    /// Empty port for one table, numeric ports for tuples, record names for alternatives.
-    pub outputs: &'a Map<PortId, Schema>,
-    pub batch: Option<u32>,
-    pub actor: Option<&'a ActorId>,
-    pub batches: Map<SlotKey, RecordBatch>,
-}
-
-impl<'a> Invocation<'a> {
-    /// Bind one call without giving a subprocess access to the full execution.
-    pub fn bind(
-        operation: &'a OpNode,
-        actor: Option<&'a ActorId>,
-        batches: Map<SlotKey, RecordBatch>,
-    ) -> Result<Self> {
-        let OpKind::Compute { runtime, call, shape } = &operation.kind else {
-            return Err(invalid("expected a compute call"));
-        };
-        if batches.keys().ne(operation.inputs.keys()) {
-            return Err(invalid("worker input slots differ from the operation"));
-        }
-        if actor.is_some_and(|id| !operation.actors.contains(id)) {
-            return Err(invalid("actor outside the operation"));
-        }
-        let batch = operation
-            .hints
-            .get("batch")
-            .map(|width| {
-                width.parse::<u32>().ok().filter(|n| *n > 0).ok_or_else(|| invalid("invalid vector width"))
-            })
-            .transpose()?;
-        if call.vectorized() != batch.is_some() {
-            return Err(invalid("batch width must match the worker signature"));
-        }
-        Ok(Self {
-            runtime: *runtime,
-            shape: *shape,
-            call,
-            outputs: &operation.outputs,
-            batch,
-            actor,
-            batches,
-        })
-    }
-}
+mod invocation;
+pub use invocation::{CheckedOutput, Invocation};
 
 pub struct Emission {
-    /// Per-parent batches carry the invocation-relative parent position.
-    pub parent: Option<u32>,
+    /// Set only by the invocation checker on the first frame of a keyed scope.
+    pub group: Option<tl_core::Hash>,
+    /// Per-parent batches carry the relative position from workers, absolute position to the sink.
+    pub parent: Option<u64>,
     pub port: Option<PortId>,
     pub batch: RecordBatch,
 }
@@ -207,9 +185,13 @@ pub trait WorkerCall: Send {
     fn call(
         &mut self,
         input: Invocation<'_>,
-        output: &mut impl Output,
+        output: &mut CheckedOutput<'_, impl Output>,
     ) -> impl Future<Output = Result<()>> + Send;
     fn cancelled(&self) -> bool;
+    /// Stop the leased actor and return its complete ordered state journal.
+    fn finish_actor(&mut self) -> impl Future<Output = Result<Vec<u8>>> + Send {
+        std::future::ready(Err(invalid("no leased actor")))
+    }
     fn actor_log(&self) -> &Map<BucketKey, CheckpointRef>;
 }
 
@@ -267,7 +249,8 @@ impl Read<'_> {
 pub trait Streams: Sync {
     type Input: Stream<Item = Result<RecordBatch>> + Send + 'static;
     fn input(&self, read: Read<'_>) -> impl Future<Output = Result<Self::Input>> + Send;
-    fn emit(&self, item: Emission) -> impl Future<Output = Result<()>> + Send;
+    /// Materialize a grant-owned literal. No payload or alternate schema is accepted.
+    fn literal(&self, destination: Destination) -> impl Future<Output = Result<PortReceipt>> + Send;
     fn persist(
         &self,
         destination: Destination,
@@ -277,12 +260,13 @@ pub trait Streams: Sync {
 
 /// One assignment. The supplied view operation sees only ordered input
 /// streams and a compiled SELECT. Only the host holds the SQL engine.
+/// Poll the session request only when invoking user code.
 pub trait Driver: Streams {
-    fn execute<B>(
+    fn execute<B, W: WorkerCall>(
         &self,
         task: Task<'_>,
         view: impl Fn(&SqlSpec, Vec<(Schema, Self::Input)>) -> Result<B> + Send + Sync,
-        worker: &mut impl WorkerCall,
+        worker: impl Future<Output = Result<W>> + Send,
         progress: &mut impl Progress,
     ) -> impl Future<Output = Result<Report>> + Send
     where

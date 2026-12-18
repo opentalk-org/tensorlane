@@ -95,12 +95,20 @@ pub(super) fn parse(src: &str) -> Result<Manifest> {
 }
 
 pub(super) fn lock_in(vfs: &Sources<'_>, cfg: &Manifest) -> Result<Lock> {
-    if cfg.deps.is_empty() && !vfs.contains("tl.lock") {
+    lock_at(vfs, "", cfg)
+}
+
+fn lock_at(vfs: &Sources<'_>, prefix: &str, cfg: &Manifest) -> Result<Lock> {
+    let file = format!("{prefix}tl.lock");
+    if cfg.deps.is_empty() && !vfs.contains(&file) {
         return Ok(Lock::default());
     }
-    let pins: Lock = decode(vfs.text("tl.lock")?, "tl.lock")?;
+    let pins: Lock = decode(vfs.text(&file)?, &file)?;
     for (name, expected) in &pins.packages {
-        let actual = package_hash_in(vfs, name)?;
+        if name.starts_with('@') {
+            return Err(invalid("package pins must stay in the declaring repository"));
+        }
+        let actual = package_hash_in(vfs, &format!("{prefix}{name}"))?;
         if *expected != actual {
             return Err(invalid(format!("{name} changed, use tl check --update-lock")));
         }
@@ -127,6 +135,25 @@ pub(super) fn lock_in(vfs: &Sources<'_>, cfg: &Manifest) -> Result<Lock> {
     Ok(pins)
 }
 
+pub(crate) fn package_name<'a>(file: &str, pkg: &'a toml::Value) -> Result<&'a str> {
+    let name = pkg
+        .get("name")
+        .and_then(toml::Value::as_str)
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| invalid(format!("{file}: missing package name")))?;
+    let local =
+        pkg.get("source").and_then(|src| src.get("virtual")).and_then(toml::Value::as_str) == Some(".");
+    if !local
+        && !pkg.get("version").and_then(toml::Value::as_str).is_some_and(|v| {
+            v.starts_with(|c: char| c.is_ascii_digit())
+                && v.bytes().all(|c| c.is_ascii_alphanumeric() || b".+!-_".contains(&c))
+        })
+    {
+        return Err(invalid(format!("{file}: missing pinned version for {name}")));
+    }
+    Ok(name)
+}
+
 fn packages(vfs: &Sources<'_>, file: &str) -> Result<()> {
     let value = vfs.toml(file)?;
     if !value.get("version").and_then(toml::Value::as_integer).is_some_and(|n| n > 0) {
@@ -134,24 +161,34 @@ fn packages(vfs: &Sources<'_>, file: &str) -> Result<()> {
     }
     if let Some(packages) = value.get("package") {
         for pkg in packages.as_array().ok_or_else(|| invalid(format!("{file}: invalid package list")))? {
-            let name = pkg
-                .get("name")
-                .and_then(toml::Value::as_str)
-                .filter(|n| !n.is_empty())
-                .ok_or_else(|| invalid(format!("{file}: missing package name")))?;
-            let local = pkg.get("source").and_then(|src| src.get("virtual")).and_then(toml::Value::as_str)
-                == Some(".");
-            if !local
-                && !pkg.get("version").and_then(toml::Value::as_str).is_some_and(|v| {
-                    v.starts_with(|c: char| c.is_ascii_digit())
-                        && v.bytes().all(|c| c.is_ascii_alphanumeric() || b".+!-_".contains(&c))
-                })
-            {
-                return Err(invalid(format!("{file}: missing pinned version for {name}")));
-            }
+            package_name(file, pkg)?;
         }
     }
     Ok(())
+}
+
+/// Validate one repository before mounting its dependencies. Only the root
+/// project can use a machine-specific branch fallback.
+pub fn project_pins(vfs: &dyn tl_source::Vfs, locked: bool) -> Result<(Manifest, Lock)> {
+    let sources = Sources::new(vfs)?;
+    let (cfg, pins) = project_at(&sources, "")?;
+    if locked {
+        crate::verify_inputs(&packages_in(&sources, &cfg)?, &pins)?;
+    }
+    Ok((cfg, pins))
+}
+
+pub(crate) fn project_at(vfs: &Sources<'_>, prefix: &str) -> Result<(Manifest, Lock)> {
+    let file = format!("{prefix}tl.toml");
+    let cfg = if vfs.contains(&file) { parse(vfs.text(&file)?)? } else { Manifest::default() };
+    let pins = lock_at(vfs, prefix, &cfg)?;
+    if let Some(py) = &cfg.python {
+        packages(vfs, &format!("{prefix}{}", py.lockfile))?;
+    }
+    if let Some(rs) = &cfg.rust {
+        packages(vfs, &format!("{prefix}{}", rs.lockfile))?;
+    }
+    Ok((cfg, pins))
 }
 
 pub(crate) fn read_in(vfs: &Sources<'_>, modules: &crate::index::Modules) -> Result<Manifest> {
@@ -165,25 +202,15 @@ pub(crate) fn read_in(vfs: &Sources<'_>, modules: &crate::index::Modules) -> Res
             return Err(invalid(format!("{path}: unresolved Git conflict")));
         }
     }
-    let cfg = if vfs.contains("tl.toml") {
-        parse(vfs.text("tl.toml")?)?
-    } else {
-        for items in modules.values() {
+    if !vfs.contains("tl.toml") {
+        for (_, items) in modules.iter().filter(|(path, _)| !path.starts_with('@')) {
             if items.iter().any(|i| matches!(i,crate::syntax::Item::Import{path,..} if path.starts_with('@')))
             {
                 return Err(invalid("external dependencies require tl.toml"));
             }
         }
-        Manifest::default()
-    };
-    lock_in(vfs, &cfg)?;
-    if let Some(py) = &cfg.python {
-        packages(vfs, &py.lockfile)?;
     }
-    if let Some(rs) = &cfg.rust {
-        packages(vfs, &rs.lockfile)?;
-    }
-    Ok(cfg)
+    Ok(project_at(vfs, "")?.0)
 }
 
 pub(super) fn package_hash_in(vfs: &Sources<'_>, name: &str) -> Result<Hash> {
@@ -228,9 +255,10 @@ fn member(vfs: &Sources<'_>, parent: &str, name: &str, child: &str) -> Result<bo
 
 pub(super) fn workspace<'a>(vfs: &Sources<'_>, dir: &'a str, name: &str) -> Result<Option<&'a str>> {
     let child = dir.trim_end_matches('/');
+    let root = crate::leaf::root(dir).len();
     for (i, _) in dir.match_indices('/').rev() {
         let end = dir[..i].rfind('/').map_or(0, |j| j + 1);
-        if end == 0 && dir.starts_with('@') {
+        if end < root {
             break;
         }
         if member(vfs, &dir[..end], name, &child[end..])? {

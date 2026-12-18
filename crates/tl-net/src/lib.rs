@@ -3,16 +3,20 @@
 #![doc = include_str!("../tests/boundaries.md")]
 #![forbid(unsafe_code)]
 mod flow;
+#[cfg(target_os = "linux")]
+mod local;
 mod pool;
 #[cfg(target_os = "linux")]
 mod shared;
+#[cfg(target_os = "linux")]
+pub use local::HostSocket;
 mod tls;
 mod wire;
 
 pub use flow::{Channel, Received, in_process};
 pub use pool::{IncomingPool, OutgoingPool, PoolLayout};
 #[cfg(target_os = "linux")]
-pub use shared::Sealed;
+pub use shared::{Sealed, send_socket};
 use tl_core::{Hash, Result};
 pub use tls::{Endpoint, spki_pin, ticket_digest};
 

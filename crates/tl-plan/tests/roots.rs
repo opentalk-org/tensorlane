@@ -33,7 +33,10 @@ fn label_edit_preserves_audio_and_sparse_replacement_selects_one_position() -> R
     let current = full.resolved.nodes[&id].snapshot_hash.clone();
     assert_ne!(original, current);
     let edit = WorkIndex { root: "bit-8".into(), generation: 1, units: 1, rows: 1 };
-    facts.changes.insert(id.clone(), Changes { previous: original, current, selection: edit });
+    facts.changes.insert(
+        id.clone(),
+        Changes { columns: Default::default(), previous: original, current, selection: edit },
+    );
     let sparse = plan(&req, &base, facts.clone())?;
     let stage = &sparse.stages[0];
     assert!(matches!(stage.volume, WorkVolume::Exact { chunks: 1, rows_upper_bound: 1 }));
@@ -375,7 +378,9 @@ fn auto_storage_uses_distinct_selected_consumers_and_commit_barriers() -> Result
     req.graph.nodes.get_mut(&out).unwrap().kind = OpKind::Sql(SqlSpec {
         query: "SELECT value FROM input".into(),
         incremental: false,
+        computed_filter: false,
         mask: false,
+        aligned: false,
         columns: vec![],
         system_inputs: Set::new(),
     });

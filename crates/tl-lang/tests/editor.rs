@@ -28,6 +28,80 @@ fn at(line: usize, col: usize) -> Value {
 }
 
 #[test]
+fn graph_blocker_matches_the_cross_file_diagnostic_and_clears_after_repair() {
+    let mut fs = repo("let data = [1]\n");
+    fs.add("inputs.tlane", "let valid = [1]\nlet incomplete = ");
+    let mut compiler = Frontend::new(fixtures::no_sql);
+    let mut editor = Editor::default();
+    let mut args = at(0, 0);
+    args["includeDiagnostics"] = json!(true);
+    let mut request = |method| editor.request(&mut compiler, &fs, "main.tlane", method, &args).unwrap();
+    let graph = request("tensorlane/graph");
+    let report = request("textDocument/diagnostic");
+    let issue = &graph["diagnostic"];
+    let expected = &report["relatedDocuments"]["file:///workspace/inputs.tlane"]["items"][0];
+    assert_eq!(issue["file"], "inputs.tlane", "{graph}");
+    assert_eq!(issue["range"], expected["range"]);
+    assert_eq!(issue["message"], expected["message"]);
+    assert!(!issue["message"].as_str().unwrap().contains("inputs.tlane:"));
+    assert_eq!(graph["errorCount"], 1);
+    assert!(graph.get("nodes").is_none());
+    fs.add("inputs.tlane", "let valid = [1]\n");
+    let graph =
+        Editor::default().request(&mut compiler, &fs, "main.tlane", "tensorlane/graph", &args).unwrap();
+    assert!(graph["nodes"].is_array() && graph.get("diagnostic").is_none(), "{graph}");
+}
+
+#[test]
+fn graph_and_hover_share_language_types_for_nested_nullable_fields() {
+    let fs = repo("external items: { score: float?, count: int, labels: list[str]? }\n");
+    let mut compiler = Frontend::new(fixtures::no_sql);
+    let mut editor = Editor::default();
+    let mut request = |method| editor.request(&mut compiler, &fs, "main.tlane", method, &at(0, 10)).unwrap();
+    let graph = request("tensorlane/graph");
+    let hover = request("textDocument/hover");
+    for (i, label) in ["float?", "int", "list[str]?"].iter().enumerate() {
+        assert_eq!(graph["tables"][0]["schema"][i]["displayType"], *label);
+        assert_eq!(graph["nodes"][0]["ports"][""][i]["displayType"], *label);
+        assert!(hover["contents"]["value"].as_str().unwrap().contains(label));
+    }
+    assert_eq!(graph["tables"][0]["schema"][0]["ty"], json!({"Nullable":"Float"}));
+}
+
+#[test]
+fn graph_preserves_the_field_bound_to_each_scalar_port() {
+    let mut fs = InMemoryVfs::default();
+    fs.add(
+        "main.tlane",
+        r#"from "ops.py" import counts, twice
+let samples = [1,2]
+let scores = samples extend {
+    (ipa_edits, ipa_chars) = counts(samples.value)
+}
+fn measure(rows) {
+    let hidden = rows extend { audio = twice(rows.value) }
+    let result = twice(hidden.audio)
+    return result
+}
+let final_scores = measure(samples)
+"#,
+    );
+    fs.add(
+        "ops.py",
+        "def counts(x: int) -> tuple[int, int]: return (x, x)\ndef twice(x: int) -> int: return 2*x\n",
+    );
+    let mut compiler = Frontend::new(fixtures::no_sql);
+    let graph = compiler.editor_request(&fs, "main.tlane", "tensorlane/graph", &at(0, 0)).unwrap();
+    let nodes = graph["nodes"].as_array().unwrap();
+    let ports = &nodes.iter().find(|n| n["name"] == "counts").unwrap()["ports"];
+    assert_eq!(ports["0"][0]["binding"], "ipa_edits");
+    assert_eq!(ports["1"][0]["binding"], "ipa_chars");
+    assert_eq!(ports["1"][0]["name"], "value");
+    assert!(nodes.iter().any(|n| n["ports"][""][0]["binding"] == "audio"));
+    assert!(!graph["tables"].as_array().unwrap().iter().any(|t| t["name"] == "main.tlane:hidden"));
+}
+
+#[test]
 fn compiler_information_is_shared_between_navigation_and_graph() {
     let mut fs = repo(SOURCE);
     for (name, data) in tl_lang::generate(&fs).unwrap() {
@@ -41,7 +115,14 @@ fn compiler_information_is_shared_between_navigation_and_graph() {
     assert_eq!(report["items"], json!([]), "{report}");
     let hover = request("textDocument/hover", 4, 5);
     let label = hover["contents"]["value"].as_str().unwrap();
-    assert!(label.contains("user_id: str, value: float") && label.contains("per key"), "{label}");
+    assert!(label.contains("interface balances {") && label.contains("per key"), "{label}");
+    assert!(label.contains("user_id: str;") && label.contains("value: float;"), "{label}");
+    assert_eq!(label.matches("value: float").count(), 1);
+    let order = request("textDocument/hover", 1, 6);
+    let schema = order["contents"]["value"].as_str().unwrap();
+    assert!(schema.contains("interface Order") && schema.contains("// key"), "{schema}");
+    let python = request("textDocument/hover", 4, 16);
+    assert!(python["contents"]["value"].as_str().unwrap().contains("```python\ndef reconcile("));
     let py = request("textDocument/definition", 4, 16);
     assert_eq!(py["uri"], "file:///workspace/ops.py");
     assert_eq!(py["range"]["start"], at(1, 4)["position"]);
@@ -132,7 +213,8 @@ fn rust_and_computed_column_navigation_uses_the_column_producer() {
     assert_ne!(target["id"], target["producer"]);
     assert!(target["ops"].get(target["producer"].as_str().unwrap()).is_some());
     let hover = req("textDocument/hover", at(3, 22));
-    assert!(hover["contents"]["value"].as_str().unwrap().contains("twice · 1 → 1"));
+    let detail = hover["contents"]["value"].as_str().unwrap();
+    assert!(detail.contains("`twice`") && detail.contains("**Invocation**　1 → 1"), "{detail}");
 }
 
 #[test]

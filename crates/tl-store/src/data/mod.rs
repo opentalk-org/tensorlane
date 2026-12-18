@@ -1,5 +1,18 @@
+mod step;
+pub use step::{MapPrefix, MapStep};
+mod assignment;
+pub use assignment::{JobAccess, JobBase, JobGrant};
 mod codec;
+mod descriptors;
 mod edits;
+pub use edits::StagedEdit;
+mod filter;
+mod gather;
+mod identity;
+mod layout;
+mod literal;
+mod patch;
+mod positions;
 mod reader;
 use crate::{
     Store,
@@ -8,23 +21,30 @@ use crate::{
     payload::MIB,
 };
 use arrow_array::{ArrayRef, RecordBatch};
+pub(crate) use reader::InspectionBudget;
 use serde::{Deserialize, Serialize};
 use tl_catalog::TableRoot;
 use tl_core::{Error, Hash, Map, Result, digest, invalid};
 use tl_graph::{LineageId, Schema};
 use tl_run::ArtifactId;
 use tl_storage::ObjectStore;
-const BLOCK: usize = 2048;
+const BLOCK: usize = TableRoot::BLOCK_ROWS;
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Table {
     pub root: TableRoot,
     pub schema: Schema,
     namespace: LineageId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identities: Option<Tree>,
     blocks: Tree,
     columns: Vec<Tree>,
     membership: Tree,
     keys: Tree,
     next_id: u64,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub(crate) inline_rows: Map<usize, u64>,
+    #[serde(default)]
+    checksum: Hash,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Block {
@@ -35,14 +55,43 @@ struct Block {
 }
 
 pub(crate) fn table(tx: &dyn Transaction, root: &str) -> Result<Table> {
-    let table: Table =
-        tx.get(Relation::Table, root)?.ok_or_else(|| Error::VersionGone("unknown table root".into()))?;
-    if table.root.content != root {
-        return Err(Error::PlanStale);
-    }
-    Ok(table)
+    let bytes =
+        tx.lookup(Relation::Table, root)?.ok_or_else(|| Error::VersionGone("unknown table root".into()))?;
+    Table::load(&bytes, root)
 }
 impl Table {
+    // Bind the index roots to the table without including storage details in
+    // projections. Validate before following even an individually valid page.
+    fn index_checksum(&self) -> Result<Hash> {
+        let Self {
+            root,
+            schema,
+            namespace,
+            identities,
+            blocks,
+            columns,
+            membership,
+            keys,
+            next_id,
+            inline_rows,
+            checksum: _,
+        } = self;
+        let encoded =
+            encode(&(root, schema, namespace, blocks, columns, membership, keys, next_id, inline_rows))?;
+        Ok(match identities {
+            Some(tree) => digest("table-index-v3", [encoded.as_slice(), tree.0.as_bytes()]),
+            None => digest("table-index-v2", [encoded]),
+        })
+    }
+
+    fn load(bytes: &[u8], root: &str) -> Result<Self> {
+        let table: Self = crate::db::decode(bytes)?;
+        if table.root.content != root || table.checksum != table.index_checksum()? {
+            return Err(Error::PlanStale);
+        }
+        Ok(table)
+    }
+
     fn new(id: &LineageId, schema: &Schema) -> Result<Self> {
         if id.0.is_empty() {
             return Err(invalid("empty lineage"));
@@ -51,16 +100,19 @@ impl Table {
             root: TableRoot::default(),
             schema: schema.clone(),
             namespace: id.clone(),
+            identities: None,
             blocks: Tree::default(),
             membership: Tree::default(),
             keys: Tree::default(),
             columns: vec![Tree::default(); schema.len()],
             next_id: 0,
+            inline_rows: Map::new(),
+            checksum: Hash::new(),
         })
     }
 
     fn block(&self, tx: &dyn Transaction, i: u64) -> Result<Block> {
-        pages::load(tx, &self.blocks.at(tx, i)?)
+        pages::load_record(tx, &self.blocks.at(tx, i)?)
     }
     fn keys(&self, batch: &RecordBatch) -> Result<Vec<Hash>> {
         codec::keys(
@@ -79,7 +131,10 @@ impl Table {
         Ok(table.root)
     }
     fn identify(&mut self, aligned: Option<&TableRoot>) -> Result<()> {
-        let domain = digest("membership", [&self.namespace.0, &self.membership.0]);
+        let domain = digest(
+            "membership",
+            [&self.namespace.0, &self.membership.0].into_iter().chain(self.identities.iter().map(|t| &t.0)),
+        );
         self.root.domain = domain;
         if let Some(parent) = aligned {
             if parent.rows != self.root.rows || parent.blocks != self.root.blocks {
@@ -95,14 +150,26 @@ impl Table {
             ));
         }
         self.root.columns = cols;
-        self.root.content =
-            digest("logical-table", [encode(&(&self.root.domain, &self.root.columns, self.root.rows))?]);
+        let content = encode(&(&self.root.domain, &self.root.columns, self.root.rows))?;
+        // Equal survivors can have different high-water marks. Keep allocation
+        // history out of the membership projection, but bind it to this table.
+        self.root.content = if self.next_id == self.root.rows {
+            digest("logical-table", [content])
+        } else {
+            digest("logical-table", [content.as_slice(), &self.next_id.to_le_bytes()])
+        };
         Ok(())
     }
     fn save(&mut self, tx: &dyn Transaction, aligned: Option<&TableRoot>) -> Result<TableRoot> {
         self.identify(aligned)?;
+        self.save_root(tx)
+    }
+    fn save_root(&mut self, tx: &dyn Transaction) -> Result<TableRoot> {
         crate::availability::link(tx, &self.blocks.0, &self.root.content)?;
-        if tx.lookup(Relation::Table, &self.root.content)?.is_none() {
+        if let Some(bytes) = tx.lookup(Relation::Table, &self.root.content)? {
+            Self::load(&bytes, &self.root.content)?;
+        } else {
+            self.checksum = self.index_checksum()?;
             tx.put(Relation::Table, &self.root.content, self)?;
         }
         Ok(self.root.clone())
@@ -116,7 +183,7 @@ impl Table {
         let mut columns = vec![Map::new(); self.columns.len()];
         for (i, b) in blocks.iter().enumerate() {
             let slot = ordinal(start + i as u64);
-            let page = pages::save(tx, b)?;
+            let page = pages::save_record(tx, &encode(b)?)?;
             let refs =
                 b.columns.iter().filter(|id| !id.0.is_empty()).map(|id| id.0.as_str()).collect::<Vec<_>>();
             tx.attach(&page, &refs)?;
@@ -163,21 +230,8 @@ impl<S: ObjectStore> Store<S> {
         }
         self.upload("tables", &pack, false).await?;
         for (arr, column) in cols.iter().zip(&ids) {
-            if let Some(descriptors) = arr.as_any().downcast_ref::<arrow_array::FixedSizeBinaryArray>()
-                && descriptors.value_length() == 52
-            {
-                self.write(|tx, _| {
-                    for data in descriptors.iter().flatten() {
-                        let hash =
-                            blake3::Hash::from_bytes(data[..32].try_into().unwrap()).to_hex().to_string();
-                        let loc = crate::payload::location(tx, &ArtifactId(hash.clone()))?;
-                        if loc.checksum != hash || loc.len.to_le_bytes() != data[44..] {
-                            return Err(Error::PlanStale);
-                        }
-                        crate::availability::link(tx, &hash, &column.0)?;
-                    }
-                    Ok(())
-                })?;
+            if let Some(desc) = descriptors::Descriptors::from(arr) {
+                self.attach_blobs(column, desc.visible())?;
             }
         }
         Ok(ids)
@@ -202,6 +256,7 @@ impl<S: ObjectStore> Store<S> {
     ) -> Result<TableRoot> {
         let mut table = Table::new(id, schema)?;
         if let Some(parent) = parent {
+            codec::validate(schema, batch)?;
             self.align_blocks(&mut table, parent, batch).await?;
         } else {
             self.append_blocks(&mut table, batch).await?;
@@ -212,3 +267,8 @@ impl<S: ObjectStore> Store<S> {
 mod packs;
 mod writer;
 pub use writer::DenseWriter;
+pub(crate) use writer::Writers;
+
+#[cfg(test)]
+#[path = "../tests/allocation.rs"]
+mod allocation;

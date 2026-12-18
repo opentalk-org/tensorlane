@@ -138,3 +138,73 @@ async fn append_masks_start_at_new_blocks_and_stop_at_the_tail() -> tl_core::Res
     assert_eq!(s.traffic().gets, 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn wide_edit_preserves_both_column_proofs_across_page_boundaries() -> tl_core::Result<()> {
+    edit_wide(512).await
+}
+
+#[tokio::test]
+async fn block_metadata_spans_immutable_pages() -> tl_core::Result<()> {
+    edit_wide(1024).await
+}
+
+async fn edit_wide(width: usize) -> tl_core::Result<()> {
+    use tl_graph::{Field, TypeSpec};
+    let (_root, s) = store();
+    let id = LineageId("wide".into());
+    let schema = (0..width).map(|i| Field::new(format!("col{i}"), TypeSpec::Int)).collect::<Vec<_>>();
+    let original = Arc::new(Int64Array::from(vec![42])) as ArrayRef;
+    let batch = RecordBatch::try_from_iter(schema.iter().map(|f| (&f.name, original.clone()))).unwrap();
+    let first = s.ingest(&id, &schema, &batch).await?;
+    let old = s.put_source(&s.head("main")?, &id, &first)?;
+    let new = RecordBatch::try_from_iter([("v", Arc::new(Int64Array::from(vec![39])) as ArrayRef)]).unwrap();
+    let before = s.traffic();
+    let commit = s
+        .edit(
+            s.head("main")?,
+            TargetPort { node: id.clone(), port: None },
+            Edit::Replace { block: 0, column: width - 1, positions: vec![0], values: new },
+        )
+        .await?;
+    let stored = s.snapshot(&commit)?;
+    let after = stored.nodes[&id].tables[""].root.as_ref().unwrap();
+    assert_eq!(s.snapshot(&old)?.nodes[&id].tables[""].root.as_ref(), Some(&first));
+    assert_eq!(&after.columns[..width - 1], &first.columns[..width - 1]);
+    assert_ne!(after.columns[width - 1], first.columns[width - 1]);
+    assert_eq!(s.traffic().gets - before.gets, 1);
+    assert_eq!(s.traffic().puts - before.puts, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeating_a_replacement_reports_no_new_source_positions() -> tl_core::Result<()> {
+    use tl_catalog::ProbeSpec;
+    use tl_core::Set;
+    use tl_run::Caller;
+    use tl_store::{Catalog, Scoped};
+    let (_root, s) = store();
+    let id = LineageId("changed".into());
+    let initial = s.ingest(&id, &schema(), &batch(vec![1, 2, 3], vec![8, 9, 10])).await?;
+    s.put_source(&s.head("main")?, &id, &initial)?;
+    let who = Caller { store: s.store().clone(), principal: "owner".into() };
+    let spec = ProbeSpec { nodes: Set::from([id.clone()]), binding: "edit".into(), ..Default::default() };
+    let mut previous = None;
+    for _ in 0..2 {
+        let target = TargetPort { node: id.clone(), port: None };
+        let values = batch(vec![2], vec![99]).project(&[1]).unwrap();
+        s.edit(s.head("main")?, target, Edit::Replace { block: 0, column: 1, positions: vec![1], values })
+            .await?;
+        let base = s.base(&who, "main", None, None, &spec.nodes).await?;
+        let (facts, _) = s.probe(&base, &spec).await?;
+        if let Some(root) = previous {
+            assert_eq!(facts.sources[&id], root);
+            assert!(facts.changes.is_empty(), "reported prior positions as new source changes");
+            assert!(facts.previous_sources.is_empty());
+        } else {
+            assert_eq!(s.positions(&facts.changes[&id].selection, 0, 0)?, [1]);
+        }
+        previous = Some(facts.sources[&id].clone());
+    }
+    Ok(())
+}

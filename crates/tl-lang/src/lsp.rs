@@ -8,7 +8,10 @@ use tl_source::Vfs;
 
 mod assist;
 mod graph;
+mod guidance;
 mod index;
+mod navigation;
+mod projection;
 mod references;
 mod semantic;
 mod signature;
@@ -18,13 +21,14 @@ pub fn capabilities() -> Value {
         "positionEncoding":"utf-16",
         "textDocumentSync":1,
         "hoverProvider":true,
-        "completionProvider":{"triggerCharacters":[".", "@", "(", ","]},
+        "foldingRangeProvider":true,
+        "completionProvider":{"triggerCharacters":[".", "@", "(", ",","{","\""]},
         "signatureHelpProvider":{"triggerCharacters":["(", ","]},
         "codeActionProvider":{"codeActionKinds":["quickfix"]},
         "documentSymbolProvider":true,
         "referencesProvider":true,
         "renameProvider":{"prepareProvider":true},
-        "experimental":{"tensorlane":{"version":1,"graph":true,"target":true}},
+        "experimental":{"tensorlane":{"version":1,"graph":true,"graphDiagnostics":true,"target":true,"source":true}},
         "definitionProvider":true,
         "inlayHintProvider":true,
         "documentFormattingProvider":true,
@@ -81,8 +85,12 @@ pub(super) fn diagnostics(src: &str, path: &str, findings: &[crate::Diagnostic])
             let width = src[at..].bytes().take_while(|c| c.is_ascii_alphanumeric() || *c == b'_').count();
             let end = at + width.max(src[at..].chars().next().map_or(0, char::len_utf8));
             let severity = if d.severity == crate::Severity::Error { 1 } else { 2 };
+            // The editor already displays the path and range next to the message.
+            let detail = d.message.strip_prefix(&format!("{path}:")).unwrap_or(&d.message).trim_start();
+            let message =
+                detail.strip_prefix(&format!("{}:{}:", d.line, d.column)).unwrap_or(detail).trim_start();
             json!({"source":"tensorlane","severity":severity,"code":d.code,
-            "message":d.message,"range":text.range(at,end)})
+            "message":message,"range":text.range(at,end)})
         })
         .collect::<Vec<_>>();
     json!({"kind":"full","items":items})
@@ -93,7 +101,7 @@ fn syntax_errors(text: &Text<'_>) -> Vec<Value> {
     let msg = error.to_string();
     let at = crate::diagnostics::syntax_offset(text.src, &msg);
     let end = at + text.src[at..].chars().next().map_or(0, char::len_utf8);
-    vec![json!({"source":"tensorlane","severity":1,"message":msg,"range":text.range(at,end)})]
+    vec![json!({"source":"tensorlane","code":"syntax","severity":1,"message":msg,"range":text.range(at,end)})]
 }
 
 fn name_at(src: &str, at: usize) -> Option<(&str, &str)> {
@@ -120,6 +128,7 @@ fn uri(params: &Value, path: &str, file: &str) -> String {
 #[derive(Default)]
 pub struct Editor {
     checked: Option<crate::Check>,
+    labels: graph::Labels,
     document: Option<(String, String, index::Index)>,
 }
 
@@ -134,13 +143,15 @@ impl Editor {
     ) -> Result<Value> {
         vfs.ensure_current()?;
         // Highlighting and local repairs must also work during incomplete edits.
-        if matches!(method, "textDocument/formatting" | "textDocument/codeAction")
-            || (self.checked.is_none() && method.starts_with("textDocument/semanticTokens/"))
+        if matches!(
+            method,
+            "textDocument/formatting" | "textDocument/codeAction" | "textDocument/foldingRange"
+        ) || (self.checked.is_none() && method.starts_with("textDocument/semanticTokens/"))
         {
             return request(vfs, path, method, params, None);
         }
         if self.checked.is_none() {
-            self.checked = Some(frontend.check(vfs)?);
+            self.checked = Some(frontend.check_with(vfs, &mut |map| self.labels = graph::labels(map))?);
         }
         let check = self.checked.as_ref().unwrap();
         if method == "textDocument/diagnostic" {
@@ -159,6 +170,18 @@ impl Editor {
             return Ok(report);
         }
         let compiled = check.compilation.as_ref();
+        if method == "tensorlane/graph" && compiled.is_none() {
+            return graph::unavailable(vfs, path, &check.diagnostics, params);
+        }
+        if method == "tensorlane/source" {
+            let file = repo_path(params["path"].as_str().unwrap_or_default())?;
+            if !file.starts_with('@')
+                || ![".py", ".pyi", ".rs", ".tlane"].iter().any(|suffix| file.ends_with(suffix))
+            {
+                return Err(invalid("expected a mounted source file"));
+            }
+            return Ok(Value::String(vfs.text(file)?));
+        }
         if self.document.as_ref().is_none_or(|(file, _, _)| file != path) {
             let sources = crate::leaf::Sources::new(vfs)?;
             let index = index::Index::new(&sources, path, compiled.map(|c| &c.names), true)?;
@@ -169,7 +192,11 @@ impl Editor {
         match method {
             "textDocument/references" | "textDocument/prepareRename" | "textDocument/rename" => {
                 let Some(c) = compiled else { return Ok(Value::Null) };
-                references::find(vfs, path, params, method, &doc, c, |changed| frontend.compile(changed))
+                let Some(at) = doc.byte(&params["position"]) else { return Ok(Value::Null) };
+                let Some(name) = index.lookup(src, at, false) else { return Ok(Value::Null) };
+                references::find(vfs, path, params, method, (at, name), c, |changed| {
+                    frontend.compile(changed)
+                })
             }
             "tensorlane/target" => {
                 let Some(c) = compiled else { return Ok(Value::Null) };
@@ -179,11 +206,7 @@ impl Editor {
                 };
                 Ok(graph::target(c, path, name))
             }
-            "tensorlane/graph" => {
-                let c = compiled
-                    .ok_or_else(|| invalid("resolve project diagnostics before inspecting the graph"))?;
-                Ok(graph::project(c, path, &doc, index))
-            }
+            "tensorlane/graph" => graph::project(vfs, compiled.unwrap(), path, &doc, index, &self.labels),
             "textDocument/codeLens" => {
                 Ok(compiled.map_or_else(|| json!([]), |c| graph::lenses(c, path, &doc, index)))
             }
@@ -203,6 +226,7 @@ pub fn request(
     let doc = Text::new(&source);
     match method {
         "textDocument/diagnostic" => return Ok(json!({"kind":"full","items":syntax_errors(&doc)})),
+        "textDocument/foldingRange" => return Ok(guidance::folds(&doc)),
         "textDocument/formatting" => {
             return Ok(json!([{"range":doc.range(0,source.len()),"newText":syntax::format(&source)?}]));
         }
@@ -226,11 +250,20 @@ fn answer(
     let source = doc.src;
     let at = || doc.byte(&params["position"]).unwrap_or(source.len());
     match method {
-        "textDocument/completion" => Ok(assist::completion(source, at(), index)),
+        "textDocument/completion" => Ok(assist::completion(vfs, path, source, at(), index)),
         "textDocument/signatureHelp" => {
             let tokens = assist::input(source, at());
             Ok(signature::call(source, &tokens)
-                .and_then(|(name, arg)| index.functions.get(name).map(|f| f.help(name, arg)))
+                .and_then(|(name, arg, first)| {
+                    let f = index.functions.get(name)?;
+                    let args = &tokens[first..];
+                    let current = args.rsplit(|t| t.text == ",").next()?;
+                    let key = current.first().filter(|_| current.get(1).is_some_and(|t| t.text == "="));
+                    let named = key.and_then(|k| {
+                        f.args().iter().position(|param| param.split(':').next() == Some(k.text))
+                    });
+                    Some(f.help(name, named.unwrap_or(arg)))
+                })
                 .unwrap_or(Value::Null))
         }
         "textDocument/documentSymbol" => Ok(assist::outline(doc, path, index)),
@@ -239,44 +272,33 @@ fn answer(
             semantic::tokens(doc, index, method.ends_with("/delta").then_some(&params["previousResultId"]))
         }
         "textDocument/hover" | "textDocument/definition" => {
-            let Some(name) = index.lookup(source, at(), false) else { return Ok(Value::Null) };
-            let Some(def) = index.names.get(name) else { return Ok(Value::Null) };
-            if method.ends_with("/hover") {
-                let mut value = format!("{} {name}{}", def.role, def.detail);
-                if let Some(extra) = compiled.and_then(|c| graph::details(c, path, name)) {
-                    value.push('\n');
-                    value.push_str(&extra);
-                }
-                return Ok(json!({"contents":{"kind":"plaintext","value":value}}));
-            }
-            let (file, start, end) = index
-                .functions
-                .get(name)
-                .and_then(|f| f.target.as_ref())
-                .map_or((&def.file, def.start, def.end), |(file, start, end)| (file, *start, *end));
-            if file.starts_with('@') {
-                return Ok(Value::Null);
-            }
-            let target = vfs.text(file)?;
-            Ok(json!({"uri":uri(params,path,file),"range":Text::new(&target).range(start,end)}))
+            navigation::navigate(vfs, path, params, index, doc, compiled, method.ends_with("/hover"))
         }
         "textDocument/inlayHint" => {
             let start = doc.byte(&params["range"]["start"]).unwrap_or(0);
             let end = doc.byte(&params["range"]["end"]).unwrap_or(source.len());
-            let hints: Vec<_> = index
+            let mut hints: Vec<_> = index
                 .names
                 .iter()
                 .filter(|(_, d)| d.file == path && d.hint && (start..=end).contains(&d.end))
-                .map(|(name, d)| {
+                .filter_map(|(name, d)| {
                     let scope = compiled
                         .and_then(|c| {
                             c.graph.nodes.get(&c.names.tables.get(&crate::key(path, name))?.row.node)
                         })
                         .and_then(graph::invocation);
-                    let label = scope.map_or_else(|| d.detail.clone(), |s| format!("{} · {s}", d.detail));
-                    json!({"position":doc.position(d.end),"label":label,"kind":1})
+                    let tooltip = scope.map_or_else(|| d.detail.clone(), |s| format!("{} · {s}", d.detail));
+                    let table = compiled.and_then(|c| c.names.tables.get(&crate::key(path, name)));
+                    let label = match table.map(|t| t.schema.as_slice()) {
+                        Some([f]) if f.name == "value" => format!(": {}", index::ty(&f.ty)),
+                        Some(_) => return None,
+                        _ if d.detail.len() > 44 => ": …".into(),
+                        _ => d.detail.clone(),
+                    };
+                    Some(json!({"position":doc.position(d.end),"label":label,"tooltip":tooltip,"kind":1}))
                 })
                 .collect();
+            hints.extend(assist::argument_hints(doc, index, start..end));
             Ok(json!(hints))
         }
         _ => Err(invalid("unsupported editor request")),

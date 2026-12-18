@@ -228,3 +228,20 @@ fn disjoint_heavy_record_reads_and_temp_columns() {
     assert!(r.diagnostics.iter().any(|d| d.code == "unused-temp"));
     assert!(r.diagnostics.iter().any(|d| d.code == "disjoint-record-reads"), "{:?}", r.diagnostics);
 }
+
+#[test]
+fn unknown_suppression_identifies_the_bad_code_before_explicit_writes() {
+    let dir = repo();
+    fs::write(dir.path().join("schema.tlane"), "type Raw { x:int }").unwrap();
+    let output = cli(dir.path(), &["check", "--codegen", "--allow", "worker-cache,never-a-warning"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(message.contains("--allow") && message.contains("never-a-warning"), "{message}");
+    assert!(!dir.path().join("ops/_types.py").exists());
+    for name in ["/private/user", "token=abc", "line\nforged", "\x1b[2J"] {
+        let output = cli(dir.path(), &["check", "--allow", name]);
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.stderr, b"error: unknown warning in --allow\n");
+    }
+}

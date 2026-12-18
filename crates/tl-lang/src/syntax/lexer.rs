@@ -90,6 +90,14 @@ pub(crate) fn canonical_number(text: &str) -> Option<String> {
 
 /// Tokens include comments and preserve source spelling. Offsets are UTF-8 bytes.
 pub fn lex(src: &str) -> Result<Vec<Token<'_>>> {
+    tokens(src, false)
+}
+
+pub(crate) fn lex_splice(src: &str) -> Result<Vec<Token<'_>>> {
+    tokens(src, true)
+}
+
+fn tokens(src: &str, splice: bool) -> Result<Vec<Token<'_>>> {
     use Kind::{Comment, Ident, Number, Sql, String, Symbol};
     let mut tokens = Vec::new();
     let mut end = 0;
@@ -112,8 +120,11 @@ pub fn lex(src: &str) -> Result<Vec<Token<'_>>> {
             }
             b'"' => {
                 end = quoted(src, start, '"')?;
-                serde_json::from_str::<std::string::String>(&src[start..end])
-                    .map_err(|_| error(src, start, "invalid string literal"))?;
+                // The splice consumer decodes and validates the JSON string.
+                if !splice {
+                    serde_json::from_str::<std::string::String>(&src[start..end])
+                        .map_err(|_| error(src, start, "invalid string literal"))?;
+                }
                 String
             }
             b'`' => {
@@ -142,6 +153,9 @@ pub fn lex(src: &str) -> Result<Vec<Token<'_>>> {
             }
         };
         tokens.push(Token { kind, start, end, text: &src[start..end] });
+        if splice && rest.starts_with('}') {
+            break;
+        }
     }
     Ok(tokens)
 }

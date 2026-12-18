@@ -3,7 +3,7 @@
 use crate::{
     Dependency, Repository, WorkingTree,
     git::{command, git, input, output, resolve, revision, tree_id, utf8, verify_objects, verify_type},
-    tree::{Entry, Stamp, checkout_root, open_file, visible},
+    tree::{Entry, Stamp, checkout_root, index_path, index_stamp, open_file, visible},
 };
 use std::{
     fs::File,
@@ -32,6 +32,13 @@ struct CachedTree {
 
 use tl_run::Preview;
 
+#[derive(PartialEq, Eq)]
+pub(super) enum Assignment {
+    Preview,
+    Run,
+    Edit,
+}
+
 /// An assigned snapshot has no public repository, write, or transfer handle.
 pub struct GitVfs {
     pub(super) view: WorkingTree,
@@ -40,7 +47,7 @@ pub struct GitVfs {
     pub(super) dirty: bool,
     pub(super) untracked: u64,
     pub(super) overridden: bool,
-    pub(super) preview_only: bool,
+    pub(super) assignment: Assignment,
 }
 
 impl Vfs for GitVfs {
@@ -60,6 +67,13 @@ impl GitVfs {
             return Preview::Commit(base.clone());
         }
         Preview::Tree(self.tree.clone())
+    }
+
+    /// Stream one immutable staged file without allocating the entire object.
+    pub fn copy_file(&self, path: &str, limit: u64, out: &mut impl Write) -> Result<u64> {
+        let (tree, _, entry) = self.view.entry(path)?;
+        let Entry::Pinned(oid) = entry else { return Err(invalid("expected a Git blob")) };
+        tree.copy_blob(oid, limit, out)
     }
 
     pub(super) fn mount(mut self, deps: &Map<String, Dependency>) -> Result<Self> {
@@ -84,12 +98,7 @@ impl GitRepository {
         let common = PathBuf::from(common).canonicalize().map_err(runtime)?;
         let bare = kind == "true";
         let root = if bare { common.clone() } else { checkout_root(dir)? };
-        let index = if bare {
-            None
-        } else {
-            let path = git(&root, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
-            Some(PathBuf::from(utf8(&path)?.trim_end_matches('\n')))
-        };
+        let index = if bare { None } else { Some(index_path(&root)?) };
         Ok(Self { root, common, index, cache: Mutex::default() })
     }
 
@@ -103,7 +112,7 @@ impl GitRepository {
             dirty: true,
             untracked: 0,
             overridden: false,
-            preview_only: true,
+            assignment: Assignment::Preview,
         }
         .mount(deps)
     }
@@ -185,7 +194,7 @@ impl GitRepository {
             dirty,
             untracked,
             overridden: false,
-            preview_only: false,
+            assignment: Assignment::Run,
         })
     }
 }
@@ -205,18 +214,9 @@ impl Repository for GitRepository {
             dirty: false,
             untracked: 0,
             overridden: false,
-            preview_only: false,
+            assignment: Assignment::Run,
         }
         .mount(deps)
-    }
-}
-
-fn index_stamp(index: &Path) -> Result<Option<Stamp>> {
-    match index.symlink_metadata() {
-        Ok(meta) if meta.is_file() => Ok(Some(Stamp::from(&meta))),
-        Ok(_) => Err(invalid("invalid Git index file")),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(runtime(e)),
     }
 }
 

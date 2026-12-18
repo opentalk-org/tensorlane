@@ -25,3 +25,21 @@ fn keep_alias_never_selects_the_old_worker_code() -> Result<()> {
 #[path = "../../tl-job/tests/assignment/mod.rs"]
 mod assignment;
 use assignment::assignment;
+
+#[test]
+fn reject_incomplete_worker_scope_before_admission() {
+    let job = assignment(ComputeShape::Expand1ToN);
+    for field in ["authorization", "worker", "store", "run", "job", "abi"] {
+        let mut j = job.clone();
+        let mut abi = String::from("linux");
+        match field {
+            "authorization" => j.lease.authorization.clear(),
+            "worker" => j.lease.worker.0.clear(),
+            "store" => j.lease.store.0.clear(),
+            "run" => j.lease.run.clear(),
+            "job" => j.lease.job.0.clear(),
+            _ => abi.clear(),
+        }
+        assert!(WorkerProfile::from_compute(&j, abi).is_err(), "accepted empty {field}");
+    }
+}

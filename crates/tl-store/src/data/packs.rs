@@ -13,6 +13,97 @@ fn weight(batch: &RecordBatch) -> usize {
         .map(|a| a.to_data().get_slice_memory_size().unwrap_or(usize::MAX))
         .fold(0, usize::saturating_add)
 }
+#[derive(Default)]
+struct Pack {
+    transient: bool,
+    blocks: Vec<Block>,
+    parts: Vec<RecordBatch>,
+    bytes: usize,
+}
+
+impl Pack {
+    async fn push<S: ObjectStore>(
+        &mut self,
+        store: &Store<S>,
+        t: &mut Table,
+        mut block: Block,
+        part: RecordBatch,
+    ) -> Result<()> {
+        let size = weight(&part);
+        if size > 64 * MIB {
+            return Err(invalid("use external blobs for oversized blocks"));
+        }
+        if self.bytes + size > 64 * MIB || self.blocks.len() == PACK_BLOCKS {
+            self.flush(store, t).await?;
+        }
+        self.bytes += size;
+        block.columns.clear();
+        self.parts.push(part);
+        self.blocks.push(block);
+        Ok(())
+    }
+
+    async fn flush<S: ObjectStore>(&mut self, store: &Store<S>, t: &mut Table) -> Result<()> {
+        self.bytes = 0;
+        store.flush_blocks(t, &mut self.blocks, &mut self.parts, None, self.transient).await
+    }
+}
+
+// The worker can cut frames anywhere. Reconstruct the driver's immutable
+// logical blocks, including empty tombstones, without buffering a table.
+pub(super) struct Alignment {
+    parent: Table,
+    next: Option<Block>,
+    pack: Pack,
+}
+
+impl Alignment {
+    pub fn open<S>(store: &Store<S>, result: &mut Table, root: &TableRoot, transient: bool) -> Result<Self> {
+        let (parent, next) = store.read(|tx, _| {
+            let parent = table(tx, &root.content)?;
+            if parent.root != *root {
+                return Err(invalid("unaligned result"));
+            }
+            let next = (root.blocks != 0).then(|| parent.block(tx, 0)).transpose()?;
+            Ok((parent, next))
+        })?;
+        result.identities = parent.identities.clone();
+        result.namespace = parent.namespace.clone();
+        result.next_id = parent.next_id;
+        Ok(Self { parent, next, pack: Pack { transient, ..Default::default() } })
+    }
+
+    pub fn width(&self) -> Option<usize> {
+        self.next.as_ref().map(|b| b.rows as usize)
+    }
+
+    pub async fn push<S: ObjectStore>(
+        &mut self,
+        store: &Store<S>,
+        t: &mut Table,
+        part: RecordBatch,
+    ) -> Result<()> {
+        let block = self.next.take().ok_or_else(|| invalid("extra aligned block"))?;
+        if block.rows != part.num_rows() as u64 {
+            return Err(invalid("unaligned result"));
+        }
+        t.count_inline(part.columns(), block.rows, false)?;
+        self.pack.push(store, t, block, part).await?;
+        let i = t.root.blocks + self.pack.blocks.len() as u64;
+        if i < self.parent.root.blocks {
+            self.next = Some(store.read(|tx, _| self.parent.block(tx, i))?);
+        }
+        Ok(())
+    }
+
+    pub async fn finish<S: ObjectStore>(mut self, store: &Store<S>, t: &mut Table) -> Result<()> {
+        if self.next.is_some() {
+            return Err(invalid("incomplete aligned result"));
+        }
+        self.pack.flush(store, t).await
+    }
+}
+
 impl<S: ObjectStore> Store<S> {
     pub(super) async fn align_blocks(
         &self,
@@ -20,58 +111,72 @@ impl<S: ObjectStore> Store<S> {
         parent: &TableRoot,
         batch: &RecordBatch,
     ) -> Result<()> {
-        codec::validate(&result.schema, batch)?;
-        let source = self.read(|tx, _| table(tx, &parent.content))?;
-        if source.root != *parent || parent.rows != batch.num_rows() as u64 {
+        if parent.rows != batch.num_rows() as u64 {
             return Err(invalid("unaligned result"));
         }
-        result.namespace = source.namespace.clone();
-        self.pack(result, batch, Some(&source)).await?;
-        result.next_id = source.next_id;
-        Ok(())
+        let mut aligned = Alignment::open(self, result, parent, false)?;
+        let mut offset = 0;
+        while let Some(width) = aligned.width() {
+            aligned.push(self, result, batch.slice(offset, width)).await?;
+            offset += width;
+        }
+        aligned.finish(self, result).await
     }
     pub(super) async fn append_blocks(&self, table: &mut Table, batch: &RecordBatch) -> Result<()> {
         codec::validate(&table.schema, batch)?;
-        self.pack(table, batch, None).await
+        self.pack(table, batch, false).await
     }
-    async fn pack(&self, t: &mut Table, batch: &RecordBatch, source: Option<&Table>) -> Result<()> {
-        let mut offset = 0;
-        let mut index = 0;
-        let mut parts = Vec::new();
-        let mut blocks = Vec::new();
-        let mut bytes = 0;
-        while offset < batch.num_rows() || source.is_some_and(|s| index < s.root.blocks) {
-            let mut block = if let Some(source) = source {
-                self.read(|tx, _| source.block(tx, index))?
-            } else {
-                let rows = BLOCK.min(batch.num_rows() - offset);
-                Block { start: t.next_id + offset as u64, rows: rows as u64, ids: None, columns: Vec::new() }
-            };
-            let part = batch.slice(offset, block.rows as usize);
-            let size = weight(&part);
-            if size > 64 * MIB {
-                return Err(invalid("use external blobs for oversized blocks"));
-            }
-            if bytes + size > 64 * MIB || blocks.len() == PACK_BLOCKS {
-                self.flush_blocks(t, &mut blocks, &mut parts).await?;
-                bytes = 0;
-            }
-            bytes += size;
-            offset += part.num_rows();
-            index += 1;
-            block.columns.clear();
-            parts.push(part);
-            blocks.push(block);
+    pub(super) async fn pack(&self, t: &mut Table, batch: &RecordBatch, transient: bool) -> Result<()> {
+        let end = t
+            .next_id
+            .checked_add(batch.num_rows() as u64)
+            .ok_or_else(|| invalid("row ID space exhausted"))?;
+        let mut pack = Pack { transient, ..Default::default() };
+        for offset in (0..batch.num_rows()).step_by(BLOCK) {
+            let rows = BLOCK.min(batch.num_rows() - offset);
+            let block =
+                Block { start: t.next_id + offset as u64, rows: rows as u64, ids: None, columns: Vec::new() };
+            pack.push(self, t, block, batch.slice(offset, rows)).await?;
         }
-        self.flush_blocks(t, &mut blocks, &mut parts).await?;
-        t.next_id += batch.num_rows() as u64;
+        pack.flush(self, t).await?;
+        t.count_inline(batch.columns(), batch.num_rows() as u64, false)?;
+        t.next_id = end;
         Ok(())
+    }
+
+    pub(super) async fn pack_filter(
+        &self,
+        t: &mut Table,
+        mut batch: RecordBatch,
+        filter: &mut super::filter::Filter,
+    ) -> Result<()> {
+        let width = t.schema.len();
+        // Each frame was checked before concatenation. Read the bound ordinal directly.
+        let positions = batch
+            .column(width)
+            .as_any()
+            .downcast_ref::<arrow_array::Int64Array>()
+            .ok_or(tl_core::Error::PlanStale)?;
+        let live = self.read(|tx, _| filter.select(tx, positions))?;
+        batch.remove_column(width);
+        self.pack_survivors(t, batch, &live).await
+    }
+
+    pub(super) async fn pack_survivors(&self, t: &mut Table, batch: RecordBatch, live: &[u64]) -> Result<()> {
+        if weight(&batch) > 64 * MIB {
+            return Err(invalid("use external blobs for oversized blocks"));
+        }
+        t.count_inline(batch.columns(), batch.num_rows() as u64, false)?;
+        let block = Block { start: 0, rows: batch.num_rows() as u64, ids: None, columns: Vec::new() };
+        self.flush_blocks(t, &mut vec![block], &mut vec![batch], Some(live), false).await
     }
     async fn flush_blocks(
         &self,
         t: &mut Table,
         blocks: &mut Vec<Block>,
         parts: &mut Vec<RecordBatch>,
+        live: Option<&[u64]>,
+        transient: bool,
     ) -> Result<()> {
         if blocks.is_empty() {
             return Ok(());
@@ -83,7 +188,14 @@ impl<S: ObjectStore> Store<S> {
                 cols.push(part.column(column).clone());
             }
         }
-        let mut ids = self.persist_columns(&cols).await?.into_iter();
+        // The metadata path is identical. A temporary edge retains its
+        // projected fingerprints without an object location or a payload.
+        let mut ids = if transient {
+            cols.iter().map(codec::column).collect::<Result<Vec<_>>>()?
+        } else {
+            self.persist_columns(&cols).await?
+        }
+        .into_iter();
         for _ in 0..t.schema.len() {
             for b in blocks.iter_mut() {
                 b.columns.push(if b.rows > 0 { ids.next().unwrap() } else { ArtifactId::default() });
@@ -99,6 +211,9 @@ impl<S: ObjectStore> Store<S> {
             }
         }
         self.write(|tx, _| {
+            if let Some(rows) = live {
+                blocks[0].set_ids(tx, rows)?;
+            }
             t.keys.insert_unique(tx, keys)?;
             t.replace_blocks(tx, t.root.blocks, blocks)
         })?;

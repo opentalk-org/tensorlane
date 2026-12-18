@@ -2,7 +2,7 @@
 //! descending into unrelated computed columns that can themselves use the
 //! view being compiled. Exact resolution and pruning happen in scope.rs.
 use super::{
-    ControlFlow, Expr, JoinConstraint, JoinOperator, Map, ObjectNamePart, Result, Select, SelectItem,
+    ControlFlow, Expr, JoinConstraint, JoinOperator, Map, ObjectNamePart, Query, Result, Select, SelectItem,
     SelectItemQualifiedWildcardKind, Set, TableFactor, Token, Visit, Visitor, interpolate, statement,
 };
 
@@ -13,8 +13,19 @@ pub(crate) struct Dependencies {
     unqualified: Set<String>,
     qualified: Map<String, Set<String>>,
     aliases: Map<String, Set<String>>,
+    sort_aliases: Vec<Set<String>>,
 }
 impl Dependencies {
+    /// Only resolve an alias when it refers to a single input in this query.
+    pub(crate) fn source_for(&self, alias: &str, field: &str) -> Option<&str> {
+        if !self.qualified.get(alias)?.contains(field) {
+            return None;
+        }
+        let mut sources = self.aliases.iter().filter(|(_, names)| names.contains(alias));
+        let (source, _) = sources.next()?;
+        sources.next().is_none().then_some(source)
+    }
+
     pub fn needs(&self, source: &str, column: &str) -> bool {
         self.unqualified.contains("*")
             || self.unqualified.contains(column)
@@ -44,9 +55,31 @@ impl Dependencies {
 
 impl Visitor for Dependencies {
     type Break = ();
+    fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+        self.sort_aliases.push(Set::new());
+        ControlFlow::Continue(())
+    }
+    fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+        self.sort_aliases.pop();
+        ControlFlow::Continue(())
+    }
+    // The visitor leaves SELECT before visiting the enclosing ORDER BY.
+    // Pulling in a shadowed computed column can create a false cycle.
+    fn post_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
+        let aliases = self.sort_aliases.last_mut().unwrap();
+        for item in &select.projection {
+            if let SelectItem::ExprWithAlias { alias, .. } = item {
+                aliases.insert(alias.value.clone());
+            }
+        }
+        ControlFlow::Continue(())
+    }
     fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
         match e {
-            Expr::Identifier(id) if !id.value.starts_with("$arg") => {
+            Expr::Identifier(id)
+                if !id.value.starts_with("$arg")
+                    && !self.sort_aliases.last().unwrap().contains(&id.value) =>
+            {
                 self.unqualified.insert(id.value.clone());
             }
             Expr::CompoundIdentifier(ids) if ids.len() == 2 => {

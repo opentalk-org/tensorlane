@@ -72,7 +72,9 @@ def receive_batch(sock):
             raise ValueError("expected one Arrow frame")
         with source, pa.ipc.open_stream(source) as reader:
             batch = reader.read_next_batch()
-            if next(reader, None) is not None:
+            # Arrow also accepts EOF without a trailer. A worker frame must end
+            # exactly at the stream terminator after the first record batch.
+            if source.read(8) != b"\xff" * 4 + b"\x00" * 4 or source.tell() != source.size():
                 raise ValueError("expected a single batch")
         return batch, tag == b"F"
     finally:
@@ -80,7 +82,7 @@ def receive_batch(sock):
             os.close(fd)
 
 
-def sender(sock, shared):
+def sender(sock, shared, rows):
     def transfer(payload):
         if isinstance(payload, int):
             with _write:
@@ -89,4 +91,17 @@ def sender(sock, shared):
         else:
             send(sock, b"B", payload)
 
-    return lambda batch: batch.transfer(shared, transfer)
+    def write(batch):
+        port, count = batch.transfer(shared, transfer)
+        rows[port] += count
+
+    return write
+
+
+def completion(scopes, rows):
+    if scopes >= 1 << 64 or any(n >= 1 << 64 for n in rows.values()):
+        raise OverflowError("worker count exceeds uint64")
+    data = json.dumps({"scopes": scopes, "rows": rows}, separators=(",", ":")).encode()
+    if len(data) > CONTROL:
+        raise ValueError("worker completion too large")
+    return data

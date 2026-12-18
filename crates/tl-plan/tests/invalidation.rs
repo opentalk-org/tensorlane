@@ -63,6 +63,7 @@ fn root(hash: &str, rows: u64) -> TableRoot {
 }
 fn append(old: &str, new: &str, rows: u64) -> Changes {
     Changes {
+        columns: Default::default(),
         previous: old.into(),
         current: new.into(),
         selection: WorkIndex { root: "tail".into(), generation: 2, rows, units: 1 },
@@ -116,6 +117,8 @@ fn union_and_sql_count_each_driving_slot_once_in_numeric_order() -> Result<()> {
                     .join(" UNION ALL "),
                 incremental: false,
                 mask: false,
+                computed_filter: false,
+                aligned: false,
                 columns: vec![],
             })
         };

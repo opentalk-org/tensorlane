@@ -25,11 +25,12 @@ pub struct CatalogView {
 pub struct InputSchema {
     pub fields: Schema,
     pub physical: Option<datafusion::arrow::datatypes::SchemaRef>,
+    aligned: Option<std::sync::Arc<aligned::Aligned>>,
 }
 
 impl From<Schema> for InputSchema {
     fn from(fields: Schema) -> Self {
-        Self { fields, physical: None }
+        Self { fields, physical: None, aligned: None }
     }
 }
 
@@ -70,15 +71,24 @@ pub trait View: Sync {
     ) -> Result<Self::Output>;
 }
 
+mod aligned;
 mod bind;
+mod blobs;
 mod engine;
 mod input;
+mod map_concat;
+mod ordered;
+mod ordinal;
 mod replay;
 mod schema;
+mod selection;
 mod types;
+pub use types::arrow as arrow_schema;
 
 pub use bind::predicate_inputs;
 pub use engine::{Batches, DataFusion};
+pub use schema::{constant_predicate, predicate_columns};
+pub use selection::PreparedQuery;
 
 /// Infer a pipeline SELECT after the language frontend has bound its tables
 /// and literals. This entry point has no catalog or scan capability.

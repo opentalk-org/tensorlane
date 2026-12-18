@@ -58,7 +58,7 @@ impl TryFrom<String> for GitRevision {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitRun {
     pub run_id: RunId,
     pub git_sha: String,

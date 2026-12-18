@@ -1,6 +1,8 @@
 //! Backend contract. A write serializes conflicting updates through commit.
 //! Reads see a single snapshot. An error rolls back the entire closure.
+mod heads;
 mod sqlite;
+pub(crate) use heads::HeadWatch;
 use serde::{Serialize, de::DeserializeOwned};
 pub(super) use sqlite::Sqlite as Backend;
 use tl_core::{Error, Result, invalid};
@@ -43,13 +45,34 @@ pub(crate) trait Database: Send + Sync {
     fn stats(&self) -> DatabaseStats;
 }
 
+pub(crate) const LOCATION_BATCH: usize = 128;
+pub(crate) const LOCATION_BYTES: usize = 64 * 1024;
+
 pub(crate) trait Transaction {
+    /// Local snapshot fence for paged branch reads. Valid within this owner term.
+    fn branch_version(&self) -> u64;
+    /// Register in this snapshot. Only a committed change to this branch or
+    /// the owner fence invalidates the receiver.
+    fn watch_head(&self, branch: &str) -> HeadWatch;
     /// Record immutable reverse edges together. All children must be live.
     fn attach(&self, parent: &str, children: &[&str]) -> Result<()>;
+    /// Stream matching locations and optionally mark unresolved losses by ordinal.
+    fn resolve_locations(
+        &self,
+        ids: &[&str],
+        lost: Option<&mut [bool]>,
+        visit: &mut dyn FnMut(usize, &[u8]) -> Result<()>,
+    ) -> Result<()>;
+    /// Insert new records. A conflict aborts the transaction.
+    fn insert_locations(&self, rows: &[(&str, Vec<u8>)]) -> Result<()>;
     fn lookup(&self, relation: Relation, key: &str) -> Result<Option<Vec<u8>>>;
-    fn save(&self, relation: Relation, key: &str, value: &[u8]) -> Result<()>;
+    /// Return false when an immutable record already occupies this key.
+    fn save(&self, relation: Relation, key: &str, value: &[u8]) -> Result<bool>;
     fn page(&self, relation: Relation, prefix: &str, after: &str) -> Result<Vec<String>>;
-    fn remove(&self, relation: Relation, key: &str) -> Result<()>;
+    fn erase(&self, relation: Relation, key: &str) -> Result<bool>;
+    fn remove(&self, relation: Relation, key: &str) -> Result<()> {
+        self.erase(relation, key).map(|_| ())
+    }
 }
 
 pub(crate) fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
@@ -59,11 +82,15 @@ pub(crate) fn decode<T: DeserializeOwned>(data: &[u8]) -> Result<T> {
     serde_json::from_slice(data).map_err(|_| Error::Runtime("corrupt catalog record".into()))
 }
 impl dyn Transaction + '_ {
+    pub fn locations(&self, ids: &[&str], visit: &mut dyn FnMut(usize, &[u8]) -> Result<()>) -> Result<()> {
+        self.resolve_locations(ids, None, visit)
+    }
     pub fn get<T: DeserializeOwned>(&self, relation: Relation, key: &str) -> Result<Option<T>> {
         self.lookup(relation, key)?.as_deref().map(decode).transpose()
     }
     pub fn put(&self, relation: Relation, key: &str, value: &impl Serialize) -> Result<()> {
-        self.save(relation, key, &encode(value)?)
+        self.save(relation, key, &encode(value)?)?;
+        Ok(())
     }
 }
 

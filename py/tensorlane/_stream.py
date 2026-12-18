@@ -10,8 +10,9 @@ _END = object()
 
 
 class Stream:
-    def __init__(self, emit):
+    def __init__(self, emit, alternatives=False):
         self.emit = emit
+        self.alternatives = alternatives
         self.lock = Lock()
         self.stop = Event()
         self.writer = self.timer = self.error = None
@@ -67,12 +68,14 @@ class Stream:
                 async for value in result:
                     full = writer.push(value)
                     count += 1
-                    if full or count % FRAME_ROWS == 0:
+                    if self.alternatives or full or count % FRAME_ROWS == 0:
                         self.flush()
                 self.flush()
             else:
                 width = FRAME_ROWS - 1
                 while True:
+                    if self.alternatives:
+                        width = 1
                     n = writer.pull(result, width, self.flush)
                     count += n
                     self.flush()

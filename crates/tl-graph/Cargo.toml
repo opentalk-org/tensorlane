@@ -5,4 +5,4 @@ edition.workspace = true
 
 [dependencies]
 tl-core.workspace = true
-serde.workspace = true
+serde = {workspace = true, features = ["rc"]}

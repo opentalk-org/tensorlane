@@ -142,3 +142,73 @@ fn aligned_port_offsets_must_prove_the_same_parent_ranges() {
     assert!(!r.matches(&aligned, 2));
     assert!(r.matches(&operation(["0", "1"], OutputDelivery::Independent), 2));
 }
+
+#[test]
+fn blob_proofs_bind_only_the_correct_nonempty_port() {
+    let mut op = operation(["0", "1"], OutputDelivery::Independent);
+    op.outputs.get_mut("1").unwrap()[0].ty =
+        TypeSpec::List(Box::new(TypeSpec::Nullable(Box::new(TypeSpec::Blob))));
+    let mut r = receipt(&op);
+    assert!(r.matches(&op, 2));
+    r.ports.get_mut("1").unwrap().rows = 1;
+    assert!(!r.matches(&op, 2), "accepted missing nested blob root");
+    r.ports.get_mut("0").unwrap().blobs = Some("wrong".into());
+    assert!(!r.matches(&op, 2));
+    r.ports.get_mut("1").unwrap().blobs = Some("links".into());
+    assert!(!r.matches(&op, 2), "accepted extraneous blob root");
+    r.ports.get_mut("0").unwrap().blobs = None;
+    assert!(r.matches(&op, 2));
+}
+
+#[test]
+fn bucket_units_require_a_nonempty_grouping_definition() {
+    let mut op = operation(["0", "1"], OutputDelivery::Single);
+    let valid = UnitKey::Bucket("all".into());
+    let rank = |count| InvocationScope::Ranks { count, assignment: tl_graph::RankAssignment::RoundRobinV1 };
+    for (scope, accepted) in [
+        (InvocationScope::Window { keys: 0, count: 2 }, true),
+        (InvocationScope::Window { keys: 1, count: 0 }, false),
+        (InvocationScope::Keyed { keys: 0 }, false),
+        (InvocationScope::Keyed { keys: 1 }, true),
+        (rank(0), false),
+        (rank(5), true),
+    ] {
+        let OpKind::Compute { call, .. } = &mut op.kind else { panic!() };
+        call.scope = scope;
+        assert_eq!(valid.matches(&op), accepted, "{scope:?}");
+        assert!(!UnitKey::Global.matches(&op));
+    }
+}
+
+#[test]
+fn feedback_closes_an_allowed_number_of_iterations() {
+    let mut op = operation(["0", "1"], OutputDelivery::Independent);
+    let mut receipt = receipt(&op);
+    receipt.unit = UnitKey::Chunk("feedback".into());
+    // Exported row counts are independent of iteration count.
+    receipt.ports.get_mut("1").unwrap().rows = 12;
+    let overflow = u64::from(u32::MAX) + 1;
+    for (max_iters, conditional, accepted) in [
+        (Some(8), false, vec![8]),
+        (Some(8), true, vec![1, 7, 8]),
+        (None, true, vec![1, 7, 8, 9, overflow - 1]),
+        (None, false, vec![]),
+        (Some(0), true, vec![]),
+    ] {
+        op.kind = OpKind::Loop {
+            body: Default::default(),
+            bindings: Default::default(),
+            max_iters,
+            stop_cond: conditional.then(|| "stop".into()),
+        };
+        for n in [8, 7, 1, 0, 9, overflow - 1, overflow] {
+            receipt.coverage.scopes = n;
+            receipt.coverage.completed = n;
+            assert_eq!(
+                receipt.matches(&op, 2),
+                accepted.contains(&n),
+                "max_iters={max_iters:?} conditional={conditional} scopes={n}"
+            );
+        }
+    }
+}

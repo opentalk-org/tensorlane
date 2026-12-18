@@ -125,3 +125,13 @@ dd { margin: 0; font-family: var(--mono); overflow-wrap: anywhere }
   .annotation .actions { width: 100%; justify-content: space-between }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important } }
+.records tr[data-row] {height:35px}
+.records .grip {position:absolute;inset:0 0 0 auto;width:7px;cursor:col-resize;touch-action:none}
+.records .grip:hover {background:var(--teal)}
+.query-link {white-space:pre-wrap;text-align:left;font-family:var(--mono)}
+.choice {flex-direction:row;align-items:center}
+.nested details {margin:10px 0 0 12px}
+.nested details > div {padding:6px;border-bottom:1px solid var(--soft)}
+.nested summary {color:var(--muted);cursor:pointer}
+.nested .spark {width:100%;height:62px;color:var(--teal)}
+.tabs {overflow-x:auto;flex-shrink:0}

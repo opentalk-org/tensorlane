@@ -18,11 +18,11 @@ pub fn cogroup(ports: &[&str]) -> (DesiredGraph, NodeId) {
     let domains =
         [("orders", Delivery::List, vec!["A", "A", "B"]), ("payments", Delivery::Iterator, vec!["A", "C"])];
     for (i, (name, delivery, users)) in domains.into_iter().enumerate() {
-        let rows = users.into_iter().map(|u| vec![format!(r#""{u}""#), "1".into()]).collect();
+        let rows = users.into_iter().map(|u| vec![format!(r#""{u}""#), "1".into()]).collect::<Vec<_>>();
         let node = graph
             .insert(OpNode {
                 id: Default::default(),
-                kind: OpKind::Input(InputSpec::Inline(rows)),
+                kind: OpKind::Input(InputSpec::Inline(rows.into())),
                 op_hash: name.into(),
                 inputs: Map::new(),
                 outputs: Map::from([(String::new(), schema.clone())]),

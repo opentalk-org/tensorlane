@@ -36,6 +36,7 @@ let entrants = sql`
   JOIN ${inputs.recordings} voice
     ON clip.variant_id = voice.variant_id
 `
+
 let ballots = sql`
   SELECT
     vote.vote_id,

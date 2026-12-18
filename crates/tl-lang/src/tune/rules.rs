@@ -34,7 +34,7 @@ impl Compiler<'_> {
     pub fn tune_rules(&self, modules: &Modules) -> Result<Vec<Rule>> {
         let mut rules = vec![];
         for (author, items) in modules {
-            for item in items {
+            for item in *items {
                 let Item::Tune(targets, pairs) = item else { continue };
                 let mut hints = TuneHints::new();
                 for (key, expr) in pairs {
@@ -95,7 +95,7 @@ impl Compiler<'_> {
             }
             let Some(Item::Let(b)) = self.idx.defs.get(&target) else { return Ok(false) };
             let file = split(&target).0;
-            match b.value.source() {
+            match b.value.producer() {
                 Expr::Ref(name) => target = self.idx.resolve(file, name),
                 Expr::Call(name, _) => {
                     let full = self.idx.resolve(file, name);

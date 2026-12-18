@@ -1,8 +1,8 @@
 //! Structural checks shared by the planner and the lease boundary. Authenticating
 //! the referenced pages, including every individual parent, belongs to the store.
-use crate::{CheckpointRef, Coverage, Cursor, UnitReceipt, WorkIndex};
+use crate::{CheckpointRef, Coverage, Cursor, PortReceipt, UnitReceipt, WorkIndex};
 use tl_core::Map;
-use tl_graph::{InvocationScope, OpKind, OpNode, OutputDelivery};
+use tl_graph::{InvocationScope, OpKind, OpNode, OutputDelivery, Schema};
 
 impl WorkIndex {
     pub fn valid(&self) -> bool {
@@ -25,6 +25,15 @@ impl Coverage {
     pub fn matches(&self, op: &OpNode, mut rows: impl Iterator<Item = u64>) -> bool {
         if !self.sealed() || !routing(op, self.routes.as_ref()) || op.outputs.is_empty() {
             return false;
+        }
+        if let OpKind::Loop { max_iters, stop_cond, .. } = &op.kind {
+            // A loop's scopes count sealed iterations, independent of export sizes.
+            let Ok(n) = u32::try_from(self.scopes) else { return false };
+            return n > 0
+                && match stop_cond {
+                    Some(_) => max_iters.is_none_or(|bound| n <= bound),
+                    None => *max_iters == Some(n),
+                };
         }
         let OpKind::Compute { call, .. } = &op.kind else { return true };
         if matches!(call.scope, InvocationScope::Once | InvocationScope::Global) && self.scopes != 1 {
@@ -50,6 +59,14 @@ impl Coverage {
     }
 }
 
+impl PortReceipt {
+    /// A nonempty port that can contain blob references carries the root of
+    /// its block links. A zero-row port has no blocks to link.
+    pub fn needs_blob_root(schema: &Schema, rows: u64) -> bool {
+        rows > 0 && schema.iter().any(|field| field.ty.contains_blob())
+    }
+}
+
 impl UnitReceipt {
     /// The receipt covers one assigned logical range across all outputs.
     pub fn matches(&self, op: &OpNode, attempt: u64) -> bool {
@@ -66,9 +83,10 @@ impl UnitReceipt {
         let aligned = !op.routes_alternatives()
             && matches!(&op.kind, OpKind::Compute { call, .. } if call.output != OutputDelivery::Independent);
         let Some(first) = self.ports.values().next() else { return false };
-        self.ports.values().all(|p| {
+        self.ports.iter().all(|(port, p)| {
             !p.artifact.0.is_empty()
                 && !p.offsets.is_empty()
+                && p.blobs.is_some() == PortReceipt::needs_blob_root(&op.outputs[port], p.rows)
                 && p.blobs.as_ref().is_none_or(|root| !root.is_empty())
                 && (!aligned || p.offsets == first.offsets)
         })
@@ -123,7 +141,10 @@ impl crate::UnitKey {
         match call.scope {
             InvocationScope::Once | InvocationScope::Global => matches!(self, Self::Global),
             InvocationScope::Row => matches!(self, Self::Chunk(_)),
-            _ => matches!(self, Self::Bucket(_)),
+            InvocationScope::Keyed { keys } => keys > 0 && matches!(self, Self::Bucket(_)),
+            InvocationScope::Window { count, .. } | InvocationScope::Ranks { count, .. } => {
+                count > 0 && matches!(self, Self::Bucket(_))
+            }
         }
     }
 

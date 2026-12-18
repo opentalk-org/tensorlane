@@ -241,3 +241,138 @@ fn invocation_options_do_not_capture_function_keywords() {
     assert_eq!(call.key, ["value"]);
     assert_eq!(call.order, InputOrder::Ready);
 }
+
+#[test]
+fn extension_values_select_their_own_column_on_every_port() {
+    let source = repo(
+        "let raw=[1,2,3]
+        let t=raw extend { y=plus(raw.value,1) (p,q)=twice(t.y) }
+        let out=plus(t.p,t.q)
+        let view=sql`SELECT y,p,q FROM ${t}`",
+    );
+    fn fields(
+        _: &str,
+        schemas: &tl_core::Map<String, tl_graph::Schema>,
+    ) -> tl_core::Result<tl_graph::Schema> {
+        Ok(schemas["$in0"][1..].to_vec())
+    }
+    let built = Frontend::new(fields).compile(&source).unwrap();
+    let t = &built.names.tables["a.tlane:t"];
+    let node = |key: &str| &built.graph.nodes[&built.names.tables[key].row.node];
+    let view = node("a.tlane:view");
+    let out = node("a.tlane:out");
+    for (i, key) in ["y", "p", "q"].iter().enumerate() {
+        let input = &t.columns[*key];
+        assert_eq!(input.column, Some(0), "extension {key} treated as a row count");
+        assert_eq!(input, &view.inputs[&format!("$in0.{i}")]);
+    }
+    assert_eq!(t.columns["p"].port.as_deref(), Some("0"));
+    assert_eq!(t.columns["q"].port.as_deref(), Some("1"));
+    assert_eq!(out.inputs["pos:0"], t.columns["p"]);
+    assert_eq!(out.inputs["pos:1"], t.columns["q"]);
+    assert_eq!(out.inputs["row"], t.row);
+}
+
+#[test]
+fn both_argument_orders_follow_the_most_selective_domain() {
+    fn fields(
+        _: &str,
+        schemas: &tl_core::Map<String, tl_graph::Schema>,
+    ) -> tl_core::Result<tl_graph::Schema> {
+        Ok(schemas["$in0"].clone())
+    }
+    let prefix = "let raw=[1,2,3] let picked=sql`SELECT value FROM ${raw} WHERE value>1`";
+    for args in ["picked.value,raw.value", "raw.value,picked.value"] {
+        let fs = repo(&format!("{prefix} let out=plus({args})"));
+        let built = Frontend::new(fields).compile(&fs).unwrap_or_else(|e| panic!("{args}: {e}"));
+        let result = &built.graph.nodes[&built.names.tables["a.tlane:out"].row.node];
+        assert_eq!(result.inputs["row"], built.names.tables["a.tlane:picked"].row);
+    }
+    for source in [
+        "let other=[1,2,3]",
+        "let other=sql`SELECT value FROM ${raw} WHERE value<3`",
+        "let other=sql`SELECT value FROM ${raw} LIMIT 1`",
+    ] {
+        for args in ["picked.value,other.value", "other.value,picked.value"] {
+            let fs = repo(&format!("{prefix} {source} let out=plus({args})"));
+            let e = Frontend::new(fields).compile(&fs).unwrap_err();
+            assert!(e.to_string().contains("unrelated row domains"), "{e}");
+        }
+    }
+    let fs = repo(&format!("{prefix} let derived=raw extend {{ y=plus(picked.value,raw.value) }}"));
+    assert!(Frontend::new(fields).compile(&fs).is_err(), "an extension changed the base domain");
+}
+
+#[test]
+fn views_preserve_original_edges_and_ignore_column_presentation() -> tl_core::Result<()> {
+    let mut source = repo(
+        "external raw:{key id:int x:int note:str}
+         let one = raw pick {x}
+         let ordered = raw pick {x,id}
+         let other = raw omit {note}
+         let out = plus(ordered.x,ordered.id)
+         let same = plus(one.x,other.id)
+         let typed: Pair = ordered
+         type Pair {x:int id:int}",
+    );
+    for (name, data) in tl_lang::generate(&source)? {
+        source.add(&name, data);
+    }
+    let c = Frontend::new(no_sql).compile(&source)?;
+    let table = |name| &c.names.tables[&format!("a.tlane:{name}")];
+    let raw = table("raw");
+    assert_eq!(c.graph.nodes.len(), 2);
+    for (name, wanted) in [
+        ("one", &["x"][..]),
+        ("ordered", &["x", "id"][..]),
+        ("other", &["id", "x"][..]),
+        ("typed", &["x", "id"][..]),
+    ] {
+        let t = table(name);
+        assert!(t.schema.iter().map(|f| f.name.as_str()).eq(wanted.iter().copied()));
+        assert_eq!(t.row, raw.row);
+        assert_eq!(t.columns.len(), wanted.len());
+        for &field in wanted {
+            assert_eq!(t.columns[field], raw.columns[field]);
+        }
+    }
+    assert_eq!(table("out").row, table("same").row);
+    Ok(())
+}
+
+#[test]
+fn projected_extensions_keep_dependencies_and_hide_discarded_inputs() -> tl_core::Result<()> {
+    let source = repo(
+        "external raw:{id:int x:int}
+         let v=raw pick {id} extend { y=plus(v.z,raw.x) z=plus(v.id,raw.x) }
+                   omit {id,z} extend { id=plus(v.y,raw.id) }
+         let archived=v@old pick {id}
+         let out=plus(raw.id,v.id)",
+    );
+    let c = Frontend::new(no_sql).compile(&source)?;
+    let t = &c.names.tables["a.tlane:v"];
+    assert_eq!(t.schema.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["y", "id"]);
+    assert!(!t.columns.contains_key("z"));
+    assert_eq!(c.names.tables["a.tlane:archived"].columns.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn projections_reject_invisible_and_invalid_fields() {
+    for s in [
+        "let t = raw pick {id} omit {x}",
+        "let t = raw omit {id,x}",
+        "let t = raw extend {temp y=plus(raw.x,1)} let u=[...t] pick {y}",
+        "let t = raw omit {x} extend { y=plus(t.x,1) }",
+        "let t = raw pick {id} let u = plus(t.x,1)",
+        "type Pair {id:int x:int} let t:Pair=raw pick {x,id}",
+        "let t = raw pick {id} extend { id=plus(raw.x,1) }",
+        "let t = raw pick {x} extend { y=plus(t.z,1) z=plus(t.y,1) } omit {z}",
+    ] {
+        let mut source = repo(&format!("external raw:{{id:int x:int}} {s}"));
+        for (name, data) in tl_lang::generate(&source).unwrap() {
+            source.add(&name, data);
+        }
+        assert!(Frontend::new(no_sql).compile(&source).is_err(), "{s}");
+    }
+}

@@ -6,7 +6,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io,
     os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
-    path::{Path, PathBuf},
+    path::Path,
     sync::Arc,
     time::Duration,
 };
@@ -32,8 +32,8 @@ struct Binding {
 }
 
 struct SocketOwner {
-    _lock: File,
-    socket: PathBuf,
+    lock: File,
+    socket: tl_net::HostSocket,
     inode: u64,
 }
 
@@ -45,6 +45,9 @@ impl Drop for SocketOwner {
         {
             let _ = fs::remove_file(&self.socket);
         }
+        // A child being launched can retain a copy until exec. Finish
+        // socket cleanup under the lock before allowing a new owner.
+        let _ = self.lock.unlock();
     }
 }
 
@@ -80,7 +83,7 @@ fn acquire(root: &Path) -> Result<Option<File>> {
 }
 
 fn bind(root: &Path, lock: File) -> Result<Binding> {
-    let socket = root.join("host.sock");
+    let socket = tl_net::HostSocket::new(root)?;
     match fs::symlink_metadata(&socket) {
         Ok(m) if m.file_type().is_socket() && m.uid() == geteuid().as_raw() => {
             fs::remove_file(&socket).map_err(runtime)?;
@@ -91,7 +94,7 @@ fn bind(root: &Path, lock: File) -> Result<Binding> {
     }
     let listener = UnixListener::bind(&socket).map_err(runtime)?;
     let inode = fs::symlink_metadata(&socket).map_err(runtime)?.ino();
-    let owner = SocketOwner { _lock: lock, socket, inode };
+    let owner = SocketOwner { lock, socket, inode };
     fs::set_permissions(&owner.socket, fs::Permissions::from_mode(0o600)).map_err(runtime)?;
     Ok(Binding { listener, _owner: owner })
 }
@@ -151,12 +154,13 @@ async fn open(root: &Path) -> Result<Project<Local>> {
     while store.sweep(&mut delete).await? > 0 {}
     // The launcher binds this private process to the checkout at spawn.
     // A public operation cannot change the directory or supply a host path.
-    Project::new(store, std::env::current_dir().map_err(runtime)?)
+    Project::new(store, std::env::current_dir().map_err(runtime)?, root.into())
 }
 
 struct LocalRegistry {
     project: Project<Local>,
     principal: String,
+    allowed: &'static [Permission],
 }
 
 impl Registry for LocalRegistry {
@@ -168,7 +172,10 @@ impl Registry for LocalRegistry {
         store: &StoreId,
         permission: Permission,
     ) -> Result<Authorized<'_, Self::Owner>> {
-        if credential.0 != self.principal || store != self.project.store() || permission != Permission::Read {
+        if credential.0 != self.principal
+            || store != self.project.store()
+            || !self.allowed.contains(&permission)
+        {
             return Err(Error::PermissionDenied("unauthorized project operation".into()));
         }
         Ok((&self.project, Caller { principal: self.principal.clone(), store: store.clone() }))
@@ -177,7 +184,13 @@ impl Registry for LocalRegistry {
 
 /// Run the private role of the launcher. A competing opener connects to the
 /// winner. Never inherit a terminal session, client input or a Git checkout lock.
-pub fn serve_local(root: &Path) -> Result<()> {
+pub fn serve_local(
+    root: &Path,
+    launch: tl_coord::Launch<Local>,
+    build: tl_coord::Build,
+    actor: tl_coord::StartActor<Local>,
+    query: impl FnOnce() -> Result<tl_coord::QueryNode<Local>>,
+) -> Result<()> {
     rustix::process::setsid().map_err(runtime)?;
     // Set before starting runtime threads. The launcher may have inherited
     // a group-writable umask unsuitable for the catalog and payloads.
@@ -191,7 +204,8 @@ pub fn serve_local(root: &Path) -> Result<()> {
     executor.block_on(async {
         let mut term = signal(SignalKind::terminate()).map_err(runtime)?;
         let mut interrupt = signal(SignalKind::interrupt()).map_err(runtime)?;
-        let project = open(root).await?;
+        let project =
+            open(root).await?.with_node(launch, Some(build)).with_actor_node(actor).with_query_node(query()?);
         let binding = bind(root, lock)?;
         serve(binding, project, async {
             tokio::select! { _ = term.recv() => (), _ = interrupt.recv() => () }
@@ -205,13 +219,18 @@ async fn serve(binding: Binding, project: Project<Local>, shutdown: impl Future<
     let principal = format!("uid:{uid}");
     let caller = Caller { principal: principal.clone(), store: project.store().clone() };
     let mut work = project.health(&caller)?;
-    let registry = Arc::new(LocalRegistry { project, principal });
+    let registry = Arc::new(LocalRegistry {
+        project,
+        principal,
+        allowed: &[Permission::Read, Permission::Run, Permission::Edit],
+    });
     let mut sessions = JoinSet::new();
     let (stop, _) = watch::channel(());
     let mut idle = Instant::now() + IDLE;
+    let busy = |state: &tl_api::Health| state.active_queries != 0 || state.active_runs != 0;
     tokio::pin!(shutdown);
     loop {
-        let quiet = sessions.is_empty() && work.borrow_and_update().active_queries == 0;
+        let quiet = sessions.is_empty() && !busy(&work.borrow_and_update());
         tokio::select! {
             biased;
             () = &mut shutdown => break,
@@ -247,7 +266,7 @@ async fn serve(binding: Binding, project: Project<Local>, shutdown: impl Future<
     if tokio::time::timeout(Duration::from_secs(2), drain).await.is_err() {
         sessions.shutdown().await;
     }
-    while work.borrow_and_update().active_queries != 0 {
+    while busy(&work.borrow_and_update()) {
         work.changed().await.map_err(runtime)?;
     }
     Ok(())

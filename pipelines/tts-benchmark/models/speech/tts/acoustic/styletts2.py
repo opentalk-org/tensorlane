@@ -12,7 +12,6 @@ per-row ``torch.Generator`` noise, and FP32 decoder).
 
 from __future__ import annotations
 
-import math
 import re
 from pathlib import Path
 from typing import Literal
@@ -25,6 +24,7 @@ from ....common.runtime import (
     resolve_device_dtype,
 )
 from ..provider_batches import excitation_noise, styles_for_references
+from .style_diffusion import _sample_style_diffusion_batch
 
 WEIGHTS_REL = "Models/LibriTTS/epochs_2nd_00020.pth"
 CONFIG_REL = "Models/LibriTTS/config.yml"
@@ -231,53 +231,6 @@ class StyleTTS2:
         self._text_cleaner = TextCleaner()
         self._sigma_schedule = KarrasSchedule(sigma_min=0.0001, sigma_max=3.0, rho=9.0)
 
-    def _sample_style_diffusion_batch(self, bert_dur, ref_s, generators: list):
-        """Batched ADPM2 style diffusion with per-row ``torch.Generator`` noise."""
-        import torch
-
-        assert self._parts is not None and self._sigma_schedule is not None and self._device is not None
-        device = self._device
-        denoise_fn = self._parts["diffusion"].diffusion.denoise_fn
-        sigmas = self._sigma_schedule(self.diffusion_steps, device)
-
-        def _per_row_randn():
-            return torch.stack(
-                [torch.randn((1, 256), generator=g, device=device, dtype=torch.float32) for g in generators],
-                dim=0,
-            )
-
-        x = sigmas[0] * _per_row_randn()
-        for step_i in range(self.diffusion_steps - 1):
-            sigma = float(sigmas[step_i].item())
-            sigma_next = float(sigmas[step_i + 1].item())
-            sigma_up = math.sqrt(sigma_next**2 * (sigma**2 - sigma_next**2) / sigma**2)
-            sigma_down = math.sqrt(sigma_next**2 - sigma_up**2)
-            sigma_mid = 0.5 * (sigma + sigma_down)
-
-            with autocast_ctx(device, self._dtype):
-                denoised = denoise_fn(
-                    x,
-                    sigma=sigma,
-                    embedding=bert_dur,
-                    embedding_scale=self.embedding_scale,
-                    features=ref_s,
-                ).float()
-            d = (x - denoised) / sigma
-            x_mid = x + d * (sigma_mid - sigma)
-            with autocast_ctx(device, self._dtype):
-                denoised_mid = denoise_fn(
-                    x_mid,
-                    sigma=sigma_mid,
-                    embedding=bert_dur,
-                    embedding_scale=self.embedding_scale,
-                    features=ref_s,
-                ).float()
-            d_mid = (x_mid - denoised_mid) / sigma_mid
-            x = x + d_mid * (sigma_down - sigma)
-            if sigma_up > 0.0:
-                x = x + _per_row_randn() * sigma_up
-        return x.squeeze(1)
-
     def _forward_batch(self, token_seqs: list[list[int]], ref_styles: list, seeds: list[int]) -> list:
         """True batched StyleTTS 2 forward pass (packed BiLSTM, length-bucketed diffusion/decoder)."""
         import torch
@@ -314,7 +267,7 @@ class StyleTTS2:
             b_gens = [generators[i] for i in indices]
             b_bert = bert_dur.index_select(0, idx_t)[:, :tok_len, :].to(dtype=self._dtype)
             b_ref = ref_s.index_select(0, idx_t).to(dtype=self._dtype)
-            s_pred[idx_t] = self._sample_style_diffusion_batch(b_bert, b_ref, b_gens)
+            s_pred[idx_t] = _sample_style_diffusion_batch(self, b_bert, b_ref, b_gens)
 
         ref = self.alpha * s_pred[:, :128] + (1.0 - self.alpha) * ref_s[:, :128]
         s = self.beta * s_pred[:, 128:] + (1.0 - self.beta) * ref_s[:, 128:]

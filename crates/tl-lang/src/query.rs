@@ -13,11 +13,13 @@ use sqlparser::{
 };
 use std::ops::ControlFlow;
 use tl_core::{Error, Map, Result, Set, digest, invalid};
-use tl_graph::{Field, OpKind, OpNode, PersistMode, PortRef, Schema, SqlSpec, TypeSpec, lineage};
+use tl_graph::{Field, OpKind, OpNode, PersistMode, PortRef, Schema, SqlSpec, lineage};
 
 mod dependencies;
 pub(crate) use dependencies::dependencies;
 mod scope;
+mod template;
+pub(crate) use template::tokens as sql_tokens;
 mod visit;
 mod wildcard;
 
@@ -32,6 +34,7 @@ struct Analysis<'a> {
     sources: Vec<Source<'a>>,
     global: bool,
     complex: bool,
+    computed: bool,
     scopes: Vec<scope::Scope>,
     ctes: Map<String, (String, Vec<String>)>,
 }
@@ -42,7 +45,9 @@ fn syntax(e: impl std::fmt::Display) -> Error {
 
 fn interpolate(src: &str, mut bind: impl FnMut(&mut Vec<Token>, String) -> Result<()>) -> Result<Vec<Token>> {
     let dialect = GenericDialect;
-    let mut tokens = Tokenizer::new(&dialect, src).tokenize().map_err(syntax)?.into_iter();
+    let mut input = Vec::new();
+    sql_tokens(src, &mut input)?;
+    let mut tokens = input.into_iter().map(|t| t.token);
     let mut bound = Vec::new();
     while let Some(token) = tokens.next() {
         if let Token::Placeholder(ref p) = token {
@@ -59,10 +64,7 @@ fn interpolate(src: &str, mut bind: impl FnMut(&mut Vec<Token>, String) -> Resul
                 }
             }
             match body.as_slice() {
-                [Token::Word(w)] if w.quote_style == Some('"') => {
-                    let text: String = serde_json::from_str(&format!("\"{}\"", w.value)).map_err(syntax)?;
-                    bound.push(Token::SingleQuotedString(text))
-                }
+                [Token::SingleQuotedString(_)] => bound.extend(body),
                 [Token::Word(w)] if matches!(w.value.as_str(), "true" | "false" | "none") => {
                     bound.push(Token::make_keyword(match w.value.as_str() {
                         "true" => "TRUE",
@@ -70,7 +72,7 @@ fn interpolate(src: &str, mut bind: impl FnMut(&mut Vec<Token>, String) -> Resul
                         _ => "NULL",
                     }));
                 }
-                [Token::Number(..), ..] | [Token::Minus, Token::Number(..), ..] => {
+                [Token::Number(..)] | [Token::Minus, Token::Number(..)] => {
                     let raw: String = body.iter().map(ToString::to_string).collect();
                     let n = crate::syntax::canonical_number(&raw)
                         .ok_or_else(|| invalid("invalid numeric SQL literal"))?;
@@ -154,6 +156,7 @@ fn statement(bound: Vec<Token>) -> Result<Box<Query>> {
         Parser::new(&GenericDialect).with_tokens(bound).parse_statements().map_err(syntax)?;
     if statements.len() == 1
         && let Some(Statement::Query(q)) = statements.pop()
+        && !matches!(&*q.body, SetExpr::Values(_))
     {
         return Ok(q);
     }
@@ -165,6 +168,7 @@ pub fn lower(
     tables: &Map<String, PortRef>,
     constants: &Map<usize, String>,
     validator: &dyn SqlLogicalValidator,
+    origins: &mut Set<String>,
 ) -> Result<OpNode> {
     let mut analysis = Analysis::default();
     let mut ast = parse(src, tables, constants, &mut analysis)?;
@@ -175,6 +179,7 @@ pub fn lower(
     let mut columns = Vec::new();
     let mut system_inputs = Set::new();
     for (i, source) in analysis.sources.into_iter().enumerate() {
+        source.table.collect_origins(origins, source.columns.iter().map(String::as_str));
         let slot = format!("$in{i}");
         let mut fields = source.table.schema.clone();
         if !source.system.is_empty() {
@@ -203,11 +208,35 @@ pub fn lower(
             return Err(invalid(format!("duplicate SQL output column {}", field.name)));
         }
     }
-    let mask = !analysis.complex && matches!(&*ast.body, SetExpr::Select(s) if s.selection.is_some());
-    let op_hash = digest("sql", [ast.to_string()]);
+    let projection = columns.len() == 1
+        && !analysis.complex
+        && matches!(&*ast.body,SetExpr::Select(s) if s.from.len()==1 && s.top.is_none() && s.having.is_none() && s.qualify.is_none());
+    let filtered = projection && matches!(&*ast.body,SetExpr::Select(s) if s.selection.is_some());
+    let aligned = projection && !filtered;
+    let computed_filter = filtered && analysis.computed;
+    let mask = filtered && !analysis.computed;
+    // Older unfiltered projections allocated new row identities.
+    let op_hash = digest(
+        if aligned {
+            "sql-projection"
+        } else if computed_filter {
+            "sql-computed-filter"
+        } else {
+            "sql"
+        },
+        [ast.to_string()],
+    );
     Ok(OpNode {
         id: lineage(&op_hash, &inputs),
-        kind: OpKind::Sql(SqlSpec { query, columns, system_inputs, mask, incremental: !analysis.global }),
+        kind: OpKind::Sql(SqlSpec {
+            query,
+            columns,
+            system_inputs,
+            mask,
+            aligned,
+            computed_filter,
+            incremental: !analysis.global,
+        }),
         inputs,
         outputs: Map::from([(String::new(), schema)]),
         actors: vec![],

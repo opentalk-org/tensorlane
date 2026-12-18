@@ -259,3 +259,40 @@ fn a_missing_comparison_certificate_requires_full_input() -> Result<()> {
     assert!(matches!(p.stages[1].volume, WorkVolume::Exact { rows_upper_bound: ROWS, .. }));
     Ok(())
 }
+
+#[test]
+fn rejected_column_masks_leave_the_same_frontier_retryable() -> Result<()> {
+    let (req, input, ids) = chain();
+    let (base, mut facts) = edited(&req, &input, &ids, 4)?;
+    facts.epoch = 1;
+    for proof in facts.certificates.values_mut() {
+        proof.checked_epoch = facts.epoch;
+    }
+    let mut p = plan(&req, &base, facts)?;
+    let mut valid = finish(&p, 0, "new");
+    valid.proof.checked_epoch = 1;
+    valid.changes.insert(String::new(), delta(&ids[0].0, "new", 3));
+    for case in 0..8 {
+        let mut bad = valid.clone();
+        let change = bad.changes.get_mut("").unwrap();
+        let mut fields = vec![0];
+        let mut index = delta("old", "mask", 1).selection;
+        match case {
+            0 => fields.clear(),
+            1 => fields.push(0),
+            2 => fields[0] = 9,
+            3 => index.generation += 1,
+            4 => index.rows = 0,
+            5 => index.rows = 3,
+            6 => index.units = 2,
+            _ => index.root.clone_from(&change.selection.root),
+        }
+        change.columns.insert(fields, index);
+        assert!(matches!(p.complete_stage(bad), Err(Error::PlanStale)), "case {case}");
+        assert!(p.resolved.nodes[&ids[0]].execution.is_none());
+        assert!(matches!(p.stages[1].work, WorkKind::Dynamic));
+    }
+    assert_eq!(p.complete_stage(valid)?, [1]);
+    sparse(&p, 1, 3, "positions-new");
+    Ok(())
+}

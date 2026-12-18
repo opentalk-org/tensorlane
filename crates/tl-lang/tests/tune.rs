@@ -366,3 +366,15 @@ fn invalid_batch_modes_and_overrides_are_rejected() {
         assert!(Frontend::new(no_sql).compile(&repo(&src)).is_err(), "{body}");
     }
 }
+
+#[test]
+fn logical_batch_override_follows_projected_aliases() {
+    for view in ["base pick { value }", "wrapped(base) pick { value }"] {
+        let c = batch_graph(&format!(
+            "fn wrapped(t) {{return t}} let base=total(t, @batch=2) let shown={view} tune shown {{batch=3}}"
+        ));
+        let row = &c.names.tables["main.tlane:shown"].row;
+        assert_eq!(row, &c.names.tables["main.tlane:base"].row);
+        window(&c.graph.nodes[&row.node], 0, 3);
+    }
+}

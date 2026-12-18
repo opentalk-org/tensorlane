@@ -3,8 +3,9 @@
 #![forbid(unsafe_code)]
 use serde::{Deserialize, Serialize};
 use tl_core::{Error, Hash, Map, Result, Set, digest};
-
 mod bindings;
+mod schema;
+pub use schema::{ROW_COLUMNS, SYSTEM_COLUMNS, can_widen, system_type};
 /// A checked graph and its local names. Only the graph crosses the persistence boundary.
 #[derive(Clone, Debug)]
 pub struct Compilation {
@@ -16,6 +17,9 @@ pub type NodeId = LineageId;
 pub type ActorId = Hash;
 pub type PortId = String;
 pub type SlotKey = String;
+/// A logical ordering edge. Its value is the preceding actor execution,
+/// never a row domain or argument in the current call.
+pub const ACTOR_STATE: &str = "$actor";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -59,6 +63,9 @@ impl InputRef {
 
 #[derive(Clone, Debug, Default)]
 pub struct PortRef {
+    /// Source origins belong to occurrences. Equal lineages can have different store policies.
+    pub origins: Set<String>,
+    pub column_origins: Map<String, Set<String>>,
     pub row: InputRef,
     pub columns: Map<String, InputRef>,
     pub schema: Schema,
@@ -68,6 +75,12 @@ pub struct PortRef {
 /// Deliberately non-serializable. Display names never become catalog keys.
 #[derive(Clone, Debug, Default)]
 pub struct SourceMap {
+    /// Only a declaration can authorize edits. Aliases never enter this set.
+    pub editable: Set<String>,
+    pub actors: Map<String, ActorId>,
+    /// An unselected historical occurrence cannot label a resolved result
+    /// merely because the same two names are aliases in today's source.
+    pub unresolved: Set<String>,
     /// Local binding names for resolving historical references in archived source.
     pub historical: Map<NodeId, Set<String>>,
     pub tables: Map<String, PortRef>,
@@ -115,9 +128,23 @@ pub struct ActorSpec {
 #[serde(deny_unknown_fields)]
 pub enum InputSpec {
     Editable,
-    Inline(Vec<Vec<String>>),
-    External { format: String, uri: String },
-    Version { source: TargetPort, reference: String },
+    Inline(std::sync::Arc<Vec<Vec<String>>>),
+    External {
+        format: String,
+        uri: String,
+    },
+    Version {
+        source: TargetPort,
+        reference: String,
+    },
+    /// The archived port is already in its own KEEP namespace. A current
+    /// branch-local KEEP cannot rewrite this producer.
+    PinnedVersion {
+        source: TargetPort,
+        commit: String,
+        reference: String,
+        sites: Set<u64>,
+    },
     Feedback(usize),
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -125,11 +152,24 @@ pub enum InputSpec {
 pub struct SqlSpec {
     pub query: String,
     pub incremental: bool,
+    /// A filtered direct column projection.
     pub mask: bool,
+    /// Row-local expressions with a WHERE clause retain membership,
+    /// but their output values cannot be read from the parent columns.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub computed_filter: bool,
+    /// Simple column projection with exactly one output per input in input order.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub aligned: bool,
     pub columns: Vec<Vec<String>>,
     /// Source slots whose system fields contribute observable provenance.
     #[serde(default, skip_serializing_if = "Set::is_empty")]
     pub system_inputs: Set<SlotKey>,
+}
+impl SqlSpec {
+    pub fn filtered(&self) -> bool {
+        self.mask || self.computed_filter
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -203,21 +243,6 @@ pub struct LoopBindings {
     pub exports: Map<PortId, LoopExport>,
     pub stop_inputs: Map<SlotKey, InputRef>,
     pub feedback: Vec<InputRef>,
-}
-impl LoopBindings {
-    pub fn hash(&self, max: Option<u32>, stop: Option<&str>) -> Hash {
-        self.binding_hash(max, stop)
-    }
-    pub fn captures(&self, body: &DesiredGraph) -> Map<SlotKey, InputRef> {
-        self.outer_inputs(body)
-    }
-    pub fn inputs_mut(&mut self) -> impl Iterator<Item = &mut InputRef> {
-        self.exports
-            .values_mut()
-            .flat_map(|out| std::iter::once(&mut out.row).chain(&mut out.columns))
-            .chain(self.stop_inputs.values_mut())
-            .chain(&mut self.feedback)
-    }
 }
 
 // Invocation domains refer to slots in OpNode.inputs.
@@ -306,54 +331,7 @@ pub enum Projection {
     Record(String, Map<String, SlotKey>),
 }
 
-impl CallSpec {
-    pub fn vectorized(&self) -> bool {
-        self.args.values().any(|arg| matches!(arg, Arg::Input { delivery: Delivery::Batch, .. }))
-    }
-
-    /// Aligned columns share a domain. A cogroup supplies one domain per
-    /// independent input and uses the union of their ordered key tuples.
-    pub fn participants(&self) -> impl Iterator<Item = &SlotKey> {
-        self.args.values().filter_map(|arg| match arg {
-            Arg::Input { domain, delivery: Delivery::List | Delivery::Iterator, .. } => Some(domain),
-            _ => None,
-        })
-    }
-
-    pub fn group_slot(domain: &str, position: usize) -> SlotKey {
-        format!("{domain}.by:{position}")
-    }
-}
-
-impl OpNode {
-    /// Named alternatives filter rows by record type. Numeric ports of a
-    /// positional tuple preserve alignment unless delivery is Independent.
-    pub fn routes_alternatives(&self) -> bool {
-        matches!(self.kind, OpKind::Compute { .. })
-            && self.outputs.len() > 1
-            && !self.outputs.contains_key("0")
-    }
-
-    pub fn has_side_inputs(&self) -> bool {
-        self.inputs.keys().any(|slot| slot.starts_with("side:"))
-    }
-
-    /// Domain and key slots drive the call. A side input and its projections
-    /// are dependencies outside the driving domain.
-    pub fn input_delivery(&self, slot: &str) -> Option<Delivery> {
-        let OpKind::Compute { call, .. } = &self.kind else { return None };
-        let mut path = slot.strip_prefix("side:").unwrap_or(slot).split('.');
-        let mut arg = call.args.get(path.next()?)?;
-        loop {
-            arg = match arg {
-                Arg::Input { delivery, .. } => return Some(*delivery),
-                Arg::Record(_, fields) => fields.get(path.next()?)?,
-                Arg::List(items) | Arg::Tuple(items) => items.get(path.next()?.parse::<usize>().ok()?)?,
-                _ => return None,
-            };
-        }
-    }
-}
+mod delivery;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TypeSpec {
@@ -380,18 +358,5 @@ pub type Schema = Vec<Field>;
 impl Field {
     pub fn new(name: impl Into<String>, ty: TypeSpec) -> Self {
         Self { name: name.into(), ty, key: false }
-    }
-}
-impl TypeSpec {
-    pub fn accepts(&self, source: &Self) -> bool {
-        if self == source {
-            return true;
-        }
-        match (self, source) {
-            (Self::Float, Self::Int) => true,
-            (Self::List(a), Self::List(b)) | (Self::Nullable(a), Self::Nullable(b)) => a.accepts(b),
-            (Self::Nullable(a), b) => a.accepts(b),
-            _ => false,
-        }
     }
 }

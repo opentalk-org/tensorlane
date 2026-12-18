@@ -18,6 +18,7 @@ pub fn task(shape: ComputeShape) -> (OpNode, StageWork, Set<UnitKey>) {
         _ => panic!("unexpected branch"),
     };
     let stage = StageWork {
+        value_policy: None,
         node_id: op.id.clone(),
         lineage_hash: op.id.0.clone(),
         canonical_op_hash: op.op_hash.clone(),

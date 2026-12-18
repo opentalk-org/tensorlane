@@ -163,6 +163,24 @@ fn rust_unused_parameter_is_advisory() {
 }
 
 #[test]
+fn rust_unused_parameter_targets_the_declared_function() {
+    for (name, spelling) in [("match", "r#match"), ("cost", "cost")] {
+        let mut v = input(&format!("from \"entry.rs\" import {name}\nlet a=[1] let b={name}(a.value)"));
+        let code = format!(
+            "// fn {spelling}\r\npub fn {name}ing()->i64 {{ 1 }}\r\npub async fn {spelling}(r#type:i64)->i64 {{ 2 }}"
+        );
+        v.add("entry.rs", code.as_str());
+        let checked = Frontend::new(no_sql).check(&v).unwrap();
+        assert!(checked.compilation.is_some(), "{:?}", checked.diagnostics);
+        let [warning] = checked.diagnostics.as_slice() else { panic!("{:?}", checked.diagnostics) };
+        assert_eq!(warning.code, "unused-parameter");
+        assert_eq!(warning.message, format!("unused parameter type in {name}"));
+        assert_eq!(warning.line, 3);
+        assert_eq!(warning.offset, code.rfind(name).unwrap());
+    }
+}
+
+#[test]
 fn editor_stops_between_views_when_the_snapshot_is_withdrawn() {
     use std::cell::Cell;
     use tl_core::{Map, Result, invalid};

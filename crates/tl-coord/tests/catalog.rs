@@ -100,7 +100,7 @@ async fn publish(s: &Store<Local>, p: ExecutionPlan, run: &str) -> Result<()> {
         git_sha: tl_core::digest("git-fixture", [run])[..40].into(),
         ..Default::default()
     };
-    s.begin_run(&head, &git, head.expected.clone())?;
+    s.begin_run(&head, &git, head.expected.clone(), None)?;
     let manifest = CommitManifest {
         nodes: p.resolved.nodes,
         targets: p.targets,
@@ -230,7 +230,7 @@ async fn stale_seal_cannot_be_published_after_an_edit() -> Result<()> {
     replace(&s, &source, 0, "input changed").await?;
     let head = s.head("main")?;
     let git = GitRun { run_id: "stale".into(), git_sha: "1".repeat(40), ..Default::default() };
-    s.begin_run(&head, &git, head.expected.clone())?;
+    s.begin_run(&head, &git, head.expected.clone(), None)?;
     let mut manifest = CommitManifest {
         nodes: s.snapshot("main")?.nodes,
         targets: vec![TargetPort { node: output, port: None }],
@@ -250,3 +250,49 @@ async fn stale_seal_cannot_be_published_after_an_edit() -> Result<()> {
 
 #[path = "catalog/preview.rs"]
 mod preview;
+
+#[path = "catalog/coverage.rs"]
+mod coverage;
+
+#[path = "catalog/edits.rs"]
+mod changed;
+
+#[path = "catalog/ordinal.rs"]
+mod ordinal;
+
+#[path = "catalog/field_groups.rs"]
+mod field_groups;
+#[path = "catalog/stream_edits.rs"]
+mod stream_edits;
+
+#[tokio::test]
+async fn withdrawn_output_blocks_reset_without_poisoning_earlier_source() -> Result<()> {
+    use tl_store::{RefEdit, References};
+    let (_root, s) = catalog();
+    let (req, source, id) = audio::clips();
+    initialize(&s, &req, &source).await?;
+    let original = s.head("main")?.expected.unwrap();
+    let mut p = prepare(&s, &req).await?;
+    finish(&s, &mut p, 0, &source, "b").await?;
+    let execution = p.resolved.nodes[&id].execution.clone().unwrap();
+    publish(&s, p, "identity").await?;
+    let produced = s.head("main")?.expected.unwrap();
+    s.evict(&execution, "", s.head("main")?.eviction_epoch)?;
+    replace(&s, &source, 1, "label").await?;
+    let partial = s.head("main")?.expected.unwrap();
+    replace(&s, &source, 1, "next").await?;
+    let reset = |to: String| RefEdit::Reset { head: s.head("main").unwrap(), to };
+    let initial = s.head("main")?;
+    let requests = s.traffic().requests;
+    for target in [&produced, &partial] {
+        assert!(matches!(s.edit_ref(reset(target.clone())).await, Err(tl_core::Error::VersionGone(_))));
+        assert_eq!(initial, s.head("main")?);
+    }
+    assert_eq!(s.edit_ref(reset(original.clone())).await?, Some(original));
+    assert_eq!(s.traffic().requests, requests);
+    Ok(())
+}
+
+fn query_worker() -> Result<tl_coord::QueryNode<Local>> {
+    Ok(Arc::new(tl_node::query_worker(256 << 20, 2)?))
+}

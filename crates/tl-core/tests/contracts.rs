@@ -40,3 +40,13 @@ fn streamed_fields_preserve_the_framed_identity() {
     }
     assert_eq!(hash.finish(), digest("order", (0..10_000u64).map(u64::to_le_bytes)));
 }
+
+#[test]
+fn debug_output_applies_the_same_redaction_inside_results() {
+    let error = Error::Runtime("payload /home/private/clip.wav".into()).context("jobs/main.tlane:score");
+    let result: tl_core::Result<()> = Err(error.clone());
+    for text in [format!("{error:?}"), format!("{result:#?}")] {
+        assert!(text.contains("jobs/main.tlane:score"));
+        assert!(!text.contains("private"), "unsafe diagnostic");
+    }
+}

@@ -1,6 +1,12 @@
 use super::{Compiler, Field, Map, OutputDelivery, Result, Schema, TypeSpec, invalid};
 use crate::leaf::Annotation;
 
+pub(super) struct Outputs {
+    pub delivery: OutputDelivery,
+    pub fields: Map<String, Schema>,
+    pub records: Map<String, String>,
+}
+
 impl Compiler<'_> {
     pub(super) fn outputs(
         &self,
@@ -8,7 +14,7 @@ impl Compiler<'_> {
         annotation: Annotation,
         vectorized: bool,
         keys: &Schema,
-    ) -> Result<(OutputDelivery, Map<String, Schema>)> {
+    ) -> Result<Outputs> {
         use Annotation::*;
         let logical = if vectorized { remove_batch(annotation)? } else { annotation };
         let (delivery, item) = match logical {
@@ -34,9 +40,14 @@ impl Compiler<'_> {
             one => vec![(String::new(), one)],
         };
         let mut outputs = Map::new();
+        let mut records = Map::new();
         for (port, part) in ports {
             let fields = match part.cell()? {
-                TypeSpec::Named(name) => self.idx.record(file, &name)?,
+                TypeSpec::Named(name) => {
+                    let schema = self.idx.leaf_record(file, &name)?;
+                    records.insert(port.clone(), name);
+                    schema
+                }
                 ty => vec![Field::new("value", ty)],
             };
             if let Some(key) = keys.iter().find(|k| fields.iter().any(|f| f.name == k.name)) {
@@ -49,7 +60,7 @@ impl Compiler<'_> {
             schema.extend(fields);
             outputs.insert(port, schema);
         }
-        Ok((delivery, outputs))
+        Ok(Outputs { delivery, fields: outputs, records })
     }
 }
 
@@ -79,7 +90,7 @@ impl Compiler<'_> {
         binding: &crate::Binding,
     ) -> Result<()> {
         let first = crate::key(file, &binding.names[0]);
-        let node = self.call(&first, op, args, None)?;
+        let (node, origins) = self.call(&first, op, args, None)?;
         let positional = node.outputs.contains_key("0");
         if positional != binding.variants.is_empty() {
             return Err(invalid("bind tuples by position and union alternatives by record type"));
@@ -93,12 +104,8 @@ impl Compiler<'_> {
             binding
                 .variants
                 .iter()
-                .map(|name| {
-                    let full = self.idx.resolve(file, name);
-                    let (_, record) = crate::split(&full);
-                    record.to_owned()
-                })
-                .collect()
+                .map(|name| Ok(self.idx.record_definition(file, name)?.0.clone()))
+                .collect::<Result<Vec<_>>>()?
         };
         if ports.iter().collect::<crate::Set<_>>().len() != ports.len()
             || ports.iter().any(|name| !node.outputs.contains_key(name))
@@ -113,12 +120,16 @@ impl Compiler<'_> {
         for (i, (name, port)) in binding.names.iter().zip(ports).enumerate() {
             let target = crate::key(file, name);
             let fields = schemas.remove(&port).expect("checked output port");
+            if !positional {
+                self.records.insert(target.clone(), port.clone());
+            }
             let mut table = crate::port(crate::InputRef { port: Some(port), ..row.clone() }, fields);
+            table.origins.clone_from(&origins);
             table.ephemeral = binding.temp;
             if aligned && i != 0 {
                 self.alias(&target, &first);
             }
-            self.map.tables.insert(target, table);
+            self.bind_table(target, table);
         }
         Ok(())
     }

@@ -2,7 +2,7 @@
 //! Reads the supplied Vfs and calls a schema validator. No direct filesystem, network or store access.
 #![doc = include_str!("../tests/boundaries.md")]
 #![forbid(unsafe_code)]
-pub use leaf::PythonSyntax;
+pub use leaf::{PythonSyntax, rust_worker};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tl_core::{Hash, Map, Result};
@@ -43,15 +43,30 @@ impl<S: SqlLogicalValidator> Frontend<S> {
     /// Check the full repository. Every SQL view uses this frontend's validator.
     /// Editors can pass the returned names to `editor_request` for the same snapshot.
     pub fn compile(&mut self, snapshot: &dyn Vfs) -> Result<Compilation> {
-        self.cache
-            .with_sources(snapshot, |sources| build(sources, &self.sql, &mut Diagnostics::default(), false))
+        self.lower(snapshot, false)
+    }
+
+    /// Keep historical occurrences distinct until the planner binds their
+    /// archived ports. The resulting local slots must be resolved before use.
+    pub fn compile_proposal(&mut self, snapshot: &dyn Vfs) -> Result<Compilation> {
+        self.lower(snapshot, true)
+    }
+
+    fn lower(&mut self, snapshot: &dyn Vfs, proposal: bool) -> Result<Compilation> {
+        self.cache.with_sources(snapshot, |sources| {
+            build(sources, &self.sql, &mut Diagnostics::default(), None, proposal)
+        })
     }
 
     /// Use the same compiler with additional diagnostics for check and the editor.
     pub fn check(&mut self, snapshot: &dyn Vfs) -> Result<Check> {
+        self.check_with(snapshot, &mut |_| {})
+    }
+
+    fn check_with(&mut self, snapshot: &dyn Vfs, record: &mut dyn FnMut(&SourceMap)) -> Result<Check> {
         self.cache.with_sources(snapshot, |sources| {
             let mut out = Diagnostics::default();
-            let compilation = match build(sources, &self.sql, &mut out, true) {
+            let compilation = match build(sources, &self.sql, &mut out, Some(record), false) {
                 Ok(checked) => Some(checked),
                 Err(error) => {
                     sources.ensure_current()?;
@@ -132,7 +147,7 @@ pub fn editor_request(
 }
 
 // Tracked project configuration
-pub use config::reference as valid_reference;
+pub use config::{project_pins, reference as valid_reference};
 
 /// Apply the machine fallback only when the tracked project omits a branch.
 pub fn project_manifest(vfs: &dyn Vfs, fallback: Option<&str>) -> Result<Manifest> {
@@ -165,7 +180,10 @@ pub fn lock(vfs: &dyn Vfs, cfg: &Manifest) -> Result<Lock> {
 /// Require every package input and generated lock, including workspaces
 /// omitted from an otherwise valid lock file.
 pub fn verify_lock(vfs: &dyn Vfs, cfg: &Manifest, pins: &Lock) -> Result<()> {
-    let inputs = package_inputs(vfs, cfg)?;
+    verify_inputs(&package_inputs(vfs, cfg)?, pins)
+}
+
+fn verify_inputs(inputs: &PackageInputs, pins: &Lock) -> Result<()> {
     for path in inputs.hashes.keys().chain(inputs.outputs.values()) {
         if !pins.packages.contains_key(path) {
             return Err(invalid(format!("{path}: missing package pin, use tl check --update-lock")));

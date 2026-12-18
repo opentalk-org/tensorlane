@@ -31,7 +31,7 @@ async fn interrupted_runs_are_recovered_in_pages_once_without_advancing_main() -
     for i in 0..130 {
         let run_id = format!("run-{i}");
         let git_sha = digest("revision", [&run_id])[..40].to_owned();
-        owner.begin_run(&main, &GitRun { run_id, git_sha, ..Default::default() }, None)?;
+        owner.begin_run(&main, &GitRun { run_id, git_sha, ..Default::default() }, None, None)?;
     }
     assert!(matches!(owner.recover_local_runs(), Err(Error::PlanStale)));
     drop(owner);

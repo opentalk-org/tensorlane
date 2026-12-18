@@ -34,7 +34,7 @@ mkdir -p "$config/plugin" "$config/parser" "$config/queries/tlane"
 cp editors/neovim/tlane.lua "$config/plugin/"
 cd editors/tree-sitter-tlane
 ./node_modules/.bin/tree-sitter generate --abi 14
-cc -O2 -shared -fPIC -Isrc src/parser.c -o "$config/parser/tlane.so"
+cc -O2 -shared -fPIC -Isrc src/parser.c src/scanner.c -o "$config/parser/tlane.so"
 cp queries/*.scm "$config/queries/tlane/"
 ```
 
@@ -58,31 +58,48 @@ For SSH, containers or WSL, install the CLI on the remote host. Set `tensorlane.
 in that host's settings to use a specific absolute path. Changing it restarts the server.
 After installing the CLI, run **Tensorlane: Restart Language Server** to retry discovery.
 
-The build copies the Workbench parser, highlighting query and graph assets into the extension.
+Build `tl` from the same checkout as the extension. The local inspector uses its
+private editor protocol. To run Python operations the owner needs the
+[installed Python worker](../docs/cli.md#walkthrough) in its environment.
 
-- **Show Pipeline Graph** opens a local snapshot. Click an operation to reveal its declaration.
-- **Check Project** checks the saved project. **Generate Types and Check** writes generated types.
-- **Preview Stored Table (CLI)** runs a read-only `tl sql` query for three rows against the configured
-  CLI store. It shows a separate timestamped sample. SQL alone cannot verify a live hover.
-- **Connect Workbench** takes an origin, optional hosted project and session token. Use HTTPS
-  or loopback HTTP. Tokens stay in memory. The browser inspector authenticates separately.
-- Select a branch or commit in the Explorer. Inspect opens the pinned Workbench table.
-  Keep and Refresh slice require confirmation and a compatible target at the branch head.
-- Plan, Run, Retry and Cancel appear only when the installed CLI advertises those commands.
-  The local tools build provides sql, check, fmt and lsp. The connected features need a running
-  server implementing the [Workbench routes](../docs/cli.md#workbench).
+- **Show Pipeline Graph** opens a graph for the active pipeline. Click a field
+  to follow its inputs, right-click for actions or double-click to open source.
+  When several table names share an operation, select the node and use **Table
+  view** to see the fields and order exposed by each `pick` or `omit`.
+- **Check Project** validates a saved project. **Generate Types and Check** writes generated types.
+- **Show Plan Diff** explains the current branch and upstream reasons. The status
+  bar shows operation counts. Input row bounds include possible reuse.
+- **Source Control** shows changes for the active saved pipeline. Click a code
+  change to compare the branch head's archived source with the working tree.
+  Downstream changes open the plan. Enter a run message and press Ctrl+Enter
+  (Cmd+Enter on macOS) to review and confirm a run. Tensorlane History opens
+  recorded runs. This leaves Git staging alone. Set `tensorlane.sourceControl`
+  to false to hide the integration.
+- **Inspect Stored Table** pins a commit. Filter pages, run SQL, inspect nested
+  values and media, compare revisions or export the visible page. The SQL console
+  limits input scans and returns at most 501 rows. Use `tl sql` for larger queries.
+  Trace a row through up to 12 verified parent steps, including filtered rows,
+  expansions and repeated unions. Tracing stops when the stored evidence cannot
+  identify a parent. For supported Python calls, copy the scalar inputs and
+  replay the call from the revision shown in the snippet.
+- **Tensorlane** in the Activity Bar includes the project, pipelines, jobs and
+  workers. Select a store, branch or historical commit under Projects. Right-click
+  a named table for KEEP, REFRESH and seed options. Execution requires confirmation.
+  In a run, open the archived source, compare to the working tree or view a previous attempt.
+- **Connect Workbench** takes an origin, optional hosted project and session token.
+  Use HTTPS or loopback HTTP. Tokens stay in memory. Hosted inspection requires
+  a service implementing the [Workbench routes](../docs/cli.md#workbench).
 
 ### Hover
 
-Local hover shows the inferred schema and invocation details. Connecting enables verified
-status and server-supplied recompute counts. Enable `tensorlane.hoverRows` in user settings
-for up to three rows. A column hover selects that column. A table hover shows at most six.
-
-The host binds a preview to one branch head, document text, table and set of producing
-operations. Dirty files, a changed version, incomplete producers or failed validation
-suppress the live result. The host revalidates metadata after five seconds, bounds a row
-response to 64 KiB and never follows media links. Historical results stay in Inspect.
-Hover never runs pipeline code or starts a job.
+Language assistance and source navigation stay local. In a trusted project,
+`tensorlane.autoPlan` enables background planning of saved source. It can start
+a local owner and initialize a store. Disable it for manual planning.
+`tensorlane.hoverRows` enables bounded samples of verified stored values.
+A local preview shows up to five rows and six columns. The host checks the
+plan, head, producer identities and column versions. An edit, incomplete
+producer or changed plan suppresses values. Inspect an explicitly labelled
+snapshot separately. Hover never runs pipeline code or starts a job.
 
 ## Custom editors
 
@@ -97,10 +114,18 @@ Check `capabilities.experimental.tensorlane.version` for version 1 before using 
 | Request | Parameters | Result |
 | --- | --- | --- |
 | `tensorlane/graph` | `{textDocument}` | File tables, schemas and their producer graph with input slots, output ports, identities and source ranges |
+| `tensorlane/source` | `{textDocument, path}` | Read-only module text from the checked dependency snapshot |
 | `tensorlane/target` | `{textDocument, position}` | `{file, key, id, producer, ops, column}` for a stored target, or `null` when unresolved or temporary |
 
 The target's `id` identifies the row domain. For a computed column, `producer` identifies
 the operation that wrote the value. `ops` maps every producing node ID to its operation hash.
+
+For graphs, match input edges by producer `id`, `port` and column `ordinal`.
+Several outputs can each have a physical field called `value`. Display the field's
+`binding` when present. For example, `ipa_edits` and `ipa_chars` name separate
+outputs of the same call. Keep the physical field name for queries. The
+[shared graph model](../ui/ide/topology.js) maps these identities to visible
+columns even when a projection reorders them.
 
 Set `initializationOptions.tensorlane.watchFiles` only if the host sends
 `workspace/didChangeWatchedFiles` for dependency, configuration and checkout changes.
@@ -115,6 +140,12 @@ before displaying status, `preview(target, text, signal)` for opt-in rows and `c
 on invalidation. Discard replies when the document, connection or selection changes.
 Keep credentials in the trusted host. Send only the graph projection to a webview.
 
+Native JavaScript hosts can use [localClient](../ui/ide/client.js) with
+[plan presentation](../ui/ide/plan.js) and [pinned reads](../ui/ide/data.js).
+Use a separate session per trusted project and store. Close it when leaving that
+scope. Always obtain a fresh owner plan and require explicit consent before
+submitting work. Keep live previews separate from historical inspection.
+
 Run from the repository root after installing the extension dependencies.
 
 ```sh
@@ -122,11 +153,23 @@ cargo build --locked -p tl
 cargo test --locked -p tl-lang --test editor --test lsp
 python3 editors/tests/protocol.py target/debug/tl
 npm test --prefix editors/vscode
+node editors/tests/workflows.mjs target/debug/tl
+# Requires TL_WORKER_PYTHON pointing at the installed worker environment.
+node editors/tests/execution.mjs target/debug/tl
+node editors/tests/lineage.mjs target/debug/tl
 ```
 
 For an optional host test, append `--vscode /path/to/code` to the Python command.
 Use the editor executable with a display available. The test uses an isolated profile
 and tests both a single repository and two repositories under one workspace folder.
+
+For the installed VSIX test, use a dedicated extensions directory containing
+the packaged extension, a display and the same worker environment.
+
+```sh
+npm ci --prefix ui
+node editors/tests/desktop.mjs /path/to/Code target/debug/tl /path/to/extensions /tmp/screenshots
+```
 
 ## Zed
 
@@ -136,5 +179,20 @@ from the repository root, run
 
 ```sh
 rustup target add wasm32-wasip1
-cargo build --manifest-path editors/zed/Cargo.toml --target wasm32-wasip1
+cargo build --locked --manifest-path editors/zed/Cargo.toml --target wasm32-wasip1
 ```
+
+
+The standalone build produces a core module. To package a component for an
+extension host such as Zed 1.3.6, use the Preview 2 target.
+
+```sh
+rustup target add wasm32-wasip2
+cargo build --locked --manifest-path editors/zed/Cargo.toml --target wasm32-wasip2
+```
+
+With the default Cargo output directory, the component is
+`editors/zed/target/wasm32-wasip2/debug/tensorlane_zed.wasm`.
+An installed bundle uses the filename `extension.wasm` next to
+`extension.toml` and the `languages` directory. Put `tl` on the workspace
+PATH. The [verification index](../docs/verification.md) describes the host checks.

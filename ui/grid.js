@@ -1,4 +1,5 @@
-import { $, S, esc, option, fmt, icon, empty, bytes, short, choose, modal, api, post, notify } from './app.js'
+import { $, S, esc, option, fmt, icon, empty, bytes, short, choose, modal, api, post, notify } from './ide/services.js'
+import { enhancements, details, renderRows, history, remember, setExport } from './ide/grid.js'
 
 import { play } from './player.js'
 
@@ -37,6 +38,7 @@ async function media(v) {
       host.replaceChildren(el)
       return
     }
+    if (v.length > 32 << 20) throw Error('Preview exceeds 32 MiB. Open the media stream in Workbench.')
     const parts = []
     progress.max = v.length
     const chunk = 1 << 20
@@ -59,7 +61,7 @@ async function media(v) {
   finally { progress.hidden = true }
 }
 
-let page, tableInfo, scan, key, traceRequest
+let page, tableInfo, scan, key, traceRequest, queryRequest
 function tab(name) {
   for (const b of document.querySelectorAll('[data-tab]')) {
     const on = b.dataset.tab === name
@@ -69,6 +71,14 @@ function tab(name) {
 }
 function columnStats(stats = {}) {
   const names = tableInfo.columns
+  if(S.embedded && !S.data.remote) {
+    $('#columns').innerHTML = `<h3>Stored schema · ${esc(short(S.data.commit))}</h3>
+      <div class="scroll"><table><thead><tr><th>Column</th><th>Arrow type</th><th>Producer</th><th>Value version</th></tr></thead>
+      <tbody>${names.map(c=>`<tr><td>${esc(c.name)}${c.key?' (key)':''}</td><td>${esc(c.type)}</td>
+        <td><button class="link" data-owner="${esc(c.node)}" title="${esc(c.node)}">${esc(short(c.node))}</button></td>
+        <td title="${esc(c.version||'')}">${c.version?esc(short(c.version)):c.name.startsWith('_')?'System':'Unknown'}</td></tr>`).join('')}</tbody></table></div>`
+    return
+  }
   $('#columns').innerHTML = `<h3>Schema &amp; statistics</h3>
     ${stats.scope ? `<p>Parquet ${esc(stats.scope)} · ${fmt(stats.rows)} rows
       · chunk ${fmt(stats.chunk)}${stats.masked ? ' · before masking' : ''}</p>` : ''}
@@ -83,42 +93,74 @@ function columnStats(stats = {}) {
 async function trace(row) {
   tab('trace')
   traceRequest?.abort()
-  traceRequest = new AbortController()
+  const request = traceRequest = new AbortController()
   const host = $('#trace')
   host.innerHTML = empty('Tracing row…')
   try {
-    const d = await post('trace', { table: S.table, position: row._ordinal, id: row._id }, traceRequest.signal)
-    host.innerHTML = `<h3>Row provenance · ${fmt(d.row._pos)}</h3><code>${esc(d.row._id)}</code>
-      <p>Git ${esc(short(d.git_sha))} · Run ${esc(d.run_id)}</p>
-      ${d.trace.map(t => `<section>
-        <button class="link" data-owner="${esc(t.node)}">${esc(t.kind)} · ${esc(t.table || short(t.node))}</button>
-        <p>${esc(t.columns?.join(', '))}</p><dl>
+    const d = await post('trace', { table: S.table, position: row._ordinal ?? row._pos, id: row._id }, request.signal)
+    if (request.signal.aborted) return
+    const keys={row_id:'Row ID',position:'Position',op_hash:'Operation',chunk:'Chunk',snapshot:'Snapshot'}
+    host.innerHTML = `<div class="trace-top"><h3>Row ${fmt(d.row._pos)}</h3>
+      <span class="trace-meta" title="${esc(d.row._id)}">Git ${esc(short(d.git_sha))} · Run ${esc(short(d.run_id))}</span></div>
+      ${d.trace.map((t,i) => `<section>
+        <div class="trace-heading"><button class="link" data-owner="${esc(t.node)}" title="${esc(t.table)}">${esc(t.table?.split(':').at(-1) || short(t.node))}</button>
+        <span>${esc(t.kind)}${t.position!=null?' · row '+fmt(t.position):''}${t.emission!=null?' · emission '+fmt(t.emission+1):''}</span></div>
+        ${t.columns?.length?`<p>${t.columns.slice(0,8).map(c=>{
+          const value=t.values && Object.hasOwn(t.values,c)?JSON.stringify(t.values[c]):null
+          return esc(c)+(value==null?'':' = <code>'+esc(value.slice(0,96))+(value.length>96?'…':'')+'</code>')
+        }).join(' &nbsp; ')}${t.columns.length>8?' +'+(t.columns.length-8)+' columns':''}</p>`:''}
+        ${t.error?`<p>${esc(t.error)}</p>`:''}
+        ${t.python?`<div class="trace-python"><code>${esc(t.python.call)}</code><button class="outlined" data-inputs="${i}">Copy Python inputs</button></div>`:''}
+        <details><summary>Identifiers</summary><dl>
         ${['row_id', 'position', 'op_hash', 'chunk', 'snapshot'].filter(k => t[k] != null)
-          .map(k => `<dt>${esc(k)}</dt><dd>${esc(t[k])}</dd>`).join('')}</dl>
+          .map(k => `<dt>${keys[k]}</dt><dd>${esc(t[k])}</dd>`).join('')}</dl></details>
+        ${t.values?`<details><summary>Stored values</summary><pre>${esc(JSON.stringify(t.values,null,2))}</pre></details>`:''}
       </section>`).join('')}`
+    for(const button of host.querySelectorAll('[data-inputs]')) {
+      button.onclick=()=>{
+        const code=d.trace[button.dataset.inputs].python.code
+        if(S.copy) S.copy(code)
+        else navigator.clipboard.writeText(code).catch(e=>notify(e.message))
+      }
+    }
+    if(d.trace.some(t=>t.values)) {
+      const copy=document.createElement('button')
+      copy.className='outlined'
+      copy.textContent='Copy replay data'
+      copy.title='Snapshot, Git revision, row identity and verified inputs'
+      copy.onclick=()=>{
+        const text=JSON.stringify(d,null,2)
+        if(S.copy) S.copy(text)
+        else navigator.clipboard.writeText(text).catch(e=>notify(e.message))
+      }
+      host.querySelector('.trace-top').append(copy)
+    }
   } catch (e) { if (e.name !== 'AbortError') host.textContent = e.message }
 }
 
 function paint() {
   const { columns, rows, sort, desc, total, scanned, next } = page
   const locked = total > 100000
-  $('#summary').textContent = `${fmt(total)} rows · ${fmt(tableInfo.columns.length)} column${tableInfo.columns.length === 1 ? "" : "s"}`
-  $('#progress').textContent = `${rows.length} shown · ${fmt(scanned)} scanned`
+  $('#summary').textContent = `${fmt(total)} rows · ${fmt(tableInfo.columns.length || columns.length)} column${tableInfo.columns.length === 1 ? "" : "s"}`
+  $('#progress').textContent = fmt(rows.length)+' shown'+(scanned==null?'':' · '+fmt(scanned)+' scanned')
   $('#previous').disabled = page.stack.length === 0 || !!scan
   $('#next').disabled = next == null || !!scan
   $('#cancel').hidden = !scan
-  $('#rows').innerHTML = table(columns, rows, c =>
+  const types = new Map(tableInfo.columns.map(field=>[field.name,field.type]))
+  renderRows($('#rows'), columns, rows, c =>
     `<button data-sort="${esc(c)}" ${locked ? 'disabled' : ''} title="${locked
       ? 'Global sort is limited to 100,000 rows' : 'Sort by ' + esc(c)}">
-      ${esc(c)} ${c === sort ? desc ? '↓' : '↑' : ''}</button>`) +
-    (!rows.length && !scan ? empty('No matching rows') : '')
+      ${esc(c)} ${c === sort ? desc ? '↓' : '↑' : ''}
+      ${S.embedded&&types.get(c)&&!c.startsWith('_')?'<small>'+esc(types.get(c))+'</small>':''}</button>`,cell, scan ? 'Scanning…' : next != null ? 'No matches in this range. Continue with Next.' : 'No matching rows')
 }
 async function load(position = 0, jump = false, stack = [], sort, desc = false) {
   scan?.abort()
   traceRequest?.abort()
   const ctrl = scan = new AbortController()
   const filter = $('#filter').value.trim()
+  const pageSize = Number($('#page-size')?.value || 50)
   const rows = []
+  let requests = 0
   page = { position, jump, columns: [], total: tableInfo.rows, next: null, scanned: 0,
     stack, rows, sort, desc }
   $('#trace').innerHTML = empty('Select a row in Data to trace its provenance.')
@@ -126,19 +168,22 @@ async function load(position = 0, jump = false, stack = [], sort, desc = false) 
   paint()
   try {
     do {
+      requests++
       const data = await post('rows', { table: S.table, position, jump, filter,
-        sort, desc, limit: 50 - rows.length }, ctrl.signal)
+        ...(S.embedded && !S.data.remote ? {continuation:requests>1}:{}),
+        sort, desc, limit: pageSize - rows.length }, ctrl.signal)
       if (ctrl.signal.aborted) return
+      if (data.schema) tableInfo.columns = data.schema
       if (!rows.length) columnStats(data.stats)
       page.columns = data.columns
       page.total = data.total
       page.next = data.next
-      page.scanned += data.scanned
+      page.scanned = page.scanned == null || data.scanned == null ? null : page.scanned + data.scanned
       rows.push(...data.rows)
-      if (data.next != null && !jump && data.next <= position) throw Error('Row scan stopped advancing')
+      if (typeof data.next === 'number' && !jump && data.next <= position) throw Error('Row scan stopped advancing')
       position = page.next
       jump = false
-      if (position == null || rows.length === 50) scan = null
+      if (position == null || rows.length === pageSize || requests >= 8) scan = null
       paint()
     } while (scan === ctrl)
   } catch (e) {
@@ -157,7 +202,7 @@ function dataClick(e) {
   const link = e.target.closest('.media')
   if (link) return media(page.rows[Number(link.dataset.index)][link.dataset.column])
   const tr = e.target.closest('tr[data-row]')
-  if (tr) trace(page.rows[Number(tr.dataset.row)])
+  if (tr) details(page.rows[Number(tr.dataset.row)], trace)
 }
 
 export function inspect(name) {
@@ -165,6 +210,9 @@ export function inspect(name) {
   if (key === id && tableInfo && S.data.tables.includes(tableInfo)) return
   scan?.abort()
   traceRequest?.abort()
+  queryRequest?.abort()
+  $('#results').replaceChildren()
+  setExport(null)
   S.table = name
   key = id
   const info = tableInfo = S.data.tables.find(t => t.name === name)
@@ -203,10 +251,13 @@ export function inspect(name) {
   }
   tab('data')
   columnStats()
+  $('#trace').innerHTML=empty('Select a row in the table to trace its inputs.')
   if (!S.data.commit || info.temp) {
     $('#data').innerHTML = empty(info.temp ? "Temporary outputs are not stored." : "Run this table to inspect its rows.")
     return
   }
+  enhancements()
+  if (S.embedded && $('#page-size')) $('#page-size').onchange = () => load(0,false,[],page.sort,page.desc)
   $('#rows').onclick = dataClick
   $('#where').onsubmit = e => {
     e.preventDefault()
@@ -222,7 +273,7 @@ export function inspect(name) {
     scan = null
     paint()
   }
-  $('#next').onclick = () => load(page.next, false, [...page.stack,
+  $('#next').onclick = () => load(page.next, false, [...page.stack.slice(-99),
     [page.position, page.jump]], page.sort, page.desc)
   $('#previous').onclick = () => load(...page.stack.at(-1), page.stack.slice(0, -1), page.sort, page.desc)
   load()
@@ -243,19 +294,33 @@ function drawer(open) {
 }
 async function execute() {
   const host = $('#results'), button = $('#execute')
-  if (button.disabled) return
+  if (button.disabled) return queryRequest?.abort()
+  const controller = queryRequest = new AbortController()
+  const sql = $('#query').value
   const commit = S.data.commit
   button.disabled = true
+  setExport(null)
+  const stop = document.createElement('button')
+  stop.textContent = 'Cancel'
+  stop.onclick = () => controller.abort()
+  button.after(stop)
   host.innerHTML = empty('Running query…')
   try {
-    const data = await post('sql', { sql: $('#query').value })
+    const data = await post('sql', { sql },controller.signal)
+    if(controller.signal.aborted || commit !== S.data.commit) return
+    remember(sql)
+    setExport(data)
+    if(S.embedded) $('#job').textContent=fmt(data.rows.length)+(data.rows.length===1?' row':' rows')+
+      (data.truncated?' · preview truncated':'')+' · '+short(commit)+(S.data.head!==commit?' · Historical snapshot':'')
     host.innerHTML = `<div class="scroll">${table(data.columns, data.rows)}</div>
-      <div class="foot">${fmt(data.rows.length)} rows${data.truncated ? ' · preview truncated' : ''}
+      <div class="foot">${fmt(data.rows.length)} ${data.rows.length===1?'row':'rows'}${data.truncated ? ' · preview truncated' : ''}
       · ${esc(short(commit))}</div>`
-  } catch (e) { host.innerHTML = empty(e.message) }
-  finally { button.disabled = false }
+  } catch (e) {
+    if (commit === S.data.commit) host.innerHTML = empty(controller.signal.aborted ? 'Query cancelled' : e.message)
+  } finally { button.disabled = false; stop.remove() }
 }
 export function bindGrid() {
+  history()
   $('#sql-toggle').onclick = () => drawer($('#console').hidden)
   $('#maximize').onclick = e => {
     const full = document.body.classList.toggle('maximized')

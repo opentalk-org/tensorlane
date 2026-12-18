@@ -20,6 +20,33 @@ pub(crate) fn link(tx: &dyn Transaction, child: &str, parent: &str) -> Result<()
     }
     tx.attach(parent, &[child])
 }
+/// History retains previous results even when some ports are unavailable.
+/// Their absence must follow new path copies until the last loss is repaired.
+pub(crate) fn history(tx: &dyn Transaction, parent: &str, children: &[&str]) -> Result<()> {
+    match tx.attach(parent, children) {
+        Err(Error::VersionGone(_)) => {
+            let mut lost = tl_core::Set::new();
+            for child in children {
+                if missing(tx, child)? && lost.insert(*child) {
+                    tx.save(Relation::Link, &format!("{child}:{parent}"), &[])?;
+                }
+            }
+            if lost.is_empty() {
+                return Err(Error::PlanStale);
+            }
+            tx.put(Relation::Lost, parent, &lost.len())
+        }
+        result => result,
+    }
+}
+
+pub(crate) fn reinstate(tx: &dyn Transaction, port: &str) -> Result<()> {
+    if tx.erase(Relation::Evicted, port)? {
+        propagate(tx, port, false)?;
+    }
+    Ok(())
+}
+
 fn propagate(tx: &dyn Transaction, id: &str, lost: bool) -> Result<()> {
     let before = tx.get::<u64>(Relation::Lost, id)?.unwrap_or_default();
     let after = if lost { before.checked_add(1) } else { before.checked_sub(1) }.ok_or(Error::PlanStale)?;
@@ -103,7 +130,10 @@ impl<S: ObjectStore> Store<S> {
                 return Err(Error::PlanStale);
             }
             let root = crate::history::cached_root(tx, execution, port)?;
-            tx.save(Relation::Evicted, &root, &[])?;
+            if !missing(tx, &root)? {
+                tx.save(Relation::Evicted, &root, &[])?;
+                propagate(tx, &root, true)?;
+            }
             bump(tx, f)
         })
     }

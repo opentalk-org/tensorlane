@@ -1,9 +1,82 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
+import { mock } from 'node:test'
 import * as shared from '../../ui/editor.js'
 import { attach } from '../vscode/runtime.js'
 import { syntax } from '../vscode/media/local.mjs'
+import { displayNames, reason, volume } from '../../ui/ide/plan.js'
+import { route, spaceArrows } from '../../ui/ide/wires.js'
+import { model } from '../../ui/ide/topology.js'
+import { createRequire } from 'node:module'
+import { layoutDag } from '../../ui/ide/layout.js'
+
+// Use the shipped ELK engine. One file can contain many independent chains.
+const ELK=createRequire(new URL('../vscode/package.json',import.meta.url))('elkjs/lib/elk.bundled.js')
+const pairs=Array.from({length:48},(_,i)=>({from:'source'+i,to:'target'+i}))
+const blocks=pairs.flatMap(({from,to})=>[from,to].map(id=>({
+  id,kind:'table',fileGroupId:'file:suite',columns:[],labelWidth:id.startsWith('source')?340:270
+})))
+const packed=await layoutDag(blocks,pairs,new ELK())
+assert.equal(packed.groups.length,1)
+assert(packed.bounds.height < 2*packed.bounds.width)
+const placed=new Map(packed.nodes.map(n=>[n.id,n]))
+for(const e of packed.edges) {
+  const start=placed.get(e.from), end=placed.get(e.to)
+  assert.equal(e.srcPortPos.x,start.x+start.w)
+  assert.equal(e.dstPortPos.x,end.x)
+  assert(start.w>=340)
+}
+
+// Producer order is arbitrary. Both output ports physically contain "value".
+const scalar={name:'value',displayType:'float?'}
+const pair={id:'pitch',name:'pitch_stats',tables:[],inputs:[],outputs:['value','value'],
+  ports:{0:[{...scalar,binding:'minimum'}],1:[{...scalar,binding:'maximum'}]}}
+const consumer={id:'limit',name:'limit',tables:[],ports:{'':[scalar]},outputs:['value'],
+  inputs:[{id:pair.id,port:'1',ordinal:0,column:'value'},{id:pair.id,port:'0',ordinal:0,column:'value'}]}
+const graph={nodes:[consumer,pair],file:'metrics.tlane',tables:[]}
+const named=model(graph,new Set(),false)
+assert.deepEqual(named.nodes[1].columns.map(c=>c.name),['minimum','maximum'])
+assert.deepEqual(named.edges.map(e=>e.fromPort),['outCol:maximum','outCol:minimum'])
+assert.deepEqual(named.edges.map(e=>e.title),['pitch_stats.maximum → limit','pitch_stats.minimum → limit'])
+const anonymous=model({...graph,nodes:[{...pair,ports:{0:[scalar],1:[scalar]}}]},new Set(),true)
+assert.deepEqual(anonymous.nodes[0].columns.map(c=>c.name),['Output 1','Output 2'])
+assert.equal(named.nodes[0].columns[0].name,'value')
+assert.equal(named.nodes[0].columns[0].type,'float?')
+const outputs=model({...graph,nodes:[{...pair,ports:{0:[scalar],1:[scalar]}}],
+  tables:['left','right'].map((name,i)=>({name:'metrics.tlane:'+name,row:{node:pair.id,port:String(i)},
+    schema:[scalar],columns:{value:{node:pair.id,port:String(i),column:0}}}))},new Set(),true)
+assert.deepEqual(outputs.nodes[0].columns.map(c=>[c.name,c.table,c.field]),[
+  ['left','metrics.tlane:left','value'],['right','metrics.tlane:right','value']])
+
+const wire=(points,positions=new Map())=>route({
+  from:'src',to:'dst',routePoints:points.map(([x,y])=>({x,y}))
+},positions)
+assert.equal(wire([[0,0],[56,0]]).tips.length,1)
+assert.match(wire([[0,0],[56,0]]).tips[0].transform,/rotate\(0\)/)
+assert.match(wire([[0,0],[16,0],[16,80],[32,80]]).tips[0].transform,/rotate\(90\)/)
+assert.match(wire([[0,90],[0,20]]).tips[0].transform,/rotate\(-90\)/)
+assert.deepEqual(wire([[0,0],[0,0],[10,0]]).tips,[])
+const long=wire([[1000,0],[0,0]])
+assert.equal(long.tips.length,3)
+assert(long.tips.every(t=>t.transform.endsWith('rotate(180)')))
+const moved=wire([[0,0],[56,0]],new Map([['dst',{dx:-112,dy:0}]]))
+assert.match(moved.path,/C/)
+assert.deepEqual(moved.tips.map(t=>t.transform),['translate(-28 0) rotate(180)'])
+const nearby=[0,5,20].map(y=>wire([[0,y],[120,y]]))
+spaceArrows(nearby,new Set())
+assert.deepEqual(nearby.map(e=>e.tips[0].hidden),[false,true,false])
+spaceArrows(nearby,new Set([nearby[1]]))
+assert.deepEqual(nearby.map(e=>e.tips[0].hidden),[true,false,true])
+
+const names=displayNames(['graph/listening.tlane:ballots','graph/a.tlane:votes','graph/b.tlane:votes'].map(name=>({name})))
+assert.equal(names('graph/listening.tlane:ballots'),'ballots')
+assert.equal(names('graph/a.tlane:votes'),'a.tlane:votes')
+assert.equal(reason({reasons:['UpstreamChanged','UpstreamChanged']}),'Upstream changed')
+assert.equal(reason({reasons:['UpstreamChanged']},true),'')
+assert.equal(reason({reasons:['OpCodeChanged','UpstreamChanged']},true),'Operation code changed')
+assert.equal(volume({volume:{Dynamic:{blocked_by:['graph/a.tlane:votes','graph/b.tlane:votes']}}},names),
+  'Waiting for a.tlane:votes, b.tlane:votes')
 
 const { workbench, verified } = shared
 
@@ -24,6 +97,29 @@ parser.edit({ document:doc, contentChanges: [{ rangeOffset:start,rangeLength:2,t
 assert([...parser.tokens(doc, range)].some(([_, col, width]) => doc.getText().slice(col, col + width) === 'group'))
 const reopened = { ...doc, getText:()=>'// reopened' }
 assert.equal([...parser.tokens(reopened,range)][0][3],2)
+const projection = 'let pick = omit(rows) pick { pick, omit } omit { omit }'
+const fields = { ...doc, getText: () => projection }
+const roles = [...parser.tokens(fields, range)]
+  .map(([, col, width, kind]) => [projection.slice(col, col + width), kind])
+  .filter(([name]) => name === 'pick' || name === 'omit')
+const keyword = 1, property = 7, call = 8, table = 10
+assert.deepEqual(roles, [
+  ['pick', table], ['omit', call], ['pick', keyword], ['pick', property],
+  ['omit', property], ['omit', keyword], ['omit', property]
+])
+const spread = 'let x = [...a, ...b] pick { id, aug, text }'
+const marker = spread.indexOf('aug') + 3
+const union = { ...doc, getText: () => spread }
+const operator = 5
+const augTokens = () => [...parser.tokens(union, range)]
+  .map(([, col, width, kind]) => [union.getText().slice(col, col + width), kind])
+  .filter(([name]) => name === 'aug' || name === '?')
+assert.deepEqual(augTokens(), [['aug', property]])
+union.version++
+union.getText = () => spread.slice(0, marker) + '?' + spread.slice(marker)
+parser.edit({ document: union, contentChanges: [{ rangeOffset: marker, rangeLength: 0, text: '?',
+  range: { start: point(marker), end: point(marker) } }] })
+assert.deepEqual(augTokens(), [['aug', property], ['?', operator]])
 parser.dispose()
 
 assert.throws(() => workbench('http://untrusted.invalid', 'secret'))
@@ -107,12 +203,35 @@ try {
   assert.equal(await host.preview({...target,column:'e'},text),undefined)
   assert.equal(await host.preview({...target,column:'missing'},text),undefined)
   assert.equal(requests.length,seen)
-  await new Promise(resolve => setTimeout(resolve, 5050))
-  assert.equal(host.snapshot(), undefined)
-  assert.equal(await host.preview(target,text), undefined)
-  offline = true
-  await assert.rejects(host.live())
-  assert.equal(await host.preview(target,text), undefined)
+  // Keep the HTTP deadlines real while advancing the two freshness clocks independently.
+  const start = performance.now(), checked = Date.now()
+  let elapsed = 0, wall = 0
+  mock.method(performance, 'now', () => start + elapsed)
+  mock.method(Date, 'now', () => checked + wall)
+  try {
+    const snapshot = await host.refresh('main')
+    assert.deepEqual(await host.preview(target,text), [{a:null,b:0,c:'no',d:true}])
+    const beforeExpiry = requests.length
+    elapsed = wall = 4999
+    assert.equal(host.snapshot(), snapshot, 'must stay fresh before the deadline')
+    for (const [clock, monotonic, delta] of [
+      ['monotonic', 5000, 0],
+      ['wall forward', 0, 5000],
+      ['wall backward', 0, -5000],
+      ['both', 5050, 5050],
+    ]) {
+      elapsed = monotonic
+      wall = delta
+      assert.equal(host.snapshot(), undefined, clock + ' expiry')
+      assert.equal(await host.preview(target,text), undefined, clock + ' preview')
+    }
+    assert.equal(requests.length, beforeExpiry)
+    offline = true
+    await assert.rejects(host.live())
+    assert.equal(await host.preview(target,text), undefined)
+  } finally {
+    mock.restoreAll()
+  }
   offline = false
   await host.refresh('main')
   values = {...values,commit:'a'}

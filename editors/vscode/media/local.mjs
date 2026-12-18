@@ -4,9 +4,9 @@ import { Language, Parser, Query } from './shared/tree-sitter.js'
 
 const asset = name => readFileSync(new URL('./shared/' + name, import.meta.url))
 const legend = ['variable', 'keyword', 'comment', 'string', 'number', 'operator', 'type', 'property',
-  'function', 'namespace']
+  'function', 'namespace', 'class']
 const modifiers = ['declaration']
-const offsets = { module: 'namespace', constant: 'keyword', punctuation: 'operator' }
+const offsets = { variable:'class', module: 'namespace', constant: 'keyword', punctuation: 'operator' }
 
 export async function syntax() {
   await Parser.init({ wasmBinary: asset('tree-sitter.wasm') })

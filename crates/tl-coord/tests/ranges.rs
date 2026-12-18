@@ -26,6 +26,7 @@ fn pending(units: u64, rows: u64) -> Result<ExecutionPlan> {
     facts.changes.insert(
         id,
         Changes {
+            columns: Default::default(),
             previous,
             current,
             selection: WorkIndex { root: "exceptions".into(), units, rows, generation: 1 },
@@ -62,7 +63,15 @@ fn assignments_are_disjoint_bounded_and_retryable() -> Result<()> {
         .collect::<Map<_, _>>();
     let units = Set::from([UnitKey::Chunk("a".into()), UnitKey::Chunk("b".into())]);
     let dependencies = p.resolved.nodes[&stage.node_id].snapshot_hash.clone();
-    let mut job = Execution { stage, operation, inputs, units, dependencies, execution: "execution".into() };
+    let mut job = Execution {
+        binaries: Default::default(),
+        stage,
+        operation,
+        inputs,
+        units,
+        dependencies,
+        execution: "execution".into(),
+    };
     job.validate()?;
     job.stage.volume = WorkVolume::Exact { chunks: 2, rows_upper_bound: 8 };
     assert!(job.validate().is_err());
@@ -166,7 +175,7 @@ fn stored_lease_cannot_finish_without_full_unit_receipts() -> Result<()> {
     let inputs: Map<_, _> = operation.inputs.keys().map(|k| (k.clone(), JobInput::Stored(vec![]))).collect();
     let units = Set::from([UnitKey::Chunk("a".into()), UnitKey::Chunk("b".into())]);
     let scope = RunScope {
-        store: Default::default(),
+        store: tl_run::StoreId("demo".into()),
         source: GitRun { run_id: "r".into(), git_sha: "a".repeat(40), ..Default::default() },
         head: Head {
             authorization: "user".into(),
@@ -206,6 +215,7 @@ fn stored_lease_cannot_finish_without_full_unit_receipts() -> Result<()> {
     let finish = || JobUpdate::Finished { metrics: Default::default(), failed_rows: 0, segments_root: None };
     for mode in [PersistMode::Stored, PersistMode::Auto, PersistMode::Ephemeral] {
         let task = JobTask::Execute(Box::new(Execution {
+            binaries: Default::default(),
             stage: stage.clone(),
             operation: tl_graph::OpNode { persist: mode, ..operation.clone() },
             inputs: inputs.clone(),
@@ -213,7 +223,13 @@ fn stored_lease_cannot_finish_without_full_unit_receipts() -> Result<()> {
             execution: "execution".into(),
             dependencies: "inputs".into(),
         }));
-        let job = scope.assign(Default::default(), Default::default(), 1, Default::default(), task)?;
+        let job = scope.assign(
+            tl_job::JobId("stored".into()),
+            tl_job::WorkerId("worker".into()),
+            1,
+            Default::default(),
+            task,
+        )?;
         let lease = job.lease.clone();
         let event = |sequence, update| JobEvent { lease: lease.clone(), sequence, update };
         let mut active = scope.track(job)?;

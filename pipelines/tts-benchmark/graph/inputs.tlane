@@ -29,6 +29,7 @@ let recordings = variants extend {
   reference_hash = recording_hash(variants.reference_audio)
   target_hash = recording_hash(variants.target_audio)
 }
+
 let assignments = sql`
   SELECT
     voice.variant_id,

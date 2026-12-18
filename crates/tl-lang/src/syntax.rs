@@ -12,12 +12,13 @@ mod parser;
 mod sql;
 
 pub use fmt::format;
-pub(crate) use lexer::canonical_number;
 pub use lexer::{Kind, Token, lex};
+pub(crate) use lexer::{canonical_number, lex_splice};
+pub(crate) use parser::tensor_element;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Item {
-    Import { path: String, alias: Option<String>, names: Vec<(String, String)> },
+    Import { path: String, offset: usize, alias: Option<String>, names: Vec<(String, String)> },
     Record(String, Schema),
     External(String, ExternalSchema),
     Union(String, Vec<String>),
@@ -49,6 +50,7 @@ pub enum Expr {
     Sql(String),
     Call(String, Box<Arguments>),
     Extend { source: Box<Expr>, cols: Vec<Binding> },
+    Project { source: Box<Expr>, fields: Vec<String>, optional: Set<String>, omit: bool },
     List(Vec<Expr>),
     Tuple(Vec<Expr>),
     Spread(Box<Expr>),
@@ -59,6 +61,33 @@ pub enum Expr {
 }
 
 impl Expr {
+    /// Peel only consecutive projections, in the order they apply to the base.
+    pub(crate) fn projections(&self) -> (&Expr, Vec<&Expr>) {
+        let mut base = self;
+        let mut steps = Vec::new();
+        while let Self::Project { source, .. } = base {
+            steps.push(base);
+            base = source;
+        }
+        steps.reverse();
+        (base, steps)
+    }
+
+    // A projection chain still operates on each writer until a binding or extension.
+    pub(crate) fn shared_spread(&self) -> bool {
+        matches!(self.projections().0, Self::List(items) if !items.is_empty() && items.iter().all(|item| matches!(item, Self::Spread(_))))
+    }
+
+    // A view can change the visible fields without changing the operation
+    // whose logical batch size is determined before lowering.
+    pub(crate) fn producer(&self) -> &Self {
+        let mut expr = self;
+        while let Self::Project { source, .. } | Self::Extend { source, .. } = expr {
+            expr = source;
+        }
+        expr
+    }
+
     pub fn source(&self) -> &Self {
         if let Self::Extend { source, .. } = self { source } else { self }
     }
@@ -71,7 +100,17 @@ pub fn parse(src: &str) -> Result<Vec<Item>> {
 /// Retain complete items before an unfinished statement in an editor buffer.
 /// Compilation, code generation and formatting still require a complete parse.
 pub(crate) fn sections(src: &str, keywords: &mut Set<usize>) -> Result<Vec<(std::ops::Range<usize>, Item)>> {
+    inspect(src, keywords, |_, _| {})
+}
+
+/// Report a projection's input even when the editor has not completed its field list.
+pub(crate) fn inspect(
+    src: &str,
+    keywords: &mut Set<usize>,
+    mut visit: impl FnMut(usize, &Expr),
+) -> Result<Vec<(std::ops::Range<usize>, Item)>> {
     let mut parser = Parser::new(src)?;
+    parser.projection = Some(&mut visit);
     let mut items = Vec::new();
     while !parser.peek().is_empty() {
         let start = parser.at();
@@ -144,7 +183,10 @@ struct Layout {
     keywords: Set<usize>,
 }
 
+type ProjectionVisitor<'a> = &'a mut dyn FnMut(usize, &Expr);
+
 struct Parser<'s> {
+    projection: Option<ProjectionVisitor<'s>>,
     src: &'s str,
     tokens: Vec<Token<'s>>,
     pos: usize,

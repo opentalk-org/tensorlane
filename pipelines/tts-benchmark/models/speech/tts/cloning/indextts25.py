@@ -21,9 +21,9 @@ from ....common.runtime import (
     gpu_inference_guard,
     resolve_device_dtype,
 )
+from ._inference.index_gpt import _batched_gpt_generate
 from .index_inference import (
     SAMPLE_RATE,
-    _batched_gpt_generate,
     _bigvgan_batch,
     _cfm_batch,
     _insert_interval_silence,

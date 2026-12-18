@@ -4,8 +4,8 @@ use crate::{CacheRule, PlanReport, PlanRequest};
 use tl_catalog::{BaseSnapshot, KeepMap};
 use tl_core::{Error, Hash, Map, Result, Set};
 use tl_graph::{
-    ComputeShape, DesiredGraph, Field, InputRef, InputSpec, NodeId, OpKind, OpNode, SourceMap, TargetPort,
-    TypeSpec, lineage, same_outputs,
+    ComputeShape, DesiredGraph, InputRef, InputSpec, NodeId, OpKind, OpNode, SourceMap, TargetPort,
+    can_widen, lineage, same_outputs,
 };
 
 fn planning(reason: impl Into<String>) -> Error {
@@ -56,18 +56,6 @@ fn flatten(keep: &KeepMap) -> Result<KeepMap> {
         }
     }
     Ok(output)
-}
-
-/// Physical order is stable. A new display name projects the same ordinal;
-/// inserting or moving an existing column would change its meaning.
-pub(super) fn can_widen(previous: &[Field], current: &[Field]) -> bool {
-    current.len() >= previous.len()
-        && previous.iter().zip(current).all(|(old, new)| {
-            old.key == new.key
-                && new.ty.accepts(&old.ty)
-                && (old.name == new.name || !current.iter().any(|f| f.name == old.name))
-        })
-        && current[previous.len()..].iter().all(|f| !f.key && matches!(f.ty, TypeSpec::Nullable(_)))
 }
 
 fn find<'a>(graph: &'a DesiredGraph, id: &NodeId) -> Option<&'a OpNode> {
@@ -175,7 +163,7 @@ fn remap(input: &mut InputRef, ids: &IdMap) -> Result<()> {
 
 pub(super) fn canonicalize(graph: &DesiredGraph, keep: &KeepMap) -> Result<(DesiredGraph, IdMap)> {
     let mut ids = IdMap::new();
-    let output = rewrite(graph, &flatten(keep)?, &mut ids, None)?;
+    let output = rewrite(graph, &flatten(keep)?, &mut ids, None, &Set::new())?;
     Ok((output, ids))
 }
 
@@ -185,7 +173,7 @@ pub(super) fn selected(
     selected: &Set<NodeId>,
 ) -> Result<(DesiredGraph, IdMap)> {
     let mut ids = IdMap::new();
-    let mut output = rewrite(&request.graph, keep, &mut ids, Some(selected))?;
+    let mut output = rewrite(&request.graph, keep, &mut ids, Some(selected), &Set::new())?;
     // Two selected sites can converge under KEEP. Resolve an explicit refresh
     // against its original site before its selector loses that distinction.
     let mut executions = Map::new();
@@ -216,12 +204,14 @@ pub(super) fn selected(
     Ok((output, ids))
 }
 
-fn rewrite(
+pub(super) fn rewrite(
     graph: &DesiredGraph,
     keep: &KeepMap,
     ids: &mut IdMap,
     selected: Option<&Set<NodeId>>,
+    inactive: &Set<NodeId>,
 ) -> Result<DesiredGraph> {
+    let mut dormant = Map::new();
     let mut output = DesiredGraph { nodes: Map::new(), actors: graph.actors.clone() };
     if graph.nodes.is_empty() {
         return Ok(output);
@@ -235,7 +225,7 @@ fn rewrite(
         }
         match &mut node.kind {
             OpKind::Loop { body, stop_cond, max_iters, bindings } => {
-                **body = rewrite(body, keep, ids, None)?;
+                **body = rewrite(body, keep, ids, None, &Set::new())?;
                 for input in bindings.inputs_mut() {
                     remap(input, ids)?;
                 }
@@ -258,11 +248,18 @@ fn rewrite(
         if selected.is_some_and(|active| !active.contains(&old)) {
             continue;
         }
-        if let Some(existing) = output.nodes.get_mut(&node.id) {
+        // Preserve unresolved siblings for rebinding, but they cannot
+        // supply executable code, tuning or retention for a selected port.
+        if inactive.contains(&old) {
+            dormant.insert(node.id.clone(), node);
+        } else if let Some(existing) = output.nodes.get_mut(&node.id) {
             merge(existing, node, keep)?;
         } else {
             output.nodes.insert(node.id.clone(), node);
         }
+    }
+    for (id, node) in dormant {
+        output.nodes.entry(id).or_insert(node);
     }
     Ok(output)
 }
@@ -270,7 +267,18 @@ fn rewrite(
 // Prefer the current implementation for refreshed slices when a KEEP
 // target converges with a still-present historical producer.
 fn merge(existing: &mut OpNode, mut node: OpNode, keep: &KeepMap) -> Result<()> {
-    if keep.contains_key(&node.op_hash) && !keep.contains_key(&existing.op_hash) {
+    if let (
+        OpKind::Input(InputSpec::PinnedVersion { commit: a, sites: left, .. }),
+        OpKind::Input(InputSpec::PinnedVersion { commit: b, sites: right, .. }),
+    ) = (&mut existing.kind, &mut node.kind)
+    {
+        if a != b {
+            return Err(Error::PlanStale);
+        }
+        left.append(right);
+    } else if matches!(node.kind, OpKind::Input(InputSpec::PinnedVersion { .. }))
+        || (keep.contains_key(&node.op_hash) && !keep.contains_key(&existing.op_hash))
+    {
         std::mem::swap(existing, &mut node);
     }
     let widened = keep.contains_key(&existing.op_hash)
@@ -289,10 +297,16 @@ fn merge(existing: &mut OpNode, mut node: OpNode, keep: &KeepMap) -> Result<()> 
 pub(super) fn rekey_source_map(graph: &DesiredGraph, map: &mut SourceMap, keep: &KeepMap) -> Result<()> {
     let (_, ids) = canonicalize(graph, keep)?;
     let mut updated = map.clone();
+    remap_names(&mut updated, &ids)?;
+    *map = updated;
+    Ok(())
+}
+
+pub(super) fn remap_names(updated: &mut SourceMap, ids: &IdMap) -> Result<()> {
     for table in updated.tables.values_mut() {
-        remap(&mut table.row, &ids)?;
+        remap(&mut table.row, ids)?;
         for column in table.columns.values_mut() {
-            remap(column, &ids)?;
+            remap(column, ids)?;
         }
     }
     for (id, names) in std::mem::take(&mut updated.historical) {
@@ -305,6 +319,5 @@ pub(super) fn rekey_source_map(graph: &DesiredGraph, map: &mut SourceMap, keep: 
             .map(|id| ids.get(id).cloned().ok_or_else(|| planning(format!("unknown op node {id}"))))
             .collect::<Result<_>>()?;
     }
-    *map = updated;
     Ok(())
 }

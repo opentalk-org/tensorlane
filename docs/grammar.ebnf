@@ -32,6 +32,13 @@ pattern      = IDENT [ ":" type_expr ]
              | "(" IDENT "," IDENT { "," IDENT } [ "," ] ")" ;
 
 external_decl = "external" IDENT ":" ( IDENT { "." IDENT } | "{" field_decl { field_decl } "}" ) ;
+projection   = "pick" "{" pick_field { "," pick_field } [ "," ] "}"
+             | "omit" "{" IDENT { "," IDENT } [ "," ] "}" ;
+pick_field   = IDENT [ "?" ] ;
+(* Contextual postfix operators. Names must be distinct. A projection chain
+   directly on a spread applies to each writer before schema reconciliation.
+   Only a shared pick in this chain allows ?. At least one writer must
+   supply each marked field. Unmarked names must exist on every writer. *)
 extension    = "extend" "{" col_def { col_def } "}" ;
 
 col_def      = [ "temp" ] pattern "=" expr ;
@@ -44,7 +51,7 @@ equality_expr = comparison { ( "==" | "!=" ) comparison } ;
 comparison   = sum { ( "<" | "<=" | ">" | ">=" ) sum } ;
 sum          = product { ( "+" | "-" ) product } ;
 product      = unary_expr { ( "*" | "/" ) unary_expr } ;
-unary_expr   = ( "!" | "-" ) unary_expr | primary { extension } ;
+unary_expr   = ( "!" | "-" ) unary_expr | primary { extension | projection } ;
 
 loop_expr    = "loop" ( "(" "max_iters" "=" positive_int [ "," ] ")" [ "until" binary_expr ] | "until" binary_expr ) "{" { let_stmt | op_decl | actor_decl } [ "return" expr ] "}" ;
 side_input   = ( "broadcast" | "latest" ) "(" IDENT { "." IDENT } [ "," ] ")" ;

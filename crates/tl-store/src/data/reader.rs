@@ -1,6 +1,6 @@
 use super::{Block, Table, codec, table};
 use crate::{ArtifactReader, Store, payload::location};
-use arrow_array::{ArrayRef, RecordBatch};
+use arrow_array::{ArrayRef, Int64Array, RecordBatch};
 use arrow_schema::{Field, Schema};
 use bytes::Bytes;
 use futures::stream::{self, BoxStream, StreamExt};
@@ -12,7 +12,69 @@ use tl_work::Scan;
 #[derive(Default)]
 struct Cursor {
     next: u64,
-    buffered: VecDeque<(u64, Vec<Bytes>)>,
+    buffered: VecDeque<Pending>,
+}
+
+struct Pending {
+    rows: u64,
+    positions: Option<Vec<u64>>,
+    identities: Option<ArrayRef>,
+    bytes: Vec<Bytes>,
+}
+
+pub(super) struct Projection {
+    requested: Vec<usize>,
+    // Only allocated for mixed or metadata projections.
+    physical: Option<Vec<usize>>,
+}
+
+impl Projection {
+    pub(super) fn bind(t: &mut Table, scan: &Scan<'_>) -> Result<Self> {
+        let bad = || invalid("projection does not match stored schema");
+        let width = t.schema.len();
+        let (fields, extra) = scan.schema.split_at_checked(width).ok_or_else(bad)?;
+        if t.schema.iter().zip(fields).any(|(f, g)| f.ty != g.ty || f.key != g.key)
+            || (!extra.is_empty()
+                && extra
+                    .iter()
+                    .map(|f| (f.name.as_str(), &f.ty, f.key))
+                    .ne(tl_graph::ROW_COLUMNS.iter().map(|(name, ty)| (*name, ty, false))))
+        {
+            return Err(bad());
+        }
+        let mut metadata = false;
+        for &i in scan.projection {
+            if i >= scan.schema.len() {
+                return Err(bad());
+            }
+            metadata |= i >= width;
+        }
+        t.schema.clone_from(scan.schema);
+        let physical = metadata.then(|| scan.projection.iter().copied().filter(|&i| i < width).collect());
+        Ok(Self { requested: scan.projection.to_vec(), physical })
+    }
+}
+
+fn add_metadata(
+    t: &Table,
+    positions: &[u64],
+    ids: Option<ArrayRef>,
+    projection: &[usize],
+    cols: &mut Vec<ArrayRef>,
+) -> Result<()> {
+    let mut ordinal = None;
+    for (index, &column) in projection.iter().enumerate() {
+        let Some(kind) = column.checked_sub(t.columns.len()) else { continue };
+        let array = match kind {
+            0 => ordinal.get_or_insert_with(|| {
+                Arc::new(Int64Array::from_iter_values(positions.iter().map(|&p| p as i64))) as ArrayRef
+            }),
+            1 => ids.as_ref().ok_or(Error::PlanStale)?,
+            _ => return Err(Error::PlanStale),
+        };
+        cols.insert(index, array.clone());
+    }
+    Ok(())
 }
 
 impl<S: ObjectStore> Store<S> {
@@ -35,7 +97,8 @@ impl<S: ObjectStore> Store<S> {
     }
     // Coalesce only contiguous projected ranges. Keep compressed bytes
     // queued and decode a single record batch on each poll.
-    async fn fill(&self, t: &Table, cursor: &mut Cursor, projection: &[usize]) -> Result<()> {
+    async fn fill(&self, t: &Table, cursor: &mut Cursor, selection: &Projection) -> Result<()> {
+        let projection = selection.physical.as_deref().unwrap_or(&selection.requested);
         let (rows, locations) = self.read(|tx, _| {
             let mut rows = Vec::new();
             let mut locations = Vec::new();
@@ -59,22 +122,39 @@ impl<S: ObjectStore> Store<S> {
                 }
                 bytes += weight;
                 locations.extend(page);
-                rows.push(block.rows);
+                let positions = if selection.physical.is_some() {
+                    let ids = super::edits::ids(tx, &block)?;
+                    if ids.len() as u64 != block.rows
+                        || ids.iter().any(|&p| p >= t.next_id || p > i64::MAX as u64)
+                    {
+                        return Err(Error::PlanStale);
+                    }
+                    Some(ids)
+                } else {
+                    None
+                };
+                let identities = if selection.requested.contains(&(t.columns.len() + 1)) {
+                    let positions = positions.as_deref().ok_or(Error::PlanStale)?;
+                    Some(super::identity::display(tx, t, positions)?)
+                } else {
+                    None
+                };
+                rows.push((block.rows, positions, identities));
                 cursor.next = i + 1;
             }
             Ok((rows, locations))
         })?;
         let mut bytes = self.ranges(&locations).await?.into_iter();
-        for n in rows {
-            cursor.buffered.push_back((n, bytes.by_ref().take(projection.len()).collect()))
+        for (rows, positions, identities) in rows {
+            let bytes = bytes.by_ref().take(projection.len()).collect();
+            cursor.buffered.push_back(Pending { rows, positions, identities, bytes });
         }
         Ok(())
     }
     async fn read_block(
         &self,
         t: &Table,
-        rows: u64,
-        bytes: Vec<Bytes>,
+        Pending { rows, positions, identities, bytes }: Pending,
         projection: &[usize],
     ) -> Result<RecordBatch> {
         let mut cols = Vec::with_capacity(bytes.len());
@@ -85,12 +165,11 @@ impl<S: ObjectStore> Store<S> {
             }
             cols.push(col)
         }
-        let fields = projection
-            .iter()
-            .zip(&cols)
-            .map(|(&i, c)| Field::new(&t.schema[i].name, c.data_type().clone(), true))
-            .collect::<Vec<_>>();
-        RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).map_err(|e| Error::Schema(e.to_string()))
+        super::descriptors::refresh(self, &mut cols)?;
+        if let Some(positions) = positions {
+            add_metadata(t, &positions, identities, projection, &mut cols)?;
+        }
+        batch(t, projection, cols)
     }
     pub async fn compact(&self, root: &str, index: u64) -> Result<()> {
         let block = self.read(|tx, _| table(tx, root)?.block(tx, index))?;
@@ -108,45 +187,54 @@ impl<S: ObjectStore + Clone + 'static> ArtifactReader for Store<S> {
     type Stream = BoxStream<'static, Result<RecordBatch>>;
     fn scan(&self, request: Scan<'_>) -> Self::Stream {
         let s = self.clone();
-        let projection = request.projection.to_vec();
         let protection = self.readers.clone().try_read_owned().map_err(|_| Error::PlanStale);
         let t = self.read(|tx, _| {
             let mut t = table(tx, request.root)?;
-            if t.schema.iter().map(|f| (&f.ty, f.key)).ne(request.schema.iter().map(|f| (&f.ty, f.key)))
-                || projection.iter().any(|&i| i >= t.schema.len())
-            {
-                return Err(invalid("projection does not match stored schema"));
-            }
-            t.schema.clone_from(request.schema);
-            Ok((t, protection?))
+            let projection = Projection::bind(&mut t, &request)?;
+            Ok((t, projection, protection?))
         });
-        let projection = Arc::new(projection);
         stream::try_unfold((t, Cursor::default()), move |(t, mut cursor)| {
             let s = s.clone();
-            let projection = projection.clone();
             async move {
-                let (t, guard) = t?;
-                if projection.is_empty() {
+                let (t, projection, guard) = t?;
+                s.check_grants()?;
+                if projection.requested.is_empty() {
                     let remaining = t.root.rows - cursor.next;
                     if remaining == 0 {
                         return Ok(None);
                     }
                     let count = remaining.min(65_536);
-                    let options = arrow_array::RecordBatchOptions::new().with_row_count(Some(count as usize));
-                    let batch =
-                        RecordBatch::try_new_with_options(Arc::new(Schema::empty()), vec![], &options)
-                            .map_err(|e| Error::Schema(e.to_string()))?;
+                    let batch = counts(count as usize)?;
                     cursor.next += count;
-                    return Ok(Some((batch, (Ok((t, guard)), cursor))));
+                    return Ok(Some((batch, (Ok((t, projection, guard)), cursor))));
                 }
                 while cursor.buffered.is_empty() && cursor.next < t.root.blocks {
                     s.fill(&t, &mut cursor, &projection).await?;
                 }
-                let Some((rows, bytes)) = cursor.buffered.pop_front() else { return Ok(None) };
-                let batch = s.read_block(&t, rows, bytes, &projection).await?;
-                Ok(Some((batch, (Ok((t, guard)), cursor))))
+                let Some(block) = cursor.buffered.pop_front() else { return Ok(None) };
+                let batch = s.read_block(&t, block, &projection.requested).await?;
+                s.check_grants()?;
+                Ok(Some((batch, (Ok((t, projection, guard)), cursor))))
             }
         })
         .boxed()
     }
+}
+
+#[path = "inspection.rs"]
+mod inspection;
+pub(crate) use inspection::InspectionBudget;
+
+pub(super) fn counts(count: usize) -> Result<RecordBatch> {
+    let options = arrow_array::RecordBatchOptions::new().with_row_count(Some(count));
+    RecordBatch::try_new_with_options(Arc::new(Schema::empty()), vec![], &options)
+        .map_err(|e| Error::Schema(e.to_string()))
+}
+pub(super) fn batch(t: &Table, projection: &[usize], cols: Vec<ArrayRef>) -> Result<RecordBatch> {
+    let fields = projection
+        .iter()
+        .zip(&cols)
+        .map(|(&i, c)| Field::new(&t.schema[i].name, c.data_type().clone(), true))
+        .collect::<Vec<_>>();
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).map_err(|e| Error::Schema(e.to_string()))
 }

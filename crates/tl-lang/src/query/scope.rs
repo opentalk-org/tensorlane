@@ -1,8 +1,32 @@
 use super::{
     Analysis, Expr, Field, GroupByExpr, Ident, JoinConstraint, JoinOperator, Map, NamedWindowDefinition,
-    NamedWindowExpr, ObjectName, ObjectNamePart, Query, Result, SelectItem, SelectItemQualifiedWildcardKind,
-    Set, SetExpr, Source, TableAlias, TableFactor, TableWithJoins, TypeSpec, invalid,
+    NamedWindowExpr, ObjectName, ObjectNamePart, Query, Result, Select, SelectItem,
+    SelectItemQualifiedWildcardKind, Set, SetExpr, Source, TableAlias, TableFactor, TableWithJoins, invalid,
 };
+use tl_graph::system_type as metadata;
+
+// This expression returns one value per input in that input's order.
+// Nested queries, aggregates, volatile functions and ordering still mark
+// the enclosing query complex independently.
+fn pointwise(expr: &Expr) -> bool {
+    use sqlparser::ast::{BinaryOperator, Value};
+    match expr {
+        Expr::Identifier(_) => true,
+        Expr::Value(value) => matches!(value.value, Value::Number(..)),
+        Expr::Nested(inner) => pointwise(inner),
+        Expr::BinaryOp {
+            left,
+            op:
+                BinaryOperator::Plus
+                | BinaryOperator::Minus
+                | BinaryOperator::Multiply
+                | BinaryOperator::Divide
+                | BinaryOperator::Modulo,
+            right,
+        } => pointwise(left) && pointwise(right),
+        _ => false,
+    }
+}
 
 struct Table {
     alias: String,
@@ -13,6 +37,7 @@ struct Table {
 pub(super) struct Scope {
     relations: Vec<Table>,
     aliases: Map<String, usize>,
+    sorting: bool,
     using: Set<String>,
     windows: Set<String>,
 }
@@ -33,14 +58,6 @@ fn ident(name: &ObjectName) -> Result<&str> {
     } else {
         Err(invalid(format!("unknown SQL table or column {name}")))
     }
-}
-
-fn metadata(name: &str) -> Option<TypeSpec> {
-    Some(match name {
-        "_id" | "_job" | "_parent" | "_call" | "_cursor" | "_source" => TypeSpec::Str,
-        "_pos" => TypeSpec::Int,
-        _ => return None,
-    })
 }
 
 impl Analysis<'_> {
@@ -135,6 +152,15 @@ impl Analysis<'_> {
 
     pub(super) fn column(&mut self, qualifier: Option<&str>, name: &str) -> Result<String> {
         for (depth, scope) in self.scopes.iter().rev().enumerate() {
+            // ORDER BY sees the projected row first. Qualified references and
+            // correlated subqueries still refer to the underlying relations.
+            if depth == 0
+                && scope.sorting
+                && qualifier.is_none()
+                && let Some(i) = scope.aliases.get(name)
+            {
+                return Ok(format!("a{i}"));
+            }
             let mut found = None;
             let mut qualified = false;
             for (r, t) in scope.relations.iter().enumerate() {
@@ -233,7 +259,8 @@ impl Analysis<'_> {
             };
             self.rewrite(expr)?;
             // Both qualified and bare columns are now canonical identifiers.
-            self.complex |= !matches!(expr, Expr::Identifier(_));
+            self.computed |= !matches!(expr, Expr::Identifier(_));
+            self.complex |= !pointwise(expr);
             aliases.insert(name.clone(), fields.len());
             fields.push(name);
         }
@@ -266,23 +293,48 @@ impl Analysis<'_> {
                 self.ctes.insert(name, (id, fields));
             }
         }
-        let SetExpr::Select(select) = q.body.as_mut() else {
-            return Err(invalid(
-                "SQL views require read-only SELECT. Use table spreads for UNION or UNION ALL",
-            ));
-        };
-        if select.into.is_some()
-            || !q.locks.is_empty()
-            || !q.pipe_operators.is_empty()
-            || !select.lateral_views.is_empty()
-        {
+        if !q.locks.is_empty() || !q.pipe_operators.is_empty() {
             return Err(invalid("SQL views are read-only and prohibit LATERAL"));
         }
         let limited = q.limit_clause.is_some() || q.fetch.is_some();
-        self.global |= select.from.len() > 1 || q.order_by.is_some() && limited;
-        self.complex |= limited
-            || q.order_by.is_some()
-            || select.distinct.is_some()
+        self.global |= q.order_by.is_some() && limited;
+        self.complex |= limited || q.order_by.is_some();
+        let fields = match q.body.as_mut() {
+            SetExpr::Select(select) => self.bind_select(select)?,
+            SetExpr::Values(values) => {
+                self.scopes.push(Scope::default());
+                self.rewrite(values)?;
+                // DataFusion names the projected fields column1, column2, …
+                // until a CTE or table alias names them in its outer scope.
+                let width = values.rows.first().map_or(0, |row| row.len());
+                let fields: Vec<_> = (1..=width).map(|i| format!("column{i}")).collect();
+                self.scopes.last_mut().unwrap().aliases =
+                    fields.iter().enumerate().map(|(i, f)| (f.clone(), i)).collect();
+                fields
+            }
+            _ => {
+                return Err(invalid(
+                    "SQL views require read-only SELECT. Use table spreads for UNION or UNION ALL",
+                ));
+            }
+        };
+        self.rewrite(&mut q.limit_clause)?;
+        self.rewrite(&mut q.fetch)?;
+        if let Some(order) = &mut q.order_by {
+            self.scopes.last_mut().unwrap().sorting = true;
+            self.rewrite(order)?;
+        }
+        self.scopes.pop();
+        self.ctes = inherited;
+        Ok(fields)
+    }
+
+    fn bind_select(&mut self, select: &mut Select) -> Result<Vec<String>> {
+        if select.into.is_some() || !select.lateral_views.is_empty() {
+            return Err(invalid("SQL views are read-only and prohibit LATERAL"));
+        }
+        self.global |= select.from.len() > 1;
+        self.complex |= select.distinct.is_some()
             || !matches!(&select.group_by, GroupByExpr::Expressions(e,_) if e.is_empty());
         let mut from = std::mem::take(&mut select.from);
         let mut scope = self.bind_sources(&mut from)?;
@@ -300,13 +352,8 @@ impl Analysis<'_> {
             }
         }
         self.rewrite(select)?;
-        self.rewrite(&mut q.order_by)?;
-        self.rewrite(&mut q.limit_clause)?;
-        self.rewrite(&mut q.fetch)?;
         select.from = from;
         select.projection = projection;
-        self.scopes.pop();
-        self.ctes = inherited;
         Ok(fields)
     }
 }

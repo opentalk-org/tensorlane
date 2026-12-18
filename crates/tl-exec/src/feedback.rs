@@ -1,7 +1,10 @@
+mod step;
+mod stop;
 use super::{InputEvent, LoopBody, LoopDriver, OpKind, Result, Task, invalid};
 use arrow_array::{Array, BooleanArray};
 use futures_core::Stream;
 use std::{future::poll_fn, pin::pin};
+pub use step::Iteration;
 use tl_work::WorkKind;
 
 pub(super) fn start<S>(task: Task<'_>) -> Result<LoopDriver<'_, S>> {

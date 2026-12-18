@@ -5,37 +5,34 @@
 use arrow_array::RecordBatch;
 use futures_core::Stream;
 use std::sync::Arc;
-use tl_api::Query;
+use tl_api::{Query, RunState, Status};
 use tl_catalog::{InputSnapshots, KeepMap, NodePlanState, ProbeResult, ProbeSpec, ResolvedGraph};
 use tl_core::{Hash, Map, Result, Set, invalid};
 use tl_graph::{NodeId, TargetPort};
-use tl_job::{Capacity, Heartbeat, JobAssignment, JobEvent, JobId, JobTask, Lease, WorkerId};
+use tl_job::{Capacity, Dispatch, Heartbeat, JobAssignment, JobEvent, JobId, JobTask, Lease, WorkerId};
 use tl_plan::{ExecutionPlan, PlanReport, PlanRequest};
 use tl_run::{
     ArtifactId, Caller, CommitId, GcPlan, GitRun, LiveObjectGraph, Reclaimed, Retention, RunId, StoreId,
 };
-use tl_sql::CatalogView;
 use tl_store::{
-    Catalog, CommitManifest, Edit, Head, PinEntry, PlanningBase, Publication, RefEdit, RefEntry, Transfer,
+    Catalog, CommitManifest, Edit, Head, PinEntry, PlanningBase, Publication, RefEntry, Transfer,
 };
 use tl_work::{TelemetrySnapshot, WorkVolume};
 
 mod owner;
 mod project;
-pub use project::{Project, QueryResult};
+mod provenance;
+pub use project::{
+    BranchPages, Build, HistoryPages, Launch, Project, QueryNode, QueryResult, StartActor, authorize_query,
+};
+pub use provenance::{Provenance, SourcePolicy};
 pub mod ranges;
-/// Admission and cancellation must remain available while jobs run.
-/// The node sends heartbeats and progress independently.
-pub trait Dispatch: Send + Sync {
-    fn assign(&self, job: JobAssignment) -> impl Future<Output = Result<()>> + Send;
-    fn cancel(&self, lease: &Lease) -> impl Future<Output = Result<()>> + Send;
-}
-
 /// Retire this lease generation before cancellation or reassignment.
 pub struct ActiveJob {
-    assignment: JobAssignment,
+    assignment: Arc<JobAssignment>,
     next_sequence: Option<u64>,
     committed: Set<tl_work::UnitKey>,
+    built: bool,
     checkpoints: Map<String, tl_work::CheckpointRef>,
 }
 
@@ -83,26 +80,6 @@ pub struct RunRequest {
     pub plan: PlanRequest,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RunState {
-    Queued,
-    Running,
-    Succeeded(CommitId),
-    Partial(CommitId),
-    Failed,
-    Cancelled,
-}
-
-#[derive(Clone, Debug)]
-pub struct Status {
-    pub run: RunId,
-    pub sequence: u64,
-    pub state: RunState,
-    pub completed_rows: u64,
-    pub prefetched_rows: u64,
-    pub failed_rows: u64,
-}
-
 impl<C: Catalog, D: Dispatch> Coordinator<C, D> {
     pub fn new(store: StoreId, catalog: C, workers: D) -> Self {
         Self { store, catalog, workers: Arc::new(workers) }
@@ -110,24 +87,6 @@ impl<C: Catalog, D: Dispatch> Coordinator<C, D> {
 
     pub fn store(&self) -> &StoreId {
         &self.store
-    }
-
-    /// The host binds a reader and the authorized catalog views. No SQL
-    /// session or stream contents are retained by the coordinator.
-    pub async fn query<B>(
-        &self,
-        caller: &Caller,
-        provider: &StoreId,
-        query: Query,
-        views: &[CatalogView],
-        run: impl AsyncFnOnce(Query, &[CatalogView]) -> Result<B>,
-    ) -> Result<B>
-    where
-        B: Stream<Item = Result<RecordBatch>> + Send,
-    {
-        self.check_store(caller, provider)?;
-        project::check_views(&self.store, views)?;
-        run(query, views).await
     }
 
     /// Only the host holds storage capabilities. The decision sees only
@@ -262,14 +221,12 @@ pub enum GcResult {
 }
 
 pub trait History {
-    fn refs(&self, caller: &Caller) -> impl Future<Output = Result<Map<String, RefEntry>>> + Send;
     fn pins(&self, caller: &Caller) -> impl Future<Output = Result<Vec<PinEntry>>> + Send;
     fn resolve(
         &self,
         caller: &Caller,
         reference: &str,
     ) -> impl Future<Output = Result<CommitManifest>> + Send;
-    fn edit_ref(&self, caller: &Caller, edit: RefEdit) -> impl Future<Output = Result<()>> + Send;
     fn gc(
         &self,
         caller: &Caller,
@@ -378,7 +335,7 @@ pub enum Fact {
     Expired(Lease),
     Probed {
         request: u64,
-        result: ProbeResult,
+        result: Box<ProbeResult>,
         inputs: InputSnapshots,
     },
     Recorded {

@@ -35,14 +35,18 @@ async fn sql_projects_a_single_column_from_a_historical_root() -> Result<()> {
         .await?
         .try_collect::<Vec<_>>()
         .await?;
-    assert_eq!(result[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 5000);
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].num_columns(), 1);
+    assert_eq!(result[0].column(0).as_ref(), &Int64Array::from(vec![5000]));
     assert_eq!(s.traffic().gets, 0);
     let db = s.clone();
     let q =
         Query { statement: "select sum(x) as result from example".into(), parameters: Default::default() };
     let stream = DataFusion::new(128 << 20, 1)?.query(q, &[view], move |scan| db.scan(scan)).await?;
     let result = stream.try_collect::<Vec<_>>().await?;
-    assert_eq!(result[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 12_502_500);
+    assert_eq!(result.len(), 1);
+    assert_eq!(result[0].num_columns(), 1);
+    assert_eq!(result[0].column(0).as_ref(), &Int64Array::from(vec![12_502_500]));
     let stats = s.traffic();
     assert_eq!(stats.gets, 1);
     assert!(stats.bytes_read < stats.bytes_written);

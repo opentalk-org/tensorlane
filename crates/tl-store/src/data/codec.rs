@@ -1,3 +1,4 @@
+use super::descriptors::Descriptors;
 use arrow_array::{Array, ArrayRef, Float64Array, RecordBatch, cast::AsArray, types::Float64Type};
 use arrow_row::{RowConverter, SortField};
 use arrow_schema::{DataType as D, Field, Schema, TimeUnit};
@@ -50,19 +51,55 @@ pub fn compatible(ty: &TypeSpec, d: &D) -> bool {
         _ => false,
     }
 }
+pub(super) fn validate_values(ty: &TypeSpec, arr: &ArrayRef) -> Result<()> {
+    if !compatible(ty, arr.data_type()) || (!matches!(ty, TypeSpec::Nullable(_)) && arr.null_count() > 0) {
+        return Err(Error::Schema(format!("column incompatible with {ty:?}")));
+    }
+    let ty = match ty {
+        TypeSpec::Nullable(t) => t.as_ref(),
+        _ => ty,
+    };
+    match ty {
+        TypeSpec::List(item) => {
+            let list = arr.as_list::<i32>();
+            if list.null_count() == 0 {
+                let offsets = list.value_offsets();
+                let start = offsets[0] as usize;
+                let end = offsets[list.len()] as usize;
+                validate_values(item, &list.values().slice(start, end - start))?;
+            } else {
+                for child in list.iter().flatten() {
+                    validate_values(item, &child)?;
+                }
+            }
+        }
+        TypeSpec::Blob
+            if arr.data_type() == &D::Binary
+                && arr
+                    .as_binary::<i32>()
+                    .value_offsets()
+                    .windows(2)
+                    .enumerate()
+                    .any(|(i, p)| arr.is_valid(i) && p[1] - p[0] > 65536) =>
+        {
+            return Err(Error::Schema("inline blob exceeds 64 KiB, use Store::blobs".into()));
+        }
+        _ => {}
+    }
+    Ok(())
+}
 pub fn validate(schema: &tl_graph::Schema, batch: &RecordBatch) -> Result<()> {
     if schema.is_empty() || schema.len() != batch.num_columns() {
         return Err(invalid("wrong column count"));
     }
+    validate_prefix(schema, batch)
+}
+pub(super) fn validate_prefix(schema: &tl_graph::Schema, batch: &RecordBatch) -> Result<()> {
     for (column, (field, arr)) in schema.iter().zip(batch.columns()).enumerate() {
         if field.name != batch.schema().field(column).name().as_str() {
             return Err(invalid("wrong column order or name"));
         }
-        if !compatible(&field.ty, arr.data_type())
-            || (!matches!(field.ty, TypeSpec::Nullable(_)) && arr.null_count() > 0)
-        {
-            return Err(Error::Schema(format!("column {} incompatible with {:?}", field.name, field.ty)));
-        }
+        validate_values(&field.ty, arr).map_err(|e| Error::Schema(format!("column {}: {e}", field.name)))?;
     }
     Ok(())
 }
@@ -98,19 +135,8 @@ pub async fn decode(bytes: Bytes) -> Result<ArrayRef> {
 // Version the canonical typed row encoding separately from the Lance encoding.
 // Numeric zeros are normalized only when hashing grouping/primary keys.
 pub fn column(array: &ArrayRef) -> Result<ArtifactId> {
-    if let Some(descriptors) = array.as_any().downcast_ref::<arrow_array::FixedSizeBinaryArray>()
-        && descriptors.value_length() == 52
-    {
-        let mut d = Digest::new("blob-column-v1");
-        for cell in descriptors.iter() {
-            if let Some(data) = cell {
-                d.add(&data[..32]);
-                d.add(&data[44..])
-            } else {
-                d.add(&[])
-            }
-        }
-        return Ok(ArtifactId(d.finish()));
+    if let Some(descriptors) = Descriptors::from(array) {
+        return Ok(descriptors.column());
     }
     let mut digest = Digest::new("column-arrow-row-59");
     digest.add(format!("{:?}", array.data_type()).as_bytes());
@@ -150,4 +176,23 @@ pub fn keys(arrays: &[ArrayRef]) -> Result<Vec<Hash>> {
         key.push_str(&format!("{:?};", c.data_type()))
     }
     Ok(rows.iter().map(|r| tl_core::digest("key-arrow-row-59", [key.as_bytes(), r.as_ref()])).collect())
+}
+
+/// Compare logical values at the selected positions. Preserve float bits,
+/// compare nulls by validity and ignore replaceable blob location hints.
+pub(super) fn mark_changes(old: &ArrayRef, new: &ArrayRef, positions: &[u64], changed: &mut [bool]) -> bool {
+    let descriptors = Descriptors::from(old).zip(Descriptors::from(new));
+    let left = old.to_data();
+    let right = new.to_data();
+    let mut any = false;
+    for (n, &pos) in positions.iter().enumerate() {
+        let i = pos as usize;
+        let differs = match descriptors {
+            Some((a, b)) => !a.same(i, b, n),
+            _ => left.slice(i, 1) != right.slice(n, 1),
+        };
+        changed[n] |= differs;
+        any |= differs;
+    }
+    any
 }

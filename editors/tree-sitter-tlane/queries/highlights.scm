@@ -4,10 +4,11 @@
 [(number) (integer) (duration) (size)] @number
 [(boolean) (none)] @constant.builtin
 
-["from" "import" "as" "pkg" "type" "let" "external" "extend" "temp" "key" "op" "actor"
+["from" "import" "as" "pkg" "type" "let" "external" "extend" "pick" "omit" "temp" "key" "op" "actor"
  "deterministic" "fn" "return" "loop" "until" "tune" "sql"
  "all" "by" "group" "cogroup" "and" "batch" "order" "ranks"] @keyword
 (group_column property: (identifier) @property)
+(projection column: (identifier) @property)
 ["secret" "broadcast" "latest"] @function.builtin
 ["=" "|" "..." "@" "?"] @operator
 (equality "==" @operator)

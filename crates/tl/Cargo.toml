@@ -5,11 +5,18 @@ edition.workspace = true
 
 [dependencies]
 tl-server.workspace = true
-clap = {version = "4.6", features = ["derive"]}
-serde_json.workspace = true
-tl-cli = { path = "../tl-cli", default-features = false }
+tl-node.workspace = true
+tl-cli = { path = "../tl-cli" }
 
 [dev-dependencies]
+serde_json.workspace = true
+tl-catalog.workspace = true
+tl-job.workspace = true
+tl-work.workspace = true
+tl-plan.workspace = true
+tl-gc.workspace = true
+tl-coord.workspace = true
+futures-core.workspace = true
 tempfile = "3"
 tl-lang.workspace = true
 tl-sql.workspace = true

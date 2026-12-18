@@ -128,12 +128,12 @@ class Arguments:
             mode, domain = source["delivery"], source["domain"]
             if mode == "Latest" and not self.length(domain, slot):
                 raise ValueError("missing or invalid Latest input")
-            if mode == "Iterator" and spec["scope"] == "Global":
+            if mode == "Iterator" and (spec["scope"] == "Global" or "Keyed" in spec["scope"]):
                 incremental.add(slot)
             if mode in ("Iterator", "List") and slot not in self.more:
                 self.completed[domain] = self.length(domain, slot)
         if self.more - incremental:
-            raise ValueError("only global iterator inputs can request more frames")
+            raise ValueError("only global iterator inputs or a single keyed iterator can request more frames")
 
     def pages(self, slot, source, element, initial):
         """Pull one projection at a time so independent cursors never block one another."""

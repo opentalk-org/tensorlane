@@ -16,7 +16,7 @@ struct Coverage {
 impl Coverage {
     fn item(&mut self, item: &Item) {
         let form = match item {
-            Item::Import { path, alias, names } => match () {
+            Item::Import { path, alias, names, .. } => match () {
                 _ if path.starts_with("pkg:") => "package",
                 _ if path.starts_with('@') && names.is_empty() => "external-module",
                 _ if path.starts_with('@') => "external-op",
@@ -108,7 +108,9 @@ impl Coverage {
     }
 
     fn expr(&mut self, e: &Expr) {
-        use Expr::{Binary, Call, Extend, List, Literal, Loop, Record, Ref, Spread, Sql, Tuple, Version};
+        use Expr::{
+            Binary, Call, Extend, List, Literal, Loop, Project, Record, Ref, Spread, Sql, Tuple, Version,
+        };
         let form = match e {
             Ref(_) => "reference",
             Literal(_) => "literal",
@@ -154,6 +156,10 @@ impl Coverage {
                     self.binding(col);
                 }
                 "extend"
+            }
+            Project { source, omit, .. } => {
+                self.expr(source);
+                if *omit { "omit" } else { "pick" }
             }
             List(items) | Tuple(items) => {
                 for item in items {
@@ -229,6 +235,7 @@ fn parser_surface() -> Result<()> {
         let q = g(x, @ranks=3)
         let u = f(t, @key="i")
         let items = [...a, ...t]
+        let summary = a pick { i, s } omit { s }
         let row = [{i: 1}]
         let v = t@main
         let key_value = secret("K")
@@ -244,8 +251,9 @@ fn parser_surface() -> Result<()> {
     );
     let mut seen = Coverage::default();
     let mut units = Set::new();
-    for (path, items) in crate::index::parse_repo(&repo)? {
-        for item in &items {
+    let sources = crate::leaf::Sources::new(&repo)?;
+    for (path, items) in crate::index::parse_in(&sources)?.0 {
+        for item in items {
             seen.item(item);
         }
         for token in lex(&repo.text(&path)?)? {
@@ -272,7 +280,7 @@ fn parser_surface() -> Result<()> {
     let expected = "module alias glob external-module python rust external-op package
         record-type union-type let temp-let op actor deterministic-actor fn tune
         int str float bool bytes blob timestamp tensor shaped-tensor named record-list list nullable
-        reference literal sql broadcast latest secret parquet jsonl call external-inline external-named extend temp-column list-value tuple
+        reference literal sql broadcast latest secret parquet jsonl call external-inline external-named extend temp-column pick omit list-value tuple
         spread record-value alternatives version binary loop block-comment line-comment negation";
     let missing: Vec<_> = expected.split_whitespace().filter(|f| !seen.forms.contains(f)).collect();
     assert!(missing.is_empty(), "missing parser coverage: {missing:?}");

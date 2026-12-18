@@ -85,6 +85,10 @@ class Client:
             src.seek(0)
             return self._run("edit", self.table, action, stdin=src)
 
+    def actor(self, name):
+        from ._rpc import Actor
+        return Actor(self, name)
+
     def append(self, rows):
         return self._edit("append", rows)
 

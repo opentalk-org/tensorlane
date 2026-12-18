@@ -17,6 +17,61 @@ pub struct Operation {
     call: CallSpec,
     sig: Signature,
     actor: Option<ActorId>,
+    origins: crate::Set<String>,
+}
+
+/// A declaration shares its state through every imported alias. Distinguish
+/// equal constructors, and calls on the same actor, by anonymous occurrence.
+/// Only the lookup table uses source names, never the serialized identities.
+#[derive(Default)]
+pub(crate) struct Actors {
+    declarations: Map<String, ActorId>,
+    instances: Map<String, usize>,
+    calls: Map<ActorId, (usize, InputRef)>,
+}
+
+impl Actors {
+    fn instance(&mut self, symbol: &str, constructor: String) -> ActorId {
+        self.declarations
+            .entry(symbol.into())
+            .or_insert_with(|| {
+                let ordinal = self.instances.entry(constructor.clone()).or_default();
+                let id = digest("actor-instance", [constructor, ordinal.to_string()]);
+                *ordinal += 1;
+                id
+            })
+            .clone()
+    }
+
+    fn transition(
+        &mut self,
+        actor: &ActorId,
+        hash: String,
+        inputs: &mut Map<String, InputRef>,
+    ) -> (String, tl_graph::NodeId) {
+        // A state dependency makes selection and scheduling follow the same
+        // source-stable transition order as anonymous call identity.
+        let mut ordinal = 0;
+        if let Some((count, last)) = self.calls.get(actor) {
+            inputs.insert(tl_graph::ACTOR_STATE.into(), last.clone());
+            ordinal = *count;
+        }
+        let hash = digest("actor-call", [hash, ordinal.to_string()]);
+        let id = lineage(&hash, inputs);
+        self.calls.insert(actor.clone(), (ordinal + 1, InputRef { node: id.clone(), ..Default::default() }));
+        (hash, id)
+    }
+
+    pub(super) fn exit_loop(&mut self, root: &OpNode) {
+        let OpKind::Loop { body, .. } = &root.kind else { return };
+        for id in body.actors.keys() {
+            if let Some((_, last)) = self.calls.get_mut(id)
+                && body.nodes.contains_key(&last.node)
+            {
+                last.node.clone_from(&root.id);
+            }
+        }
+    }
 }
 
 impl Compiler<'_> {
@@ -31,26 +86,33 @@ impl Compiler<'_> {
         };
         let (src, symbol, sig) =
             self.idx.leaves.get(&leaf).cloned().ok_or_else(|| invalid(format!("undefined operation {n}")))?;
+        if actor.is_none() && sig.output == crate::leaf::Annotation::Service {
+            return Err(invalid(format!("{n} has no __call__, declare an actor")));
+        }
         let mut call = CallSpec { file: src, symbol, ..Default::default() };
+        let mut ctx = Bindings::default();
         match (&sig.constructor, ctor) {
             (Some(params), Some(args)) => {
-                let mut ctx = Bindings::default();
                 call.constructor = self.arguments(f, params, args.plain()?, None, &mut ctx)?;
             }
             (None, None) => (),
             _ => return Err(invalid(format!("invalid constructor for {n}"))),
         }
-        let id = actor.map(|deterministic| {
-            let h = digest(
-                "actor",
-                [sig.hash.clone(), format!("{:?}", call.constructor), deterministic.to_string()],
-            );
-            self.graph
-                .actors
-                .insert(h.clone(), ActorSpec { call: call.clone(), deterministic, hints: Map::new() });
-            h
-        });
-        Ok(Operation { call, sig, actor: id })
+        let id = if let Some(deterministic) = actor {
+            let args = serde_json::to_string(&call.constructor).map_err(runtime)?;
+            let constructor = digest("actor", [sig.hash.clone(), args, deterministic.to_string()]);
+            let h = self.actors.instance(&full, constructor);
+            self.graph.actors.entry(h.clone()).or_insert_with(|| ActorSpec {
+                call: call.clone(),
+                deterministic,
+                hints: Map::new(),
+            });
+            self.map.actors.insert(full.clone(), h.clone());
+            Some(h)
+        } else {
+            None
+        };
+        Ok(Operation { call, sig, actor: id, origins: ctx.origins })
     }
 
     pub fn call(
@@ -59,11 +121,14 @@ impl Compiler<'_> {
         n: &str,
         args: &Arguments,
         domain: Option<(String, InputRef)>,
-    ) -> Result<OpNode> {
+    ) -> Result<(OpNode, crate::Set<String>)> {
         let (file, name) = split(k);
-        let Operation { mut call, sig, actor } = self.operation(file, n)?;
+        let Operation { mut call, sig, actor, origins } = self.operation(file, n)?;
+        if sig.output == crate::leaf::Annotation::Service {
+            return Err(invalid(format!("actor {n} has no __call__")));
+        }
         let attached = domain.is_some();
-        let mut ctx = Bindings { row: domain, ..Default::default() };
+        let mut ctx = Bindings { row: domain, attached, origins, ..Default::default() };
         call.args = self
             .arguments(file, &sig.params, &args.args, Some(&args.scope), &mut ctx)
             .map_err(|e| e.context(n))?;
@@ -73,7 +138,8 @@ impl Compiler<'_> {
         }
         call.order = args.order.unwrap_or_default();
         call.key = args.key.clone();
-        let (delivery, outputs) = self.outputs(file, sig.output, call.vectorized(), &ctx.keys)?;
+        let output::Outputs { delivery, fields: outputs, records } =
+            self.outputs(file, sig.output, call.vectorized(), &ctx.keys)?;
         call.output = delivery;
         let alternatives = outputs.len() > 1 && !outputs.contains_key("0");
         let many = call.output != OutputDelivery::Single;
@@ -91,7 +157,23 @@ impl Compiler<'_> {
         let logical = (&call.constructor, &call.args, call.scope, call.order, call.output, key, &actor);
         let version = if ctx.keys.is_empty() { "compute" } else { "compute-group-columns" };
         let h = digest(version, [sig.hash, serde_json::to_string(&logical).map_err(runtime)?]);
-        let id = lineage(&h, &ctx.inputs);
+        let (h, id) = match &actor {
+            Some(actor) => self.actors.transition(actor, h, &mut ctx.inputs),
+            None => {
+                let id = lineage(&h, &ctx.inputs);
+                (h, id)
+            }
+        };
+        for (port, record) in records {
+            if port.is_empty() {
+                self.records.insert(k.into(), record);
+            } else if let Ok(index) = port.parse::<usize>()
+                && let Some(Item::Let(binding)) = self.idx.defs.get(k)
+                && let Some(name) = binding.names.get(index)
+            {
+                self.records.insert(index::key(file, name), record);
+            }
+        }
         if let Some(limit) = args.batch_limit {
             if !call.vectorized() {
                 return Err(invalid("@batch<=N requires a vectorized row signature"));
@@ -110,7 +192,7 @@ impl Compiler<'_> {
             node: id.clone(),
             actor: actor.clone(),
         });
-        Ok(OpNode {
+        let node = OpNode {
             id,
             kind: OpKind::Compute { shape, runtime: sig.runtime, call: Box::new(call) },
             actors: actor.into_iter().collect(),
@@ -119,7 +201,8 @@ impl Compiler<'_> {
             op_hash: h,
             persist: PersistMode::Stored,
             hints: Map::new(),
-        })
+        };
+        Ok((node, ctx.origins))
     }
 }
 

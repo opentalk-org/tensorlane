@@ -202,9 +202,14 @@ def send_batch(sock, columns, shared=True, metadata=None):
         sock.sendall(b"B" + pack(data))
 
 
-def response(sock, shared=True):
+def response(sock, shared=True, *, terminal=None):
     tag, fds, _, _ = socket.recv_fds(sock, 1, 1)
     if tag == b"D":
+        assert not fds
+        result = json.loads(payload(sock))
+        assert set(result) == {"scopes", "rows"} and type(result["rows"]) is dict
+        assert all(type(n) is int and 0 <= n < 1 << 64 for n in [result["scopes"], *result["rows"].values()])
+        assert terminal is None or result == terminal
         return None
     if tag == b"E":
         return payload(sock).decode()
@@ -280,6 +285,7 @@ def test_invalid_generator_tail_and_secret_redaction(worker):
     send(worker, op)
     failure = response(worker)
     assert "test-value-123" not in failure and "[redacted]" in failure
+    assert " · Traceback · " in failure and "test.py:" in failure and "in secret" in failure and "\n" not in failure
 
 
 def test_blob_lazy_range_passthrough_and_new_files(worker):

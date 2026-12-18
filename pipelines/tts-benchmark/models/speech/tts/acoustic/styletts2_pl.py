@@ -24,6 +24,7 @@ from ..provider_batches import (
     excitation_noise,
     styles_for_references,
 )
+from .style_diffusion import _sample_adpm2_batched
 
 # The parts inference runs; `build_model` also makes the discriminators of training.
 PARTS = (
@@ -180,70 +181,6 @@ class StyleTTS2PL:
             token_lists.append([0] + [self._tokens[c] for c in " ".join(words) if c in self._tokens])
         return token_lists
 
-    def _sample_adpm2_batched(self, embedding, features, generators):
-        """Batch-invariant ADPM2 diffusion sampler using per-row `torch.Generator` noise."""
-        import math
-
-        import torch
-
-        device = self._device
-        dim = self._style_dim
-        denoise_fn = self._parts.diffusion.diffusion.denoise_fn
-        sigmas = self._karras_schedule(self.diffusion_steps, device)
-        noise = torch.stack(
-            [
-                torch.randn((1, 2 * dim), generator=gen, device=device, dtype=torch.float32)
-                for gen in generators
-            ],
-            dim=0,
-        )
-        x = sigmas[0] * noise
-        batch_size = x.shape[0]
-        for step_idx in range(len(sigmas) - 1):
-            sigma = float(sigmas[step_idx].item())
-            sigma_next = float(sigmas[step_idx + 1].item())
-            sigma_up = math.sqrt(sigma_next**2 * (sigma**2 - sigma_next**2) / (sigma**2))
-            sigma_down = math.sqrt(sigma_next**2 - sigma_up**2)
-            sigma_mid = 0.5 * (sigma + sigma_down)
-
-            denoised = denoise_fn(
-                x,
-                sigma=sigmas[step_idx].expand(batch_size),
-                embedding=embedding,
-                embedding_scale=self.embedding_scale,
-                features=features,
-            )
-            d = (x - denoised) / sigma
-            if sigma_down == 0.0:
-                x = x + d * (sigma_down - sigma)
-                continue
-            x_mid = x + d * (sigma_mid - sigma)
-            sigma_mid_t = torch.full((batch_size,), sigma_mid, device=device, dtype=sigmas.dtype)
-            denoised_mid = denoise_fn(
-                x_mid,
-                sigma=sigma_mid_t,
-                embedding=embedding,
-                embedding_scale=self.embedding_scale,
-                features=features,
-            )
-            d_mid = (x_mid - denoised_mid) / sigma_mid
-            x = x + d_mid * (sigma_down - sigma)
-            if sigma_up > 0.0:
-                step_noise = torch.stack(
-                    [
-                        torch.randn(
-                            (1, 2 * dim),
-                            generator=gen,
-                            device=device,
-                            dtype=torch.float32,
-                        )
-                        for gen in generators
-                    ],
-                    dim=0,
-                )
-                x = x + step_noise * sigma_up
-        return x.squeeze(1)
-
     def _synthesize_sentence_batch(
         self,
         token_batch: list[list[int]],
@@ -276,7 +213,8 @@ class StyleTTS2PL:
         style = torch.empty_like(references, dtype=torch.float32)
         for rows in exact_groups(map(len, token_batch)):
             width = len(token_batch[rows[0]])
-            style[rows] = self._sample_adpm2_batched(
+            style[rows] = _sample_adpm2_batched(
+                self,
                 embedding=bert[rows, :width].float(),
                 features=references[rows].float(),
                 generators=[generators[i] for i in rows],

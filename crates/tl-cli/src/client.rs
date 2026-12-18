@@ -65,8 +65,12 @@ fn environment(key: &str) -> Result<Option<String>> {
     env::var_os(key).map(|s| s.into_string().map_err(|_| invalid(format!("invalid {key}")))).transpose()
 }
 
+mod edit;
+pub(super) mod editor;
+pub(super) mod observation;
+pub use edit::local_edit;
 mod plan;
-pub use plan::local_plan;
+pub use plan::{RunOptions, local_plan, local_run};
 struct Settings {
     store: std::path::PathBuf,
     branch: Option<String>,
@@ -98,14 +102,11 @@ fn configuration(root: &Path, store: Option<String>, branch: Option<String>) -> 
     })
 }
 
-pub fn local_sql(
+fn local<T, F: std::future::Future<Output = Result<T>>>(
     store: Option<String>,
     branch: Option<String>,
-    statement: String,
-    params: Option<String>,
-    format: Format,
-) -> Result<u8> {
-    let query = Query { statement, parameters: parameters(params)? };
+    handler: impl FnOnce(Session, String) -> F,
+) -> Result<T> {
     let cwd = env::current_dir().map_err(runtime)?;
     let repo = tl_repo::GitRepository::open(&cwd).ok();
     let root = repo.as_ref().map_or(cwd.as_path(), |repo| repo.root());
@@ -114,9 +115,18 @@ pub fn local_sql(
     let tracked = project.get("project").map(|p| setting(p, "branch")).transpose()?.flatten();
     let branch = branch.or(local_branch).or(tracked).or(user_branch).unwrap_or_else(|| "main".into());
     tl_core::repo_path(&branch)?;
-    let binary = env::current_exe().map_err(runtime)?;
-    tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(runtime)?.block_on(async {
-        let session = Session::connect_in(&store, Some(&binary), Some(root)).await?;
+    plan::submit(&store, root, |session| handler(session, branch))
+}
+
+pub fn local_sql(
+    store: Option<String>,
+    branch: Option<String>,
+    statement: String,
+    params: Option<String>,
+    format: Format,
+) -> Result<u8> {
+    let query = Query { statement, parameters: parameters(params)? };
+    local(store, branch, |session, branch| async move {
         let mut rows = session.sql(branch, query).await?;
         let mut out = io::stdout().lock();
         let builder = WriterBuilder::new().with_explicit_nulls(true);
@@ -152,4 +162,42 @@ pub fn local_sql(
         out.flush().map_err(runtime)?;
         Ok(0)
     })
+}
+
+pub(super) fn actor(
+    store: Option<String>,
+    branch: Option<String>,
+    target: String,
+    locked: bool,
+) -> Result<u8> {
+    let (store, root, plan) = plan::prepare(store, branch, (target, Vec::new()), None, None, locked)?;
+    if !plan.overrides.is_empty() {
+        return Err(invalid("actor sources require pinned dependencies"));
+    }
+    let name = match plan.selection.target {
+        tl_api::Target::Preset(name) => name,
+        tl_api::Target::File { path, names } if names.len() == 1 => format!("{path}:{}", names[0]),
+        _ => return Err(invalid("expected an actor name or file.tlane:actor")),
+    };
+    // Keep the capability off argv, the environment, and diagnostic output.
+    let mut credentials = [0; 33];
+    std::io::Read::read_exact(&mut std::io::stdin().lock(), &mut credentials).map_err(runtime)?;
+    let resume = match credentials[0] {
+        b'N' => false,
+        b'R' => true,
+        _ => return Err(invalid("invalid actor bootstrap")),
+    };
+    let lifetime =
+        std::str::from_utf8(&credentials[1..]).map_err(|_| invalid("invalid actor lifetime"))?.to_owned();
+    let request = tl_api::OpenActor {
+        lifetime,
+        resume,
+        name,
+        source: plan.source,
+        branch: plan.branch.or(plan.local_branch),
+        user_branch: plan.user_branch,
+        locked,
+    };
+    plan::submit(&store, &root, |session| async move { session.actor(request).await })?;
+    Ok(0)
 }

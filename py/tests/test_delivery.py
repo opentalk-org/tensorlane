@@ -131,3 +131,21 @@ def consume(rows: Iterator[int]) -> Iterator[int]:
         assert response(source, shared) is None
         send_batch(worker, {"pos:0": []}, shared)
         assert response(worker, shared) is None
+
+
+def test_keyed_iterator_pulls_only_the_assigned_members(worker, tmp_path):
+    args = [argument(0, "Iterator", "group:0")]
+    op = operation(tmp_path, "echo", args, "ManyToMany", {"Keyed": {"keys": 1}}, output="Iterator")
+    op["outputs"][""] = schema(user="Int", value="Int")
+    more = {b"tl.more": b'["pos:0"]'}
+    header = {**more, b"tl.lengths": b'{"pos:0":0}'}
+    send(worker, op, {"group:0.by:0": [7], "pos:0": [None]}, metadata=header)
+    for x in [11, 12]:
+        assert worker.recv(1) == b"I" and payload(worker) == b"pos:0"
+        send_batch(worker, {"pos:0": [x]}, metadata=more)
+        assert response(worker)[1].to_pydict() == {"user": [7], "value": [x]}
+    assert worker.recv(1) == b"I" and payload(worker) == b"pos:0"
+    send_batch(worker, {"pos:0": []})
+    assert response(worker, terminal={"scopes": 1, "rows": {"": 2}}) is None
+    send(worker, op, {"group:0.by:0": [7, 8], "pos:0": [None, None]}, metadata=header)
+    assert "expected one key" in response(worker)

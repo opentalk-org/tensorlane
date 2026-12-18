@@ -1,8 +1,9 @@
 use super::support::Base;
-use crate::keys::{apply_keep, can_widen, canonical, canonicalize, rekey_source_map};
+use crate::keys::{apply_keep, canonical, canonicalize, rekey_source_map};
 use crate::{CacheRule, ExecutionPlan, PlanReport, PlanRequest};
 use tl_catalog::{BaseSnapshot, KeepMap, ResolvedNode, ResolvedTable};
 use tl_core::{Error, Map, Set, digest};
+use tl_graph::can_widen;
 use tl_graph::{
     ComputeShape, DesiredGraph, Field, InputRef, InputSpec, LineageId, LoopBindings, LoopExport, NodeId,
     OpKind, OpNode, PersistMode, PortRef, Runtime, SourceMap, SqlSpec, TypeSpec,
@@ -93,7 +94,9 @@ fn only_compatible_changed_shapes_are_kept() {
             system_inputs: Default::default(),
             query: "SELECT 1".into(),
             incremental: false,
+            computed_filter: false,
             mask: false,
+            aligned: false,
             columns: vec![],
         }),
         OpKind::Loop {
@@ -262,7 +265,7 @@ fn chain(code: &str) -> (PlanRequest, SourceMap, NodeId) {
     let mut map = SourceMap::default();
     let data = req
         .graph
-        .insert(node("data", OpKind::Input(InputSpec::Inline(vec![vec!["1".into()]])), &[]))
+        .insert(node("data", OpKind::Input(InputSpec::Inline(vec![vec!["1".into()]].into())), &[]))
         .unwrap();
     let first = req.graph.insert(node(code, op(ComputeShape::Map1To1), &[&data])).unwrap();
     let second = req.graph.insert(node("second", op(ComputeShape::Map1To1), &[&first])).unwrap();
@@ -283,7 +286,15 @@ fn keep_avoids_cascade_but_refresh_executes_replacement() {
     };
     let (mut current, map, changed) = chain("first-v2");
     let parse = |src: &str| {
-        crate::cache_rules(src, &current.graph, &map, Some((&old.graph, &old_map)), &current.targets).unwrap()
+        crate::cache_rules(
+            src,
+            &current.graph,
+            &map,
+            Some((&old.graph, &old_map)),
+            &current.targets,
+            &mut Default::default(),
+        )
+        .unwrap()
     };
     current.cache = parse("KEEP ops.py:first");
     let retained = plan(current.clone(), &base);

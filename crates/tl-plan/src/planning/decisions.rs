@@ -7,7 +7,7 @@ use tl_catalog::{
     Completion, InputSnapshots, NodePlanState, ProbeResult, Reason, Recovery, ResolvedNode, TableRoot,
 };
 use tl_core::{Error, Hash, Map, Result, Set, invalid};
-use tl_graph::{ComputeShape, InputSpec, InvocationScope, NodeId, OpKind, OpNode};
+use tl_graph::{InputSpec, NodeId, OpKind, OpNode};
 use tl_work::{MaskSpec, SliceAction, WorkIndex};
 
 pub(super) struct Facts<'a> {
@@ -29,6 +29,7 @@ pub(super) struct Decision<'a> {
     pub recovery: Option<&'a Recovery>,
     pub reasons: Vec<Reason>,
     pub mask: MaskSpec,
+    pub whole_refresh: bool,
     pub pending: bool,
     forced: bool,
     pub append: Option<&'a WorkIndex>,
@@ -85,17 +86,7 @@ impl<'a> Facts<'a> {
             Decision { previous: old, before: self.probe.previous_sources.get(id), ..Decision::default() };
         let observed = self.observations.get(id);
         step.pending = versions::pending(node, observed)?;
-        let pinned = self.probe.sources.get(id);
-        let supplied = self.inputs.get(id);
-        if pinned.is_some() || supplied.is_some() {
-            if pinned.is_some() && supplied.is_some()
-                || self.keys.imports.contains_key(id)
-                || !matches!(node.kind, OpKind::Input(InputSpec::Editable | InputSpec::External { .. }))
-            {
-                return Err(invalid("conflicting source versions"));
-            }
-            step.source = pinned.or(supplied).cloned();
-        }
+        step.source = versions::source(node, self.probe, self.inputs, self.keys.imports.contains_key(id))?;
         if let Some(version) = self.probe.external_versions.get(id) {
             if version.is_empty()
                 || step.source.is_some()
@@ -111,10 +102,11 @@ impl<'a> Facts<'a> {
             step.immutable = Some(versions::imported(node, prior, self.probe)?);
         } else if let OpKind::Input(input) = &node.kind {
             match input {
-                InputSpec::Version { source, reference } => {
+                InputSpec::Version { source, reference }
+                | InputSpec::PinnedVersion { source, reference, .. } => {
                     step.immutable = Some(versions::historical(node, source, reference, self.probe)?);
                 }
-                InputSpec::Inline(rows) => step.source = Some(versions::inline(id, rows.len() as u64)),
+                InputSpec::Inline(rows) => step.source = Some(TableRoot::inline(id, rows.len() as u64)),
                 InputSpec::Editable | InputSpec::External { .. } if step.source.is_none() => {
                     return Err(Error::Planning(format!("missing pinned input root for {id}")));
                 }
@@ -131,9 +123,13 @@ impl<'a> Facts<'a> {
         } else {
             versions::dependencies(
                 node,
-                |_, parent, port| {
+                |slot, parent, port| {
+                    let prior = &parents[parent];
+                    if slot == tl_graph::ACTOR_STATE {
+                        return Some(Projection::state(prior.seal.map_or(&prior.snapshot, |p| &p.execution)));
+                    }
                     self.keys.req.graph.nodes[parent].outputs.get(port)?;
-                    Some(parents[parent].projection(port))
+                    Some(prior.projection(port))
                 },
                 observed,
             )?
@@ -148,10 +144,28 @@ impl<'a> Facts<'a> {
         }
         let id = &node.id;
         let old = step.previous;
-        let proof = self.probe.certificates.get(id).filter(|c| c.matches(node));
+        let accepted = self.probe.accepted.get(id);
+        if accepted.is_some_and(|p| {
+            self.keys.req.retry.is_none()
+                || !p.matches(node)
+                || p.checked_epoch != self.probe.epoch
+                || p.dependencies != step.snapshot
+        }) {
+            return Err(Error::PlanStale);
+        }
+        let proof = accepted.or_else(|| self.probe.certificates.get(id).filter(|c| c.matches(node)));
         let clear = slices.clear;
         let overrides = old.is_some_and(|o| o.overrides) || proof.is_some_and(|p| p.overrides);
-        step.mask = slices.mask(clear && overrides);
+        let conditional = slices.conditional;
+        if accepted.is_none() {
+            step.mask = slices.mask(clear && overrides);
+        }
+        // Selection predicates always observe the pinned starting view,
+        // including earlier overrides, before executing the first change.
+        // Actor state requires full replay, never a partial output patch.
+        if node.actors.is_empty() && !matches!(step.mask, MaskSpec::None) {
+            step.reuse = proof.filter(|p| p.dependencies == step.snapshot && covers_base(p, old));
+        }
         if overrides && rolls_back(&step.mask) {
             let original = proof.filter(|p| p.overrides && covers_base(p, old));
             step.reuse = Some(original.ok_or_else(|| Error::VersionGone(id.0.clone()))?);
@@ -162,6 +176,11 @@ impl<'a> Facts<'a> {
         let recovery = self.probe.recovered.get(id);
         let failed = recovery.is_some() || old.is_some_and(|o| matches!(o.state, NodePlanState::Partial(_)));
         let refresh = !matches!(step.mask, MaskSpec::None);
+        // The text TRUE alone cannot distinguish WHERE TRUE from an absent predicate.
+        step.whole_refresh = refresh
+            && !conditional
+            && !overrides
+            && self.keys.req.retry.as_ref().is_none_or(|r| !r.only_errors && r.filter.is_none());
         step.forced = volatile || failed || refresh;
         step.seal = proof.filter(|c| {
             !step.forced
@@ -177,7 +196,8 @@ impl<'a> Facts<'a> {
         if refresh {
             step.reasons.push(Reason::RefreshSlice);
         }
-        if blocked || step.pending {
+        // Waiting for a first result is a scheduling dependency, not an invalidation.
+        if (blocked || step.pending) && !self.keys.base.nodes.is_empty() {
             step.reasons.push(Reason::UpstreamChanged);
         }
         if failed {
@@ -218,7 +238,7 @@ impl<'a> Facts<'a> {
                 step.recovery = Some(saved);
             }
         }
-        if !step.forced && !step.pending && !clear {
+        if node.actors.is_empty() && !step.forced && !step.pending && !clear {
             self.select_ranges(node, parents, proof, blocked, &mut step)?;
         }
         Ok(step)
@@ -241,13 +261,14 @@ impl<'a> Facts<'a> {
                 .before
                 .or_else(|| old.tables.get("").and_then(|t| t.root.as_ref()))
                 .ok_or(Error::PlanStale)?;
-            sparse::check(change, before, after)?;
+            sparse::check(change, before, after, self.probe.epoch)?;
             step.edit = Some(&change.selection);
         }
         if let Some(change) = self.probe.appends.get(id) {
             let prior = step.before.or_else(|| old.tables.get("").and_then(|t| t.root.as_ref()));
             let Some((before, after)) = prior.zip(step.source.as_ref()) else { return Err(Error::PlanStale) };
-            if change.previous != before.content
+            if !change.columns.is_empty()
+                || change.previous != before.content
                 || change.current != after.content
                 || change.previous == change.current
                 || !change.selection.valid()
@@ -284,7 +305,9 @@ impl<'a> Facts<'a> {
             }
             return Ok(());
         } else {
-            if !node.inputs.values().any(|r| parents[&r.node].edit.is_some()) {
+            if !self.probe.accumulated.contains_key(id)
+                && !node.inputs.values().any(|r| parents[&r.node].edit.is_some())
+            {
                 return Ok(());
             }
             let positions = sparse::select(node, prior, self.probe, |id, port| {
@@ -319,17 +342,10 @@ fn rolls_back(mask: &MaskSpec) -> bool {
 /// A producer-only run can replace a selection before an append. Check the
 /// exact prefix *the consumer observed*, including its column projections.
 fn append_tail<'a>(node: &OpNode, parents: &Decisions<'a>, prior: &Completion) -> Option<&'a WorkIndex> {
-    let OpKind::Compute { shape: ComputeShape::Map1To1 | ComputeShape::Expand1ToN, call, .. } = &node.kind
-    else {
-        return None;
-    };
-    if node.has_side_inputs()
-        || call.order != tl_graph::InputOrder::Input
-        || call.scope != InvocationScope::Row
-    {
+    if node.has_side_inputs() || matches!(&node.kind, OpKind::Sql(s) if s.filtered()) {
         return None;
     }
-    let tail = parents[&node.inputs.get("row")?.node].append?;
+    let tail = parents[&sparse::driver(node)?.node].append?;
     let old = versions::dependencies(
         node,
         |_, id, port| {
@@ -352,27 +368,8 @@ pub(super) fn scope_matches<'a>(
     proof: &Completion,
     root: impl Fn(&NodeId, &str) -> Option<&'a TableRoot>,
 ) -> bool {
-    let OpKind::Compute { call, .. } = &node.kind else { return true };
-    let slot = match call.scope {
-        InvocationScope::Row => "row",
-        InvocationScope::Window { keys: 0, .. } => "group:0",
-        _ => return true,
-    };
-    let Some(input) = node.inputs.get(slot) else { return true };
-    let Some(root) = root(&input.node, input.port.as_deref().unwrap_or_default()) else {
-        return false;
-    };
-    match call.scope {
-        InvocationScope::Window { count, .. } => {
-            count != 0 && proof.coverage.scopes == root.rows.div_ceil(u64::from(count))
-        }
-        _ => {
-            proof.coverage.scopes == root.rows
-                && (work::changes_rows(node)
-                    || call.output != tl_graph::OutputDelivery::Single
-                    || proof.ports.values().all(|port| port.domain == root.domain))
-        }
-    }
+    let slots = node.inputs.iter().map(|(slot, input)| (slot.as_str(), input));
+    tl_catalog::ParentCoverage::of(node).matches(proof, slots, root)
 }
 
 /// A missing intermediate is work only if another live demand reaches it.

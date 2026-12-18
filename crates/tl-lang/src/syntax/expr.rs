@@ -22,10 +22,7 @@ impl Parser<'_> {
             return Err(self.err("expression nesting too deep"));
         }
         self.depth += 1;
-        let mut lhs = self.atom()?;
-        if self.peek() == "extend" {
-            lhs = self.extend(lhs)?;
-        }
+        let mut lhs = self.postfix()?;
         let mut chain = 0;
         while priority(self.peek()) >= min {
             let op = self.peek();
@@ -41,7 +38,7 @@ impl Parser<'_> {
         Ok(lhs)
     }
 
-    fn atom(&mut self) -> Result<Expr> {
+    pub(super) fn atom(&mut self) -> Result<Expr> {
         use Expr::{Binary, Call, List, Literal, Loop, Record, Ref, Spread, Sql, Tuple, Version};
         let token = *self.tokens.get(self.pos).ok_or_else(|| self.err("expected expression"))?;
         if matches!(token.text, "-" | "!") {
@@ -68,14 +65,7 @@ impl Parser<'_> {
             let max = if self.eat("(") {
                 self.expect("max_iters")?;
                 self.expect("=")?;
-                let n = self
-                    .peek()
-                    .replace('_', "")
-                    .parse::<u32>()
-                    .ok()
-                    .filter(|n| *n > 0)
-                    .ok_or_else(|| self.err("expected positive iteration count"))?;
-                self.pos += 1;
+                let n = self.size()?;
                 self.eat(",");
                 self.expect(")")?;
                 Some(n)
@@ -151,19 +141,19 @@ impl Parser<'_> {
         if self.eat("true") || self.eat("false") {
             return Ok(Literal(token.text.into()));
         }
-        let mut name = if matches!(token.text, "secret" | "broadcast" | "latest") {
-            self.ident()?
-        } else {
-            self.name()?
-        };
-        name = self.dotted(name)?;
+        // A secret or side input is a primary expression in its own
+        // right. Only references can have a dotted path or version suffix.
+        if matches!(token.text, "secret" | "broadcast" | "latest") {
+            let name = self.ident()?;
+            let args = self.arguments(&name)?;
+            return Ok(Call(name, args));
+        }
+        let first = self.name()?;
+        let name = self.dotted(first, true)?;
         let mut value = if self.peek() == "(" && !self.pattern_ahead() {
             let args = self.arguments(&name)?;
             Call(name, args)
         } else {
-            if matches!(token.text, "secret" | "broadcast" | "latest") {
-                return Err(self.err("expected call"));
-            }
             Ref(name)
         };
         for _ in 0..64 {
@@ -189,6 +179,49 @@ impl Parser<'_> {
             self.tokens[self.pos + 1..].iter().take_while(|t| t.kind == Kind::Ident || t.text == ",").count()
                 + 1;
         self.look(trailing) == ")" && self.look(trailing + 1) == "="
+    }
+
+    fn postfix(&mut self) -> Result<Expr> {
+        let mut value = self.atom()?;
+        let mut count = 0;
+        loop {
+            let word = self.peek();
+            if word == "extend" {
+                value = self.extend(value)?;
+            } else if matches!(self.look(1), "{" | "")
+                && (self.context_word("pick") || self.context_word("omit"))
+            {
+                let start = self.tokens[self.pos - 1].start;
+                if let Some(visit) = &mut self.projection {
+                    visit(start, &value);
+                }
+                let mut optional = Set::new();
+                let fields = self.names(("{", "}"), |p, name| {
+                    if p.peek() == "?" {
+                        if optional.is_empty() && (word != "pick" || !value.shared_spread()) {
+                            return Err(p.err("optional fields require a shared pick on a spread"));
+                        }
+                        p.pos += 1;
+                        optional.insert(name.to_owned());
+                    }
+                    Ok(())
+                })?;
+                if fields.is_empty() {
+                    return Err(lexer::error(
+                        self.src,
+                        start,
+                        &format!("{word} requires at least one field"),
+                    ));
+                }
+                value = Expr::Project { source: Box::new(value), fields, optional, omit: word == "omit" };
+            } else {
+                return Ok(value);
+            }
+            count += 1;
+            if count > 128 {
+                return Err(self.err("expression too long"));
+            }
+        }
     }
 
     fn extend(&mut self, base: Expr) -> Result<Expr> {

@@ -1,7 +1,19 @@
-use crate::{SqlLogicalValidator, query::lower};
+mod ordering;
+mod values;
+
+use crate::SqlLogicalValidator;
 use tl_core::{Error, Map, Result};
 use tl_graph::{Field, InputRef, LineageId, OpKind, OpNode, PortRef, Schema, SqlSpec, TypeSpec};
 use tl_source::InMemoryVfs;
+
+fn lower(
+    query: &str,
+    tables: &Map<String, PortRef>,
+    constants: &Map<usize, String>,
+    validator: &dyn SqlLogicalValidator,
+) -> Result<OpNode> {
+    crate::query::lower(query, tables, constants, validator, &mut Default::default())
+}
 
 fn port(id: &str, columns: &str) -> PortRef {
     let row = InputRef { node: LineageId(id.to_owned()), ..Default::default() };
@@ -324,4 +336,59 @@ fn scalar_binding_can_supply_both_a_relation_and_a_literal() {
     let node = &graph.nodes[&src.tables["input.tlane:y"].row.node];
     assert!(spec(node).query.contains("value = 42"));
     assert_eq!(node.inputs["$in0"], src.tables["input.tlane:x"].row);
+}
+
+#[test]
+fn interpolation_numbers_use_pipeline_tokens_before_conversion() {
+    for number in [
+        "1 2",
+        "1 0.1",
+        "1/* split */2",
+        "1 /* unit */ KB",
+        "1 s",
+        "1 KB",
+        "1 e2",
+        "1 . 2",
+        "1_",
+        "2__3",
+        "1_.3",
+        "1._3",
+        "1_000_",
+        "1.5KB",
+        "1e2KB",
+        "1.",
+        "1+2",
+        "3 + 4",
+        "- - 2",
+    ] {
+        let sql = format!("SELECT ${{{number}}} AS n");
+        assert!(bind(&sql).is_err(), "accepted {number}");
+        assert!(crate::format(&format!("let bad=sql`{sql}`")).is_err(), "formatted {number}");
+    }
+    let before = bind("SELECT ${- /* split */ 1_024KB} AS n, ${1_2.3_4e-1_0} AS f").unwrap();
+    let direct = bind("SELECT -1048576 AS n, 1.234e-9 AS f").unwrap();
+    assert_eq!(spec(&before).query, spec(&direct).query);
+}
+
+#[test]
+fn interpolation_strings_are_json_even_next_to_sql_quotes() {
+    let source = r#"SELECT '${"ignore\"this"}' AS x, ${"a\"}é'b"} AS y, ${"q\\\"z"} AS z FROM ${tab}"#;
+    let direct = r#"SELECT '${"ignore\"this"}' AS x, 'a"}é''b' AS y, 'q\"z' AS z FROM ${tab}"#;
+    assert_eq!(spec(&bind(source).unwrap()).query, spec(&bind(direct).unwrap()).query);
+    assert_eq!(crate::query::references(source).unwrap(), ["tab"]);
+    for bad in [r#""a""b""#, r#""a\zb""#, r#""x" "y""#, r#""\ud800""#] {
+        assert!(bind(&format!("SELECT ${{{bad}}} AS x")).is_err(), "accepted {bad}");
+    }
+    let pipeline = format!("let data=sql`\n{source}\n`");
+    let formatted = crate::format(&pipeline).unwrap();
+    assert!(formatted.contains(r#"${"a\"}é'b"}"#), "{formatted}");
+    assert_eq!(formatted, crate::format(&formatted).unwrap());
+}
+
+#[test]
+fn comments_in_interpolations_obey_pipeline_boundaries() {
+    let source = "SELECT ${- // } \"\n 4KB} AS n, ${ /* } */ true} AS flag FROM ${ // x }\n tab }";
+    assert_eq!(crate::query::references(source).unwrap(), ["tab"]);
+    let query = bind(source).unwrap();
+    assert_eq!(spec(&query).query, "SELECT -4096 AS n, true AS flag FROM \"$in0\"");
 }

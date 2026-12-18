@@ -1,8 +1,8 @@
-import { api } from './app.js'
+import { api } from './ide/services.js'
 
 async function connect() {
   const service = navigator.serviceWorker
-  if (!service) return false
+  if (!service || !location.pathname.endsWith('/') && !location.pathname.endsWith('/index.html')) return false
   await service.register('/playback.js')
   await service.ready
   if (!service.controller) {

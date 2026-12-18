@@ -26,7 +26,14 @@ def collections(spec, inputs):
             raise ValueError("misaligned input columns")
     for slot in inputs.more:
         domain = spec["args"][slot]["Input"]["domain"]
-        lengths.setdefault(domain, inputs.length(domain, slot))
+        n = inputs.length(domain, slot)
+        if "Keyed" in spec["scope"]:
+            # The one-row header identifies this key. Its value projection
+            # is empty until the iterator first requests a page.
+            if lengths or len(inputs.more) != 1 or n or inputs.batch.num_rows != 1:
+                raise ValueError("expected one key and one empty iterator")
+            n = 1
+        lengths.setdefault(domain, n)
     if not lengths:
         raise ValueError("missing collection input")
     # A recorded ready order permutes a domain once, including its keys.

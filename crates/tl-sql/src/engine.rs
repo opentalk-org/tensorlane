@@ -1,5 +1,5 @@
 use super::{
-    CatalogView, Engine, InputSchema, Logical, View,
+    CatalogView, Engine, InputSchema, Logical, PreparedQuery, View,
     input::{Reader, Table},
     schema::{self, Tables},
     types,
@@ -15,7 +15,6 @@ use datafusion::{
         memory_pool::GreedyMemoryPool,
         runtime_env::RuntimeEnvBuilder,
     },
-    physical_plan::execute_stream,
     prelude::SessionContext,
 };
 use futures::{
@@ -55,24 +54,27 @@ impl DataFusion {
         Ok(Self { context: SessionContext::new_with_state(state) })
     }
 
-    fn execute(&self, request: &Query, tables: Tables<'_>, pipeline: bool) -> Result<Batches> {
+    fn execute(&self, request: PreparedQuery, tables: Tables<'_>, mode: types::Mode) -> Result<Batches> {
+        let pipeline = !matches!(mode, types::Mode::Native);
         let state = self.context.state();
         let plan = schema::plan(&state, request, &tables, pipeline)?;
         let optimized = state.optimize(&plan).map_err(schema::sql_error)?;
         let raw = optimized.schema().inner();
-        let schema = if pipeline { types::output(raw)? } else { raw.clone() };
+        let mut schema = super::blobs::result(&plan, raw.clone());
+        if pipeline {
+            schema = types::output(&schema, &mode)?;
+        }
         let result = schema.clone();
         // Keep even physical execution lazy. No reader is opened until the
         // first poll, and no background drain is needed to cancel a query.
         let running = stream::once(async move {
             let physical = state.query_planner().create_physical_plan(&optimized, &state).await?;
-            execute_stream(physical, state.task_ctx())
+            super::ordered::execute(physical, state.task_ctx(), state.config().target_partitions())
         })
         .try_flatten()
         .map_err(execution_error)
-        .map(move |item| item.and_then(|batch| types::rebind(batch, &result, pipeline)))
-        .boxed();
-        Ok(Batches { schema, inner: Some(running) })
+        .map(move |item| item.and_then(|batch| types::rebind(batch, &result, &mode)));
+        Ok(Batches::new(schema, running))
     }
 }
 
@@ -95,6 +97,10 @@ pub struct Batches {
 }
 
 impl Batches {
+    pub fn new(schema: SchemaRef, stream: impl Stream<Item = Result<RecordBatch>> + Send + 'static) -> Self {
+        Self { schema, inner: Some(stream.boxed()) }
+    }
+
     pub fn schema(&self) -> &SchemaRef {
         &self.schema
     }
@@ -129,6 +135,22 @@ impl Engine for DataFusion {
     where
         B: Stream<Item = Result<RecordBatch>> + Send + 'static,
     {
+        self.query_prepared(PreparedQuery::parse(&request)?, views, read)
+    }
+}
+
+impl DataFusion {
+    /// Build a lazy result with exactly the syntax and parameters that
+    /// determined the owner's catalog selection.
+    pub fn query_prepared<B>(
+        &self,
+        request: PreparedQuery,
+        views: &[CatalogView],
+        read: impl Fn(Scan<'_>) -> B + Send + Sync + 'static,
+    ) -> Result<Batches>
+    where
+        B: Stream<Item = Result<RecordBatch>> + Send + 'static,
+    {
         let read: Reader = Arc::new(move |scan| read(scan).boxed());
         for (index, view) in views.iter().enumerate() {
             if view.commit.is_empty()
@@ -145,7 +167,13 @@ impl Engine for DataFusion {
                 }
             }
         }
-        self.execute(&request, Tables::Stored { views, read }, false)
+        let common_blobs = super::blobs::needs_common_layout(request.tables().filter_map(|(alias, name)| {
+            views
+                .iter()
+                .filter(|v| v.alias.as_deref() == alias)
+                .find_map(|v| v.tables.get(name).map(|(_, schema)| schema))
+        }));
+        self.execute(request, Tables::Stored { views, read, common_blobs }, types::Mode::Native)
     }
 }
 
@@ -156,18 +184,54 @@ impl View for DataFusion {
         spec: &SqlSpec,
         inputs: Vec<(impl Into<InputSchema>, impl Stream<Item = Result<RecordBatch>> + Send + 'static)>,
     ) -> Result<Batches> {
+        self.pipeline(spec, inputs, types::Mode::View)
+    }
+}
+
+impl DataFusion {
+    /// Execute a compiler-proven filter. The last Int64 field is the dense
+    /// ordinal of the surviving input occurrence across all source batches.
+    pub fn filtered(
+        &self,
+        spec: &SqlSpec,
+        mut inputs: Vec<(Schema, impl Stream<Item = Result<RecordBatch>> + Send + 'static)>,
+    ) -> Result<Batches> {
+        if !spec.filtered() || inputs.len() != 1 {
+            return Err(invalid("expected a single SQL filter input"));
+        }
+        let (mut fields, stream) = inputs.pop().unwrap();
+        let name = super::ordinal::private_name(&spec.query, &fields);
+        let stream = super::ordinal::number(&mut fields, stream, &name);
+        self.pipeline(spec, vec![(fields, stream)], types::Mode::Filtered(name))
+    }
+
+    fn pipeline(
+        &self,
+        spec: &SqlSpec,
+        inputs: Vec<(impl Into<InputSchema>, impl Stream<Item = Result<RecordBatch>> + Send + 'static)>,
+        mode: types::Mode,
+    ) -> Result<Batches> {
         if inputs.len() != spec.columns.len() {
             return Err(invalid("wrong SQL pipeline input count"));
         }
         let mut tables: Map<TableReference, Arc<dyn TableProvider>> = Map::new();
+        let inputs: Vec<(InputSchema, _)> = inputs.into_iter().map(|(f, s)| (f.into(), s)).collect();
+        let common_blobs = super::blobs::needs_common_layout(inputs.iter().map(|(fields, _)| fields));
         for (i, (fields, stream)) in inputs.into_iter().enumerate() {
             let name = TableReference::bare(format!("$in{i}"));
-            tables.insert(name, Arc::new(Table::pipeline(fields.into(), stream.boxed())?));
+            tables.insert(name, Arc::new(Table::pipeline(fields, stream.boxed(), common_blobs)?));
         }
-        self.execute(
+        let mut request = super::bind::statement(
             &Query { statement: spec.query.clone(), parameters: Default::default() },
-            Tables::Ready(tables),
             true,
-        )
+        )?;
+        if let types::Mode::Filtered(name) = &mode {
+            super::ordinal::project(&mut request.statement, name)?;
+        }
+        self.execute(request, Tables::Ready(tables), mode)
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/parallel/mod.rs"]
+mod parallel;

@@ -4,7 +4,7 @@ use arrow_buffer::Buffer;
 use arrow_ipc::reader::StreamDecoder;
 use std::{path::Path, sync::Arc, time::Duration};
 use tl_api::{
-    FRAME_BYTES, Health, Operation, PROTOCOL_VERSION, Plan, PlanSummary, Query, Reply, Request,
+    FRAME_BYTES, Health, Observe, Operation, PROTOCOL_VERSION, Plan, PlanSummary, Query, Reply, Request,
     SESSION_STREAMS, WINDOW_FRAMES,
 };
 use tl_core::{Result, invalid, runtime};
@@ -16,6 +16,9 @@ use tokio::{
     time::timeout,
 };
 
+mod actor;
+mod edit;
+mod history;
 mod launch;
 type Lane = Channel<Payload>;
 
@@ -82,7 +85,13 @@ impl Session {
     }
 
     async fn request(&self, operation: Operation) -> Result<Responses> {
-        let short = matches!(operation, Operation::Health { watch: false });
+        let short = matches!(
+            operation,
+            Operation::Health { watch: false }
+                | Operation::Resources
+                | Operation::CancelRun(_)
+                | Operation::Observe { mode: Observe::Once, .. }
+        );
         let lanes = if short { &self.lanes[..1] } else { &self.lanes[1..] };
         let lane = lanes
             .iter()
@@ -90,6 +99,69 @@ impl Session {
             .ok_or_else(|| runtime("no free session stream"))?;
         send(&lane, &self.store, operation).await?;
         Ok(Responses { lane: Some(lane), store: self.store.clone() })
+    }
+
+    pub async fn run(&self, request: tl_api::Run) -> Result<tl_api::RunInfo> {
+        self.submit_run(Operation::Run(Box::new(request))).await
+    }
+
+    pub async fn retry(&self, request: tl_api::Retry) -> Result<tl_api::RunInfo> {
+        self.submit_run(Operation::Retry(request)).await
+    }
+
+    async fn submit_run(&self, operation: Operation) -> Result<tl_api::RunInfo> {
+        let mut responses = self.request(operation).await?;
+        let Some(Item::Run(info)) = responses.next().await? else {
+            return Err(invalid("missing run response"));
+        };
+        if responses.next().await?.is_some() {
+            return Err(invalid("duplicate run response"));
+        }
+        Ok(*info)
+    }
+
+    pub async fn cancel_run(&self, id: tl_run::RunId) -> Result<bool> {
+        let mut responses = self.request(Operation::CancelRun(id)).await?;
+        let Some(Item::Cancelled(applied)) = responses.next().await? else {
+            return Err(invalid("missing cancellation response"));
+        };
+        if responses.next().await?.is_some() {
+            return Err(invalid("duplicate cancellation response"));
+        }
+        Ok(applied)
+    }
+
+    pub async fn observe(
+        &self,
+        branch: String,
+        run: Option<tl_run::RunId>,
+        mode: Observe,
+        mut emit: impl FnMut(&tl_api::RunInfo) -> Result<()>,
+    ) -> Result<tl_api::RunInfo> {
+        let mut responses = self.request(Operation::Observe { branch, run: run.clone(), mode }).await?;
+        let mut last: Option<Box<tl_api::RunInfo>> = None;
+        while let Some(item) = responses.next().await? {
+            let Item::Run(info) = item else { return Err(invalid("unexpected run observation")) };
+            if run.as_ref().is_some_and(|id| *id != info.progress.run)
+                || last.as_ref().is_some_and(|prev| {
+                    !matches!(mode, Observe::Watch)
+                        || prev.progress.run != info.progress.run
+                        || prev.progress.state.terminal()
+                        || prev.progress.sequence >= info.progress.sequence
+                })
+            {
+                return Err(invalid("out of order run observation"));
+            }
+            emit(&info)?;
+            last = Some(info);
+        }
+        let info = last.ok_or_else(|| invalid("missing run observation"))?;
+        if matches!(mode, Observe::Watch | Observe::Wait { timeout_ms: None })
+            && !info.progress.state.terminal()
+        {
+            return Err(invalid("run observation ended before completion"));
+        }
+        Ok(*info)
     }
 
     pub async fn plan(&self, request: Plan) -> Result<PlanSummary> {
@@ -109,12 +181,40 @@ impl Session {
         serde_json::from_slice(&bytes).map_err(|_| invalid("invalid plan summary"))
     }
 
+    pub(crate) async fn inspect(
+        &self,
+        branch: String,
+        query: Query,
+        read: tl_api::Inspection,
+    ) -> Result<(Box<tl_api::Snapshot>, SqlRows)> {
+        let mut responses = self.request(Operation::Inspect { branch, query, read }).await?;
+        let Some(Item::Snapshot(snapshot)) = responses.next().await? else {
+            return Err(invalid("missing SQL snapshot"));
+        };
+        Ok((snapshot, SqlRows { responses, decoder: StreamDecoder::new(), emitted: false }))
+    }
+
     pub async fn sql(&self, branch: String, query: Query) -> Result<SqlRows> {
         Ok(SqlRows {
             responses: self.request(Operation::Sql { branch, query }).await?,
             decoder: StreamDecoder::new(),
             emitted: false,
         })
+    }
+
+    pub async fn resources(&self) -> Result<tl_api::Resources> {
+        let mut responses = self.request(Operation::Resources).await?;
+        let Some(Item::Resources(state)) = responses.next().await? else {
+            return Err(invalid("missing worker capacity"));
+        };
+        if state.health.store != self.store
+            || state.available_slots > state.execution_slots
+            || state.available_queries > state.query_slots
+            || responses.next().await?.is_some()
+        {
+            return Err(invalid("invalid worker capacity"));
+        }
+        Ok(*state)
     }
 
     pub async fn health(&self) -> Result<Health> {
@@ -151,6 +251,15 @@ struct Responses {
 }
 
 enum Item {
+    Resources(Box<tl_api::Resources>),
+    Snapshot(Box<tl_api::Snapshot>),
+    Actor(tl_api::ActorPeer),
+    Run(Box<tl_api::RunInfo>),
+    Cancelled(bool),
+    Branch(tl_api::BranchHead),
+    Moved(Option<tl_run::CommitId>),
+    History(Box<tl_api::HistoryEntry>),
+    Edited(tl_run::CommitId),
     Plan(Received<Payload>),
     Health(Health),
     Sql(Received<Payload>),
@@ -167,6 +276,15 @@ impl Responses {
             return Ok(Some(Item::Plan(frame)));
         }
         match control(&frame)? {
+            Reply::Resources(state) => Ok(Some(Item::Resources(state))),
+            Reply::Snapshot(info) => Ok(Some(Item::Snapshot(info))),
+            Reply::Actor(peer) => Ok(Some(Item::Actor(peer))),
+            Reply::Branch(entry) => Ok(Some(Item::Branch(entry))),
+            Reply::Moved(commit) => Ok(Some(Item::Moved(commit))),
+            Reply::Cancelled(applied) => Ok(Some(Item::Cancelled(applied))),
+            Reply::History(entry) => Ok(Some(Item::History(entry))),
+            Reply::Edited(id) => Ok(Some(Item::Edited(id))),
+            Reply::Run(info) => Ok(Some(Item::Run(info))),
             Reply::Done => {
                 self.lane.take();
                 Ok(None)

@@ -34,7 +34,7 @@ fn add(g: &mut DesiredGraph, label: &str, src: Option<NodeId>, shape: ComputeSha
     }
     let id = LineageId::default();
     let kind = if label == "inline" {
-        OpKind::Input(InputSpec::Inline(vec![vec!["7".into()]]))
+        OpKind::Input(InputSpec::Inline(vec![vec!["7".into()]].into()))
     } else {
         OpKind::Compute { shape, runtime: Runtime::Python, call: Box::new(call) }
     };
@@ -69,6 +69,9 @@ fn dynamic_closure_and_cas() {
     let p = plan(req.clone(), &m, 1).unwrap();
     assert_eq!(p.stages.iter().map(|s| &s.node_id).collect::<Vec<_>>(), [&a, &b, &c]);
     assert!(matches!(p.stages[2].volume, WorkVolume::Dynamic { .. }));
+    for id in [&a, &b, &c] {
+        assert_eq!(p.resolved.nodes[id].state, NodePlanState::New);
+    }
     assert!(p.report.est_usd.is_none());
     req.expected_plan_hash = Some(p.plan_hash);
     add(&mut req.graph, "unrelated", None, ComputeShape::Source);
@@ -86,6 +89,8 @@ fn partial_never_hit_and_refresh_slice() {
     m.nodes.get_mut(&b).unwrap().state = NodePlanState::Partial(vec![Reason::PriorFailures]);
     let p = plan(req.clone(), &m, 1).unwrap();
     assert!(matches!(p.resolved.nodes[&b].state, NodePlanState::Partial(_)));
+    let downstream = &p.resolved.nodes[&req.targets[0].node];
+    assert!(matches!(&downstream.state, NodePlanState::Stale(r) if r.contains(&Reason::UpstreamChanged)));
     assert_eq!(p.stages.len(), 2);
     req.cache.push(CacheRule::Refresh(b, Some("x < 5".into())));
     let p = plan(req, &m, 1).unwrap();
@@ -132,6 +137,7 @@ fn append_does_not_invalidate_completed_chunks() {
             probe.appends.insert(
                 a.clone(),
                 Changes {
+                    columns: Default::default(),
                     previous: "first".into(),
                     current: version.into(),
                     selection: WorkIndex { root: "tail".into(), rows: 2, units: 1, generation: 2 },
@@ -271,7 +277,8 @@ fn refresh_and_clear_are_ordered_per_row() {
 fn retry_filters_intersect_with_failure_selection() {
     let (mut req, _, _, _) = graph();
     for only_errors in [false, true] {
-        req.retry = Some(RetrySpec { only_errors, filter: Some("x>0".into()), run_id: "run".into() });
+        req.retry =
+            Some(RetrySpec { failed: None, only_errors, filter: Some("x>0".into()), run_id: "run".into() });
         let p = plan(req.clone(), &Base::default(), 0).unwrap();
         assert!(p.stages.iter().all(|s| matches!(&s.row_filter,RowFilter::RetrySql{predicate,only_errors:flag} if predicate=="x>0" && *flag==only_errors)));
     }
@@ -330,3 +337,44 @@ fn row_routing_is_dynamic_for_alternatives_and_aligned_for_tuples() -> Result<()
 
 #[path = "../../tl-catalog/tests/support/mod.rs"]
 mod catalog;
+
+#[test]
+fn only_ready_whole_refresh_assigns_without_a_predicate() -> Result<()> {
+    let (mut req, _, id, child) = graph();
+    let mut base = Base::default();
+    base.nodes = plan(req.clone(), &base, 1)?.resolved.nodes;
+    let refresh = CacheRule::Refresh(id.clone(), None);
+    let undo = CacheRule::Unrefresh(id.clone(), None);
+    for clear in [undo.clone(), CacheRule::UnrefreshAll] {
+        req.cache = vec![refresh.clone(), clear];
+        assert!(plan(req.clone(), &base, 1)?.stages.is_empty(), "whole undo was ignored");
+        req.cache.extend([refresh.clone(), refresh.clone()]);
+        let mut forced = plan(req.clone(), &base, 1)?;
+        assert_eq!(forced.stages.iter().filter(|s| s.node_id == id).count(), 1);
+        assert!(matches!(forced.assignment_stage(0)?.mask, MaskSpec::None), "whole refresh left a predicate");
+        assert!(matches!(forced.stages[0].mask, MaskSpec::PushdownSql(_)), "lost logical selection");
+        assert_eq!(forced.stages[1].node_id, child);
+        assert!(forced.assignment_stage(1).is_err(), "assigned blocked child");
+        assert!(forced.assignment_stage(2).is_err(), "accepted unknown stage");
+        forced.report.pending.insert(id.clone());
+        assert!(forced.assignment_stage(0).is_err(), "ignored pending observation");
+    }
+    for rules in [
+        vec![CacheRule::Refresh(id.clone(), Some("TRUE".into()))],
+        vec![refresh.clone(), CacheRule::Unrefresh(id.clone(), Some("x = 0".into()))],
+        vec![CacheRule::Refresh(id.clone(), Some("x = 2".into())), refresh.clone()],
+    ] {
+        req.cache = rules;
+        let p = plan(req.clone(), &base, 1)?;
+        assert!(matches!(p.assignment_stage(0)?.mask, MaskSpec::PushdownSql(_)), "broadened predicate");
+    }
+    base.nodes.get_mut(&id).unwrap().overrides = true;
+    req.cache = vec![undo, refresh];
+    let restored = plan(req, &base, 1)?;
+    assert!(
+        matches!(restored.assignment_stage(0)?.mask, MaskSpec::PushdownSql(actions)
+            if actions == [SliceAction::Unrefresh("TRUE".into()), SliceAction::Refresh("TRUE".into())]),
+        "rollback discarded"
+    );
+    Ok(())
+}

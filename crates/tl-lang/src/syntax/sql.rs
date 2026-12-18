@@ -1,10 +1,7 @@
 //! Reflow SQL by moving whitespace between original tokens only. Neither AST
 //! printing nor splitting on commas preserves literals, comments and templates.
 use super::Result;
-use sqlparser::{
-    dialect::GenericDialect,
-    tokenizer::{Token, Tokenizer, Whitespace},
-};
+use sqlparser::tokenizer::{Token, Whitespace};
 
 struct Piece<'a> {
     text: &'a str,
@@ -16,9 +13,8 @@ struct Piece<'a> {
 }
 
 fn pieces(src: &str) -> Result<Vec<Piece<'_>>> {
-    let tokens = Tokenizer::new(&GenericDialect, src)
-        .tokenize_with_location()
-        .map_err(|e| super::invalid(format!("SQL: {e}")))?;
+    let mut tokens = Vec::new();
+    crate::query::sql_tokens(src, &mut tokens)?;
     let mut pieces = Vec::new();
     let (mut line, mut col, mut offset) = (1, 1, 0);
     let mut space = false;

@@ -1,3 +1,4 @@
+mod origins;
 use super::*;
 use serde_json::{Value, json};
 
@@ -296,3 +297,7 @@ async fn locked_rust_preview_rechecks_pins_without_updating_them() -> Result<()>
     host.terminate().await;
     Ok(())
 }
+
+mod branches;
+#[path = "observation.rs"]
+mod observation;

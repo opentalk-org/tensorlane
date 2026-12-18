@@ -3,7 +3,7 @@
 use crate::{CacheRule, ExecutionPlan, PlanRequest};
 use tl_catalog::{BaseSnapshot, ProbeResult, ProbeSpec, ResolvedNode};
 use tl_core::{Digest, Hash, Map};
-use tl_graph::{NodeId, PersistMode};
+use tl_graph::{InputSpec, NodeId, OpKind, PersistMode};
 use tl_work::{MaskSpec, StageWork, WorkKind, WorkVolume};
 
 struct Fields(Digest);
@@ -33,6 +33,27 @@ impl Fields {
         for (key, value) in map {
             self.push(key);
             self.push(value);
+        }
+    }
+
+    // A loop's lineage captures logical dependencies. Check execution
+    // settings at each depth as well, so an old preview cannot silently
+    // authorize a changed worker profile, batch width or retry policy.
+    fn execution(&mut self, node: &tl_graph::OpNode) {
+        self.push(match node.persist {
+            PersistMode::Stored => "stored",
+            PersistMode::Auto => "auto",
+            PersistMode::Ephemeral => "temp",
+        });
+        self.strings(&node.hints);
+        if let OpKind::Loop { body, .. } = &node.kind {
+            self.push("loop-body");
+            self.number(body.nodes.len() as u64);
+            for (id, child) in &body.nodes {
+                self.push(&id.0);
+                self.push(&child.op_hash);
+                self.execution(child);
+            }
         }
     }
 
@@ -77,6 +98,12 @@ pub(super) fn request(
         f.push(&retry.run_id);
         f.flag(retry.only_errors);
         f.option(retry.filter.as_ref());
+        f.flag(retry.failed.is_some());
+        if let Some(failed) = &retry.failed {
+            f.push(&failed.node.0);
+            f.push(&failed.operation);
+            f.push(&failed.dependencies);
+        }
     }
     f.number(req.targets.len() as u64);
     for target in &req.targets {
@@ -92,12 +119,7 @@ pub(super) fn request(
         f.push(&id.0);
         f.push(&node.op_hash);
         f.option(spec.roots.get(id));
-        f.push(match node.persist {
-            PersistMode::Stored => "stored",
-            PersistMode::Auto => "auto",
-            PersistMode::Ephemeral => "temp",
-        });
-        f.strings(&node.hints);
+        f.execution(node);
         let origin = imports.get(id).and_then(|n| n.origin.as_ref());
         f.flag(origin.is_some());
         if let Some(origin) = origin {
@@ -110,6 +132,33 @@ pub(super) fn request(
         f.push(id);
         f.flag(actor.deterministic);
         f.strings(&actor.hints);
+    }
+    // A published root can be widened without an editable lookup.
+    // Append typed source records only when interpretation depends on
+    // the selected schema. An inline input already binds its types.
+    for (id, node) in &req.graph.nodes {
+        let source = match node.kind {
+            OpKind::Input(InputSpec::Editable) => "editable",
+            OpKind::Input(InputSpec::Version { .. }) => "version",
+            OpKind::Input(InputSpec::PinnedVersion { ref commit, .. }) => {
+                f.push("pinned");
+                f.push(commit);
+                "version"
+            }
+            _ => continue,
+        };
+        f.push(source);
+        f.push(&id.0);
+        f.number(node.outputs.len() as u64);
+        for fields in node.outputs.values() {
+            f.push(&schema(fields));
+        }
+    }
+    // ProbeSpec also includes the files referenced inside loop bodies.
+    for (id, file) in &spec.external {
+        f.push("file");
+        f.push(&id.0);
+        f.push(&file.schema_hash);
     }
     f.0.finish()
 }
@@ -159,6 +208,11 @@ pub(super) fn plan(binding: &str, plan: &ExecutionPlan, probe: &ProbeResult) -> 
             }
         }
     }
+    for (node, executable) in &plan.report.auto_drops {
+        f.push("auto-drop-v1");
+        f.push(&node.0);
+        f.push(executable);
+    }
     f.number(plan.stages.len() as u64);
     for stage in &plan.stages {
         fingerprint(&mut f, stage);
@@ -169,6 +223,11 @@ pub(super) fn plan(binding: &str, plan: &ExecutionPlan, probe: &ProbeResult) -> 
 fn fingerprint(f: &mut Fields, stage: &StageWork) {
     f.push(&stage.node_id.0);
     f.push(&stage.canonical_op_hash);
+    if let Some(policy) = stage.value_policy {
+        f.push("value-reuse");
+        f.flag(policy.probe == tl_work::ValueMode::Force);
+        f.flag(policy.fill == tl_work::ValueMode::Force);
+    }
     match &stage.volume {
         WorkVolume::Dynamic { blocked_by } => {
             f.push("blocked");

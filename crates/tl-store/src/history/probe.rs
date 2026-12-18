@@ -1,37 +1,35 @@
 use super::{Commit, Entry, commit, proofs, resolve_id};
 use crate::{Catalog, PlanningBase, Scoped, Store, db::Transaction, owner::Fence};
 use std::sync::Arc;
-use tl_catalog::{Changes, Completion, InputSnapshots, Pinned, ProbeResult, ProbeSpec, ResolvedNode};
+use tl_catalog::{Changes, InputSnapshots, Pinned, ProbeResult, ProbeSpec};
 use tl_core::{Error, Map, Result, Set, invalid};
-use tl_graph::NodeId;
+use tl_graph::{NodeId, TargetPort};
 use tl_run::{Caller, RunId};
 use tl_storage::ObjectStore;
 
-pub(super) fn proof(
-    tx: &dyn Transaction,
-    f: &Fence,
-    id: &NodeId,
-    e: &Entry,
-    publishing: Option<&Map<NodeId, ResolvedNode>>,
-) -> Result<Completion> {
-    let execution = e.node.execution.as_ref().ok_or(Error::PlanStale)?;
-    let proof = proofs::read(tx, f, id, execution, publishing)?;
-    if proof.dependencies != e.node.snapshot_hash
-        || proof.ports.len() != e.node.tables.len()
-        || proof
-            .ports
-            .iter()
-            .any(|(port, root)| e.node.tables.get(port).and_then(|t| t.root.as_ref()) != Some(root))
-    {
-        return Err(Error::PlanStale);
+/// Read the producer bundle at one immutable commit. Publication and the
+/// planning probe must check the same authority and completion evidence.
+pub(super) fn pinned(tx: &dyn Transaction, f: &Fence, target: &TargetPort, revision: &str) -> Result<Pinned> {
+    let c = commit(tx, revision)?;
+    if c.header.id != revision || !matches!(c.header.status.as_str(), "complete" | "edit") {
+        return Err(invalid("expected a successful historical snapshot"));
     }
-    Ok(proof)
+    if !c.header.origin_stores.is_empty() {
+        return Err(Error::PermissionDenied("historical version needs origin grants".into()));
+    }
+    let (node, certificate) = super::reads::verified(tx, f, &c, std::iter::once(&target.node))?
+        .remove(&target.node)
+        .ok_or_else(|| Error::VersionGone(revision.into()))?;
+    let proof = certificate.proof;
+    let schemas = node.tables.into_iter().map(|(p, t)| (p, t.schema)).collect();
+    Ok(Pinned { commit: c.header.id, proof, schemas })
 }
 fn observe(tx: &dyn Transaction, f: &Fence, id: &NodeId, e: Entry, facts: &mut ProbeResult) -> Result<()> {
     if e.node.execution.is_none() {
         return Ok(());
     }
-    let proof = proof(tx, f, id, &e, None)?;
+    // The planner needs previous proofs even when inputs have changed.
+    let proof = proofs::read(tx, f, id, &e.node)?.proof;
     if e.source {
         let root = proof.ports.get("").ok_or(Error::PlanStale)?;
         if !proof.available.contains("") {
@@ -40,11 +38,14 @@ fn observe(tx: &dyn Transaction, f: &Fence, id: &NodeId, e: Entry, facts: &mut P
         facts.sources.insert(id.clone(), root.clone());
         if let Some(delta) = e.delta
             && delta.selection.generation == f.epoch
+            // A mixed upsert's prefix alone would omit the appended blocks.
+            && (delta.append || delta.before.domain == root.domain)
         {
             let change = Changes {
                 previous: delta.before.content.clone(),
                 current: root.content.clone(),
                 selection: delta.selection,
+                columns: delta.columns.into_iter().collect(),
             };
             facts.previous_sources.insert(id.clone(), delta.before);
             if delta.append {
@@ -52,6 +53,9 @@ fn observe(tx: &dyn Transaction, f: &Fence, id: &NodeId, e: Entry, facts: &mut P
             } else {
                 facts.changes.insert(id.clone(), change);
                 facts.buckets.insert(id.clone(), delta.groups.into_iter().collect());
+                if !delta.projected_groups.is_empty() {
+                    facts.projected_buckets.insert(id.clone(), delta.projected_groups.into_iter().collect());
+                }
             }
         }
     }
@@ -88,7 +92,7 @@ impl<S: ObjectStore> Catalog for Store<S> {
         let manifest = Arc::make_mut(&mut base.manifest);
         manifest.ops.extend(selected.ops);
         manifest.nodes.extend(selected.nodes);
-        base.pricing = prices(manifest);
+        base.pricing.history = prices(manifest).history;
         Ok(())
     }
 
@@ -107,7 +111,13 @@ impl<S: ObjectStore> Catalog for Store<S> {
             let head = f.head(tx, branch)?;
             let seed = match (retry, from) {
                 (Some(_), Some(_)) => return Err(invalid("retry cannot change seed")),
-                (Some(run), None) => super::publication::run(tx, run)?.seed,
+                (Some(run), None) => {
+                    let prior = super::publication::retry(tx, run, f.term)?;
+                    if prior.head.branch != branch || prior.head.authorization != head.authorization {
+                        return Err(Error::PermissionDenied("retry outside branch scope".into()));
+                    }
+                    prior.seed
+                }
                 (None, Some(name)) => Some(resolve_id(tx, name)?),
                 _ => head.expected.clone(),
             };
@@ -116,7 +126,8 @@ impl<S: ObjectStore> Catalog for Store<S> {
             if from.is_some() && !matches!(manifest.status.as_str(), "complete" | "edit") {
                 return Err(invalid("expected a successful --from snapshot"));
             }
-            let pricing = prices(&manifest);
+            let mut pricing = prices(&manifest);
+            pricing.policies = Arc::clone(&self.policies);
             Ok(PlanningBase {
                 manifest: Arc::new(manifest),
                 authorization: head.authorization,
@@ -142,7 +153,7 @@ impl<S: ObjectStore> Catalog for Store<S> {
             let c =
                 if base.manifest.id.is_empty() { Commit::default() } else { commit(tx, &base.manifest.id)? };
             for id in &spec.nodes {
-                let Some(e) = c.entry(tx, id)? else {
+                let Some(mut e) = c.entry(tx, id)? else {
                     if spec.roots.contains_key(id) {
                         return Err(Error::PlanStale);
                     }
@@ -154,22 +165,32 @@ impl<S: ObjectStore> Catalog for Store<S> {
                 if spec.roots.get(id).is_some_and(|root| *root != e.node.snapshot_hash) {
                     return Err(Error::PlanStale);
                 }
+                if e.source {
+                    if e.retained && !e.observers.keys().any(|consumer| spec.nodes.contains(consumer)) {
+                        e.delta = None;
+                    }
+                    super::pending::collect(tx, id, &e, spec, &mut facts)?;
+                }
                 observe(tx, f, id, e, &mut facts)?;
             }
             for (id, (target, reference)) in &spec.versions {
-                let c = commit(tx, &resolve_id(tx, reference)?)?;
-                if !matches!(c.header.status.as_str(), "complete" | "edit") {
-                    return Err(invalid("expected a successful historical snapshot"));
-                }
-                let e = c.entry(tx, &target.node)?.ok_or_else(|| Error::VersionGone(reference.clone()))?;
-                if !c.header.origin_stores.is_empty() || e.node.origin.is_some() {
-                    return Err(Error::PermissionDenied("historical version needs origin grants".into()));
-                }
-                let proof = proof(tx, f, &target.node, &e, None)?;
-                let schemas = e.node.tables.into_iter().map(|(p, t)| (p, t.schema)).collect();
-                facts.versions.insert(id.clone(), Pinned { commit: c.header.id, proof, schemas });
+                let revision = resolve_id(tx, reference)?;
+                facts.versions.insert(id.clone(), pinned(tx, f, target, &revision)?);
             }
-            super::publication::recover(tx, spec, &mut facts)?;
+            if spec.retry.is_some()
+                && base.destination.as_deref() != Some(base.manifest.id.as_str())
+                && let Some(id) = &base.destination
+                && !facts.sources.is_empty()
+            {
+                let current = commit(tx, id)?;
+                for (source, root) in &facts.sources {
+                    let Some(entry) = current.entry(tx, source)? else { continue };
+                    if !entry.source || root.content != entry.node.snapshot_hash {
+                        return Err(Error::PlanStale);
+                    }
+                }
+            }
+            super::publication::recover(tx, f, spec, &mut facts)?;
             Ok((facts, Map::new()))
         })
     }

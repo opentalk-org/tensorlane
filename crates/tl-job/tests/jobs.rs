@@ -116,3 +116,162 @@ fn reordered_incomplete_and_foreign_receipts_are_rejected() {
         assert!(!job.accepts(&invalid, 3, 1));
     }
 }
+
+#[test]
+fn dense_reduction_requires_one_complete_group_assignment() {
+    use tl_work::{WorkKind, WorkVolume};
+    let JobTask::Execute(work) = assignment(ComputeShape::Reduce).task else { panic!() };
+    work.validate().unwrap();
+    let mut wrong = work.clone();
+    wrong.stage.work = WorkKind::Source;
+    assert!(wrong.validate().is_err());
+    let mut wrong = work;
+    wrong.stage.volume = WorkVolume::Exact { chunks: 2, rows_upper_bound: 2 };
+    assert!(wrong.validate().is_err());
+}
+
+#[test]
+fn actor_predecessor_cannot_be_substituted_for_a_table_slot_or_omitted() {
+    use tl_graph::{ACTOR_STATE, InputRef, lineage};
+    let JobTask::Execute(mut work) = job().task else { panic!() };
+    let mut op = assignment::branch::numbers::compute(ComputeShape::Map1To1);
+    op.actors.push("counter".into());
+    let parent = op.id.clone();
+    op.inputs.insert(ACTOR_STATE.into(), InputRef { node: parent, ..Default::default() });
+    op.id = lineage(&op.op_hash, &op.inputs);
+    work.stage.node_id = op.id.clone();
+    work.stage.lineage_hash = op.id.0.clone();
+    work.stage.canonical_op_hash = op.op_hash.clone();
+    work.operation = op;
+    let state = JobInput::Actor { execution: "sealed".into() };
+    work.inputs.insert(ACTOR_STATE.into(), state.clone());
+    work.validate().unwrap();
+    let mut changed = work.clone();
+    changed.inputs.insert("pos:0".into(), state);
+    assert!(changed.validate().is_err(), "actor bound as a value");
+    for invalid in
+        [JobInput::Stored(vec![ArtifactId("stored".into())]), JobInput::Actor { execution: String::new() }]
+    {
+        let mut changed = work.clone();
+        changed.inputs.insert(ACTOR_STATE.into(), invalid);
+        assert!(changed.validate().is_err(), "unbound actor snapshot");
+    }
+}
+
+#[test]
+fn rust_executable_grants_are_exact_per_assigned_module() {
+    use tl_graph::{OpKind, Runtime};
+
+    let JobTask::Execute(mut work) = job().task else { panic!() };
+    let valid = ArtifactId("f".repeat(64));
+    let entry = "leaf.rs".to_string();
+    work.binaries.insert(entry.clone(), valid.clone());
+    assert!(work.validate().is_err(), "Python received an executable grant");
+    let OpKind::Compute { runtime, call, .. } = &mut work.operation.kind else { panic!() };
+    *runtime = Runtime::Rust;
+    call.file = entry.clone();
+    work.validate().unwrap();
+
+    work.binaries.insert("other.rs".into(), valid.clone());
+    assert!(work.validate().is_err(), "extra Rust module");
+    work.binaries.remove(&entry);
+    assert!(work.validate().is_err(), "wrong Rust module");
+    work.binaries.clear();
+    assert!(work.validate().is_err(), "missing Rust module");
+    for id in ["a".repeat(63), "g".repeat(64)] {
+        work.binaries.insert(entry.clone(), ArtifactId(id));
+        assert!(work.validate().is_err(), "malformed Rust artifact");
+    }
+}
+
+#[test]
+fn assigned_sql_receipts_cannot_add_rows_or_lose_projected_rows() {
+    use tl_graph::{OpKind, SqlSpec, lineage};
+    use tl_work::{ChangedUnit, MaskSpec, WorkKind};
+    for filtered in [false, true] {
+        let mut job = job();
+        let JobTask::Execute(work) = &mut job.task else { panic!() };
+        for (old, new) in [("row", "$in0"), ("pos:0", "$in0.0")] {
+            let input = work.operation.inputs.remove(old).unwrap();
+            work.operation.inputs.insert(new.into(), input);
+            let binding = work.inputs.remove(old).unwrap();
+            work.inputs.insert(new.into(), binding);
+        }
+        let query =
+            if filtered { "SELECT value FROM numbers WHERE value>2" } else { "SELECT value FROM numbers" };
+        let hash = tl_core::digest("sql", [query]);
+        let id = lineage(&hash, &work.operation.inputs);
+        work.operation.kind = OpKind::Sql(SqlSpec {
+            query: query.into(),
+            incremental: true,
+            mask: filtered,
+            computed_filter: false,
+            aligned: !filtered,
+            columns: vec![vec!["value".into()]],
+            system_inputs: Default::default(),
+        });
+        work.operation.op_hash = hash.clone();
+        work.operation.id = id.clone();
+        work.stage.canonical_op_hash = hash;
+        work.stage.node_id = id.clone();
+        work.stage.lineage_hash = id.0.clone();
+        let unit = work.units.first().unwrap().clone();
+        work.stage.work = WorkKind::Selected;
+        work.stage.mask =
+            MaskSpec::Changes(vec![ChangedUnit { unit, positions: "selected".into(), rows: 2 }]);
+        job.validate().unwrap();
+        for (rows, scopes) in [(0, 0), (1, 1), (2, 2), (3, 3), (1, 2), (2, 1)] {
+            let mut event: JobEvent = serde_json::from_str(receipt::EVENT).unwrap();
+            let JobUpdate::Committed(receipt) = &mut event.update else { panic!() };
+            receipt.node = id.clone();
+            receipt.ports.get_mut("").unwrap().rows = rows;
+            receipt.coverage.scopes = scopes;
+            receipt.coverage.completed = scopes;
+            let expected = rows == scopes && if filtered { rows <= 2 } else { rows == 2 };
+            assert_eq!(
+                job.accepts(&event, 3, 1),
+                expected,
+                "filtered={filtered} rows={rows} scopes={scopes}"
+            );
+        }
+    }
+}
+
+#[test]
+fn actor_readiness_is_exclusive_ordered_and_bound_to_the_declaration() {
+    use tl_graph::{ActorSpec, Arg, CallSpec, Delivery, Projection};
+    let mut assignment = job();
+    assignment.task = JobTask::StartActor {
+        id: "left".into(),
+        spec: Box::new(ActorSpec {
+            call: CallSpec { file: "ops.py".into(), symbol: "Counter".into(), ..Default::default() },
+            deterministic: false,
+            hints: Default::default(),
+        }),
+    };
+    assignment.validate().unwrap();
+    let ready =
+        |actor: &str, address: &str| JobUpdate::ActorReady { actor: actor.into(), address: address.into() };
+    let done = JobUpdate::Finished { metrics: Default::default(), failed_rows: 0, segments_root: None };
+    let accepted = |sequence: u64, update: JobUpdate| {
+        let event = JobEvent { lease: assignment.lease.clone(), sequence, update };
+        assignment.accepts(&event, 3, sequence)
+    };
+    assert!(accepted(0, ready("left", "peer")));
+    assert!(!accepted(0, ready("right", "peer")));
+    assert!(!accepted(0, ready("left", "")));
+    assert!(!accepted(1, ready("left", "peer")));
+    assert!(!accepted(0, done.clone()));
+    assert!(accepted(1, done));
+    assert!(!accepted(1, JobUpdate::PendingUpload(ArtifactId("unexpected".into()))));
+    let JobTask::StartActor { spec, .. } = &mut assignment.task else { unreachable!() };
+    spec.call.constructor.insert(
+        "pos:0".into(),
+        Arg::List(vec![Arg::Input {
+            value: Projection::Slot("slot".into()),
+            domain: "row".into(),
+            delivery: Delivery::Row,
+        }]),
+    );
+    assert!(assignment.validate().is_err());
+}

@@ -7,10 +7,12 @@ use tl_graph::{Delivery, InvocationScope, Projection};
 
 #[derive(Default)]
 pub(super) struct Bindings {
+    pub origins: Set<String>,
     pub inputs: Map<String, InputRef>,
     pub keys: crate::Schema,
     pub shared: Set<String>,
     pub row: Option<(String, InputRef)>,
+    pub attached: bool,
     pub domains: Map<String, String>,
     pub batch: Option<bool>,
 }
@@ -21,10 +23,22 @@ struct Source {
     column: Option<(InputRef, TypeSpec)>,
 }
 
+// A leaf tensor parameter can specify the element type alone. Check this
+// at the call boundary without relaxing stored-schema compatibility.
+fn accepts_input(expected: &TypeSpec, actual: &TypeSpec) -> bool {
+    use TypeSpec::{List, Nullable, Tensor};
+    match (expected, actual) {
+        (Tensor(receiver), Tensor(source)) if receiver.len() == 1 => receiver.first() == source.first(),
+        (Nullable(x), Nullable(y)) | (List(x), List(y)) => accepts_input(x, y),
+        (Nullable(x), y) => accepts_input(x, y),
+        _ => expected.accepts(actual),
+    }
+}
+
 impl Source {
     fn element(&self, ty: &TypeSpec) -> bool {
         match &self.column {
-            Some((_, actual)) => ty.accepts(actual),
+            Some((_, actual)) => accepts_input(ty, actual),
             None => matches!(strip(ty), TypeSpec::Named(_)),
         }
     }
@@ -44,6 +58,7 @@ impl Source {
             (None, true, Annotation::List(inner)) => (List, inner),
             (None, false, _) if self.scalar(ty) => (Row, ty),
             (None, false, Annotation::List(inner)) => (Batch, inner),
+            (None, false, Annotation::Cell(_)) => (Row, ty),
             _ => {
                 return Err(invalid(
                     "incompatible invocation scope: grouped inputs require list[T] or Iterator[T]",
@@ -59,7 +74,13 @@ impl Source {
 }
 
 impl Compiler<'_> {
-    fn data_source(&mut self, file: &str, name: &str, param: &Annotation) -> Result<Source> {
+    fn data_source(
+        &mut self,
+        file: &str,
+        name: &str,
+        param: &Annotation,
+        origins: &mut Set<String>,
+    ) -> Result<Source> {
         let table = self.idx.resolve(file, name);
         if !self.idx.defs.contains_key(&table)
             && !self.map.tables.contains_key(&table)
@@ -73,6 +94,7 @@ impl Compiler<'_> {
             }
             if !self.map.tables.contains_key(&table) {
                 let (input, ty, row) = self.column(parent, col)?;
+                self.map.tables[parent].collect_origins(origins, [col]);
                 return Ok(Source { table: parent.into(), row, column: Some((input, ty)) });
             }
         }
@@ -94,8 +116,10 @@ impl Compiler<'_> {
             && !matches!(self.idx.defs.get(&table),
                 Some(Item::Let(Binding {value:Expr::Extend{cols,..},..})) if !cols.is_empty())
         {
+            t.collect_origins(origins, ["value"]);
             Some((t.columns["value"].clone(), field.ty.clone()))
         } else if record {
+            t.collect_origins(origins, []);
             None
         } else {
             return Err(invalid(format!("qualify the column on {name} or accept a record")));
@@ -126,8 +150,11 @@ impl Compiler<'_> {
         }
         let TypeSpec::Named(name) = strip(ty) else { return Err(invalid("expected record")) };
         let mut fields = Map::new();
-        for f in self.idx.record(file, name)? {
+        for f in self.idx.leaf_record(file, name)? {
             let (input, actual, _) = self.column(&src.table, &f.name)?;
+            if let Some(extra) = self.map.tables[&src.table].column_origins.get(&f.name) {
+                ctx.origins.extend(extra.iter().cloned());
+            }
             if let Some(table) = latest
                 && self.map.tables[&src.table].temp.contains(&f.name)
             {
@@ -148,19 +175,14 @@ impl Compiler<'_> {
 
     fn element_type(&self, file: &str, src: &Source, ty: &Annotation) -> Result<TypeSpec> {
         let Annotation::Union(names) = ty else { return ty.cell() };
-        let declared = match self.idx.defs.get(&src.table) {
-            Some(Item::Let(Binding { ty: Some(TypeSpec::Named(n)), .. }))
-            | Some(Item::External(_, crate::syntax::ExternalSchema::Named(n))) => Some(n),
-            _ => src.row.port.as_ref(),
-        };
-        if let Some(name) = declared
+        if let Some(name) = self.records.get(&src.table)
             && names.contains(name)
         {
             return Ok(TypeSpec::Named(name.clone()));
         }
         let schema = &self.map.tables[&src.table].schema;
         let mut candidates = names.iter().filter(|name| {
-            self.idx.record(file, name).is_ok_and(|fields| {
+            self.idx.leaf_record(file, name).is_ok_and(|fields| {
                 fields
                     .iter()
                     .all(|f| schema.iter().any(|actual| f.name == actual.name && f.ty.accepts(&actual.ty)))
@@ -213,6 +235,7 @@ impl Compiler<'_> {
                 return Ok(arg);
             }
         }
+        let local;
         let (name, mut side) = match expr {
             Expr::Call(n, args) if matches!(n.as_str(), "broadcast" | "latest") => {
                 let Expr::Ref(name) = &args.args[0].1 else { unreachable!() };
@@ -226,9 +249,21 @@ impl Compiler<'_> {
             {
                 (n, None)
             }
-            _ => return self.constant(file, expr, &param.cell()?),
+            Expr::Call(n, _) if n == "secret" => {
+                return self.constant(file, expr, &param.cell()?, &mut ctx.origins);
+            }
+            Expr::Call(..)
+            | Expr::Version(..)
+            | Expr::Sql(_)
+            | Expr::Loop { .. }
+            | Expr::Extend { .. }
+            | Expr::Project { .. } => {
+                local = self.argument(file, expr);
+                (&local, None)
+            }
+            _ => return self.constant(file, expr, &param.cell()?, &mut ctx.origins),
         };
-        let src = self.data_source(file, name, param)?;
+        let src = self.data_source(file, name, param, &mut ctx.origins)?;
         if side.is_none()
             && src.scalar(param)
             && self.singleton(&src.row)
@@ -249,9 +284,16 @@ impl Compiler<'_> {
                     return Err(invalid("all row arguments must agree on batch delivery"));
                 }
                 let origin = self.origin(&src.table);
-                let (target, _) = ctx.row.get_or_insert_with(|| (origin.into(), src.row.clone()));
-                if !self.same_domain(target, origin) {
-                    return Err(invalid("unrelated row domains"));
+                let (target, driver) = ctx.row.get_or_insert_with(|| (origin.into(), src.row.clone()));
+                // A filter can gather its ancestors. Choose the most
+                // restricted driver regardless of argument order. An extend
+                // must always retain all rows of the declared base.
+                if !self.descends_from(target, origin) {
+                    if ctx.attached || !self.descends_from(origin, target) {
+                        return Err(invalid("unrelated row domains"));
+                    }
+                    *target = origin.into();
+                    *driver = src.row.clone();
                 }
                 "row".to_owned()
             }
@@ -300,7 +342,7 @@ impl Compiler<'_> {
                 Some(scope) => {
                     self.bind(file, e, &p.ty, &slot, *scope != crate::syntax::Clause::Rows, ctx)?
                 }
-                None => self.constant(file, e, &p.ty.cell()?)?,
+                None => self.constant(file, e, &p.ty.cell()?, &mut ctx.origins)?,
             };
             bound.insert(slot, arg);
         }
@@ -328,7 +370,7 @@ impl Compiler<'_> {
         }
     }
 
-    fn same_domain<'a>(&'a self, mut target: &'a str, other: &str) -> bool {
+    fn descends_from<'a>(&'a self, mut target: &'a str, other: &str) -> bool {
         while target != other {
             let Some(parent) = self.masks.get(target) else { return false };
             target = parent;

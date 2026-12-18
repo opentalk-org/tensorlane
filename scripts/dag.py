@@ -7,7 +7,9 @@ import subprocess
 import sys
 
 allowed = {
-    "tl": {"tl-server", "tl-cli"},
+    "rs-worker": {"rs-worker-derive"},
+    "rs-worker-derive": set(),
+    "tl": {"tl-server", "tl-cli", "tl-node"},
     "tl-core": set(),
     "tl-api": {"tl-run", "tl-core"},
     "tl-python": set(),
@@ -27,10 +29,9 @@ allowed = {
     "tl-sql": {"tl-core", "tl-graph", "tl-work", "tl-api", "tl-run"},
     "tl-exec": {"tl-core", "tl-graph", "tl-run", "tl-work"},
     "tl-coord": {"tl-lang", "tl-repo", "tl-core", "tl-store", "tl-api", "tl-sql", "tl-graph", "tl-run", "tl-work", "tl-job", "tl-catalog", "tl-plan"},
-    "tl-node": {"tl-core", "tl-graph", "tl-job", "tl-net"},
-    "tl-server": {"tl-store", "tl-net", "tl-api", "tl-coord", "tl-core", "tl-graph", "tl-run", "tl-source", "tl-job", "tl-repo", "tl-storage"},
-    "tl-cli": {"tl-net", "tl-core", "tl-graph", "tl-run", "tl-source", "tl-job", "tl-api",
-               "tl-lang", "tl-node", "tl-store", "tl-sql", "tl-coord", "tl-server", "tl-exec", "tl-gc", "tl-repo"},
+    "tl-node": {"tl-store", "tl-work", "tl-source", "tl-repo", "tl-core", "tl-run", "tl-graph", "tl-job", "tl-net", "tl-exec", "tl-sql"},
+    "tl-server": {"tl-store", "tl-net", "tl-api", "tl-coord", "tl-core", "tl-run", "tl-job", "tl-storage"},
+    "tl-cli": {"tl-net", "tl-core", "tl-run", "tl-source", "tl-api", "tl-lang", "tl-sql", "tl-repo"},
 }
 pure_crates = {"tl-api", "tl-core", "tl-graph", "tl-source", "tl-run", "tl-work", "tl-job",
                "tl-catalog", "tl-plan", "tl-gc"}
@@ -57,7 +58,7 @@ io = re.compile(r"std::(?:fs|net|process|time|env|thread|io)\b|\btokio::|\b(?:tl
                 r"|\b(?:SystemTime|Instant)::now\(|\basync fn\b|\.objects\.")
 for crate, package in packages.items():
     direct = {d["name"] for d in package["dependencies"] if d["kind"] != "dev"}
-    internal = {d for d in direct if d.startswith("tl-")}
+    internal = {d for d in direct if d in packages or d.startswith(("tl-", "rs-worker"))}
     if internal != allowed[crate]:
         raise SystemExit(f"{crate} has unexpected dependency changes {internal ^ allowed[crate]}")
     if crate != "tl-python" and direct.intersection({"pyo3", "arrow-pyarrow"}):

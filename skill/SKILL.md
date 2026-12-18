@@ -18,6 +18,7 @@ Start at the requested output. Identify what one row represents, what identifies
 
 | Need | Use |
 | --- | --- |
+| Keep or remove columns | `raw pick { id, text }` lists columns in output order. `raw omit { debug }` keeps the remaining order. |
 | Filter, join row pairs, aggregate, rank or sort | Focused read-only SQL with explicit projections, e.g. `` sql`SELECT id FROM ${t} WHERE active` ``. SQL equality is `=`. |
 | Concatenate compatible rows in order, preserving duplicates | `[...a, ...b]` |
 | Custom per-row calculation | `f(t.x, t.y)` for aligned cells. Join independent rows in SQL first. |
@@ -25,6 +26,10 @@ Start at the requested output. Identify what one row represents, what identifies
 | Independent collections for each key | `f(a.x, b.y cogroup by a.user == b.uid)` |
 | One call across complete inputs, even empty | `f(t group all)` or `f(a, b cogroup all)` |
 | Inference, decoding, training or custom expansion | Typed Python or Rust leaves. Use a seeded, bounded `loop` for feedback. |
+
+Use `[...train, ...test] pick { id, text }` to require both columns from each writer. Use `[...train omit { aug }, ...test pick { id, text }]` for different source columns. A spread matches by name and preserves writer and row order. A shared `pick` sets output column order. Avoid duplicate names, empty lists and removing the last field.
+
+Use `[...train, ...test] pick { id, text, aug? }` if only some writers have `aug`. At least one writer must supply it and the supplied types must be compatible. Read the result as `result.aug` if you named the binding `result`. The field stays nullable even when every writer supplies it. Missing cells become `none`. Use `?` only in a shared spread `pick`. On individual writers, bound tables and in `omit`, all names must exist.
 
 Two orders and three payments for one user produce six matching SQL pairs. Cogroup calls Python once with two collections of lengths two and three. A missing side is empty. Never implicitly zip independent inputs.
 
@@ -42,11 +47,13 @@ external clips: {
   audio: blob,
   reference: str
 }
-let scored = clips extend {
+let scored = clips pick { id, reference } extend {
   hypothesis = transcribe(clips.audio, revision = "asr-v3", @batch<=16)
   wer = error_rate(scored.hypothesis, clips.reference)
 }
 ```
+
+The projection keeps audio out of the result. The leaf still reads `clips.audio` from the original table. Chain `pick`, `omit` and `extend` left to right. A projection needs no worker and reordering visible columns preserves the inputs of individually named consumers.
 
 Assume `asr-v3` resolves to immutable weights. Correcting a reference should rerun only that row’s scoring. Project only consumed columns. Pass blobs through until their bytes are needed. Separate expensive stable work from frequently edited logic. Changes to reachable code, dependencies or model parameters can invalidate every call of that operation.
 

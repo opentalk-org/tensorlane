@@ -169,3 +169,34 @@ fn a_pruned_preview_is_rebuilt_from_the_unchanged_checkout() {
     assert_eq!(rebuilt.preview(), first.preview());
     assert_eq!(rebuilt.text("dirty.py").unwrap(), "proposed");
 }
+
+#[test]
+fn the_worktree_index_cannot_be_a_link_even_if_it_targets_a_valid_index() {
+    let dir = checkout();
+    let main = dir.path();
+    write(main, "data", "original");
+    commit(main);
+    let sibling = tempfile::tempdir().unwrap();
+    let linked = sibling.path().join("linked");
+    git(main, &["worktree", "add", "--detach", linked.to_str().unwrap(), "HEAD"]);
+    for root in [main, linked.as_path()] {
+        let git_dir = git(root, &["rev-parse", "--absolute-git-dir"]);
+        let index = std::path::Path::new(&git_dir).join("index");
+        let private = sibling.path().join("private");
+        let original = fs::read(&index).unwrap();
+        let repo = GitRepository::open(root).unwrap();
+        let expected = repo.working_tree(&Map::new()).unwrap().preview();
+        fs::rename(&index, &private).unwrap();
+        symlink(&private, &index).unwrap();
+        assert!(repo.working_tree(&Map::new()).is_err(), "cached index replaced");
+        let reopened = GitRepository::open(root).unwrap();
+        assert!(reopened.working_tree(&Map::new()).is_err(), "index link at open");
+        assert!(WorkingTree::discover(root).is_err(), "index link at discovery");
+        assert!(index.is_symlink());
+        assert_eq!(fs::read(&private).unwrap(), original);
+        fs::remove_file(&index).unwrap();
+        fs::rename(&private, &index).unwrap();
+        assert_eq!(repo.working_tree(&Map::new()).unwrap().preview(), expected);
+        assert_eq!(WorkingTree::discover(root).unwrap().text("data").unwrap(), "original");
+    }
+}

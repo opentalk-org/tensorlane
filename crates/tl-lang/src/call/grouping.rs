@@ -62,6 +62,7 @@ impl Compiler<'_> {
                     column.rsplit_once('.').ok_or_else(|| invalid("qualify grouping column"))?;
                 let table = self.idx.resolve(file, table);
                 let (col, ty, _) = self.column(&table, name)?;
+                self.map.tables[&table].collect_origins(&mut ctx.origins, [name]);
                 let domain = ctx.domains.get(self.origin(&table)).ok_or_else(|| {
                     invalid(format!("grouping column {column} is outside the driving domains"))
                 })?;

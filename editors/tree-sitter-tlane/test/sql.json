@@ -1,0 +1,16 @@
+[
+  ["SELECT 'don''t ${missing}' AS x, value FROM ", "${input}"],
+  ["SELECT value AS \"q\"\"${1 2}\" FROM ", "${input}"],
+  ["SELECT ", "${8}", "-- ${missing}\r\n / ", "${4}", " AS x FROM ", "${input}"],
+  ["SELECT ", "${8}", " /* ${1 2} */ / ", "${4}", " AS x FROM ", "${input}"],
+  ["SELECT value /* a /* b /* c */ ${missing} */ d */ FROM ", "${input}"],
+  ["SELECT E'it\\'s ${missing}' AS x FROM ", "${input}"],
+  ["SELECT 'backslash \\' AS note, ", "${7}", " AS x FROM ", "${input}"],
+  ["SELECT $$ hello ${missing} $$ AS x FROM ", "${input}"],
+  ["SELECT $q$ hi $different$ ${missing} $q$ AS x FROM ", "${input}"],
+  ["SELECT $β$ hi ${1 2} $β$ AS x FROM ", "${input}"],
+  ["SELECT ", "${7}", " // ", "${3}", " AS x FROM ", "${input}"],
+  ["SELECT '💬 ${missing}' AS s, ", "${\"🌞\"}", " AS x FROM ", "${input}"],
+  ["SELECT ", "${ /* } */ 1}", " AS x FROM ", "${ // ignore\n input}"],
+  ["SELECT ", "${\"a\\\"}b\"}", " AS x FROM ", "${input}"]
+]

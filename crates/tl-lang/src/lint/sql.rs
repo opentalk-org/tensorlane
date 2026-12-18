@@ -3,7 +3,7 @@ use sqlparser::{
     ast::{BinaryOperator as Op, Expr, JoinOperator, Query, Select, Spanned, TableFactor, Visit, Visitor},
     dialect::GenericDialect,
     parser::Parser,
-    tokenizer::{Location, Token, Tokenizer},
+    tokenizer::{Location, Token},
 };
 use std::ops::ControlFlow;
 
@@ -16,7 +16,10 @@ pub(super) fn check(
 ) {
     // Substitute a single identifier for each interpolation while retaining
     // original token locations. Quoted SQL text and comments are opaque.
-    let Ok(tokens) = Tokenizer::new(&GenericDialect, src).tokenize_with_location() else { return };
+    let mut tokens = Vec::new();
+    if crate::query::sql_tokens(src, &mut tokens).is_err() {
+        return;
+    }
     let mut input = tokens.into_iter();
     let mut bound = Vec::new();
     while let Some(mut item) = input.next() {

@@ -16,6 +16,7 @@ pub fn table(name: &str) -> TableRoot {
 
 pub fn delta(old: &str, new: &str, rows: u64) -> Changes {
     Changes {
+        columns: Default::default(),
         previous: old.into(),
         current: new.into(),
         selection: WorkIndex { root: format!("positions-{new}"), generation: 1, units: 1, rows },

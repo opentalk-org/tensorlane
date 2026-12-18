@@ -5,66 +5,58 @@ use super::{
 use Expr::{Binary, List, Ref, Spread, Tuple};
 use tl_graph::TypeSpec;
 
+mod expand;
+
 impl Compiler<'_> {
-    fn scope(&mut self, file: &str, items: &[Item]) -> Result<String> {
+    fn scope(&mut self, file: &str, items: &[Item], params: &[String]) -> Result<String> {
         self.scopes += 1;
         let scope = format!("{}\0{}", physical(file), self.scopes);
-        let syms = self.idx.symbols.get(file).cloned().unwrap_or_default();
+        let mut syms = self.idx.symbols.get(file).cloned().unwrap_or_default();
+        // A local binding shadows the complete imported namespace, including
+        // flattened entries such as "group.value".
+        let locals: Set<_> = items.iter().flat_map(crate::names).chain(params.iter().cloned()).collect();
+        syms.retain(|name, _| !locals.contains(name.split('.').next().unwrap()));
         self.idx.symbols.insert(scope.clone(), syms);
         self.idx.declare(&scope, items)?;
         Ok(scope)
     }
-    pub fn expand(&mut self, file: &str, full: &str, b: &Binding) -> Result<()> {
-        if !self.macros.insert(full.into()) {
-            return Err(invalid(format!("recursive fn {full}")));
-        }
-        self.bind_returns(file, full, b)?;
-        for name in &b.names {
-            let output = key(file, name);
-            let local = self.exports[&output].clone();
-            let mut t = self.table(&local)?;
-            self.alias(&output, &local);
-            t.ephemeral |= b.temp;
-            self.map.tables.insert(output, t);
-        }
-        self.macros.remove(full);
-        Ok(())
-    }
-
     // Register all results before lowering any of them. A batch rule can
     // address an input through a returned alias declared later in the file.
     pub fn bind_returns(&mut self, file: &str, full: &str, b: &Binding) -> Result<()> {
         if self.exports.contains_key(&key(file, &b.names[0])) {
             return Ok(());
         }
-        let Expr::Call(_, args) = b.value.source() else { return Err(invalid("expected a direct fn call")) };
+        // Only a call in the body can be recursive. Evaluating a caller's
+        // argument or a forward reference can enter the same macro again.
+        let mut parent = file;
+        while let Some((caller, function)) = self.expansions.get(parent) {
+            if function.as_deref() == Some(full) {
+                return Err(invalid(format!("recursive fn {full}")));
+            }
+            parent = caller;
+        }
+        let Expr::Call(_, args) = b.value.producer() else {
+            return Err(invalid("expected a direct fn call"));
+        };
         let args = args.plain()?;
         let Item::Fn(n, params, body, result) = self.idx.defs[full].clone() else { unreachable!() };
         if params.len() != args.len() {
             return Err(invalid(format!("wrong argument count for {n}")));
         }
-        let scope = self.scope(split(full).0, &body)?;
+        let scope = self.scope(split(full).0, &body, &params)?;
+        self.expansions.insert(scope.clone(), (file.into(), Some(full.into())));
         let mut assigned = Set::new();
         for (i, (kw, e)) in args.iter().enumerate() {
             let name = if kw.is_empty() { &params[i] } else { kw };
             if !params.contains(name) || !assigned.insert(name) {
                 return Err(invalid("invalid fn argument"));
             }
+            self.idx.check_argument(file, e)?;
             let k = if let Ref(name) = e {
                 self.idx.resolve(file, name)
             } else {
-                let local = key(&scope, name);
-                self.idx.defs.insert(
-                    local.clone(),
-                    Item::Let(Binding {
-                        variants: vec![],
-                        names: vec![name.clone()],
-                        temp: false,
-                        ty: None,
-                        value: e.clone(),
-                    }),
-                );
-                local
+                let local = self.argument(file, e);
+                key(file, &local)
             };
             self.idx.symbols.get_mut(&scope).unwrap().insert(name.clone(), k);
         }
@@ -72,9 +64,16 @@ impl Compiler<'_> {
         if vals.len() != b.names.len() {
             return Err(invalid(format!("wrong return arity for {n}")));
         }
-        for (v, name) in vals.iter().zip(&b.names) {
-            let output = format!("$return.{name}");
+        for (index, (v, name)) in vals.iter().zip(&b.names).enumerate() {
+            // The scope already identifies this call. Repeating the caller's
+            // private name here grows every key down a tail-call chain.
+            let output = format!("$return{index}");
             let local = key(&scope, &output);
+            let target = key(file, name);
+            if b.ty.is_some() {
+                let owner = self.annotation_sites.get(&target).unwrap_or(&target).clone();
+                self.annotation_sites.insert(local.clone(), owner);
+            }
             let binding = Binding {
                 variants: vec![],
                 names: vec![output],
@@ -83,10 +82,39 @@ impl Compiler<'_> {
                 ty: b.ty.clone(),
             };
             self.idx.defs.insert(local.clone(), Item::Let(binding));
-            self.exports.insert(key(file, name), local);
+            self.exports.insert(target, local);
         }
         Ok(())
     }
+    // A table expression passed by value belongs to the caller's scope.
+    // The synthetic symbol is private and is discarded from the source map.
+    pub fn argument(&mut self, file: &str, value: &Expr) -> String {
+        self.scopes += 1;
+        let name = format!("$arg{}", self.scopes);
+        let binding = Binding {
+            names: vec![name.clone()],
+            variants: vec![],
+            temp: false,
+            ty: None,
+            value: value.clone(),
+        };
+        self.idx.defs.insert(key(file, &name), Item::Let(binding));
+        name
+    }
+
+    fn lower_body(&mut self, scope: &str, body: &[Item]) -> Result<()> {
+        for (_, item) in crate::compiler::ordered([(scope, body)], self)? {
+            match item {
+                Item::Let(binding) => self.check_binding(scope, binding)?,
+                Item::Op(n, ..) => {
+                    self.operation(scope, n)?;
+                }
+                _ => (),
+            }
+        }
+        Ok(())
+    }
+
     pub fn loop_node(
         &mut self,
         k: &str,
@@ -97,13 +125,20 @@ impl Compiler<'_> {
         temp: bool,
     ) -> Result<PortRef> {
         let (file, name) = split(k);
-        let scope = self.scope(file, body)?;
+        let scope = self.scope(file, body, &[])?;
+        self.expansions.insert(scope.clone(), (file.into(), None));
         let names = body
             .iter()
-            .filter_map(|i| if let Item::Let(b) = i { Some(b.names.clone()) } else { None })
+            .filter_map(|i| match i {
+                Item::Let(b) if !matches!(&b.value, Expr::Call(f, _) if f == "secret") => {
+                    Some(b.names.clone())
+                }
+                _ => None,
+            })
             .flatten()
             .collect::<Vec<_>>();
         let mut placeholders = vec![];
+        let mut origins = Set::new();
         for n in &names {
             self.exports.insert(format!("{k}.{n}"), key(&scope, n));
         }
@@ -112,18 +147,23 @@ impl Compiler<'_> {
         for n in &names {
             let local = key(&scope, n);
             let Item::Let(b) = self.idx.defs[&local].clone() else { unreachable!() };
-            let expr = b.value.source();
+            let (expr, shared) = b.value.source().projections();
             if let List(items) = expr
                 && let Some(Spread(first)) = items.first()
-                && let Ref(seed) = first.as_ref()
+                && let (Ref(seed), individual) = first.projections()
                 && !names.contains(seed)
             {
-                let initial = self.table(&self.idx.resolve(&scope, seed))?;
+                let initial = crate::source::project(
+                    self.table(&self.idx.resolve(&scope, seed))?,
+                    individual.into_iter().chain(shared),
+                    &mut Default::default(),
+                )?;
                 let mut node = new_node(
                     OpKind::Input(InputSpec::Feedback(placeholders.len())),
                     digest("feedback", [placeholders.len().to_string()]),
                     initial.schema.clone(),
                 );
+                initial.collect_origins(&mut origins, initial.columns.keys().map(String::as_str));
                 node.inputs.insert("seed".into(), initial.row);
                 for (j, field) in initial.schema.iter().enumerate() {
                     node.inputs.insert(format!("seed.{j}"), initial.columns[&field.name].clone());
@@ -135,13 +175,13 @@ impl Compiler<'_> {
             }
         }
         let site_start = self.sites.len();
-        for n in &names {
-            self.table(&key(&scope, n))?;
-        }
+        // Preserve the declared order of output ports independently of the
+        // order in which the body can be evaluated.
+        self.lower_body(&scope, body)?;
         let mut feedback = vec![];
         for local in placeholders {
             self.map.tables.remove(&local);
-            feedback.push(self.table(&local)?.row);
+            feedback.push(self.table(&local)?.row.clone());
         }
         for site in &mut self.sites[site_start..] {
             site.edge = format!("{name}.{}", site.edge);
@@ -172,13 +212,14 @@ impl Compiler<'_> {
             let t = &self.map.tables[&key(&scope, n)];
             let id = i.to_string();
             let schema: Schema = t.schema.iter().filter(|f| !t.temp.contains(&f.name)).cloned().collect();
+            t.collect_origins(&mut origins, schema.iter().map(|f| f.name.as_str()));
             let columns = schema.iter().map(|f| t.columns[&f.name].clone()).collect();
             exports.insert(id.clone(), LoopExport { row: t.row.clone(), columns });
             outputs.insert(id.clone(), schema);
         }
         let mut stop_inputs = Map::new();
         let stop_cond = if let Some(expr) = until {
-            let (text, ty) = self.condition(&scope, &names, expr, &mut stop_inputs)?;
+            let (text, ty) = self.condition(&scope, &names, expr, &mut stop_inputs, &mut origins)?;
             if ty != TypeSpec::Bool {
                 return Err(invalid("until must yield one non-null boolean"));
             }
@@ -202,6 +243,9 @@ impl Compiler<'_> {
         node.inputs = inputs;
         node.outputs = outputs.clone();
         let mut root = self.emit(k, node, temp)?;
+        // A later call can depend on the loop boundary, never on a removed inner node.
+        self.actors.exit_loop(&self.graph.nodes[&root.row.node]);
+        root.origins = origins;
         self.sites.push(Site {
             file: physical(file).into(),
             op: String::new(),
@@ -214,14 +258,17 @@ impl Compiler<'_> {
                 continue;
             }
             let alias = format!("{k}.{field}");
+            self.copy_record(&alias, &key(&scope, field));
             let p = index.to_string();
             let mut t = port(InputRef { port: Some(p.clone()), ..root.row.clone() }, outputs[&p].clone());
+            t.origins.clone_from(&root.origins);
             t.ephemeral = temp || self.map.tables[&key(&scope, field)].ephemeral;
             if expose.len() == 1 {
                 self.alias(k, &alias);
+                self.copy_record(k, &alias);
                 root = t.clone();
             }
-            self.map.tables.insert(alias, t);
+            self.bind_table(alias, t);
         }
         if expose.is_empty() || expose.iter().any(|n| !names.contains(n)) {
             return Err(invalid("unknown or empty loop result"));
@@ -234,12 +281,13 @@ impl Compiler<'_> {
         names: &[String],
         e: &Expr,
         inputs: &mut Map<SlotKey, InputRef>,
+        origins: &mut Set<String>,
     ) -> Result<(String, TypeSpec)> {
         use TypeSpec::{Bool, Float, Int, Str, Timestamp};
         match e {
             Binary(a, op, b) => {
-                let (left, x) = self.condition(file, names, a, inputs)?;
-                let (right, y) = self.condition(file, names, b, inputs)?;
+                let (left, x) = self.condition(file, names, a, inputs, origins)?;
+                let (right, y) = self.condition(file, names, b, inputs, origins)?;
                 let numeric = matches!(x, Int | Float) && matches!(y, Int | Float);
                 let ty = match op.as_str() {
                     "&&" | "||" if x == Bool && y == Bool => Bool,
@@ -266,6 +314,7 @@ impl Compiler<'_> {
                     .position(|f| f.name == c)
                     .ok_or_else(|| invalid(format!("unknown {n}")))?;
                 let slot = format!("${i}.{j}");
+                table.collect_origins(origins, [c]);
                 inputs.insert(slot.clone(), table.columns[c].clone());
                 if let Some(node) = self.graph.nodes.get(&table.row.node)
                     && let OpKind::Input(InputSpec::Inline(rows)) = &node.kind
@@ -276,7 +325,7 @@ impl Compiler<'_> {
                 Ok((slot, table.schema[j].ty.clone()))
             }
             _ => {
-                let v = self.literal(file, e)?;
+                let v = self.fold(file, e, origins, None)?;
                 Ok((v.to_string(), crate::value::infer(&v)?))
             }
         }

@@ -8,7 +8,29 @@ tl-core.workspace = true
 tl-graph.workspace = true
 tl-job.workspace = true
 tl-net.workspace = true
+tl-run.workspace = true
+tl-exec.workspace = true
+tl-sql.workspace = true
+
+tl-repo.workspace = true
+tl-store.workspace = true
+futures = "0.3"
+tl-source.workspace = true
+tl-work.workspace = true
+arrow-array.workspace = true
+arrow-buffer = "59"
+arrow-schema = "59"
+arrow-ipc = "59"
+arrow-select = "59"
+bytes = "1"
+serde.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+memmap2 = "0.9.12"
+rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
-tl-work.workspace = true
-tl-run.workspace = true
+futures-core.workspace = true

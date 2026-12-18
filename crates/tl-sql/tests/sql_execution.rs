@@ -1,15 +1,13 @@
 use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch, StringArray};
 use datafusion::{arrow::compute::concat_batches, prelude::SessionContext};
 use futures::{TryStreamExt, stream};
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tl_api::{Parameters, Query, Scalar};
 use tl_core::{Error, Map, Result};
 use tl_graph::{Field, Schema, SqlSpec, TypeSpec as Ty};
 use tl_run::StoreId;
-use tl_sql::{CatalogView, DataFusion, Engine, Logical, View};
+use tl_sql::{CatalogView, DataFusion, Engine, InputSchema, Logical, View};
 
 fn engine() -> DataFusion {
     DataFusion::new(64 << 20, 2).unwrap()
@@ -40,7 +38,9 @@ fn spec(text: &str) -> SqlSpec {
     SqlSpec {
         query: text.into(),
         incremental: false,
+        computed_filter: false,
         mask: false,
+        aligned: false,
         columns: vec![vec!["k".into(), "v".into(), "label".into()]],
         system_inputs: Default::default(),
     }
@@ -264,7 +264,6 @@ async fn mismatched_types_and_exhausted_operator_budget_are_terminal() -> Result
 #[tokio::test]
 async fn typed_pipeline_preserves_handles_and_tensor_buffers() -> Result<()> {
     use arrow_array::{BinaryArray, FixedSizeBinaryArray, FixedSizeListArray, types::Float32Type};
-    use tl_sql::InputSchema;
     let descriptor =
         Arc::new(FixedSizeBinaryArray::try_from_iter([[3u8; 52]].into_iter()).unwrap()) as ArrayRef;
     let tensor =
@@ -279,8 +278,11 @@ async fn typed_pipeline_preserves_handles_and_tensor_buffers() -> Result<()> {
         let output = db.validate_view(&statement.query, &Map::from([("$in0".into(), fields.clone())]))?;
         assert_eq!(output[0].ty, Ty::Blob);
         assert_eq!(output[1].ty, Ty::Tensor(args.clone()));
-        let bound =
-            || InputSchema { fields: fields.clone(), physical: args.is_empty().then(|| batch.schema()) };
+        let bound = || {
+            let mut input = InputSchema::from(fields.clone());
+            input.physical = args.is_empty().then(|| batch.schema());
+            input
+        };
         let empty = db.view(&statement, vec![(bound(), stream::empty())])?;
         let mut result = db.view(&statement, vec![(bound(), stream::iter([Ok(batch.clone())]))])?;
         let data = result.try_next().await?.unwrap();

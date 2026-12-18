@@ -118,7 +118,7 @@ def smoke(tl):
             assert report["items"] == [], report
             result = client.at("rename", 4, 6, newName="totals")
             assert len(result["changes"][client.document["uri"]]) == 2, result
-            assert client.at("hover", 8, 45)["contents"]["value"].startswith("table balances")
+            assert client.at("hover", 8, 45)["contents"]["value"].startswith("**table** `balances`")
         finally:
             client.close()
     print("LSP edits, SQL interpolation, rename and dependency invalidation passed")

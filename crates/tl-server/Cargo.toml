@@ -10,17 +10,21 @@ tl-net.workspace = true
 tl-store.workspace = true
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 rustix = { version = "1", features = ["process", "fs"] }
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+arrow-array.workspace = true
+arrow-schema = "59"
+serde.workspace = true
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 arrow-ipc = "59"
 futures = "0.3"
 tl-core.workspace = true
-tl-graph.workspace = true
 tl-job.workspace = true
 tl-run.workspace = true
-tl-source.workspace = true
-tl-repo.workspace = true
 tl-storage.workspace = true
 
 [dev-dependencies]
+tl-node.workspace = true
+tl-repo.workspace = true
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }

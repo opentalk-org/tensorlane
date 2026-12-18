@@ -28,6 +28,7 @@ pub fn request() -> PlanRequest {
 
 fn stage(id: &str, hash: &str, work: WorkKind) -> StageWork {
     StageWork {
+        value_policy: None,
         node_id: LineageId(id.into()),
         lineage_hash: id.into(),
         canonical_op_hash: hash.into(),

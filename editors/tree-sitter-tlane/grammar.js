@@ -2,16 +2,28 @@
 // belong to the full-repository compiler behind tl lsp.
 const comma = rule => seq(rule, repeat(seq(',', rule)));
 const trailing = rule => seq(comma(rule), optional(','));
+// Columns and tune options can follow another expression without a comma.
+// Keep both parses until the token after pick or omit distinguishes a
+// new binding (= or :) from a projection ({). Calls still accept pick(x).
+const bindingName = $ => choice($.identifier, alias('pick', $.identifier), alias('omit', $.identifier));
 const digits = /[0-9](_?[0-9])*/;
+// @order compares the decoded JSON string, including escaped ASCII letters.
+const jsonWord = word => seq('"', ...[...word].map(letter => {
+  const hex = letter.charCodeAt(0).toString(16).padStart(4, '0');
+  return choice(letter, '\\u' + hex, '\\u' + hex.toUpperCase());
+}), '"');
 const operators = [
   ['||'], ['&&'], ['==', '!='], ['<', '<=', '>', '>='], ['+', '-'], ['*', '/']
 ];
 
 module.exports = grammar({
   name: 'tlane',
+  externals: $ => [$.sql_text, $._error_recovery],
   extras: $ => [/\s/, $.comment],
   word: $ => $.identifier,
-  conflicts: $ => [[$._expr, $.call], [$.scope]],
+  conflicts: $ => [
+    [$._postfix, $.call], [$.scope], [$._expr, $.projection]
+  ],
 
   rules: {
     source_file: $ => repeat(choice(
@@ -32,12 +44,16 @@ module.exports = grammar({
     record_type: $ => seq('type', field('name', $.identifier), '{', repeat1($.field), '}'),
     union_type: $ => seq('type', field('name', $.identifier), '=', $.identifier, repeat1(seq('|', $.identifier))),
     field: $ => seq(optional('key'), field('name', $.identifier), ':', field('type', $.type), optional(',')),
-    type: $ => seq(
-      choice($.primitive_type, $.identifier),
-      optional(seq('[', comma(choice($.type, $.integer)), ']')),
-      optional('?')
+    type: $ => seq(choice(
+      $._element,
+      seq(alias('list', $.primitive_type), '[', alias($.list_element, $.type), ']')
+    ), optional('?')),
+    list_element: $ => seq($._element, optional('?')),
+    _element: $ => choice(
+      $.primitive_type, $.identifier,
+      seq(alias('tensor', $.primitive_type), optional(seq('[', $.identifier, ',', comma($.integer), ']')))
     ),
-    primitive_type: _ => choice('int', 'str', 'float', 'bool', 'bytes', 'blob', 'timestamp', 'list', 'tensor'),
+    primitive_type: _ => choice('int', 'str', 'float', 'bool', 'bytes', 'blob', 'timestamp'),
 
     external: $ => seq(
       'external', field('name', $.identifier), ':',
@@ -49,7 +65,7 @@ module.exports = grammar({
     op_binding: $ => seq('op', field('name', $.identifier), '=', field('value', $._expr)),
     actor_binding: $ => seq(optional('deterministic'), 'actor', field('name', $.identifier), '=', $._expr),
     pattern: $ => choice(
-      seq(field('name', $.identifier), optional(seq(':', field('type', $.type)))),
+      seq(field('name', bindingName($)), optional(seq(':', field('type', $.type)))),
       seq('(', alias($.positional, $.pattern), ',', trailing(alias($.positional, $.pattern)), ')')
     ),
     positional: $ => field('name', $.identifier),
@@ -61,39 +77,63 @@ module.exports = grammar({
     ),
     return_statement: $ => seq('return', $._expr),
 
-    extend: $ => prec.left(8, seq(field('source', $._expr), 'extend', '{', repeat1($.column), '}')),
+    extend: $ => seq(field('source', $._postfix), 'extend', '{', repeat1($.column), '}'),
+    projection: $ => seq(
+      field('source', $._postfix),
+      choice(
+        seq(field('operator', 'pick'), '{',
+          trailing(seq(field('column', $.identifier), optional(field('optional', '?')))), '}'),
+        seq(field('operator', 'omit'), '{', trailing(field('column', $.identifier)), '}')
+      )
+    ),
     column: $ => seq(optional('temp'), $.pattern, '=', field('value', $._expr)),
     loop: $ => seq(
-      'loop', optional(seq('(', trailing($.option), ')')), optional(seq('until', field('condition', $._expr))),
+      'loop', choice(
+        seq('(', alias($.iteration_limit, $.option), optional(','), ')', optional($._until)),
+        $._until
+      ),
       '{', repeat($._binding), optional($.return_statement), '}'
     ),
+    iteration_limit: $ => seq(field('key', alias('max_iters', $.identifier)), '=', field('value', $.integer)),
+    _until: $ => seq('until', field('condition', $._expr)),
     option: $ => seq(field('key', choice($.identifier, 'key')), '=', field('value', $._expr)),
-    tune: $ => seq('tune', choice('*', comma($.target)), '{', repeat1(seq($.option, optional(','))), '}'),
+    tune_option: $ => seq(field('key', choice(bindingName($), 'key')), '=', field('value', $._expr)),
+    tune: $ => seq(
+      'tune', choice('*', comma($.target)), '{', repeat1(seq(alias($.tune_option, $.option), optional(','))), '}'
+    ),
     target: $ => seq($.identifier, repeat(seq('.', choice($.identifier, '*')))),
 
-    _expr: $ => choice(
-      $.extend, $.loop, $._literal, $.identifier, $.group, $.tuple, $.record, $.list, $.sql_template,
-      $.unary, $.binary, $.call, $.member, $.version, $.secret, $.side_input
+    _expr: $ => choice($._postfix, $.unary, $.binary),
+    _postfix: $ => choice(
+      $.extend, $.projection, $.loop, $._literal, $.identifier, $.group, $.tuple, $.record, $.list, $.sql_template,
+      $.call, $.member, $.version, $.secret, $.side_input
     ),
     group: $ => seq('(', $._expr, ')'),
     unary: $ => prec(7, seq(field('operator', choice('!', '-')), $._expr)),
     binary: $ => choice(...operators.map((ops, i) => prec.left(i + 1, seq(
       field('left', $._expr), field('operator', ops.length === 1 ? ops[0] : choice(...ops)), field('right', $._expr)
     )))),
-    member: $ => prec.left(8, seq(field('object', $._expr), '.', field('property', choice($.identifier, '*')))),
+    member: $ => seq(
+      field('object', choice($.identifier, $.member)), '.', field('property', choice($.identifier, '*'))
+    ),
 
-    version: $ => prec.left(8, seq($._expr, '@', choice($.identifier, $.string))),
+    version: $ => seq(
+      choice($.identifier, $.member, $.call, $.version), '@', choice($.identifier, $.string)
+    ),
     call: $ => seq(field('function', choice($.identifier, $.member)), $.arguments),
     arguments: $ => seq('(', optional(seq(
       choice(
-        seq(comma(choice($._expr, $.option)), optional($.scope), repeat(seq(',', $.invocation_option))),
+        seq(
+          choice(comma($.option), seq(comma($._expr), repeat(seq(',', $.option)))),
+          optional($.scope), repeat(seq(',', $.invocation_option))
+        ),
         comma($.invocation_option)
       ), optional(',')
     )), ')'),
     invocation_option: $ => seq('@', choice(
       seq('batch', choice('=', '<='), $.integer),
       seq('ranks', '=', $.integer),
-      seq('order', '=', $.string),
+      seq('order', '=', alias(token(choice(jsonWord('input'), jsonWord('ready'))), $.string)),
       seq('key', '=', choice($.string, seq('[', trailing($.string), ']')))
     )),
     scope: $ => choice(
@@ -102,8 +142,13 @@ module.exports = grammar({
     ),
     group_column: $ => seq($.identifier, repeat1(seq('.', field('property', $.identifier)))),
     equality: $ => seq($.group_column, repeat1(seq('==', $.group_column))),
-    secret: $ => seq('secret', '(', $.string, ')'),
-    side_input: $ => seq(choice('broadcast', 'latest'), '(', choice($.identifier, $.member), optional(','), ')'),
+    secret: $ => seq('secret', '(', $.string, optional(','), ')'),
+    side_input: $ => seq(
+      choice('broadcast', 'latest'), '(', choice($.identifier, alias($.side_member, $.member)), optional(','), ')'
+    ),
+    side_member: $ => seq(
+      field('object', choice($.identifier, alias($.side_member, $.member))), '.', field('property', $.identifier)
+    ),
     list: $ => seq('[', optional(trailing(choice($._expr, $.spread))), ']'),
     spread: $ => seq('...', $._expr),
     tuple: $ => seq('(', $._expr, ',', optional(trailing($._expr)), ')'),
@@ -116,14 +161,14 @@ module.exports = grammar({
       seq(digits, '.', digits, optional(seq(/[eE][+-]?/, digits))),
       seq(digits, /[eE][+-]?/, digits)
     )),
-    duration: _ => token(seq(digits, optional(seq('.', digits)), choice('ms', 's', 'm', 'h'))),
+    duration: _ => token(seq(digits, optional(seq('.', digits)), optional(seq(/[eE][+-]?/, digits)),
+      choice('ms', 's', 'm', 'h'))),
     size: _ => token(seq(digits, choice('KB', 'MB', 'GB'))),
-    string: _ => token(/"([^"\\\n\r]|\\.)*"/),
+    string: _ => token(/"([^"\\\x00-\x1f]|\\(["\\\/bfnrt]|u[0-9a-fA-F]{4}))*"/),
     boolean: _ => choice('true', 'false'),
     none: _ => 'none',
 
     sql_template: $ => seq('sql', '`', repeat(choice($.sql_text, $.interpolation)), token.immediate('`')),
-    sql_text: _ => token.immediate(choice(/([^`$\\]|\\.)+/, '$')),
     interpolation: $ => seq(
       token.immediate('${'),
       choice($._literal, seq('-', choice($.integer, $.number, $.duration, $.size)),

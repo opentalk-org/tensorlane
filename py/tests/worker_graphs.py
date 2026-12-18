@@ -27,6 +27,7 @@ def parts(xs: Iterator[int]) -> tuple[list[int], list[int]]:
 """
 
 CASES = {
+    "package": 'import "@pricing/prices.tlane" as prices let x = prices.cost',
     "windows": """
         from "ops.py" import summarize
         let a = [1,2,3,4,5,6,7,8,9,10,11,12]
@@ -73,7 +74,7 @@ debug = 0
 incremental = false
 """
 
-RUNNER = """
+RUNNER = r"""
 use tl_core::{Map, Result};
 use tl_graph::Schema;
 use tl_lang::Frontend;
@@ -88,11 +89,28 @@ fn main() {
         let mut repo = InMemoryVfs::default();
         repo.add("ops.py", include_str!("ops.py"));
         repo.add("main.tlane", pipeline);
+        if name == "package" {
+            let dep = "[deps.pricing]\ngit='https://github.com/example/pricing'\nrev='v1'\n";
+            repo.add("tl.toml", dep);
+            repo.add("tl.lock", format!("{dep}sha='0123456789abcdef0123456789abcdef01234567'"));
+            repo.add("@pricing/prices.tlane",
+                r#"from pkg "adjustments.rates" import adjust
+                   let items = [3, 10] let cost = adjust(items)"#);
+            repo.add("@pricing/uv.lock", "version=1\n[[package]]\nname='adjustments'\nversion='1'");
+            repo.add("@pricing/adjustments/__init__.py", include_str!("__init__.py"));
+            repo.add("@pricing/adjustments/rates.py", include_str!("rates.py"));
+        }
         let graph = frontend.compile(&repo).unwrap().graph;
         println!("{}", serde_json::to_string(&(name,graph)).unwrap());
     }
 }
 """
+
+
+RATES = (
+    "from . import FACTOR\n"
+    "def adjust(value: int) -> int: return value * FACTOR\n"
+)
 
 
 @cache
@@ -111,6 +129,8 @@ def graphs():
         examples.mkdir()
         (examples / "worker.rs").write_text(RUNNER)
         (examples / "ops.py").write_text(OPS)
+        (examples / "__init__.py").write_text("FACTOR = 5\n")
+        (examples / "rates.py").write_text(RATES)
         env = os.environ.copy()
         env.setdefault("CARGO_TARGET_DIR", str(ROOT / "target/worker-graphs"))
         data = subprocess.check_output(

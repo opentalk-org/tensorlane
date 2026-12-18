@@ -31,10 +31,10 @@ fn validate_remote(remote: &str) -> Result<()> {
     Ok(())
 }
 
-fn download(root: &Path, remote: &str, reference: &str, expected: Option<&Hash>) -> Result<GitRevision> {
+fn download(root: &Path, remote: &str, reference: &str, expected: Option<&str>) -> Result<GitRevision> {
     validate_remote(remote)?;
     check_ref(root, reference)?;
-    let expected = expected.map(|s| GitRevision::parse(s)).transpose()?;
+    let expected = expected.map(GitRevision::parse).transpose()?;
     // Use Git's per-worktree FETCH_HEAD in a private directory. No temporary
     // remote refs to leak on interruption, no race against another fetch.
     let scratch = tempfile::tempdir().map_err(runtime)?;
@@ -81,7 +81,7 @@ fn publish(root: &Path, name: &str, old: Option<&GitRevision>, sha: &GitRevision
     Ok(())
 }
 
-pub(super) fn pin(root: &Path, url: &str, reference: &str, expected: Option<&Hash>) -> Result<GitRevision> {
+pub(super) fn pin(root: &Path, url: &str, reference: &str, expected: Option<&str>) -> Result<GitRevision> {
     let sha = download(root, url, reference, expected)?;
     // A moved branch or tag must never make a historical pin collectible.
     let id = digest("git-pin", [url, sha.as_str()]);
@@ -185,6 +185,6 @@ impl GitTransfer for GitRepository {
     async fn pin_dependency(&self, git: &str, rev: &str, expected: Option<&Hash>) -> Result<GitRevision> {
         let (root, url, reference, expected) =
             (self.root.clone(), git.to_owned(), rev.to_owned(), expected.cloned());
-        background(move || pin(&root, &url, &reference, expected.as_ref())).await
+        background(move || pin(&root, &url, &reference, expected.as_deref())).await
     }
 }

@@ -16,7 +16,9 @@ pub use python::metadata as script;
 pub(crate) use warnings::warnings;
 mod pytypes;
 mod rstypes;
+pub(crate) use rstypes::scope as rust_scope;
 mod rust;
+pub use rust::rust_worker;
 
 #[derive(Debug, Clone, Copy)]
 pub enum Passing {
@@ -48,8 +50,9 @@ pub fn inspect(vfs: &dyn Vfs, file: &str, symbol: &str) -> Result<Signature> {
 }
 pub(crate) fn inspect_in(vfs: &Sources<'_>, file: &str, symbol: &str) -> Result<Signature> {
     let mut repo = Repo::new(vfs);
-    let path = if let Some(module) = file.strip_prefix("pkg:") {
-        repo.package(module)?
+    let mount = root(file);
+    let path = if let Some(module) = file[mount.len()..].strip_prefix("pkg:") {
+        repo.package(mount, module, symbol)?
     } else {
         repo_path(file)?.to_string()
     };
@@ -94,7 +97,13 @@ pub(crate) fn validate_in(vfs: &Sources<'_>, out: &mut crate::Diagnostics) -> Re
     for file in vfs.paths() {
         vfs.ensure_current()?;
         let result = if file.ends_with(".py") || file.ends_with(".pyi") {
-            vfs.python(file).and_then(|source| source.check_script(&mut repo, file))
+            match vfs.python_at(file) {
+                Ok(source) => source.check_script(&mut repo, file),
+                Err((offset, error)) => {
+                    out.error(file, offset, "source", error);
+                    continue;
+                }
+            }
         } else if file.ends_with(".rs") {
             rust::source(&mut repo, file).map(|_| ())
         } else if matches!(basename(file), "uv.lock" | "pyproject.toml" | "Cargo.toml" | "Cargo.lock") {
@@ -119,12 +128,12 @@ fn parent(file: &str) -> &str {
     &file[..file.len() - basename(file).len()]
 }
 
-fn root(file: &str) -> &str {
-    if file.starts_with('@') {
-        file.split_once('/').map_or("", |(alias, _)| &file[..=alias.len()])
-    } else {
-        ""
+pub(crate) fn root(file: &str) -> &str {
+    let mut rest = file;
+    while let Some((_, tail)) = rest.strip_prefix('@').and_then(|path| path.split_once('/')) {
+        rest = tail;
     }
+    &file[..file.len() - rest.len()]
 }
 
 // Use the shortest unambiguous module suffix. Moving a crate, package or
@@ -241,7 +250,7 @@ impl<'v> Repo<'v> {
         let aliases = metadata.and_then(|m| m.get("tool")?.get("deptry")?.get("package_module_name_map"));
         if let Some(entries) = value.get("package").and_then(toml::Value::as_array) {
             for pkg in entries {
-                let Some(name) = pkg.get("name").and_then(toml::Value::as_str) else { continue };
+                let name = crate::config::package_name(path, pkg)?;
                 match aliases.and_then(|a| a.get(name)) {
                     None => {
                         names.insert(name.replace('-', "_"));
@@ -263,30 +272,65 @@ impl<'v> Repo<'v> {
     }
 
     fn pinned(&self, file: &str, name: &str) -> bool {
-        self.packages.get(root(file)).is_some_and(|packages| packages.contains(name))
+        // A staged package runs in the importing project's environment.
+        // A Git entry in @pkg/ has its own Repo and no caller lock.
+        let mount = root(file);
+        let owner = mount.strip_suffix("@pkg/").filter(|p| self.packages.contains_key(*p)).unwrap_or(mount);
+        self.packages.get(owner).is_some_and(|packages| packages.contains(name))
     }
 
-    fn package(&mut self, module: &str) -> Result<String> {
-        self.python_project("")?;
+    fn package(&mut self, mount: &str, module: &str, symbol: &str) -> Result<String> {
+        self.python_project(mount)?;
         let rel = module.replace('.', "/");
         repo_path(&rel)?;
-        if !self.pinned("", rel.split('/').next().unwrap_or_default()) {
+        if !self.pinned(mount, rel.split('/').next().unwrap_or_default()) {
             return Err(invalid(format!("package {module} is not pinned in the Python lockfile")));
         }
-        for prefix in ["@pkg/", ""] {
-            for suffix in [".pyi", ".py", "/__init__.pyi", "/__init__.py"] {
-                let file = format!("{prefix}{rel}{suffix}");
-                if self.vfs.contains(&file) {
-                    return Ok(file);
+        // A declared Git dependency named pkg owns its mount. Its contents
+        // cannot serve as staged signatures for the importing project.
+        let manifest = format!("{mount}tl.toml");
+        let git_pkg = self.vfs.contains(&manifest)
+            && self.vfs.toml(&manifest)?.get("deps").is_some_and(|deps| deps.get("pkg").is_some());
+        // Search independently. A staged stub can describe executable code
+        // in the checkout, and a local module precedes installed code.
+        let find = |extension: &str| {
+            for prefix in ["", "@pkg/"] {
+                let base = format!("{mount}{prefix}{rel}");
+                if (git_pkg && !prefix.is_empty()) || !python::visible(self.vfs, &base) {
+                    break;
+                }
+                for tail in ["/__init__", ""] {
+                    let file = format!("{base}{tail}{extension}");
+                    if self.vfs.contains(&file) {
+                        return Some((prefix, file));
+                    }
                 }
             }
+            None
+        };
+        let code = find(".py");
+        let stub = find(".pyi");
+        let Some((prefix, _)) = code.as_ref().or(stub.as_ref()) else {
+            return Err(invalid(format!("missing locked source or type declarations for package {module}")));
+        };
+        // Importing a dotted name also runs each parent initializer.
+        for (i, _) in rel.match_indices('/') {
+            let init = format!("{mount}{prefix}{}/__init__.py", &rel[..i]);
+            if self.vfs.contains(&init) {
+                python::module(self, &init, None)?;
+            }
         }
-        Err(invalid(format!("missing locked source or type declarations for package {module}")))
+        if stub.is_some()
+            && let Some((_, file)) = &code
+        {
+            python::module(self, file, Some(symbol))?;
+        }
+        Ok(stub.or(code).unwrap().1)
     }
 }
 
 fn list(ty: TypeSpec) -> Result<TypeSpec> {
-    if matches!(ty, TypeSpec::List(_) | TypeSpec::Nullable(_)) {
+    if matches!(crate::strip(&ty), TypeSpec::List(_)) {
         return Err(invalid("only shallow lists are supported"));
     }
     Ok(TypeSpec::List(Box::new(ty)))
@@ -298,31 +342,36 @@ fn nullable(ty: TypeSpec) -> Result<TypeSpec> {
     Ok(TypeSpec::Nullable(Box::new(ty)))
 }
 
+/// Return only a literal docstring from the already parsed module.
+pub(crate) fn docstring(sources: &Sources<'_>, file: &str, name: &str) -> Option<String> {
+    use rustpython_ast::{Constant, Expr, Stmt};
+    if !file.ends_with(".py") && !file.ends_with(".pyi") {
+        return None;
+    }
+    sources.python(file).ok()?.suite.iter().find_map(|s| {
+        let body = match s {
+            Stmt::ClassDef(c) if c.name.as_str() == name => &c.body,
+            Stmt::FunctionDef(f) if f.name.as_str() == name => &f.body,
+            Stmt::AsyncFunctionDef(f) if f.name.as_str() == name => &f.body,
+            _ => return None,
+        };
+        let Stmt::Expr(e) = body.first()? else { return None };
+        let Expr::Constant(c) = e.value.as_ref() else { return None };
+        let Constant::Str(text) = &c.value else { return None };
+        Some(text.trim().chars().take(2048).collect())
+    })
+}
+
 mod summary;
 pub use summary::summary;
 
-/// Locate an already checked operation without loading its implementation.
+/// Locate an operation declaration in the parsed source, including signatures
+/// rejected by the type checker.
 pub(crate) fn symbol_offset(sources: &Sources<'_>, file: &str, name: &str) -> Option<usize> {
     use rustpython_ast::{Ranged, Stmt};
     let text = sources.text(file).ok()?;
     if file.ends_with(".rs") {
-        // syn's default spans contain no line/column information. Match only
-        // a top-level declaration kind accepted by the signature checker.
-        let mut offset = 0;
-        for line in text.split_inclusive('\n') {
-            let code = line.trim_start();
-            if let Some(rest) = code.strip_prefix("pub ") {
-                let rest = rest.trim_start().strip_prefix("async ").unwrap_or(rest.trim_start());
-                if let Some(rest) = rest.strip_prefix("fn ").or_else(|| rest.strip_prefix("struct ")) {
-                    let ident = rest.trim_start();
-                    if ident.split(|c: char| !c.is_alphanumeric() && c != '_').next() == Some(name) {
-                        return Some(offset + line.len() - ident.len());
-                    }
-                }
-            }
-            offset += line.len();
-        }
-        return None;
+        return rust::symbol_offset(sources.rust(file).ok()?, text, name);
     }
     sources.python(file).ok()?.suite.iter().find_map(|stmt| {
         let prefix = match stmt {

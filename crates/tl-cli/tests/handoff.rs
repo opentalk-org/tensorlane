@@ -1,5 +1,5 @@
+use tl_api::RunState::{Cancelled, Failed, Partial, Queued, Running, Succeeded};
 use tl_cli::wait_exit;
-use tl_coord::RunState::{Cancelled, Failed, Partial, Queued, Running, Succeeded};
 
 #[test]
 fn wait_preserves_terminal_status_even_at_deadline() {
@@ -16,17 +16,33 @@ fn wait_preserves_terminal_status_even_at_deadline() {
 }
 
 #[test]
-fn publication_conflict_is_a_failure_even_after_complete_work() {
-    use tl_coord::Outcome;
-    use tl_store::Publication::{Advanced, FailedRef};
-    let failed = |head_changed| FailedRef { run: "r".into(), commit: "work".into(), head_changed };
-    for outcome in [Outcome::Complete, Outcome::Partial, Outcome::Failed] {
-        let state = outcome.published(failed(true)).unwrap();
-        assert_eq!(state, Failed);
-        assert_eq!(wait_exit(&state, false), Some(1));
+fn status_preserves_progress_and_rejects_unrecognized_fields() {
+    use serde_json::{from_value, json};
+    use tl_api::Status;
+
+    for (state, wire) in [
+        (Queued, json!("Queued")),
+        (Running, json!("Running")),
+        (Failed, json!("Failed")),
+        (Cancelled, json!("Cancelled")),
+        (Succeeded("abc".into()), json!({"Succeeded":"abc"})),
+        (Partial("bad".into()), json!({"Partial":"bad"})),
+    ] {
+        let expected = Status {
+            run: "r-1".into(),
+            sequence: 4_294_967_301,
+            state,
+            completed_rows: 50_000_000_000,
+            prefetched_rows: 17,
+            failed_rows: 3,
+        };
+        let mut frame = json!({
+            "run":"r-1", "sequence":4294967301_u64, "state":wire,
+            "completed_rows":50000000000_u64, "prefetched_rows":17, "failed_rows":3
+        });
+        assert_eq!(json!(expected), frame);
+        assert_eq!(from_value::<Status>(frame.clone()).unwrap(), expected);
+        frame["principal"] = json!("caller");
+        assert!(from_value::<Status>(frame).is_err(), "unexpected authority field");
     }
-    assert_eq!(Outcome::Partial.published(failed(false)).unwrap(), Partial("work".into()));
-    assert_eq!(Outcome::Complete.published(Advanced("ok".into())).unwrap(), Succeeded("ok".into()));
-    assert!(Outcome::Failed.published(Advanced("bad".into())).is_err());
-    assert_eq!(Outcome::Cancelled.published(failed(false)).unwrap(), Cancelled);
 }

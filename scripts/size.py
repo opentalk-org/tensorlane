@@ -9,7 +9,7 @@ for root in ("crates", "py", "ui", "editors", "scripts"):
     for path in Path(root).rglob("*"):
         if {"target", "node_modules", ".venv", "dist", "__pycache__"}.intersection(path.parts):
             continue
-        if path.suffix not in {".rs", ".py", ".js", ".css", ".html", ".scm", ".ts", ".sh", ".tsx"}:
+        if path.suffix not in {".rs", ".c", ".py", ".js", ".css", ".html", ".scm", ".ts", ".sh", ".tsx"}:
             continue
         lines = len(path.read_text().splitlines())
         if lines > 400:

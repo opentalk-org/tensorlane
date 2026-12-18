@@ -2,14 +2,18 @@
 //! separate transactions. No transaction lives across a provider call.
 use crate::{
     Scoped, Store,
-    db::{Relation, Transaction},
+    db::{LOCATION_BATCH, LOCATION_BYTES, Relation, Transaction, decode, encode},
 };
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use tl_core::{Error, Hash, Result, invalid};
-use tl_run::ArtifactId;
+use tl_core::{Error, Hash, Result, digest, invalid};
+use tl_run::{ArtifactId, StoreId};
 use tl_storage::{Condition, Multipart, ObjectMeta, ObjectStore, Read};
 use uuid::Uuid;
+
+#[cfg(test)]
+#[path = "tests/locations.rs"]
+mod tests;
 
 pub(crate) const MIB: usize = 1024 * 1024;
 #[derive(Clone, Serialize, Deserialize)]
@@ -21,9 +25,38 @@ pub(crate) struct Location {
     pub checksum: Hash,
     pub generation: u64,
     pub hint: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blob_binding: Option<Hash>,
+}
+impl Location {
+    // A subrange cannot be checked against the whole blob checksum. Protect
+    // the authoritative extent independently of the descriptor's pack hint.
+    pub(crate) fn binding(&self, store: &StoreId, id: &ArtifactId) -> Hash {
+        digest(
+            "blob-location-v1",
+            [
+                store.0.as_bytes(),
+                id.0.as_bytes(),
+                self.key.as_bytes(),
+                self.etag.as_bytes(),
+                &self.offset.to_le_bytes(),
+                &self.len.to_le_bytes(),
+                self.checksum.as_bytes(),
+                &self.generation.to_le_bytes(),
+            ],
+        )
+    }
 }
 pub(crate) fn location(tx: &dyn Transaction, id: &ArtifactId) -> Result<Location> {
     tx.get(Relation::Location, &id.0)?.ok_or_else(|| Error::VersionGone("missing artifact".into()))
+}
+
+fn insert(tx: &dyn Transaction, rows: &mut Vec<(&str, Vec<u8>)>) -> Result<()> {
+    if !rows.is_empty() {
+        tx.insert_locations(rows)?;
+        rows.clear();
+    }
+    Ok(())
 }
 
 async fn send(store: &impl ObjectStore, key: &str, data: &[u8]) -> Result<ObjectMeta> {
@@ -53,6 +86,10 @@ impl<S: ObjectStore> Store<S> {
         if items.is_empty() {
             return Ok(());
         }
+        let len = items
+            .iter()
+            .try_fold(0usize, |n, (_, data)| n.checked_add(data.len()))
+            .ok_or_else(|| invalid("payload length overflow"))?;
         let uuid = Uuid::new_v4();
         let key = format!("{}/{kind}/{uuid}", self.store());
         let hint = if kind == "blobs/packs" { uuid.as_u128() as u64 | 1 } else { 0 };
@@ -60,7 +97,6 @@ impl<S: ObjectStore> Store<S> {
             tx.put(Relation::Upload, &key, &(f.term, f.epoch))?;
             Ok(f.epoch)
         })?;
-        let len = items.iter().map(|(_, data)| data.len()).sum::<usize>();
         let mut buffer = Vec::new();
         let data = if items.len() == 1 {
             items[0].1.as_ref()
@@ -86,31 +122,74 @@ impl<S: ObjectStore> Store<S> {
             }
             let mut replaced = tl_core::Set::new();
             let mut live = Vec::new();
-            let mut offset = 0;
-            for ((id, bytes), checksum) in items.iter().zip(hashes) {
-                let prior: Option<Location> = tx.get(Relation::Location, &id.0)?;
-                let len = bytes.len() as u64;
-                if replace || prior.is_none() {
-                    if let Some(p) = &prior {
-                        replaced.insert(p.key.clone());
-                    }
-                    // Moving an intact column does not restore a missing blob it references.
-                    if prior.is_none() {
+            let mut offset = 0u64;
+            let mut hashes = hashes.into_iter();
+            // Compaction can move one ID several times. Each replacement must
+            // see the generation written by its predecessor.
+            let batch = !replace && items.len() > 1;
+            for group in items.chunks(LOCATION_BATCH) {
+                let mut known = tl_core::Set::new();
+                let mut lost = [false; LOCATION_BATCH];
+                if batch {
+                    let ids = group.iter().map(|(id, _)| id.0.as_str()).collect::<Vec<_>>();
+                    tx.resolve_locations(&ids, Some(&mut lost[..group.len()]), &mut |i, body| {
+                        decode::<Location>(body)?;
+                        known.insert(ids[i]);
+                        Ok(())
+                    })?;
+                }
+                let mut rows = Vec::new();
+                let mut size = 0;
+                for (i, ((id, bytes), checksum)) in group.iter().zip(&mut hashes).enumerate() {
+                    let start = offset;
+                    let len = bytes.len() as u64;
+                    offset = offset.checked_add(len).ok_or(Error::PlanStale)?;
+                    let generation = if batch {
+                        if !known.insert(id.0.as_str()) {
+                            continue;
+                        }
+                        if lost[i] {
+                            crate::availability::restore(tx, id)?;
+                        }
+                        1
+                    } else if let Some(p) = tx.get::<Location>(Relation::Location, &id.0)? {
+                        if !replace {
+                            continue;
+                        }
+                        // Moving an intact column cannot restore a missing dependency.
+                        replaced.insert(p.key);
+                        p.generation.checked_add(1).ok_or(Error::PlanStale)?
+                    } else {
                         crate::availability::restore(tx, id)?;
-                    }
+                        1
+                    };
                     live.push(id.clone());
-                    let loc = Location {
+                    let mut loc = Location {
                         key: key.clone(),
                         etag: meta.etag.clone(),
-                        offset,
+                        offset: start,
                         len,
                         checksum,
-                        generation: prior.map_or(1, |p| p.generation + 1),
+                        generation,
                         hint,
+                        blob_binding: None,
                     };
-                    tx.put(Relation::Location, &id.0, &loc)?;
+                    if matches!(kind, "blobs/packs" | "blobs/standalone") {
+                        loc.blob_binding = Some(loc.binding(&f.id, id));
+                    }
+                    if batch {
+                        let body = encode(&loc)?;
+                        if size + body.len() > LOCATION_BYTES {
+                            insert(tx, &mut rows)?;
+                            size = 0;
+                        }
+                        size += body.len();
+                        rows.push((id.0.as_str(), body));
+                    } else {
+                        tx.put(Relation::Location, &id.0, &loc)?;
+                    }
                 }
-                offset += len;
+                insert(tx, &mut rows)?;
             }
             let pack = crate::availability::Pack { etag: meta.etag, bytes: meta.size, ids: live };
             let relation = if pack.ids.is_empty() { Relation::Retired } else { Relation::Pack };
@@ -159,9 +238,12 @@ impl<S: ObjectStore> Store<S> {
         let mut pos = start;
         let mut bytes = Vec::new();
         while pos < end {
-            let until = (pos + 16 * MIB as u64).min(end);
+            let until = pos + (end - pos).min(16 * MIB as u64);
             let read = Read { key: &l.key, if_match: Some(&l.etag), range: Some(pos..until) };
-            let chunk = match self.objects.get(read).await {
+            self.check_grants()?;
+            let response = self.objects.get(read).await;
+            self.check_grants()?;
+            let chunk = match response {
                 Ok(b) if b.len() as u64 == until - pos => b,
                 Ok(_) | Err(Error::NotFound(_) | Error::PlanStale | Error::VersionGone(_)) => {
                     self.lost(l)?;

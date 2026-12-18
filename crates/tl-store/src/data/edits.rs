@@ -1,28 +1,26 @@
 //! Copy only affected blocks. Ordinals in a mask are relative to the old
 //! live block. Permanent IDs survive compaction of holes after a deletion.
 use super::{Block, Table, codec, table};
-use crate::{
-    Edit, Editable, Head, Store,
-    db::{Relation, Transaction},
-    history::Delta,
-    pages::{self, ordinal},
-};
+use crate::{Head, Store, db::Transaction, history::groups::Groups, pages};
 use arrow_array::{ArrayRef, RecordBatch, UInt64Array};
 use arrow_select::{
     concat::concat,
     take::{take, take_record_batch},
 };
 use tl_catalog::TableRoot;
-use tl_core::{Error, Hash, Map, Result, Set, invalid};
+use tl_core::{Error, Map, Result, Set, invalid};
 use tl_graph::TargetPort;
-use tl_run::CommitId;
+
 use tl_storage::ObjectStore;
-use tl_work::UnitKey;
+#[cfg(test)]
+mod merge_tests;
+mod stage;
+pub use stage::StagedEdit;
 
 fn pick(a: &ArrayRef, positions: &[u64]) -> Result<ArrayRef> {
     take(a, &UInt64Array::from(positions.to_vec()), None).map_err(|e| Error::Schema(e.to_string()))
 }
-fn ids(tx: &dyn Transaction, b: &Block) -> Result<Vec<u64>> {
+pub(super) fn ids(tx: &dyn Transaction, b: &Block) -> Result<Vec<u64>> {
     match &b.ids {
         Some(page) => pages::load(tx, page),
         None => Ok((b.start..b.start + b.rows).collect()),
@@ -30,65 +28,166 @@ fn ids(tx: &dyn Transaction, b: &Block) -> Result<Vec<u64>> {
 }
 
 #[derive(Default)]
+pub(super) struct ChangedPage {
+    pub rows: Vec<u64>,
+    pub fields: Map<usize, Vec<u64>>,
+}
+
+#[derive(Default)]
 struct Affected {
     rows: Map<u64, Vec<u64>>,
-    groups: Map<Vec<usize>, Set<Hash>>,
+    columns: Map<usize, Map<u64, Vec<u64>>>,
+    groups: Groups,
+    seen: pages::Tree,
+    prior: Vec<String>,
 }
 impl<S: ObjectStore> Store<S> {
     pub fn row_ids(&self, root: &str, block: u64) -> Result<Vec<u64>> {
         self.read(|tx, _| ids(tx, &table(tx, root)?.block(tx, block)?))
     }
+    /// The writer validates every emitted frame against the granted output
+    /// schema before concatenation. Positions refer to the prior live block.
+    pub(super) async fn merge_output(
+        &self,
+        t: &mut Table,
+        block: u64,
+        positions: &[u64],
+        batch: &RecordBatch,
+    ) -> Result<ChangedPage> {
+        if batch.num_columns() != t.schema.len() || t.schema.is_empty() || batch.num_rows() != positions.len()
+        {
+            return Err(invalid("wrong selected output shape"));
+        }
+        let columns = batch.columns().iter().cloned().enumerate().collect();
+        // The extra per-field position buffers are disposable. Limit them
+        // to one metadata record independently of the payload width.
+        let width = batch.num_columns();
+        let size = width.saturating_mul(positions.len()).saturating_mul(size_of::<u64>());
+        let mut detail = (width > 1 && size <= pages::MAX_RECORD).then(Affected::default);
+        let rows = self.patch(t, block, positions, columns, detail.as_mut()).await?;
+        let mut fields = Map::new();
+        if let Some(detail) = detail {
+            for (field, mut blocks) in detail.columns {
+                fields.insert(field, blocks.remove(&block).ok_or(Error::PlanStale)?);
+            }
+        }
+        Ok(ChangedPage { rows, fields })
+    }
+
+    async fn replace(
+        &self,
+        t: &mut Table,
+        block: u64,
+        column: usize,
+        positions: &[u64],
+        values: &ArrayRef,
+        affected: Option<&mut Affected>,
+    ) -> Result<()> {
+        let field = t.schema.get(column).ok_or_else(|| invalid("unknown edit column"))?;
+        if field.key || positions.len() != values.len() {
+            return Err(invalid("invalid sparse replacement"));
+        }
+        codec::validate_values(&field.ty, values)?;
+        let columns = Map::from([(column, values.clone())]);
+        let mut affected = affected;
+        let changed = self.patch(t, block, positions, columns, affected.as_deref_mut()).await?;
+        if let Some(record) = affected.filter(|_| !changed.is_empty()) {
+            record.rows.insert(block, changed);
+        }
+        Ok(())
+    }
+
+    // Each caller supplies columns from a validated batch or a checked
+    // replacement. Grouping data only exists for registered source edits.
     async fn patch(
         &self,
         t: &mut Table,
         i: u64,
-        column: usize,
         positions: &[u64],
-        values: &ArrayRef,
-        affected: &mut Affected,
-    ) -> Result<()> {
-        let field = t.schema.get(column).ok_or_else(|| invalid("unknown edit column"))?;
+        updates: Map<usize, ArrayRef>,
+        mut affected: Option<&mut Affected>,
+    ) -> Result<Vec<u64>> {
         let mut b = self.read(|tx, _| t.block(tx, i))?;
-        if field.key
-            || positions.len() != values.len()
-            || positions.windows(2).any(|p| p[0] >= p[1])
-            || positions.last().is_none_or(|&p| p >= b.rows)
-            || !codec::compatible(&field.ty, values.data_type())
-            || (!matches!(field.ty, tl_graph::TypeSpec::Nullable(_)) && values.null_count() > 0)
-        {
+        if positions.windows(2).any(|p| p[0] >= p[1]) || positions.last().is_none_or(|&p| p >= b.rows) {
             return Err(invalid("invalid sparse replacement"));
         }
-        let mut projection = Set::from([column]);
-        for cols in affected.groups.keys() {
-            projection.extend(cols)
+        let mut projection: Set<_> = updates.keys().copied().collect();
+        if let Some(record) = &affected {
+            projection.extend(record.groups.columns());
         }
         let wanted = projection.into_iter().collect::<Vec<_>>();
         let mut arrays: Map<_, _> = wanted.iter().copied().zip(self.arrays(&b, &wanted).await?).collect();
-        let old = &arrays[&column];
-        let combined = concat(&[old.as_ref(), values.as_ref()]).map_err(|e| Error::Schema(e.to_string()))?;
+        let mut changed = vec![false; positions.len()];
+        let mut replacements = Map::new();
         let mut indices: Vec<_> = (0..b.rows).collect();
         for (n, &pos) in positions.iter().enumerate() {
-            indices[pos as usize] = b.rows + n as u64
+            indices[pos as usize] = b.rows + n as u64;
         }
-        let replacement = pick(&combined, &indices)?;
-        let id = codec::column(&replacement)?;
-        if b.columns[column] == id {
-            return Ok(());
-        }
-        for (columns, keys) in &mut affected.groups {
-            let mut cols = columns.iter().map(|c| pick(&arrays[c], positions)).collect::<Result<Vec<_>>>()?;
-            keys.extend(codec::keys(&cols)?);
-            for (n, &c) in columns.iter().enumerate() {
-                if c == column {
-                    cols[n] = values.clone()
+        let mut separate = (affected.is_some() && updates.len() > 1).then(|| vec![false; positions.len()]);
+        for (column, values) in updates {
+            let old = &arrays[&column];
+            let marks = match &mut separate {
+                Some(mask) => {
+                    mask.fill(false);
+                    mask
+                }
+                None => &mut changed,
+            };
+            if !codec::mark_changes(old, &values, positions, marks) {
+                continue;
+            }
+            if t.schema[column].key {
+                return Err(invalid("selected output changed a key"));
+            }
+            if let Some(affected) = &mut affected {
+                affected.groups.capture(i, column, positions, marks, |old_row, new_row| {
+                    let before = codec::column(&old.slice(old_row, 1))?;
+                    let after = codec::column(&values.slice(new_row, 1))?;
+                    Ok((before.0, after.0))
+                })?;
+                if let Some(marks) = &separate {
+                    let mut rows = Vec::new();
+                    for (n, &pos) in positions.iter().enumerate() {
+                        if marks[n] {
+                            changed[n] = true;
+                            rows.push(pos);
+                        }
+                    }
+                    let marks = affected.columns.entry(column).or_default().entry(i).or_default();
+                    marks.extend(rows);
+                    marks.sort_unstable();
                 }
             }
-            keys.extend(codec::keys(&cols)?);
+            let combined =
+                concat(&[old.as_ref(), values.as_ref()]).map_err(|e| Error::Schema(e.to_string()))?;
+            replacements.insert(column, pick(&combined, &indices)?);
         }
-        arrays.clear();
-        b.columns[column] = self.persist_columns(&[replacement]).await?.remove(0);
-        affected.rows.insert(i, positions.to_vec());
-        self.write(|tx, _| t.set_block(tx, i, &b))
+        if replacements.is_empty() {
+            return Ok(Vec::new());
+        }
+        let changed: Vec<_> = positions.iter().zip(changed).filter_map(|(&p, c)| c.then_some(p)).collect();
+        if let Some(affected) = affected {
+            // Compare both ends of this edit as one operation. Joining an old
+            // key component to a new one would invalidate a nonexistent bucket.
+            let mut track = |arrays: &Map<usize, ArrayRef>| -> Result<()> {
+                affected.groups.track(i, &changed, &affected.columns, |columns| {
+                    let cols =
+                        columns.iter().map(|c| pick(&arrays[c], &changed)).collect::<Result<Vec<_>>>()?;
+                    codec::keys(&cols)
+                })
+            };
+            track(&arrays)?;
+            arrays.extend(replacements.clone());
+            track(&arrays)?;
+        }
+        drop(arrays);
+        let (columns, values): (Vec<_>, Vec<_>) = replacements.into_iter().unzip();
+        let ids = self.persist_columns(&values).await?;
+        for (column, id) in columns.into_iter().zip(ids) {
+            b.columns[column] = id;
+        }
+        self.write(|tx, _| t.set_block(tx, i, &b))?;
+        Ok(changed)
     }
     pub async fn replace_column(
         &self,
@@ -102,7 +201,7 @@ impl<S: ObjectStore> Store<S> {
         if t.root != *root {
             return Err(Error::PlanStale);
         }
-        self.patch(&mut t, block, column, positions, values, &mut Affected::default()).await?;
+        self.replace(&mut t, block, column, positions, values, None).await?;
         self.write(|tx, _| t.save(tx, Some(root)))
     }
     async fn keyed(
@@ -127,25 +226,44 @@ impl<S: ObjectStore> Store<S> {
         if keys.iter().collect::<Set<_>>().len() != keys.len() {
             return Err(invalid("duplicate edit key"));
         }
+        // The common one-batch case needs no scratch index. For a longer
+        // stream, retain only the last batch and a paged set of earlier keys.
+        if !affected.prior.is_empty() {
+            self.write(|tx, _| {
+                let prior = std::mem::take(&mut affected.prior);
+                affected.seen.update(tx, prior.into_iter().map(|k| (k, "1".into())).collect())?;
+                for chunk in keys.chunks(pages::LOOKUP_BATCH) {
+                    if affected.seen.get_many(tx, chunk)?.iter().any(Option::is_some) {
+                        return Err(invalid("duplicate edit key"));
+                    }
+                }
+                Ok(())
+            })?;
+        }
         let mut grouped = Map::<u64, Map<u64, u64>>::new();
         let mut new = Vec::new();
         self.read(|tx, _| {
-            for (row, key) in keys.iter().enumerate() {
-                let value = t.keys.get(tx, key)?.unwrap_or_default();
-                if value.is_empty() {
-                    if !delete {
-                        new.push(row as u64)
+            for (batch, chunk) in keys.chunks(pages::LOOKUP_BATCH).enumerate() {
+                let found = t.keys.get_many(tx, chunk)?;
+                for (offset, value) in found.into_iter().enumerate() {
+                    let row = (batch * pages::LOOKUP_BATCH + offset) as u64;
+                    let value = value.unwrap_or_default();
+                    if value.is_empty() {
+                        if !delete {
+                            new.push(row);
+                        }
+                        continue;
                     }
-                    continue;
+                    let (b, p) = value.split_once(':').ok_or(Error::PlanStale)?;
+                    grouped
+                        .entry(b.parse().map_err(|_| Error::PlanStale)?)
+                        .or_default()
+                        .insert(p.parse().map_err(|_| Error::PlanStale)?, row);
                 }
-                let (b, p) = value.split_once(':').ok_or(Error::PlanStale)?;
-                grouped
-                    .entry(b.parse().map_err(|_| Error::PlanStale)?)
-                    .or_default()
-                    .insert(p.parse().map_err(|_| Error::PlanStale)?, row as u64);
             }
             Ok(())
         })?;
+        affected.prior = keys;
         for (i, updates) in grouped {
             if delete {
                 self.delete_rows(t, i, updates.keys().copied().collect(), &primary).await?;
@@ -153,11 +271,19 @@ impl<S: ObjectStore> Store<S> {
             }
             let positions = updates.keys().copied().collect::<Vec<_>>();
             let source = updates.values().copied().collect::<Vec<_>>();
+            let mut columns = Map::new();
             for (column, values) in data.columns().iter().enumerate() {
-                if primary.contains(&column) {
-                    continue;
+                if !t.schema[column].key {
+                    columns.insert(column, pick(values, &source)?);
                 }
-                self.patch(t, i, column, &positions, &pick(values, &source)?, affected).await?;
+            }
+            if !columns.is_empty() {
+                let changed = self.patch(t, i, &positions, columns, Some(affected)).await?;
+                if !changed.is_empty() {
+                    let rows = affected.rows.entry(i).or_default();
+                    rows.extend(changed);
+                    rows.sort_unstable();
+                }
             }
         }
         if !new.is_empty() {
@@ -186,69 +312,11 @@ impl<S: ObjectStore> Store<S> {
             }
             t.keys.update(tx, mapping)?;
             let live = keep.iter().map(|&p| previous[p as usize]).collect::<Vec<_>>();
-            b.ids = Some(pages::save(tx, &live)?);
+            b.set_ids(tx, &live)?;
+            t.count_inline(&old, b.rows - live.len() as u64, true)?;
             t.root.rows -= b.rows - live.len() as u64;
             b.rows = live.len() as u64;
             t.set_block(tx, i, &b)
         })
-    }
-}
-
-impl<S: ObjectStore> Editable for Store<S> {
-    async fn edit(&self, head: Head, target: TargetPort, change: Edit<RecordBatch>) -> Result<CommitId> {
-        if target.port.is_some() {
-            return Err(invalid("source port required"));
-        }
-        let before = self.source(&head, &target.node)?;
-        let mut t = self.read(|tx, _| table(tx, &before.content))?;
-        let groups: Set<Vec<usize>> =
-            self.read(|tx, _| Ok(tx.get(Relation::Group, &target.node.0)?.unwrap_or_default()))?;
-        let mut affected =
-            Affected { groups: groups.into_iter().map(|k| (k, Set::new())).collect(), ..Default::default() };
-        match change {
-            Edit::Append(batch) => self.append_blocks(&mut t, &batch).await?,
-            Edit::Upsert(batch) => self.keyed(&mut t, batch, false, &mut affected).await?,
-            Edit::DeleteKeys(keys) => self.keyed(&mut t, keys, true, &mut affected).await?,
-            Edit::Replace { block, column, positions, values } => {
-                if values.num_columns() != 1 {
-                    return Err(invalid("replacement requires one column"));
-                }
-                self.patch(&mut t, block, column, &positions, values.column(0), &mut affected).await?;
-            }
-        }
-        let root = self.write(|tx, _| t.save(tx, None))?;
-        let append = root.rows > before.rows && affected.rows.is_empty();
-        let delta = if append {
-            // Appends start a new block even when the previous tail was short.
-            // Generate a single mask at a time without rereading the data tree.
-            let rows = root.rows - before.rows;
-            let width = super::BLOCK as u64;
-            if root.blocks - before.blocks != rows.div_ceil(width) {
-                return Err(Error::PlanStale);
-            }
-            let selection = self.index_changes((before.blocks..root.blocks).map(|block| {
-                let left = rows - (block - before.blocks) * width;
-                (UnitKey::Chunk(ordinal(block)), (0..left.min(width)).collect())
-            }))?;
-            Some(Delta { before, selection, groups: Vec::new(), append: true })
-        } else if root.content != before.content && root.domain == before.domain && !affected.rows.is_empty()
-        {
-            let selection =
-                self.index_changes(affected.rows.into_iter().map(|(b, p)| (UnitKey::Chunk(ordinal(b)), p)))?;
-            let mut groups = Vec::new();
-            for (cols, keys) in affected.groups {
-                if keys.is_empty() {
-                    continue;
-                }
-                groups.push((
-                    cols,
-                    self.index_changes(keys.into_iter().map(|k| (UnitKey::Bucket(k), vec![0])))?,
-                ));
-            }
-            Some(Delta { before, selection, groups, append })
-        } else {
-            None
-        };
-        self.commit_source(&head, &target.node, &root, delta)
     }
 }

@@ -2,11 +2,13 @@
 //! Pure computation over snapshots. The owner performs the catalog reads.
 #![doc = include_str!("../tests/boundaries.md")]
 #![forbid(unsafe_code)]
+mod archives;
 mod keys;
 mod planning;
 mod targets;
 mod work;
 
+pub use archives::restore_versions;
 pub use targets::statements::{Statement as CacheStatement, split as parse_cache};
 use targets::{cache_rules, resolve_targets};
 use tl_catalog::{
@@ -14,7 +16,7 @@ use tl_catalog::{
     ProbeSpec, ResolvedGraph, ResolvedNode,
 };
 use tl_core::{Error, Hash, Map, Result, Set};
-use tl_graph::{Compilation, DesiredGraph, NodeId, PortId, SourceMap, TargetPort};
+use tl_graph::{Compilation, DesiredGraph, InputSpec, NodeId, OpKind, PortId, SourceMap, TargetPort};
 use tl_run::{CommitId, RunId};
 use tl_work::StageWork;
 
@@ -34,14 +36,19 @@ pub enum CacheRule {
 }
 #[derive(Clone, Debug, Default)]
 pub struct RetrySpec {
+    pub failed: Option<tl_catalog::FailedAssignment>,
     pub run_id: RunId,
     pub only_errors: bool,
     pub filter: Option<String>,
 }
 #[derive(Clone, Debug, Default)]
 pub struct PlanRequest {
+    /// Selected source origins for the owner to resolve before deriving anonymous keys.
+    pub origins: Set<String>,
     pub graph: DesiredGraph,
     pub targets: Vec<TargetPort>,
+    /// Directly requested historical columns, before port deduplication.
+    pub version_columns: Map<NodeId, Set<usize>>,
     pub branch: Option<String>,
     pub from_ref: Option<String>,
     pub retry: Option<RetrySpec>,
@@ -52,6 +59,7 @@ pub struct PlanRequest {
 }
 #[derive(Clone, Debug, Default)]
 pub struct PlanReport {
+    pub auto_drops: Map<NodeId, Hash>,
     pub cached: usize,
     /// Reuse cannot be decided until the owner binds replay facts.
     pub pending: Set<NodeId>,
@@ -98,9 +106,55 @@ impl ExecutionPlan {
     }
 }
 
+/// Occurrences must stay distinct until each archived alias is resolved.
+/// Columns are physical ordinals within the occurrence's original port.
+#[derive(Default)]
+pub struct VersionInputs {
+    pub references: Map<String, Vec<(NodeId, TargetPort)>>,
+    pub columns: Map<NodeId, Set<usize>>,
+}
+
 impl PlanRequest {
+    /// Distinct archive references and the selected occurrences to resolve
+    /// against each one. Selection does not depend on the resolved keys.
+    /// Keep the requested column ordinals until the archive has resolved
+    /// every alias, including inputs to computed fields.
+    pub fn selected_versions(&self) -> Result<VersionInputs> {
+        let mut versions = VersionInputs::default();
+        for id in planning::closure(&self.graph, &self.targets)? {
+            let node = &self.graph.nodes[&id];
+            if let OpKind::Input(InputSpec::Version { source, reference }) = &node.kind {
+                versions
+                    .columns
+                    .insert(id.clone(), self.version_columns.get(&id).cloned().unwrap_or_default());
+                versions.references.entry(reference.clone()).or_default().push((id, source.clone()));
+            }
+            // The selected closure visits every parent before its children.
+            for input in node.inputs.values() {
+                if let Some(i) = input.column
+                    && let Some(columns) = versions.columns.get_mut(&input.node)
+                {
+                    columns.insert(i);
+                }
+            }
+        }
+        Ok(versions)
+    }
+
+    fn check_versions(&self) -> Result<()> {
+        for node in self.graph.nodes.values() {
+            if let OpKind::Input(InputSpec::Version { source, reference }) = &node.kind
+                && node.op_hash != source.version_hash(reference)
+            {
+                return Err(Error::PlanStale);
+            }
+        }
+        Ok(())
+    }
+
     /// Historical records needed before canonical IDs and the probe can be bound.
     pub fn base_nodes(&self) -> Result<Set<NodeId>> {
+        self.check_versions()?;
         let mut ids: Set<_> = planning::closure(&self.graph, &self.targets)?.into_iter().collect();
         ids.extend(self.cache.iter().filter_map(|rule| match rule {
             CacheRule::Keep { base, .. } => Some(base.clone()),
@@ -137,11 +191,13 @@ impl PlanRequest {
         base: Option<(&Compilation, &BaseSnapshot<'_>)>,
     ) -> Result<Self> {
         let Compilation { graph, names } = current;
-        let targets = resolve_targets(&graph, &names, paths)?;
+        let mut origins = Set::new();
+        let mut version_columns = Map::new();
+        let targets = resolve_targets(&graph, &names, paths, &mut origins, &mut version_columns)?;
         let cache = match cache {
             Some(program) => {
                 let prior = base.map(|(c, _)| (&c.graph, &c.names));
-                let mut rules = cache_rules(program, &graph, &names, prior, &targets)?;
+                let mut rules = cache_rules(program, &graph, &names, prior, &targets, &mut origins)?;
                 if let Some((old, snapshot)) = base {
                     keys::bind_prior(&mut rules, &old.graph, snapshot.keep_map)?;
                 }
@@ -150,7 +206,38 @@ impl PlanRequest {
             None => Vec::new(),
         };
         let bound_commit = base.map(|(_, snapshot)| snapshot.id.clone());
-        Ok(Self { graph, targets, cache, branch: Some(branch), bound_commit, ..Self::default() })
+        Ok(Self {
+            graph,
+            origins,
+            targets,
+            version_columns,
+            cache,
+            branch: Some(branch),
+            bound_commit,
+            ..Self::default()
+        })
+    }
+
+    /// Replace local version slots before applying the destination's KEEP
+    /// rules. Unselected bindings revert to their source identities.
+    pub fn bind_versions(
+        self,
+        names: SourceMap,
+        versions: Map<NodeId, (TargetPort, CommitId)>,
+    ) -> Result<Compilation> {
+        let mut selected = 0;
+        for id in planning::closure(&self.graph, &self.targets)? {
+            if matches!(self.graph.nodes[&id].kind, OpKind::Input(InputSpec::Version { .. })) {
+                if !versions.contains_key(&id) {
+                    return Err(Error::PlanStale);
+                }
+                selected += 1;
+            }
+        }
+        if selected != versions.len() {
+            return Err(Error::PlanStale);
+        }
+        archives::bind(Compilation { graph: self.graph, names }, versions)
     }
 }
 
@@ -168,6 +255,23 @@ pub struct DerivedKeys<'a> {
 }
 
 impl DerivedKeys<'_> {
+    /// Bind the owner’s sealed-input delivery contract to the effective graph
+    /// after KEEP. A retry may never substitute a different recorded trace.
+    pub fn bind_closed_inputs(&self, probe: &mut ProbeResult) -> Result<()> {
+        for id in &self.order {
+            if let Some(closed) = Observations::closed(&self.req.graph.nodes[id]) {
+                if let Some(recorded) = probe.observations.get(id) {
+                    if *recorded != closed {
+                        return Err(Error::PlanStale);
+                    }
+                } else {
+                    probe.observations.insert(id.clone(), closed);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Apply the effective KEEP map once, before the owner binds historical
     /// selectors or renders a plan. The planner retains no presentation names.
     pub fn resolve_names(&self, graph: &DesiredGraph, names: &mut SourceMap) -> Result<()> {
@@ -190,6 +294,7 @@ pub fn derive_keys<'a>(
     if request.bound_commit.as_ref().is_some_and(|id| id != base.id) {
         return Err(Error::PlanStale);
     }
+    request.check_versions()?;
     let mut report = PlanReport::default();
     let keep = keys::apply_keep(request, base, &mut report)?;
     planning::prepare(request, base, keep, report)
