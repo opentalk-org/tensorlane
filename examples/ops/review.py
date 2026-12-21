@@ -2,10 +2,11 @@
 
 import asyncio
 import json
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
-from typing import AsyncIterator, Iterable
 
-from ._types import PromptRow as Prompt, WordList, WordRow
+from ._types import PromptRow as Prompt
+from ._types import WordList, WordRow
 
 
 async def read_prompts(path: Path) -> AsyncIterator[Prompt]:
@@ -15,16 +16,16 @@ async def read_prompts(path: Path) -> AsyncIterator[Prompt]:
         yield Prompt(id=row["id"], text=row["text"])
 
 
-def distinct_words(text: str) -> Iterable[WordRow]:
+def distinct_words(text: str) -> Iterator[WordRow]:
     for word in sorted(set(text.casefold().split())):
         yield WordRow(word=word)
 
 
-def shortlist(words: Iterable[WordRow], limit: int) -> WordList:
+def shortlist(words: Iterator[WordRow], limit: int) -> WordList:
     return WordList(words=sorted(words, key=lambda row: row.word)[:limit])
 
 
-def largest(values: Iterable[int]) -> int:
+def largest(values: list[int]) -> int:
     return max(values)
 
 

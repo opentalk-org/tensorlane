@@ -1,15 +1,15 @@
 // Audio and training pipeline. See review.tlane for a separate graph and reports.tlane for SQL.
 
 // ============================================================================
-// 1. Imports (canonical grouping: local .tlane -> @dep .tlane -> local .py/.rs -> @alias -> pkg)
+// 1. Imports (local .tlane -> @dep .tlane -> local .py/.rs -> @dep leaf -> pkg)
 // ============================================================================
 
 import "types.tlane"
 import "models/bge.tlane" as bge              // aliased .tlane module
 import "models/*.tlane" as models             // glob .tlane import (`models.*.metrics`)
-import "@audio_prep/pipeline.tlane" as prep   // cross-repo data + schema (`tl.toml` [deps] store = true)
+import "@audio_prep/pipeline.tlane" as prep   // cross-repo data and schema (`tl.toml` [deps] store = true)
 
-from "ops/train.py" import (                  // local Python ops (`ops/_types.py`, zero `dict`/`Any`)
+from "ops/train.py" import (                  // local Python ops (generated `ops/_types.py`)
   EmbedModel,
   TrainOp,
   RewardScorer,
@@ -17,9 +17,11 @@ from "ops/train.py" import (                  // local Python ops (`ops/_types.p
   decode_pcm,
   words as split_words,
   shout,
+  is_stop_word,
   compute_snr,
   transcribe,
   score_clip,
+  embed_batch,
   build_vocab,
   tokenize,
   count_total,
@@ -31,34 +33,36 @@ from "ops/train.py" import (                  // local Python ops (`ops/_types.p
   grpo_step,
   eval_policy,
   compute_fees,
+  convert_price,
+  reconcile,
   track_positions,
 )
 
-from "ops/dsp/src/lib.rs" import (            // local Rust ops (full crate packed; uses generated `types.rs`)
+from "ops/dsp/src/lib.rs" import (            // local Rust ops (generated `types.rs`)
   resample,
   vad_segment,
 )
 
-from "@utils/nlp.py" import clean_text        // locked external Git dep alias (`tl.toml` [deps])
-from pkg "my_audio_lib.ops" import extract_f0 // locked third-party package (`uv.lock` / `Cargo.lock`)
+from "@utils/nlp.py" import clean_text        // locked external Git dependency (`tl.toml` [deps])
+from pkg "my_audio_lib.ops" import extract_f0 // pinned third-party package
 
 // ============================================================================
-// 2. `let` Bindings: Constants, Secrets & External Files (NO external [vars])
+// 2. Constants, secrets and file inputs
 // ============================================================================
 
 let lr: float     = 3e-4                      // constants live directly in `.tlane`
 let min_snr       = 12.0
 let model_name    = "bge-m3"
 let prompt_prefix = "Summarize: "
-let openai_key    = secret("OPENAI_API_KEY")  // encrypted secret; value never enters `op_hash`
+let openai_key    = secret("OPENAI_API_KEY")  // runtime credential, excluded from cache keys
 
-// External JSONL & read-only Parquet data files (`jsonl` / `parquet` validated against `types.tlane`)
+// JSONL and Parquet files read with the declared schema
 let raw_audio: RawAudio       = jsonl("data/raw_audio.jsonl")
 let prompts: PromptRow        = jsonl("data/prompts.jsonl")
 let remote_libritts: RawAudio = parquet("s3://public-datasets/libritts/*.parquet")
 
 // ============================================================================
-// 3. Configured Ops (`op`) & Stateful RPC Actors (`actor`)
+// 3. Configured ops (`op`) and stateful actors (`actor`)
 // ============================================================================
 
 op embedder = EmbedModel(model = model_name, normalize = true)
@@ -67,27 +71,30 @@ op trainer  = TrainOp(lr = lr)
 actor reward_scorer = RewardScorer(length_weight = 0.35, keyword_weight = 0.65)
 
 // ============================================================================
-// 4. Table Form 1 & 2 — External Tables & Inline Literal Rows
+// 4. External tables and literal rows
 // ============================================================================
 
-// Form 1a: external table whose rows come from outside the pipeline, typed by a `type` (`audio_tts:pipeline.tlane:gold_eval`)
+// External table typed by a named record
 external gold_eval: GoldEval
 
-// Form 1b: external table with an inline schema + primary `key` (`audio_tts:pipeline.tlane:seed_docs`)
+// External table with an inline schema and a primary key
 external seed_docs: {
   key id: str
   title:  str
   body:   str
 }
 
-// Form 1c: external table, extended with computed columns by a separate `let`
+// External tables extended with computed columns by a separate `let`
 external live_orders: Order
+external payments: Payment
+external fx_rates: FxRate
 
 let priced_orders = live_orders extend {
-  fee_cents = compute_fees(live_orders.qty, live_orders.price_cents)
+  fee_cents = compute_fees(priced_orders.qty, priced_orders.price_cents)
+  price_eur = convert_price(priced_orders.price_cents, latest(fx_rates.rate))
 }
 
-// Form 2: inline literal rows (record list + 1-column primitive scalar list)
+// Literal rows: a one-column list and a list of records
 let stop_words = ["um", "uh", "er"]
 
 let rl_prompts = [
@@ -96,79 +103,80 @@ let rl_prompts = [
 ]
 
 // ============================================================================
-// 5. Reusable Pure Compile-Time Graph Macro (`fn`) + `temp` + Rust/Python Ops
+// 5. Graph macro (`fn`) with persistence prefixes and Rust/Python ops
 // ============================================================================
 
 fn audio_qc_stage(src, min_duration) {
-  // Form 3: derived table from a Rust `1->N` VAD op (-> `AudioClip`), extended with columns
+  // Rust 1->N VAD op (-> `AudioClip`), extended with columns
   let clips = vad_segment(src.path, src.speaker, min_duration_s = min_duration) extend {
-    // `store = "auto"` auto-routes large single-consumer 1->1 intermediates; `temp` forces ephemeral P2P
     pcm                    = decode_pcm(clips.audio)
     temp pcm_16k           = resample(clips.pcm, target_hz = 16000)
 
-    // Plain `1->1` stored columns (Python, Rust, pkg, @alias, destructuring, typed col, generated record arg)
-    snr_db                 = compute_snr(clips.pcm_16k)
+    // 1->1 columns: Python, Rust, package, dependency leaf, destructuring, typed column, record argument
+    store snr_db: float    = compute_snr(clips.pcm_16k)
     f0_hz                  = extract_f0(clips.pcm_16k)
     (transcript, cer)      = transcribe(clips.pcm_16k, clips.speaker, api_key = openai_key)
     clean_text             = clean_text(clips.transcript)
-    embedding: list[float] = embedder(clips.clean_text)
+    embedding              = embed_batch(clips.clean_text, @batch<=32)
     qc_score               = score_clip(
       clips,
       cfg = { max_mem: 64MB, timeout_s: 30s, note: none },
     )
   }
 
-  // N->1 consumer via `stream(...)`
-  let summary = summarize_qc(stream(clips))
+  // N->1 over the whole table
+  let summary = summarize_qc(clips group all)
   return (clips, summary)
 }
 
-let (audio_clips, qc_summary) = audio_qc_stage(raw_audio, 0.4)
+store let (audio_clips, qc_summary) = audio_qc_stage(raw_audio, 0.4)
 
 // ============================================================================
-// 6. Compute Shapes: Source, 1->N, N->1, N->M, Acyclic Cross-Table
+// 6. Call scopes: source, 1->N, keyed rows, whole tables, groups, windows
 // ============================================================================
 
-// Source op (0->N, no upstream table)
+// Source op (0->N, no driving table)
 let crawled = crawl_docs(seed = "https://example.com/corpus", limit = 1_000)
 
-// 1->N op, extended with a column
-let words = split_words(seed_docs.body) extend {
-  loud = shout(words.word)
+// 1->N op with stable child identities, extended with columns
+let words = split_words(seed_docs.body, @key="position") extend {
+  loud    = shout(words.word)
+  is_stop = is_stop_word(words.word, broadcast(stop_words.value))
 }
 
-// N->1 aggregation
-let total_words = count_total(stream(words.word))
+// N->1 aggregation, delivering rows as they finish
+let total_words = count_total(words.word group all, @order="ready")
 
-// Acyclic cross-table column dependency (`docs.text -> vocab -> docs.tokens`)
+// Acyclic cross-table dependency (`docs.text -> vocab -> docs.tokens`)
 let docs = seed_docs extend {
-  text   = clean_text(seed_docs.body)
-  tokens = tokenize(docs.text, vocab = vocab.table)
+  text              = clean_text(docs.body)
+  (tokens, unknown) = tokenize(docs.text, vocab = vocab.table)
+  vec               = embedder(docs.text)
 }
 
-let vocab = build_vocab(stream(docs.text))
+let vocab = build_vocab(docs.text group all)
 
-// Stateful N->M grouped by key (`audio_tts:pipeline.tlane:curated_clips`)
+// Keyed N->M: one call per speaker
 let curated_clips = speaker_quota_dedup(
-  stream(audio_clips, by = "speaker", resume = "state"),
-  max_per_speaker = 4,
+  audio_clips,
+  max_per_speaker = 4 group by audio_clips.speaker,
 )
 
-// Fixed-count windowed N->M with explicit stateful `ranks`
-let sft_batches = pack_batch(
-  stream(curated_clips.clean_text, count = 1024, ranks = 4),
-)
+// Fixed windows of 1024 consecutive rows
+let sft_batches = pack_batch(curated_clips.clean_text, @batch=1024)
 
-// Multi-type yield routing (`op[RecordType]`): runs once, routes typed records to separate tables
-let sft_split   = trainer(stream(sft_batches), steps = 12)
-let sft_metrics = sft_split[MetricRecord]
-let base_ckpts  = sft_split[CheckpointRecord]
+// Typed union outputs: one call routes each record to its own table
+let (sft_metrics: MetricRecord, base_ckpts: CheckpointRecord) = trainer(sft_batches.value, steps = 12 group all)
+
+// Public view of the prompts: renamed and narrowed without recomputing
+let public_prompts = prompts pick { id as prompt_id, text }
+let clip_index = audio_clips omit { embedding, pcm }
 
 // ============================================================================
-// 7. Table Form 5 — SQL-Backed Tables (`sql` + attached Python/Rust columns)
+// 7. SQL-backed tables (with attached Python columns)
 // ============================================================================
 
-let high_snr_clips = sql`
+store let high_snr_clips = sql`
   WITH filtered AS (
     SELECT _id, speaker, clean_text, snr_db, cer
     FROM ${curated_clips}
@@ -183,60 +191,61 @@ let high_snr_clips = sql`
   FROM filtered
 `
 
-// SQL-backed table extended with a Python column + cross-repo `@audio_prep` join
+// SQL-backed table extended with a Python column and a cross-repo join
 let enriched_prompts = sql`
-  SELECT p._id, p.id, p.text, b.vec AS bge_vec, c.snr_db AS prep_snr
-  FROM ${prompts} p
-  LEFT JOIN ${bge.embeddings} b ON p.id = b.id
-  LEFT JOIN ${prep.curated_clips} c ON p.id = c.id
+  SELECT prompts._id, prompts.id, prompts.text, embeddings.vec AS bge_vec, clips.snr_db AS prep_snr
+  FROM ${prompts} prompts
+  LEFT JOIN ${bge.embeddings} embeddings ON prompts.id = embeddings.id
+  LEFT JOIN ${prep.curated_clips} clips ON prompts.id = clips.id
 ` extend {
   prefixed = clean_text(enriched_prompts.text, prefix = prompt_prefix)
 }
 
 // ============================================================================
-// 8. Encapsulated Feedback Loop (`loop(max_iters = ...) [until ...]`) + Form 4 — Spread / Glob Unions
+// 8. Feedback loop and spreads over glob imports
 // ============================================================================
 
 let rl = loop(max_iters = 200) until rollout_stats.mean_reward >= 0.90 {
-  let rollouts = generate_rollouts(stream(rl_prompts), ckpts = stream(ckpts), group_size = 4) extend {
+  let ckpts = [...base_ckpts, ...grpo_ckpts]
+  let rollouts = generate_rollouts(rl_prompts, ckpts, group_size = 4 cogroup all) extend {
     reward = reward_scorer(rollouts.text, rollouts.response)
   }
-  let rollout_stats = summarize_rewards(stream(rollouts.reward))
-  let grpo_split    = grpo_step(stream(rollouts), ckpts = stream(ckpts), lr = lr)
-  let ckpts = base_ckpts extend {
-  }
+  let rollout_stats = summarize_rewards(rollouts.reward group all)
+  let (grpo_metrics: MetricRecord, grpo_ckpts: CheckpointRecord) = grpo_step(rollouts, ckpts, lr = lr cogroup all)
 }
 
-// Form 4: spread + glob union retaining virtual _source lineage
-let all_metrics = [...models.*.metrics, ...sft_metrics, ...rl.grpo_split[MetricRecord]]
+// Spread over every model's metrics, this pipeline's and the loop's
+let all_metrics = [...models.*.metrics, ...sft_metrics, ...rl.grpo_metrics]
 
-// Time-travel version reference (`@tag`) + cross-version SQL diff (incl. `_source`)
+// Historical references and a cross-version SQL diff
 let baseline_metrics = all_metrics@v1
-let previous_policy = rl.grpo_split[CheckpointRecord]@"experiments/baseline"
+let previous_policy  = rl.grpo_ckpts@"experiments/baseline"
 
 let metric_delta = sql`
   SELECT
-    cur._id,
-    cur._source,
-    cur.step,
-    cur.loss - prev.loss AS loss_delta
-  FROM ${all_metrics} cur
-  LEFT JOIN ${baseline_metrics} prev ON cur.step = prev.step
+    current_run._id,
+    current_run._source,
+    current_run.step,
+    current_run.loss - baseline.loss AS loss_delta
+  FROM ${all_metrics} current_run
+  LEFT JOIN ${baseline_metrics} baseline ON current_run.step = baseline.step
 `
 
-let eval_report = eval_policy(stream(gold_eval), ckpts = stream(rl.ckpts))
+let eval_report = eval_policy(gold_eval, rl.ckpts cogroup all)
 
 // ============================================================================
-// 9. Live Incremental Streaming (`follow = true` ±1 Z-set propagation)
+// 9. Orders: per-account positions, cogrouped payments and SQL totals
 // ============================================================================
 
-let account_positions = track_positions(
-  stream(priced_orders, by = "account", resume = "state", follow = true),
+let account_positions = track_positions(priced_orders group by priced_orders.account)
+
+let balances = reconcile(
+  priced_orders.fee_cents,
+  payments.amount_cents cogroup by priced_orders.account == payments.account,
 )
 
 let live_totals = sql`
   SELECT
-    account AS _id,
     account,
     SUM(qty) AS total_qty,
     SUM(fee_cents) AS total_fees
@@ -245,21 +254,20 @@ let live_totals = sql`
 `
 
 // ============================================================================
-// 10. File-Scoped Execution Tuning (`tune` — stripped before computing `op_hash`)
+// 10. Execution tuning (never changes cache identity except `batch` on windows)
 // ============================================================================
 
-tune * { retries = 3, timeout = 5m, disk_cache = "auto" }
+tune * { retries = 3, timeout = 5m }
 
-tune embedder, reward_scorer { profile = "gpu", batch_size = 64, concurrency = 2 }
-tune reward_scorer           { memory = 24GB, replicas = 2 }
+tune embedder, reward_scorer { profile = "gpu", concurrency = 2 }
+tune reward_scorer           { ram = 24GB, replicas = 2, gpus = 0.5 }
+tune embed_batch             { batch = 64, vram = 8GB }
 tune transcribe              { profile = "io", concurrency = 32, cost_per_1k_rows = 2.50 }
-tune decode_pcm              { store = "auto" }
-tune audio_clips.embedding   { disk_cache = "off", store = true }
+tune decode_pcm              { persist = "auto" }
+tune audio_clips.embedding   { persist = "store" }
 tune rl                      { keep_checkpoints = 5 }
-tune rl.grpo_split           { timeout = 2h }
+tune rl.grpo_metrics         { timeout = 2h }
 tune rl.rollouts.reward      { retries = 4 }
 tune models.*                { timeout = 1h }
-tune models.*.embedder       { batch_size = 32 }
-tune bge.*                   { disk_cache = "pin" }
-tune bge.embedder            { batch_size = 16 } // override imported `models/bge.tlane` locally
+tune bge.*                   { persist = "disk" }
 tune bge.embeddings.vec      { concurrency = 4 }

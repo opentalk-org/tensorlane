@@ -1,4 +1,4 @@
-# Complete Tensorlane project manifest (`docs/example/tl.toml`)
+# Complete TensorLane project manifest
 # Tracked in Git: portable config only (NO bucket URLs, NO `[vars]`, NO `[stores]`, NO `[inputs]`, NO `[gc]`).
 # All constants & hyperparameters live verbatim in `.tlane`; only `secret("NAME")` values inject at runtime.
 
@@ -27,7 +27,7 @@ profile   = "release"
 eval  = { targets = ["pipeline.tlane:eval_report"] }
 quick = { targets = ["pipeline.tlane:enriched_prompts"], cache = "REFRESH pipeline.tlane:enriched_prompts WHERE length(text) < 200" }
 review = { branch = "review", targets = [
-  "review.tlane:inventory[WordCount]",
+  "review.tlane:totals",
   "review.tlane:selected.tokens",
   "pipeline.tlane:bge.embeddings",
 ] }

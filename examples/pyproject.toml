@@ -1,0 +1,8 @@
+[project]
+name = "tensorlane-example"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["my-audio-lib"]
+
+[tool.uv.sources]
+my-audio-lib = { path = "packages/my_audio_lib" }

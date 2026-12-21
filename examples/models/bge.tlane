@@ -16,6 +16,6 @@ let embeddings = eval_prompts extend {
   vec = embedder(eval_prompts.text)
 }
 
-let metrics = eval_embeddings(stream(embeddings.vec))
+let metrics = eval_embeddings(embeddings.vec group all)
 
-tune embedder { profile = "gpu", batch_size = 64, retries = 3 }
+tune embedder { profile = "gpu", retries = 3 }

@@ -1,11 +1,11 @@
-// Single schema source of truth for `audio_tts` (`docs/example/types.tlane`).
+// Single schema source of truth for the example project.
 // Run `tl check --codegen` to regenerate `ops/_types.py` and `ops/dsp/src/types.rs`.
 // Strictly shallow/flat typed fields only: NO `dict`, NO `dict[...]`, NO `Any`, NO `list[list[...]]`.
 
 type RawAudio {
   key id:     str                        // primary key for `upsert`
   speaker:    str
-  path:       blob                       // >64 KiB auto-offloaded to `blobs/` (52-byte descriptor)
+  path:       blob                       // file handle (Python `Path`)
   lang:       str
   created_at: timestamp
   raw_header: bytes?                     // nullable type (`T?`; no `T??`)
@@ -17,9 +17,9 @@ type AudioClip {
   audio:   blob
 }
 
+// Grouped by speaker, so the speaker arrives as the group key, not a field.
 type CuratedClip {
   id:         str
-  speaker:    str
   clean_text: str
   snr_db:     float
   cer:        float
@@ -53,6 +53,11 @@ type WordRow {
   word: str
 }
 
+type Token {
+  position: int
+  word:     str
+}
+
 type WordCount {
   total_words: int
 }
@@ -74,9 +79,20 @@ type Order {
   price_cents: int
 }
 
+// Grouped by account, so the account arrives as the group key, not a field.
 type PositionSummary {
-  account:   str
   total_qty: int
+}
+
+type Payment {
+  key id:       str
+  account:      str
+  amount_cents: int
+}
+
+type FxRate {
+  key currency: str
+  rate:         float
 }
 
 type RolloutPrompt {
@@ -119,5 +135,5 @@ type CheckpointRecord {
   summary_vec: tensor[f32, 1024]
 }
 
-// Output-only sum/union type for multi-type yielding ops (`op[RecordType]`)
+// Union output: `let (metrics: MetricRecord, ckpts: CheckpointRecord) = …` routes each record by type.
 type TrainEvent = MetricRecord | CheckpointRecord

@@ -10,14 +10,14 @@ let provenance = sql`
 `
 
 let rated = sql`
-  SELECT p.*, s.score, s.note
-  FROM ${review.selected} p INNER JOIN ${entries} s USING (id)
+  SELECT selected.*, entries.score, entries.note
+  FROM ${review.selected} selected INNER JOIN ${entries} entries USING (id)
 `
 let coverage = sql`
-  SELECT DISTINCT p.id, p.text,
-         p.id IN (SELECT id FROM ${entries}) AS rated
-  FROM (SELECT id, text FROM ${review.corpus}) p
-  WHERE EXISTS (SELECT 1 FROM ${review.selected} s WHERE s.id = p.id)
+  SELECT DISTINCT corpus.id, corpus.text,
+         corpus.id IN (SELECT id FROM ${entries}) AS rated
+  FROM (SELECT id, text FROM ${review.corpus}) corpus
+  WHERE EXISTS (SELECT 1 FROM ${review.selected} selected WHERE selected.id = corpus.id)
 `
 
 // The named window ranks prompts within each score, independently of other scores.
@@ -38,28 +38,28 @@ let changes = sql`
   ORDER BY delta DESC LIMIT 10 OFFSET 0
 `
 let missing = sql`
-  SELECT p.id, p.text
-  FROM ${entries} s RIGHT JOIN ${review.corpus} p ON s.id = p.id
-  WHERE s.id IS NULL
+  SELECT corpus.id, corpus.text
+  FROM ${entries} entries RIGHT JOIN ${review.corpus} corpus ON entries.id = corpus.id
+  WHERE entries.id IS NULL
 `
 let distribution = sql`
   WITH stats(n, middle, mean_score) AS (
     SELECT COUNT(*), MEDIAN(score), AVG(score) FROM ${entries}
   )
-  SELECT r.id, stats.n, stats.middle, r.score > stats.mean_score AS above_mean,
-         ROW_NUMBER() OVER (ORDER BY r.score DESC) AS overall_rank
-  FROM ${rated} r CROSS JOIN stats
+  SELECT rated.id, stats.n, stats.middle, rated.score > stats.mean_score AS above_mean,
+         ROW_NUMBER() OVER (ORDER BY rated.score DESC) AS overall_rank
+  FROM ${rated} rated CROSS JOIN stats
 `
 
-// JSON annotations, map merging and interpolated literals.
+// JSON annotations and interpolated literals.
 let annotations = [{ id: "e1", detail: "{\"label\":\"clean\",\"confidence\":0.95}" }]
 let labels = sql`
   SELECT id, detail -> 'confidence' AS confidence, detail ->> 'label' AS label,
-         map_concat(map(['source'], ['manual']), map(['id'], [id])) AS attributes
+         concat('manual:', id) AS attribution
   FROM ${annotations}
 `
 let defaults = sql`
-  SELECT ${"reviewer's copy"} AS title, ${true} AS visible, ${none} AS note,
+  SELECT ${"reviewer's copy"} AS title, ${true} AS visible, CAST(${none} AS VARCHAR) AS note,
          ${-0.25} AS adjustment, ${64KB} AS bytes_reserved, ${500ms} AS delay_s,
          ${review.min_words} AS min_words, ${1} AS revision
 `

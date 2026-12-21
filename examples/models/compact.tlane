@@ -10,4 +10,4 @@ let embeddings = base.eval_prompts extend {
   vec = embedder(base.eval_prompts.text)
 }
 
-let metrics = eval_embeddings(stream(embeddings.vec))
+let metrics = eval_embeddings(embeddings.vec group all)

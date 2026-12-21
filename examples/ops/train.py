@@ -2,11 +2,10 @@
 # requires-python = ">=3.12"
 # dependencies = []
 # ///
-"""Strictly typed Python leaf ops for `docs/example` (uses generated `ops._types`, zero `dict`/`Any`)."""
+"""Strictly typed Python ops for the example pipeline (generated `ops._types`, no `dict` or `Any`)."""
 
-from collections import Counter
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Iterator
 
 from ops._types import (
     AudioClip,
@@ -22,10 +21,11 @@ from ops._types import (
     RolloutRow,
     RolloutStats,
     SeedDoc,
+    Token,
     VocabTable,
     WordCount,
-    WordRow,
 )
+from tensorlane import Tensor
 
 
 class EmbedModel:
@@ -33,18 +33,16 @@ class EmbedModel:
         self.model = model
         self.normalize = normalize
 
-    def __call__(self, text: str) -> list[float]:
+    def __call__(self, text: str) -> Tensor:
         scale = 1.0 if self.normalize else 0.5
-        return [float(len(text)) * scale, 0.25, 0.75]
+        return Tensor([float(len(text)) * scale, 0.25, 0.75])
 
 
 class TrainOp:
     def __init__(self, lr: float) -> None:
         self.lr = lr
 
-    def __call__(
-        self, batches: Iterator[str], steps: int
-    ) -> Iterator[MetricRecord | CheckpointRecord]:
+    def __call__(self, batches: Iterator[str], steps: int) -> Iterator[MetricRecord | CheckpointRecord]:
         count = sum(1 for _ in batches)
         for step in range(steps):
             yield MetricRecord(
@@ -81,13 +79,17 @@ def decode_pcm(audio: Path) -> bytes:
         return fh.read(4096)
 
 
-def words(body: str) -> Iterator[WordRow]:
-    for token in body.split():
-        yield WordRow(word=token)
+def words(body: str) -> Iterator[Token]:
+    for position, token in enumerate(body.split()):
+        yield Token(position=position, word=token)
 
 
 def shout(word: str) -> str:
     return word.upper()
+
+
+def is_stop_word(word: str, stop_words: list[str]) -> bool:
+    return word.casefold() in stop_words
 
 
 def compute_snr(pcm_16k: bytes) -> float:
@@ -104,40 +106,40 @@ def score_clip(clip: AudioClip, cfg: ClipConfig) -> float:
     return 0.95
 
 
+def embed_batch(texts: list[str]) -> list[Tensor]:
+    return [Tensor([float(len(text)), 0.25, 0.75]) for text in texts]
+
+
 def build_vocab(texts: Iterator[str]) -> VocabTable:
     tokens = sorted({tok for t in texts for tok in t.split()})
     return VocabTable(table=tokens)
 
 
-def tokenize(text: str, vocab: list[str]) -> list[int]:
-    return [vocab.index(w) if w in vocab else -1 for w in text.split()]
+def tokenize(text: str, vocab: list[str]) -> tuple[list[int], int]:
+    ids = [vocab.index(w) if w in vocab else -1 for w in text.split()]
+    return (ids, ids.count(-1))
 
 
 def count_total(word_stream: Iterator[str]) -> WordCount:
     return WordCount(total_words=sum(1 for _ in word_stream))
 
 
-def speaker_quota_dedup(
-    rows: Iterator[CuratedClip], max_per_speaker: int
-) -> Iterator[CuratedClip]:
-    counts: Counter[str] = Counter()
-    for row in rows:
-        if counts[row.speaker] < max_per_speaker:
-            counts[row.speaker] += 1
-            yield row
+def speaker_quota_dedup(rows: Iterator[CuratedClip], max_per_speaker: int) -> Iterator[CuratedClip]:
+    for index, row in enumerate(rows):
+        if index >= max_per_speaker:
+            break
+        yield row
 
 
-def pack_batch(texts: Iterator[str]) -> Iterator[str]:
-    joined = " | ".join(texts)
-    if joined:
-        yield joined
+def pack_batch(texts: Iterator[str]) -> str:
+    return " | ".join(texts)
 
 
 def summarize_qc(rows: Iterator[AudioClip]) -> QcSummary:
     return QcSummary(total_clips=sum(1 for _ in rows))
 
 
-def eval_embeddings(vecs: Iterator[list[float]]) -> MetricRecord:
+def eval_embeddings(vecs: Iterator[Tensor]) -> MetricRecord:
     n = sum(1 for _ in vecs)
     return MetricRecord(step=0, loss=0.0 if n else 1.0, accuracy=1.0, passed=n > 0)
 
@@ -173,9 +175,7 @@ def grpo_step(
     )
 
 
-def eval_policy(
-    eval_rows: Iterator[GoldEval], ckpts: Iterator[CheckpointRecord]
-) -> MetricRecord:
+def eval_policy(eval_rows: Iterator[GoldEval], ckpts: Iterator[CheckpointRecord]) -> MetricRecord:
     _ = (list(eval_rows), list(ckpts))
     return MetricRecord(step=1, loss=0.04, accuracy=0.96, passed=True)
 
@@ -184,9 +184,13 @@ def compute_fees(qty: int, price_cents: int) -> int:
     return max(1, (qty * price_cents) // 1000)
 
 
-def track_positions(orders: Iterator[Order]) -> Iterator[PositionSummary]:
-    totals: Counter[str] = Counter()
-    for order in orders:
-        totals[order.account] += order.qty
-    for account, total_qty in sorted(totals.items()):
-        yield PositionSummary(account=account, total_qty=total_qty)
+def convert_price(price_cents: int, rate: float) -> float:
+    return price_cents / 100 * rate
+
+
+def reconcile(fees: list[int], payments: Iterator[int]) -> int:
+    return sum(fees) - sum(payments)
+
+
+def track_positions(orders: Iterator[Order]) -> PositionSummary:
+    return PositionSummary(total_qty=sum(order.qty for order in orders))

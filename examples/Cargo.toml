@@ -1,0 +1,3 @@
+[workspace]
+members = ["ops/dsp"]
+resolver = "3"
