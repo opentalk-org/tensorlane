@@ -18,8 +18,11 @@ pub struct GitCache {
 }
 
 impl GitCache {
+    /// A relative `dir` is taken against the current directory now, since Git resolves some paths
+    /// against the work tree it extracts into.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into(), config: Vec::new() }
+        let dir = dir.into();
+        Self { dir: std::path::absolute(&dir).unwrap_or(dir), config: Vec::new() }
     }
 
     /// Adds a `git -c key=value` setting to every command, for example to fetch from a mirror.
@@ -28,19 +31,39 @@ impl GitCache {
         self
     }
 
+    /// Whether the tree of `sha` is already extracted, so `tree` needs no fetch.
+    pub fn cached(&self, sha: &GitSha) -> bool {
+        self.tree_dir(sha).is_dir()
+    }
+
     /// A directory holding `url`'s tree at `sha`, fetching and extracting it when the cache
     /// lacks it.
     pub fn tree(&self, url: &GitUrl, sha: &GitSha) -> Result<PathBuf, GitError> {
-        let tree = self.dir.join("trees").join(sha.as_str());
+        let tree = self.tree_dir(sha);
         if tree.is_dir() {
             return Ok(tree);
         }
         let repo = self.repo(url)?;
-        if !self.has_commit(&repo, sha)? {
+        if self.object_type(&repo, sha)?.is_none() {
             self.fetch(&repo, url, sha)?;
+        }
+        match self.object_type(&repo, sha)?.as_deref() {
+            Some("commit") => {}
+            Some(kind) => {
+                return Err(GitError::NotACommit {
+                    url: url.clone(),
+                    sha: sha.clone(),
+                    kind: kind.to_owned(),
+                });
+            }
+            None => return Err(GitError::MissingCommit { url: url.clone(), sha: sha.clone() }),
         }
         self.extract(&repo, sha, &tree)?;
         Ok(tree)
+    }
+
+    fn tree_dir(&self, sha: &GitSha) -> PathBuf {
+        self.dir.join("trees").join(sha.as_str())
     }
 
     /// The bare repository for `url`, created empty when missing.
@@ -54,20 +77,21 @@ impl GitCache {
         Ok(repo)
     }
 
-    fn has_commit(&self, repo: &Path, sha: &GitSha) -> Result<bool, GitError> {
-        let object = format!("{sha}^{{commit}}");
-        Ok(self.run(repo, &["cat-file", "-e", &object])?.status.success())
+    /// The type of object `sha` names in `repo` (`commit`, `tag`, …), or `None` when absent.
+    fn object_type(&self, repo: &Path, sha: &GitSha) -> Result<Option<String>, GitError> {
+        let output = self.run(repo, &["cat-file", "-t", sha.as_str()])?;
+        Ok(output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned()))
     }
 
     /// Fetches exactly `sha` from `url` into `repo`, without its history.
     fn fetch(&self, repo: &Path, url: &GitUrl, sha: &GitSha) -> Result<(), GitError> {
         let output =
             self.run(repo, &["fetch", "--quiet", "--no-tags", "--depth=1", url.as_str(), sha.as_str()])?;
-        if output.status.success() && self.has_commit(repo, sha)? {
+        if output.status.success() {
             return Ok(());
         }
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        if stderr.contains("not our ref") || output.status.success() {
+        if stderr.contains("not our ref") {
             return Err(GitError::MissingCommit { url: url.clone(), sha: sha.clone() });
         }
         Err(GitError::Command { command: format!("git fetch {url} {sha}"), stderr })
@@ -143,6 +167,8 @@ pub enum GitError {
     Command { command: String, stderr: String },
     /// The remote does not have the pinned commit.
     MissingCommit { url: GitUrl, sha: GitSha },
+    /// The pinned hash names another kind of object, such as an annotated tag.
+    NotACommit { url: GitUrl, sha: GitSha, kind: String },
 }
 
 impl fmt::Display for GitError {
@@ -151,6 +177,7 @@ impl fmt::Display for GitError {
             GitError::Io(e) => write!(f, "{e}"),
             GitError::Command { command, stderr } => write!(f, "`{command}` failed: {stderr}"),
             GitError::MissingCommit { url, sha } => write!(f, "{url} has no commit {sha}"),
+            GitError::NotACommit { url, sha, kind } => write!(f, "{sha} in {url} is a {kind}, not a commit"),
         }
     }
 }
@@ -182,7 +209,9 @@ mod tests {
             .with_config(format!("url.{}.insteadOf", remote.display()), URL);
 
         // An older commit, not the remote's tip, still fetches by hash.
+        assert!(!cache.cached(&sha(&first)));
         let tree = cache.tree(&url(), &sha(&first)).unwrap();
+        assert!(cache.cached(&sha(&first)));
         assert_eq!(tree, dir.path().join("cache/trees").join(&first));
         assert_eq!(fs::read_to_string(tree.join("a.tlane")).unwrap(), "let a = 1");
         assert!(!tree.join("b.tlane").exists());
@@ -198,6 +227,13 @@ mod tests {
     }
 
     #[test]
+    fn a_relative_cache_dir_becomes_absolute() {
+        let cache = GitCache::new(".tensorlane");
+        assert!(cache.dir.is_absolute());
+        assert_eq!(cache.dir, std::env::current_dir().unwrap().join(".tensorlane"));
+    }
+
+    #[test]
     fn a_commit_the_remote_lacks_is_reported() {
         let dir = TempDir::new();
         let remote = dir.path().join("remote");
@@ -208,6 +244,30 @@ mod tests {
         let error = cache.tree(&url(), &missing).unwrap_err();
         assert!(matches!(&error, GitError::MissingCommit { sha, .. } if *sha == missing), "{error}");
         assert!(!dir.path().join("cache/trees").join(missing.as_str()).exists());
+    }
+
+    #[test]
+    fn a_pin_must_name_a_commit_not_an_annotated_tag() {
+        let dir = TempDir::new();
+        let remote = dir.path().join("remote");
+        git_repo(&remote, &[("a.tlane", "")]);
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&remote)
+                .args(["-c", "user.name=test", "-c", "user.email=test@example.invalid"])
+                .args(args)
+                .output()
+                .unwrap();
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["tag", "--annotate", "v1", "--message", "v1"]);
+        let tag = git(&["rev-parse", "v1"]);
+        let cache = GitCache::new(dir.path().join("cache"))
+            .with_config(format!("url.{}.insteadOf", remote.display()), URL);
+        let error = cache.tree(&url(), &sha(&tag)).unwrap_err();
+        assert!(matches!(&error, GitError::NotACommit { kind, .. } if kind == "tag"), "{error}");
+        assert!(!cache.cached(&sha(&tag)));
     }
 
     #[test]

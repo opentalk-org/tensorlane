@@ -436,11 +436,18 @@ fn fetch_and_override_failures_point_at_the_declaration() {
 
 const EXAMPLES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples");
 
-/// The examples' files, read through `DirSource`, plus `extra` files.
+/// The examples' tracked files, read through `DirSource`, plus `extra` files. A local `tl install`
+/// leaves `tl.lock` and maybe `tl.local.toml` behind; they are left out so results do not depend
+/// on the checkout.
 fn examples(extra: &[(&str, &str)]) -> Files {
     let source = DirSource::new(EXAMPLES);
-    let mut files: Files =
-        source.paths().unwrap().into_iter().map(|p| (p.to_string(), source.read(&p).unwrap())).collect();
+    let mut files: Files = source
+        .paths()
+        .unwrap()
+        .into_iter()
+        .filter(|p| !matches!(p.as_str(), "tl.lock" | "tl.local.toml"))
+        .map(|p| (p.to_string(), source.read(&p).unwrap()))
+        .collect();
     files.extend(extra.iter().map(|(p, t)| ((*p).to_owned(), (*t).to_owned())));
     files
 }
