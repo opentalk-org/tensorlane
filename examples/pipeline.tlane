@@ -1,7 +1,7 @@
 // Audio and training pipeline. See review.tlane for a separate graph and reports.tlane for SQL.
 
 // ============================================================================
-// 1. Imports (local .tlane -> @dep .tlane -> local .py/.rs -> @dep leaf -> pkg)
+// 1. Imports (local .tlane -> @dep .tlane -> local .py -> @dep leaf -> pkg)
 // ============================================================================
 
 import "types.tlane"
@@ -38,7 +38,7 @@ from "ops/train.py" import (                  // local Python ops (generated `op
   track_positions,
 )
 
-from "ops/dsp/src/lib.rs" import (            // local Rust ops (generated `types.rs`)
+from "ops/dsp.py" import (                    // a second local Python module
   resample,
   vad_segment,
 )
@@ -103,16 +103,16 @@ let rl_prompts = [
 ]
 
 // ============================================================================
-// 5. Graph macro (`fn`) with persistence prefixes and Rust/Python ops
+// 5. Graph macro (`fn`) with persistence prefixes
 // ============================================================================
 
 fn audio_qc_stage(src, min_duration) {
-  // Rust 1->N VAD op (-> `AudioClip`), extended with columns
+  // 1->N VAD op (-> `AudioClip`), extended with columns
   let clips = vad_segment(src.path, src.speaker, min_duration_s = min_duration) extend {
     pcm                    = decode_pcm(clips.audio)
     temp pcm_16k           = resample(clips.pcm, target_hz = 16000)
 
-    // 1->1 columns: Python, Rust, package, dependency leaf, destructuring, typed column, record argument
+    // 1->1 columns: local, package, dependency leaf, destructuring, typed column, record argument
     store snr_db: float    = compute_snr(clips.pcm_16k)
     f0_hz                  = extract_f0(clips.pcm_16k)
     (transcript, cer)      = transcribe(clips.pcm_16k, clips.speaker, api_key = openai_key)

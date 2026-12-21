@@ -4,7 +4,7 @@ import "types.tlane"
 
 from "ops/review.py" import read_prompts, distinct_words, shortlist, largest, scale
 from "ops/train.py" import EmbedModel, tokenize, count_total
-from "ops/dsp/src/lib.rs" import inventory as index_words, word_stats
+from "ops/dsp.py" import inventory as index_words, word_stats
 
 let prompts = read_prompts("data/prompts.jsonl")
 let corrections: PromptRow = []

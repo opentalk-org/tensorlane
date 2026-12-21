@@ -1,5 +1,5 @@
 // Single schema source of truth for the example project.
-// Run `tl check --codegen` to regenerate `ops/_types.py` and `ops/dsp/src/types.rs`.
+// Run `tl check --codegen` to regenerate `ops/_types.py`.
 // Strictly shallow/flat typed fields only: NO `dict`, NO `dict[...]`, NO `Any`, NO `list[list[...]]`.
 
 type RawAudio {

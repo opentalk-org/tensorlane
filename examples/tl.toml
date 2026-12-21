@@ -17,11 +17,6 @@ audio_prep = { git = "https://github.com/opentalk-org/audio_prep", rev = "v2.1.0
 requires = ">=3.12"
 lockfile = "uv.lock"
 
-[rust]
-toolchain = "1.86"
-lockfile  = "Cargo.lock"
-profile   = "release"
-
 # 4. Named Run Presets (`tl run eval` / `tl run quick` — full repo is parsed, presets pick explicit `<file>.tlane:<var>` targets)
 [run]
 eval  = { targets = ["pipeline.tlane:eval_report"] }
