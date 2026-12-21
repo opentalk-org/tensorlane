@@ -1,0 +1,14 @@
+[package]
+edition = "2024"
+name = "project"
+version = "0.1.0"
+
+[lib]
+
+[dependencies]
+manifest = { workspace = true }
+serde = { workspace = true }
+toml = { workspace = true }
+
+[lints]
+workspace = true

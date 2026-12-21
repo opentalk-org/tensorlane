@@ -115,6 +115,13 @@ string_value!(
     "a target such as `pipeline.tlane:name`"
 );
 
+impl GitUrl {
+    /// The owner and repository names, such as `("opentalk-org", "utils")`.
+    pub fn repository(&self) -> (&str, &str) {
+        github_repository(&self.0).unwrap_or(("", ""))
+    }
+}
+
 impl Target {
     /// The module path, such as `pipeline.tlane`.
     pub fn file(&self) -> &str {
@@ -158,12 +165,16 @@ fn is_repo_path(s: &str) -> bool {
 }
 
 fn is_github_url(s: &str) -> bool {
+    github_repository(s).is_some()
+}
+
+fn github_repository(s: &str) -> Option<(&str, &str)> {
     ["https://github.com/", "ssh://git@github.com/", "git@github.com:"]
         .into_iter()
         .find_map(|prefix| s.strip_prefix(prefix))
         .map(|path| path.strip_suffix(".git").unwrap_or(path))
         .and_then(|path| path.split_once('/'))
-        .is_some_and(|(org, repo)| is_name(org) && is_name(repo))
+        .filter(|(org, repo)| is_name(org) && is_name(repo))
 }
 
 fn is_target(s: &str) -> bool {
@@ -214,6 +225,8 @@ mod tests {
         ] {
             assert!(ok::<GitUrl>(good), "{good}");
         }
+        let url = GitUrl::try_from("git@github.com:org/repo.git".to_owned()).unwrap();
+        assert_eq!(url.repository(), ("org", "repo"));
         for bad in
             ["https://gitlab.com/org/repo", "https://github.com/org", "https://github.com/org/a/b", "../x"]
         {
