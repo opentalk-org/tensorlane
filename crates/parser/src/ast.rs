@@ -1,7 +1,8 @@
 use crate::error::Span;
 
+/// One parsed `.tlane` file.
 #[derive(Debug, Clone, PartialEq)]
-pub struct File {
+pub struct Module {
     pub stmts: Vec<Stmt>,
 }
 
