@@ -7,4 +7,8 @@ version = "0.1.0"
 workspace = true
 
 [dependencies]
+clap = { version = "4.6", features = ["derive", "env"] }
+manifest.workspace = true
 parser.workspace = true
+project.workspace = true
+toml_edit = "0.25"

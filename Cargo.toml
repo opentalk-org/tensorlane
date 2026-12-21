@@ -5,6 +5,7 @@ members = ["crates/*"]
 [workspace.dependencies]
 manifest = { path = "crates/manifest" }
 parser = { path = "crates/parser" }
+project = { path = "crates/project" }
 serde = { version = "1", features = ["derive"] }
 toml = "0.9"
 
