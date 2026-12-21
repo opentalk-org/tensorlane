@@ -4,6 +4,8 @@ members = ["crates/*"]
 
 [workspace.dependencies]
 parser = { path = "crates/parser" }
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
 
 [workspace.lints.clippy]
 expect_used = "deny"
