@@ -1,0 +1,21 @@
+{
+  "name": "tensorlane-workbench",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "grammar": "python3 build_grammar.py",
+    "elk": "esbuild node_modules/elkjs/lib/elk.bundled.js --minify --log-level=warning --outfile=assets/elk.js",
+    "preact": "node -e 'require(\"esbuild\").buildSync({stdin:{contents:\"import {h,render,Fragment,createContext} from \\\"preact\\\";import htm from \\\"htm\\\";export {h,render,Fragment,createContext};export {useState,useEffect,useMemo,useRef,useCallback,useContext,useReducer} from \\\"preact/hooks\\\";export const html=htm.bind(h);\",resolveDir:process.cwd()},bundle:true,format:\"esm\",minify:true,logLevel:\"warning\",outfile:\"assets/preact.js\"})'",
+    "typecheck": "tsc --noEmit",
+    "test": "node tests/browser.js"
+  },
+  "devDependencies": {
+    "elkjs": "0.12.1",
+    "esbuild": "0.25.12",
+    "htm": "^3.1.1",
+    "playwright-core": "1.58.2",
+    "preact": "^11.3.0",
+    "typescript": "^7.1.2",
+    "web-tree-sitter": "0.25.10"
+  }
+}

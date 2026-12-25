@@ -1,0 +1,71 @@
+import "pipelines/tts-benchmark/graph/inputs.tlane" as inputs
+import "pipelines/tts-benchmark/graph/synthesis.tlane" as synthesis
+
+from "pipelines/tts-benchmark/benchmark/speakers.py" import compare_speakers
+from "pipelines/tts-benchmark/models/audio/recordings.py" import read_recording
+from "pipelines/tts-benchmark/models/speech/analysis/ecapa.py" import ECAPA
+from "pipelines/tts-benchmark/models/speech/analysis/metrics.py" import drift, consistency
+from "pipelines/tts-benchmark/models/speech/analysis/speaker.py" import WeSpeaker
+
+type SpeakerMatch {
+  prompt_id: str
+  seed: int
+  similarity: float?
+  ecapa_similarity: float?
+  voice_drift: float?
+}
+
+op speaker = WeSpeaker(device = "cpu")
+op second_speaker = ECAPA(device = "cpu")
+// One held-out recording per eligible voice, independent of prompt count and seed.
+temp let recordings = sql`
+  SELECT
+    voice.variant_id,
+    voice.target_audio
+  FROM ${inputs.variants} voice
+  JOIN ${inputs.eligible} valid
+    ON voice.variant_id = valid.variant_id
+  WHERE voice.target_audio IS NOT NULL
+`
+let references = recordings extend {
+  temp wav = read_recording(recordings.target_audio)
+  (ref_vector, ref_windows) = speaker(references.wav, @batch<=32)
+  (ref_ecapa, ref_ecapa_windows) = second_speaker(references.wav, @batch<=32)
+}
+let embeddings = synthesis.takes extend {
+  (vector, windows) = speaker(synthesis.clips.audio, @batch<=32)
+  (ecapa, ecapa_windows) = second_speaker(synthesis.clips.audio, @batch<=32)
+  voice_drift = drift(embeddings.vector, embeddings.windows)
+}
+// A single optional target is shared by an ordered stream of takes for this voice.
+let scores = compare_speakers(
+  embeddings.prompt_id,
+  embeddings.seed,
+  embeddings.vector,
+  embeddings.ecapa,
+  embeddings.voice_drift,
+  references.ref_vector,
+  references.ref_ecapa cogroup by embeddings.variant_id == references.variant_id,
+  @key=["prompt_id", "seed"],
+)
+let repetitions = sql`
+  SELECT
+    voice.provider,
+    voice.revision,
+    voice.language,
+    voice.mode,
+    voice.speaker,
+    clip.prompt_id,
+    clip.vector
+  FROM ${embeddings} clip
+  JOIN ${inputs.eligible} voice
+    ON clip.variant_id = voice.variant_id
+`
+let stability = consistency(
+  repetitions.vector group by repetitions.provider,
+  repetitions.revision,
+  repetitions.language,
+  repetitions.mode,
+  repetitions.speaker,
+  repetitions.prompt_id,
+)

@@ -1,0 +1,16 @@
+[project]
+branch = "main"
+
+[python]
+
+[run.demo]
+targets = [
+  "pipeline.tlane:portfolios", "pipeline.tlane:scenarios", "pipeline.tlane:pf_stress_summary",
+  "pipeline.tlane:tail_risk_rank", "pipeline.tlane:book_risk"
+]
+
+[run.stress_test]
+targets = [
+  "pipeline.tlane:portfolios", "pipeline.tlane:scenarios", "pipeline.tlane:pf_stress_summary",
+  "pipeline.tlane:tail_risk_rank", "pipeline.tlane:book_risk"
+]

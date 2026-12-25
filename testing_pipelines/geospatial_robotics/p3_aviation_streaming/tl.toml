@@ -1,0 +1,37 @@
+[project]
+branch = "main"
+
+[run.demo]
+targets = [
+  "pipeline.tlane:flight_events",
+  "pipeline.tlane:airport_alerts",
+  "pipeline.tlane:assignments",
+  "pipeline.tlane:live_transponders",
+  "pipeline.tlane:sector_stream",
+  "pipeline.tlane:active_warnings",
+  "pipeline.tlane:flow_control",
+]
+
+[run.p3_sample_40]
+targets = ["pipeline.tlane:first_flights"]
+
+[run.p3_full_by_crash_resume]
+targets = ["pipeline.tlane:flight_events", "pipeline.tlane:airport_alerts"]
+
+[run.p3_sliced_refresh]
+targets = ["pipeline.tlane:flight_events.runway_slot_cost"]
+cache = "REFRESH pipeline.tlane:flight_events.runway_slot_cost WHERE airline = 'DAL'"
+
+[run.p3_full_refresh]
+targets = ["pipeline.tlane:flight_events.event_priority"]
+cache = "REFRESH pipeline.tlane:flight_events.event_priority"
+
+[run.p3_follow_live]
+targets = [
+  "pipeline.tlane:live_transponders",
+  "pipeline.tlane:sector_stream",
+  "pipeline.tlane:active_warnings",
+]
+
+[run.p3_feedback_loop]
+targets = ["pipeline.tlane:flow_control"]

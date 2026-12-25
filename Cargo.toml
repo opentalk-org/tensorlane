@@ -1,7 +1,93 @@
 [workspace]
-resolver = "3"
 members = [
-    "server",
-    "client",
-    "protocol",
+    "crates/rs-worker",
+    "crates/rs-worker-derive",
+    "crates/tl",
+    "crates/tl-core",
+    "crates/tl-api",
+    "crates/tl-graph",
+    "crates/tl-source",
+    "crates/tl-run",
+    "crates/tl-work",
+    "crates/tl-job",
+    "crates/tl-catalog",
+    "crates/tl-syntax",
+    "crates/tl-leaf",
+    "crates/tl-lsp",
+    "crates/tl-lang",
+    "crates/tl-plan",
+    "crates/tl-repo",
+    "crates/tl-storage",
+    "crates/tl-net",
+    "crates/tl-gc",
+    "crates/tl-db",
+    "crates/tl-columns",
+    "crates/tl-pack",
+    "crates/tl-stream",
+    "crates/tl-owner",
+    "crates/tl-table",
+    "crates/tl-history",
+    "crates/tl-assign",
+    "crates/tl-collect",
+    "crates/tl-store",
+    "crates/tl-sql",
+    "crates/tl-exec",
+    "crates/tl-coord",
+    "crates/tl-node",
+    "crates/tl-server",
+    "crates/tl-app",
+    "crates/tl-gateway",
+    "crates/tl-cli",
+    "crates/tl-client",
 ]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+tl-core = { path = "crates/tl-core" }
+tl-api = { path = "crates/tl-api" }
+tl-graph = { path = "crates/tl-graph" }
+tl-source = { path = "crates/tl-source" }
+tl-run = { path = "crates/tl-run" }
+tl-work = { path = "crates/tl-work" }
+tl-job = { path = "crates/tl-job" }
+tl-catalog = { path = "crates/tl-catalog" }
+tl-syntax = { path = "crates/tl-syntax" }
+tl-leaf = { path = "crates/tl-leaf" }
+tl-lsp = { path = "crates/tl-lsp" }
+tl-lang = { path = "crates/tl-lang" }
+tl-plan = { path = "crates/tl-plan" }
+tl-repo = { path = "crates/tl-repo" }
+tl-storage = { path = "crates/tl-storage" }
+tl-net = { path = "crates/tl-net" }
+tl-gc = { path = "crates/tl-gc" }
+tl-db = { path = "crates/tl-db" }
+tl-columns = { path = "crates/tl-columns" }
+tl-pack = { path = "crates/tl-pack" }
+tl-stream = { path = "crates/tl-stream" }
+tl-owner = { path = "crates/tl-owner" }
+tl-table = { path = "crates/tl-table" }
+tl-history = { path = "crates/tl-history" }
+tl-assign = { path = "crates/tl-assign" }
+tl-collect = { path = "crates/tl-collect" }
+tl-store = { path = "crates/tl-store" }
+tl-sql = { path = "crates/tl-sql" }
+tl-exec = { path = "crates/tl-exec" }
+tl-coord = { path = "crates/tl-coord" }
+tl-node = { path = "crates/tl-node" }
+tl-server = { path = "crates/tl-server" }
+tl-app = { path = "crates/tl-app" }
+tl-gateway = { path = "crates/tl-gateway" }
+arrow-array = "59"
+futures-core = "0.3"
+blake3 = "1.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+
+[profile.dev]
+debug = 0
+incremental = false

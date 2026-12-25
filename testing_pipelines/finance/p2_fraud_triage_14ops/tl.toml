@@ -1,0 +1,19 @@
+[project]
+branch = "main"
+
+[run.demo]
+targets = [
+  "pipeline.tlane:merchants", "pipeline.tlane:orders", "pipeline.tlane:line_items",
+  "pipeline.tlane:velocity_events", "pipeline.tlane:v_orders_enriched", "pipeline.tlane:v_merchant_rollup",
+  "pipeline.tlane:v_high_risk_queue", "pipeline.tlane:port_val", "pipeline.tlane:item_val"
+]
+
+[run.cold_run]
+targets = [
+  "pipeline.tlane:merchants", "pipeline.tlane:orders", "pipeline.tlane:line_items",
+  "pipeline.tlane:velocity_events", "pipeline.tlane:v_orders_enriched", "pipeline.tlane:v_merchant_rollup",
+  "pipeline.tlane:v_high_risk_queue", "pipeline.tlane:port_val", "pipeline.tlane:item_val"
+]
+
+[run.exploratory_vip_audit]
+targets = ["pipeline.tlane:orders.vip_audit"]

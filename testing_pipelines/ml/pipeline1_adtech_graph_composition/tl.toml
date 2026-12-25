@@ -1,0 +1,40 @@
+[project]
+branch = "main"
+
+[run.demo]
+targets = [
+  "pipeline.tlane:us_staged",
+  "pipeline.tlane:us_impressions",
+  "pipeline.tlane:us_conversions",
+  "pipeline.tlane:us_alerts",
+  "pipeline.tlane:us_triage",
+  "pipeline.tlane:us_state",
+  "pipeline.tlane:eu_staged",
+  "pipeline.tlane:eu_impressions",
+  "pipeline.tlane:eu_conversions",
+  "pipeline.tlane:eu_alerts",
+  "pipeline.tlane:eu_triage",
+  "pipeline.tlane:eu_state",
+  "pipeline.tlane:global_alerts",
+  "pipeline.tlane:us_roi",
+  "pipeline.tlane:live_alert_summary",
+]
+
+[run.phase1_attribution]
+targets = [
+  "pipeline.tlane:us_staged",
+  "pipeline.tlane:us_impressions",
+  "pipeline.tlane:us_conversions",
+  "pipeline.tlane:us_alerts",
+  "pipeline.tlane:us_triage",
+  "pipeline.tlane:us_state",
+  "pipeline.tlane:eu_staged",
+  "pipeline.tlane:eu_impressions",
+  "pipeline.tlane:eu_conversions",
+  "pipeline.tlane:eu_alerts",
+  "pipeline.tlane:eu_triage",
+  "pipeline.tlane:eu_state",
+  "pipeline.tlane:global_alerts",
+  "pipeline.tlane:us_roi",
+  "pipeline.tlane:live_alert_summary",
+]

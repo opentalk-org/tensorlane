@@ -1,0 +1,102 @@
+from "ops/documents.py" import generate_docs
+from "ops/pipeline.py" import (
+  mime_detect,
+  doc_type_classify,
+  extract_text,
+  detect_language,
+  enrich_metadata,
+  chunk_document,
+  clean_chunk_v1 as clean_chunk,
+  clean_chunk_v2,
+  count_tokens,
+  embed_chunks,
+  score_quality,
+  assign_tier,
+  corpus_stats,
+  shingle_signature,
+)
+
+type Document {
+  id: str
+  title: str
+  size_bytes: int
+}
+type EnrichedMetadata {
+  domain: str
+  author_tier: str
+  priority_weight: float
+  lang_tag: str
+}
+type DocChunk {
+  doc_id: str
+  chunk_idx: int
+  doc_type: str
+  doc_title: str
+  raw_chunk: str
+}
+type ChunkStatsRow {
+  token_count: int
+  quality: float
+  tier: str
+}
+type CorpusStats {
+  total_chunks: int
+  total_tokens: int
+  avg_quality: float
+  tiers: list[TierCount]
+}
+type TierCount {
+  tier: str,
+  count: int
+}
+type DocumentHeader {
+  suffix: str,
+  header: bytes
+}
+type Embedding {
+  vector: list[float]
+}
+
+let (catalog, headers, bodies) = generate_docs(0, 260, 42)
+let docs = catalog extend {
+  mime = mime_detect(headers.suffix, headers.header)
+  doc_type = doc_type_classify(docs.mime, catalog.size_bytes)
+  text = extract_text(bodies.value, docs.mime)
+  lang = detect_language(docs.text)
+}
+let meta = enrich_metadata(docs.title, docs.doc_type, docs.lang)
+let chunks = chunk_document(docs.id, docs.text, docs.doc_type, docs.title, @key="chunk_idx") extend {
+  cleaned = clean_chunk(chunks.raw_chunk)
+  token_count = count_tokens(chunks.cleaned)
+  quality = score_quality(chunks.cleaned, chunks.token_count, embeddings.vector)
+  tier = assign_tier(chunks.quality, chunks.token_count)
+  shingle_sig = shingle_signature(chunks.cleaned)
+}
+let revised_chunks = clean_chunk_v2(chunks.raw_chunk)
+let embeddings = embed_chunks(chunks.cleaned, @batch<=32)
+let high_quality_chunks = sql`
+  SELECT
+    chunk.doc_id,
+    chunk.chunk_idx,
+    doc.doc_type,
+    doc.lang,
+    chunk.token_count,
+    chunk.quality,
+    chunk.tier
+  FROM ${chunks} chunk
+  JOIN ${docs} doc
+    ON chunk.doc_id=doc.id
+  WHERE chunk.quality>=0.40 AND chunk.token_count>=10
+`
+let doc_rollup = sql`
+  SELECT
+    doc_id,
+    COUNT(*) AS chunk_count,
+    SUM(token_count) AS total_tokens,
+    AVG(quality) AS avg_quality
+  FROM ${chunks}
+  GROUP BY doc_id
+`
+let stats_val = corpus_stats(chunks pick { token_count, quality, tier } group all)
+
+tune enrich_metadata { concurrency = 12 }

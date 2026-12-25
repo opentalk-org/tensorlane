@@ -1,0 +1,89 @@
+from "ops/inputs.py" import (make_tickets)
+from "ops/leaves.py" import (
+  ingest_normalize,
+  scrub_pii,
+  detect_spam,
+  classify_ticket,
+  route_team,
+  assign_priority,
+  estimate_sla_mins,
+  extract_tags,
+  normalize_tag,
+  kb_lookup,
+  draft_reply,
+  audit_reclassification,
+  team_ticket_counter,
+)
+
+type Ticket {
+  key id: str
+  subject: str
+  body: str
+  customer_tier: str
+}
+type NormalizedTicket {
+  subject: str
+  body: str
+  tier: str
+  char_len: int
+}
+type TicketClassification {
+  category: str
+  team: str
+  confidence: float
+}
+type TicketTag {
+  ticket_id: str
+  raw_tag: str
+  team: str
+}
+type TicketStreamRow {
+  id: str
+  is_spam: bool
+  team: str
+  priority: str
+}
+type TeamCounterEvent {
+  id: str
+  ticket_id: str
+  running_total: int
+  running_high_pri: int
+}
+
+let incoming = make_tickets(0, 30, 7, 0.15, @key="id")
+let norm = ingest_normalize(incoming.subject, incoming.body, incoming.customer_tier)
+let cleaned = incoming extend {
+  clean_text = scrub_pii(norm)
+  is_spam = detect_spam(cleaned.clean_text)
+}
+fn triage(source, revised) {
+  let classification = classify_ticket(source.clean_text, revised)
+  let enriched = source extend {
+    team = route_team(classification)
+    priority = assign_priority(classification, source.customer_tier, source.clean_text)
+    sla_mins = estimate_sla_mins(enriched.priority, source.customer_tier)
+    kb_article = kb_lookup(source.clean_text, classification, enriched.priority)
+    draft = draft_reply(enriched.kb_article, enriched.priority, enriched.team)
+    audit = audit_reclassification(enriched.team, enriched.priority, enriched.sla_mins)
+  }
+  let tagged = extract_tags(source.id, source.clean_text, classification, @key="raw_tag") extend {
+    slug = normalize_tag(tagged.raw_tag)
+  }
+  let counts = team_ticket_counter(enriched group by enriched.team, @key="ticket_id")
+  let active = sql`SELECT id, team, priority, sla_mins, kb_article, draft FROM ${enriched} WHERE NOT is_spam`
+  let alerts = sql`
+    SELECT
+      id,
+      team,
+      priority,
+      sla_mins,
+      kb_article
+    FROM ${active}
+    WHERE priority IN ('P0','P1') AND sla_mins <= 60
+  `
+  return (enriched, tagged, counts, active, alerts)
+}
+let (tickets, tags, team_counts, active_triage, sla_alerts) = triage(cleaned, false)
+let (updated, new_tags, new_counts, reclassified, new_alerts) = triage(cleaned, true)
+
+tune kb_lookup { concurrency = 8 }

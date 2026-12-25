@@ -1,0 +1,29 @@
+[project]
+branch = "main"
+
+[run.demo]
+targets = [
+  "pipeline.tlane:parcels",
+  "pipeline.tlane:raw_res",
+  "pipeline.tlane:orders",
+  "pipeline.tlane:legs",
+  "pipeline.tlane:leg_summary",
+]
+
+[run.subtest1_skewed]
+targets = ["pipeline.tlane:parcels", "pipeline.tlane:raw_res"]
+
+[run.subtest2_oom]
+targets = ["pipeline.tlane:oom_out", "pipeline.tlane:ds_out"]
+
+[run.subtest3a_flaky_crash]
+targets = ["pipeline.tlane:flaky"]
+
+[run.subtest3b_perm_crash]
+targets = ["pipeline.tlane:permanent"]
+
+[run.subtest4_timeout]
+targets = ["pipeline.tlane:timed"]
+
+[run.tight_pool_dag]
+targets = ["pipeline.tlane:orders", "pipeline.tlane:legs", "pipeline.tlane:leg_summary"]

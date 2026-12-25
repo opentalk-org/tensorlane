@@ -1,0 +1,450 @@
+{
+  "name": "tensorlane",
+  "displayName": "Tensorlane",
+  "version": "0.2.19",
+  "private": true,
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "main": "./extension.js",
+  "activationEvents": [
+    "onLanguage:tlane"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "tlane",
+        "aliases": [
+          "Tensorlane"
+        ],
+        "extensions": [
+          ".tlane"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "semanticTokenTypes": [
+      {
+        "id": "table",
+        "superType": "class",
+        "description": "Pipeline table"
+      },
+      {
+        "id": "temp",
+        "superType": "class",
+        "description": "Ephemeral output"
+      },
+      {
+        "id": "op",
+        "superType": "function",
+        "description": "Worker operation"
+      },
+      {
+        "id": "actor",
+        "superType": "class",
+        "description": "Actor instance"
+      },
+      {
+        "id": "loop",
+        "superType": "namespace",
+        "description": "Loop output namespace"
+      },
+      {
+        "id": "tune",
+        "superType": "property",
+        "description": "Runtime tuning key"
+      },
+      {
+        "id": "sqlKeyword",
+        "superType": "keyword",
+        "description": "SQL keyword"
+      },
+      {
+        "id": "sqlFunction",
+        "superType": "function",
+        "description": "SQL function"
+      },
+      {
+        "id": "constantTable",
+        "superType": "variable",
+        "description": "Literal or global result"
+      },
+      {
+        "id": "sqlColumn",
+        "superType": "property",
+        "description": "SQL column"
+      },
+      {
+        "id": "storageKeyword",
+        "superType": "keyword",
+        "description": "Declaration or SQL template keyword"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "tlane",
+        "scopeName": "source.tlane",
+        "path": "./syntax.json",
+        "embeddedLanguages": {
+          "meta.embedded.block.sql": "sql",
+          "meta.embedded.inline.tlane": "tlane"
+        }
+      }
+    ],
+    "snippets": [
+      {
+        "language": "tlane",
+        "path": "./snippets.json"
+      }
+    ],
+    "configuration": {
+      "title": "Tensorlane",
+      "properties": {
+        "tensorlane.executable": {
+          "type": "string",
+          "default": "tl",
+          "scope": "machine",
+          "description": "CLI name or absolute path on the extension host. Changing this restarts the server."
+        },
+        "tensorlane.hoverRows": {
+          "type": "boolean",
+          "default": true,
+          "scope": "machine",
+          "description": "Show a bounded sample when the stored result is verified against the plan and branch head."
+        },
+        "tensorlane.autoPlan": {
+          "type": "boolean",
+          "default": true,
+          "scope": "machine",
+          "description": "Automatically plan saved pipelines using the configured local store. This can initialize a store and start a local owner."
+        },
+        "tensorlane.sourceControl": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show the active saved plan in Source Control and review changes against the run at the data branch head."
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "tensorlane.tagRun",
+        "title": "Pin and Tag Run",
+        "category": "Tensorlane",
+        "icon": "$(tag)"
+      },
+      {
+        "command": "tensorlane.failures",
+        "title": "Browse Failed Runs",
+        "category": "Tensorlane",
+        "icon": "$(history)"
+      },
+      {
+        "command": "tensorlane.tags",
+        "title": "Browse Tagged Runs",
+        "category": "Tensorlane",
+        "icon": "$(tag)"
+      },
+      {
+        "command": "tensorlane.restart",
+        "title": "Restart Language Server",
+        "category": "Tensorlane"
+      },
+      {
+        "command": "tensorlane.graph",
+        "title": "Show Pipeline Graph",
+        "category": "Tensorlane",
+        "icon": "$(type-hierarchy)"
+      },
+      {
+        "command": "tensorlane.connect",
+        "title": "Connect Workbench",
+        "category": "Tensorlane"
+      },
+      {
+        "command": "tensorlane.disconnect",
+        "title": "Disconnect Workbench",
+        "category": "Tensorlane",
+        "icon": "$(debug-disconnect)"
+      },
+      {
+        "command": "tensorlane.refresh",
+        "title": "Refresh Project",
+        "category": "Tensorlane",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "tensorlane.select",
+        "title": "Select Branch or Commit",
+        "category": "Tensorlane",
+        "icon": "$(git-branch)"
+      },
+      {
+        "command": "tensorlane.inspect",
+        "title": "Inspect Stored Table",
+        "category": "Tensorlane"
+      },
+      {
+        "command": "tensorlane.check",
+        "title": "Check Project",
+        "category": "Tensorlane"
+      },
+      {
+        "command": "tensorlane.codegen",
+        "title": "Generate Types and Check",
+        "category": "Tensorlane"
+      },
+      {
+        "command": "tensorlane.plan",
+        "title": "Plan Target",
+        "category": "Tensorlane"
+      },
+      {
+        "command": "tensorlane.preview",
+        "title": "Preview in Temporary Store…",
+        "category": "Tensorlane",
+        "icon": "$(beaker)"
+      },
+      {
+        "command": "tensorlane.run",
+        "title": "Run Target",
+        "category": "Tensorlane"
+      },
+      {
+        "command": "tensorlane.retry",
+        "title": "Retry Run",
+        "category": "Tensorlane"
+      },
+      {
+        "command": "tensorlane.cancel",
+        "title": "Cancel Run",
+        "category": "Tensorlane"
+      },
+      {
+        "command": "tensorlane.sql",
+        "title": "Inspect Table and Query SQL",
+        "category": "Tensorlane"
+      },
+      {
+        "command": "tensorlane.diff",
+        "title": "Show Plan Diff",
+        "category": "Tensorlane",
+        "icon": "$(diff)"
+      },
+      {
+        "command": "tensorlane.open",
+        "title": "Open Pipeline",
+        "category": "Tensorlane",
+        "icon": "$(go-to-file)"
+      },
+      {
+        "command": "tensorlane.inspectTable",
+        "title": "Inspect Stored Rows",
+        "category": "Tensorlane",
+        "icon": "$(table)"
+      },
+      {
+        "command": "tensorlane.planTable",
+        "title": "Explain",
+        "category": "Tensorlane",
+        "icon": "$(question)"
+      },
+      {
+        "command": "tensorlane.runTable",
+        "title": "Run Target…",
+        "category": "Tensorlane",
+        "icon": "$(play)"
+      },
+      {
+        "command": "tensorlane.force",
+        "title": "Refresh Target…",
+        "category": "Tensorlane"
+      },
+      {
+        "command": "tensorlane.runChanges",
+        "title": "Run Pipeline with Message…",
+        "icon": "$(play)",
+        "category": "Tensorlane"
+      },
+      {
+        "command": "tensorlane.replan",
+        "title": "Refresh Plan",
+        "icon": "$(refresh)",
+        "category": "Tensorlane"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "tensorlane.graph",
+          "when": "resourceLangId == tlane",
+          "group": "navigation"
+        },
+        {
+          "command": "tensorlane.diff",
+          "when": "resourceLangId == tlane",
+          "group": "navigation"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "tensorlane.plan",
+          "when": "tensorlane.planAvailable"
+        },
+        {
+          "command": "tensorlane.run",
+          "when": "tensorlane.runAvailable"
+        },
+        {
+          "command": "tensorlane.retry",
+          "when": "tensorlane.retryAvailable"
+        },
+        {
+          "command": "tensorlane.cancel",
+          "when": "tensorlane.cancelAvailable"
+        },
+        {
+          "command": "tensorlane.sql",
+          "when": "tensorlane.sqlAvailable"
+        },
+        {
+          "command": "tensorlane.inspectTable",
+          "when": "false"
+        },
+        {
+          "command": "tensorlane.planTable",
+          "when": "false"
+        },
+        {
+          "command": "tensorlane.runTable",
+          "when": "false"
+        },
+        {
+          "command": "tensorlane.force",
+          "when": "false"
+        }
+      ],
+      "scm/title": [
+        {
+          "command": "tensorlane.runChanges",
+          "group": "navigation",
+          "when": "scmProvider == tensorlane"
+        },
+        {
+          "command": "tensorlane.replan",
+          "group": "navigation",
+          "when": "scmProvider == tensorlane"
+        }
+      ],
+      "scm/resourceState/context": [
+        {
+          "command": "tensorlane.runTable",
+          "group": "inline@1",
+          "when": "scmProvider == tensorlane && scmResourceState == stored"
+        },
+        {
+          "command": "tensorlane.planTable",
+          "group": "inline@2",
+          "when": "scmProvider == tensorlane && scmResourceState == stored"
+        },
+        {
+          "command": "tensorlane.inspectTable",
+          "group": "inspect",
+          "when": "scmProvider == tensorlane && scmResourceState == stored"
+        },
+        {
+          "command": "tensorlane.force",
+          "group": "actions",
+          "when": "scmProvider == tensorlane && scmResourceState == stored"
+        }
+      ]
+    },
+    "problemMatchers": [
+      {
+        "name": "tensorlane",
+        "owner": "tensorlane",
+        "fileLocation": [
+          "relative",
+          "${workspaceFolder}"
+        ],
+        "pattern": {
+          "regexp": "^(.+?\\.tlane):(\\d+):(\\d+):?\\s*(.*)$",
+          "file": 1,
+          "line": 2,
+          "column": 3,
+          "message": 4
+        }
+      }
+    ],
+    "semanticTokenScopes": [
+      {
+        "language": "tlane",
+        "scopes": {
+          "table": [
+            "entity.name.class.tlane"
+          ],
+          "temp": [
+            "entity.name.class.tlane"
+          ],
+          "op": [
+            "entity.name.function.tlane"
+          ],
+          "actor": [
+            "entity.name.type.tlane"
+          ],
+          "tune": [
+            "variable.parameter.tlane"
+          ],
+          "loop": [
+            "entity.name.class.tlane"
+          ],
+          "sqlKeyword": [
+            "keyword.other.DML.sql"
+          ],
+          "sqlFunction": [
+            "support.function.sql"
+          ],
+          "constantTable": [
+            "variable.other.constant.tlane"
+          ],
+          "sqlColumn": [
+            "source.sql"
+          ],
+          "storageKeyword": [
+            "storage.type.tlane"
+          ]
+        }
+      }
+    ]
+  },
+  "dependencies": {
+    "vscode-languageclient": "9.0.1"
+  },
+  "description": "Write and run Tensorlane pipelines. Explore stored tables, inspect cache decisions and debug failed runs.",
+  "publisher": "tensorlane",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    }
+  },
+  "scripts": {
+    "prepare": "node prepare.js",
+    "vscode:prepublish": "node prepare.js",
+    "test": "node prepare.js && node ../tests/launch.mjs && node ../tests/editor.mjs && node ../tests/webview.mjs && node ../tests/tokens.mjs && node ../tests/embedded.mjs",
+    "install:local": "node install.js"
+  },
+  "files": [
+    "README.md",
+    "extension.js",
+    "launch.js",
+    "runtime.js",
+    "language-configuration.json",
+    "snippets.json",
+    "syntax.json",
+    "media/**",
+    "node_modules/**",
+    "src/**"
+  ],
+  "extensionKind": [
+    "workspace"
+  ]
+}

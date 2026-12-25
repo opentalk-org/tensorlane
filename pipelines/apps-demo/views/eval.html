@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Tensorlane Static View — Audio Eval</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 24px; background: #0f1115; color: #e6edf3; }
+    h1 { font-size: 1.25rem; margin: 0 0 12px; }
+    .bar { display: flex; gap: 12px; align-items: center; margin-bottom: 16px; }
+    button { background: #1f6feb; color: #fff; border: 0; border-radius: 6px; padding: 6px 12px; cursor: pointer; }
+    table { width: 100%; border-collapse: collapse; margin-top: 12px; }
+    th, td { border-bottom: 1px solid #262c36; padding: 8px; text-align: left; }
+    .badge { font-size: 0.8rem; padding: 2px 8px; border-radius: 999px; background: #1c2128; }
+  </style>
+</head>
+<body>
+  <h1>Audio Eval — Static View (via /tl.js)</h1>
+  <div class="bar">
+    <button id="refresh">Refresh</button>
+    <button id="follow">Follow live</button>
+    <span id="status" class="badge">Loading…</span>
+  </div>
+  <h2>Leaderboard</h2>
+  <table id="board"><thead><tr><th>Model</th><th>Votes</th><th>Mean MOS</th></tr></thead><tbody></tbody></table>
+  <h2>Rendered Clips</h2>
+  <table id="clips"><thead><tr><th>ID</th><th>Model</th><th>Prompt</th><th>RMS</th><th>Audio</th></tr></thead><tbody></tbody></table>
+  <script src="/tl.js"></script>
+  <script>
+    const db = tl.connect();
+    const statusEl = document.getElementById('status');
+    let following = null;
+    async function load() {
+      statusEl.textContent = 'Querying…';
+      const board = await db.sql('SELECT model, votes, mean_mos FROM "pipeline.tlane:leaderboard"').all();
+      document.querySelector('#board tbody').innerHTML = board.map(r =>
+        `<tr><td>${r.model}</td><td>${r.votes}</td><td>${r.mean_mos == null ? '-' : Number(r.mean_mos).toFixed(2)}</td></tr>`
+      ).join('');
+      const clips = await db.sql('SELECT id, model, prompt, rms, audio FROM "pipeline.tlane:rendered" ORDER BY id').all();
+      const tbody = document.querySelector('#clips tbody');
+      tbody.innerHTML = clips.map(r => {
+        const audio = r.audio ? '<audio controls></audio>' : '—';
+        return `<tr><td>${r.id}</td><td>${r.model}</td><td>${r.prompt}</td><td>${Number(r.rms).toFixed(3)}</td><td>${audio}</td></tr>`;
+      }).join('');
+      const files = clips.map(r => r.audio).filter(Boolean);
+      tbody.querySelectorAll('audio').forEach(async (el, i) => { el.src = await db.files.url(files[i]); });
+      statusEl.textContent = `Loaded ${clips.length} clips`;
+    }
+    document.getElementById('refresh').onclick = load;
+    document.getElementById('follow').onclick = async () => {
+      if (following) { following.abort(); following = null; statusEl.textContent = 'Live paused'; return; }
+      const { signal } = following = new AbortController();
+      statusEl.textContent = 'Following live votes…';
+      try {
+        const [{ commit }] = await db.log({ limit: 1 });
+        for await (const change of db.table('pipeline.tlane:votes').watch({ since: commit, signal })) await load();
+      } catch (err) { if (!signal.aborted) statusEl.textContent = 'Error: ' + err.message; }
+    };
+    load().catch(err => { statusEl.textContent = 'Error: ' + err.message; });
+  </script>
+</body>
+</html>

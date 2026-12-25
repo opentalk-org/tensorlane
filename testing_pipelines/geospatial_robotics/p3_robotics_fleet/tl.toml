@@ -1,0 +1,45 @@
+[project]
+branch = "main"
+
+[run.demo]
+targets = [
+  "pipeline.tlane:fleet_events",
+  "pipeline.tlane:zone_summary",
+  "pipeline.tlane:fleet_health_val",
+  "pipeline.tlane:allocations",
+  "pipeline.tlane:high_risk_slice",
+  "pipeline.tlane:dispatch_log",
+  "pipeline.tlane:live_alerts",
+]
+
+[run.p3_limit60_sample]
+targets = ["pipeline.tlane:first_events"]
+
+[run.p3_full_3k]
+targets = [
+  "pipeline.tlane:lidar_adapted",
+  "pipeline.tlane:vision_adapted",
+  "pipeline.tlane:override_adapted",
+  "pipeline.tlane:fleet_events",
+  "pipeline.tlane:zone_summary",
+  "pipeline.tlane:fleet_health_val",
+]
+
+[run.p3_keep_refactored_risk]
+targets = ["pipeline.tlane:lidar_adapted", "pipeline.tlane:fleet_events", "pipeline.tlane:zone_summary"]
+# Requires a previous successful run of demo and a verified equivalent implementation.
+cache = "KEEP ops/leaves.py:obstacle_risk_batch"
+
+[run.p3_sliced_refresh]
+targets = ["pipeline.tlane:fleet_events"]
+cache = "REFRESH pipeline.tlane:fleet_events WHERE risk_score >= 0.70"
+
+[run.p3_whole_refresh]
+targets = ["pipeline.tlane:battery"]
+cache = "REFRESH pipeline.tlane:battery"
+
+[run.p3_live_follow]
+targets = ["pipeline.tlane:live_missions", "pipeline.tlane:live_alerts"]
+
+[run.p3_post_follow_dispatch]
+targets = ["pipeline.tlane:dispatch_log"]

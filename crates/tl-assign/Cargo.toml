@@ -1,0 +1,32 @@
+[package]
+name = "tl-assign"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+tl-catalog.workspace = true
+tl-columns.workspace = true
+tl-core.workspace = true
+tl-db.workspace = true
+tl-graph.workspace = true
+tl-history.workspace = true
+tl-owner.workspace = true
+tl-pack.workspace = true
+tl-run.workspace = true
+tl-storage.workspace = true
+tl-stream.workspace = true
+tl-table.workspace = true
+tl-work.workspace = true
+arrow-array.workspace = true
+
+uuid = {version = "1", features = ["v4"]}
+tokio = {version="1", features=["rt","sync"]}
+arrow-select="59"
+blake3.workspace = true
+futures="0.3"
+bytes="1"
+tempfile="3"
+[dev-dependencies]
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+tokio = {version="1",features=["rt-multi-thread","macros"]}

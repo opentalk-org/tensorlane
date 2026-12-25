@@ -1,0 +1,11 @@
+[project]
+branch = "main"
+
+[run.all]
+targets = ["pipeline.tlane:leaderboard"]
+
+[app.rater]
+entry = "apps/rater/app.py"
+read = ["pipeline.tlane:clips", "pipeline.tlane:rendered", "pipeline.tlane:leaderboard"]
+write = ["pipeline.tlane:votes", "pipeline.tlane:recordings"]
+allowed_origins = ["http://127.0.0.1:8080"]

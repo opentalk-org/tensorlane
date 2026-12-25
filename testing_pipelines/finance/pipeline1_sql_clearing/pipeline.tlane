@@ -1,0 +1,275 @@
+from "ops/ledger.py" import risk_classify, expand_ledger_legs
+
+type Account {
+  key id: str
+  tier: str
+  credit_limit: int
+}
+type FxRate {
+  key id: str
+  usd_rate_bps: int
+}
+type Adjustment {
+  key id: str
+  account_id: str
+  currency: str
+  signed_cents: int
+}
+type Trade {
+  key id: str
+  buyer_id: str
+  seller_id: str
+  notional_cents: int
+  currency: str
+  fee_tier: str
+}
+type RiskInfo {
+  trade_id: str
+  fee_cents: int
+  risk_band: str
+}
+type LedgerLeg {
+  key id: str
+  trade_id: str
+  account_id: str
+  counterparty_id: str
+  leg_type: str
+  currency: str
+  signed_cents: int
+  abs_cents: int
+}
+
+let trades: Trade = [
+  {
+    id: "T01",
+    buyer_id: "ACC_A",
+    seller_id: "ACC_B",
+    notional_cents: 120000,
+    currency: "USD",
+    fee_tier: "STD",
+  },
+  {
+    id: "T02",
+    buyer_id: "ACC_B",
+    seller_id: "ACC_A",
+    notional_cents: 80000,
+    currency: "USD",
+    fee_tier: "VIP",
+  },
+  {
+    id: "T03",
+    buyer_id: "ACC_C",
+    seller_id: "ACC_D",
+    notional_cents: 60000,
+    currency: "EUR",
+    fee_tier: "RETAIL",
+  },
+  {
+    id: "T04",
+    buyer_id: "ACC_D",
+    seller_id: "ACC_C",
+    notional_cents: 30000,
+    currency: "GBP",
+    fee_tier: "VIP",
+  },
+  {
+    id: "T05",
+    buyer_id: "ACC_A",
+    seller_id: "ACC_C",
+    notional_cents: 250000,
+    currency: "EUR",
+    fee_tier: "STD",
+  },
+  {
+    id: "T06",
+    buyer_id: "ACC_B",
+    seller_id: "ACC_D",
+    notional_cents: 1000000,
+    currency: "JPY",
+    fee_tier: "STD",
+  },
+  {
+    id: "T07",
+    buyer_id: "ACC_C",
+    seller_id: "ACC_A",
+    notional_cents: 15000,
+    currency: "USD",
+    fee_tier: "RETAIL",
+  },
+  {
+    id: "T08",
+    buyer_id: "ACC_A",
+    seller_id: "ACC_D",
+    notional_cents: 95000,
+    currency: "GBP",
+    fee_tier: "VIP",
+  },
+]
+let accounts: Account = [
+  { id: "ACC_A", tier: "INST", credit_limit: 200000 },
+  { id: "ACC_B", tier: "INST", credit_limit: 150000 },
+  { id: "ACC_C", tier: "RETAIL", credit_limit: 50000 },
+  { id: "ACC_D", tier: "VIP", credit_limit: 500000 },
+  { id: "CLEARING_HOUSE", tier: "HOUSE", credit_limit: 10000000 },
+]
+let fx_rates: FxRate = [
+  { id: "USD", usd_rate_bps: 10000 },
+  { id: "EUR", usd_rate_bps: 11000 },
+  { id: "GBP", usd_rate_bps: 12500 },
+  { id: "JPY", usd_rate_bps: 67 },
+]
+let adjustments: Adjustment = [
+  { id: "ADJ1", account_id: "ACC_A", currency: "USD", signed_cents: 5000 },
+  { id: "ADJ2", account_id: "CLEARING_HOUSE", currency: "USD", signed_cents: -5000 },
+  { id: "ADJ3", account_id: "ACC_C", currency: "EUR", signed_cents: -10000 },
+  { id: "ADJ4", account_id: "CLEARING_HOUSE", currency: "EUR", signed_cents: 10000 },
+]
+let risk_info = risk_classify(trades.id, trades.notional_cents, trades.fee_tier)
+let ledger_legs = expand_ledger_legs(
+  trades.id,
+  trades.buyer_id,
+  trades.seller_id,
+  trades.notional_cents,
+  trades.currency,
+  risk_info.fee_cents,
+  @key="id",
+)
+// Convert principal and fees independently on both sides. Converting the
+// buyer's gross debit in one step could create a penny for fractional FX.
+let enriched_legs = sql`
+  WITH converted AS (
+    SELECT
+      leg.id,
+      leg.trade_id,
+      leg.account_id,
+      leg.counterparty_id,
+      leg.leg_type,
+      leg.currency,
+      acct.tier AS account_tier,
+      acct.credit_limit,
+      risk.risk_band,
+      CASE
+        WHEN leg.leg_type = 'BUY' THEN -((trade.notional_cents * fx.usd_rate_bps) / 10000) - ((risk.fee_cents
+              * fx.usd_rate_bps) / 10000)
+        ELSE (leg.signed_cents * fx.usd_rate_bps) / 10000
+      END AS signed_usd_cents
+    FROM ${ledger_legs} leg
+    INNER JOIN ${fx_rates} fx
+      ON leg.currency = fx.id
+    INNER JOIN ${trades} trade
+      ON leg.trade_id = trade.id
+    INNER JOIN ${risk_info} risk
+      ON leg.trade_id = risk.trade_id
+    LEFT JOIN ${accounts} acct
+      ON leg.account_id = acct.id
+  )
+  SELECT
+    id,
+    trade_id,
+    account_id,
+    counterparty_id,
+    leg_type,
+    currency,
+    signed_usd_cents,
+    ABS(signed_usd_cents) AS abs_usd_cents,
+    account_tier,
+    credit_limit,
+    risk_band
+  FROM converted
+`
+let trade_postings = sql`
+  SELECT
+    'LEG:' || id AS id,
+    account_id,
+    counterparty_id,
+    currency,
+    signed_usd_cents,
+    abs_usd_cents,
+    'TRADE' AS source_kind
+  FROM ${enriched_legs}
+`
+let adj_postings = sql`
+  SELECT
+    'ADJ:' || adj.id AS id,
+    adj.account_id,
+    'MANUAL' AS counterparty_id,
+    adj.currency,
+    CAST((adj.signed_cents * fx.usd_rate_bps) / 10000 AS BIGINT) AS signed_usd_cents,
+    CAST(ABS((adj.signed_cents * fx.usd_rate_bps) / 10000) AS BIGINT) AS abs_usd_cents,
+    'ADJUSTMENT' AS source_kind
+  FROM ${adjustments} adj
+  INNER JOIN ${fx_rates} fx
+    ON adj.currency = fx.id
+`
+let all_postings = [...trade_postings, ...adj_postings]
+let wash_trade_pairs = sql`
+  SELECT
+    t1.id || '__' || t2.id AS id,
+    t1.id AS trade_a,
+    t2.id AS trade_b,
+    (t1.notional_cents * fx1.usd_rate_bps) / 10000 + (t2.notional_cents * fx2.usd_rate_bps) / 10000 AS
+      combined_notional_usd_cents
+  FROM ${trades} t1
+  INNER JOIN ${trades} t2
+    ON t1.buyer_id = t2.seller_id
+      AND t1.seller_id = t2.buyer_id
+      AND t1.id < t2.id
+  INNER JOIN ${fx_rates} fx1
+    ON t1.currency = fx1.id
+  INNER JOIN ${fx_rates} fx2
+    ON t2.currency = fx2.id
+`
+let account_balances = sql`
+  SELECT
+    account_id,
+    SUM(signed_usd_cents) AS net_usd_cents,
+    SUM(abs_usd_cents) AS gross_usd_cents,
+    COUNT(DISTINCT counterparty_id) AS distinct_cps,
+    COUNT(*) AS posting_count
+  FROM ${all_postings}
+  GROUP BY account_id
+  HAVING SUM(signed_usd_cents) <> 0
+`
+let ranked_postings = sql`
+  WITH base AS (
+    SELECT
+      id,
+      account_id,
+      signed_usd_cents,
+      abs_usd_cents
+    FROM ${all_postings}
+  )
+  SELECT
+    id,
+    account_id,
+    signed_usd_cents,
+    ROW_NUMBER() OVER (PARTITION BY account_id ORDER BY abs_usd_cents DESC, id ASC) AS abs_rank,
+    SUM(signed_usd_cents) OVER ( PARTITION BY account_id ORDER BY id ASC ROWS BETWEEN UNBOUNDED PRECEDING AND
+        CURRENT ROW ) AS running_net_usd_cents
+  FROM base
+`
+let risk_alerts = sql`
+  SELECT
+    bal.account_id,
+    bal.net_usd_cents,
+    acct.credit_limit,
+    CASE
+      WHEN acct.credit_limit IS NULL THEN 'ORPHAN_ACCOUNT'
+      ELSE 'LIMIT_BREACH'
+    END AS alert_reason
+  FROM ${account_balances} bal
+  LEFT JOIN ${accounts} acct
+    ON bal.account_id = acct.id
+  WHERE acct.credit_limit IS NULL OR (-bal.net_usd_cents > acct.credit_limit)
+`
+let min_usd_cents = 50000
+let ccy = "EUR"
+let high_val_stored = sql`
+  SELECT
+    id,
+    account_id,
+    currency,
+    abs_usd_cents
+  FROM ${all_postings}
+  WHERE abs_usd_cents >= ${min_usd_cents} AND currency = ${ccy}
+`

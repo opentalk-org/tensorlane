@@ -1,0 +1,46 @@
+from "ops/pipeline.py" import make_shipments, make_manifest, compute_risk, summarize_manifest, assign_tier, expand_legs, total_fleet_weight
+
+type Shipment {
+  key id: str
+  weight_kg: float
+  distance_km: float
+}
+type ShipmentLeg {
+  id: str
+  ship_id: str
+  leg: str
+  alloc_kg: float
+}
+
+let input_rows = make_shipments(12, @key="id")
+let manifests = make_manifest(input_rows.id)
+let shipments = input_rows extend {
+  risk_score = compute_risk(input_rows.weight_kg, input_rows.distance_km)
+  manifest_summary = summarize_manifest(manifests.value)
+  priority_tier = assign_tier(shipments.risk_score)
+}
+let shipment_legs = expand_legs(shipments.id, shipments.weight_kg, @key="id")
+let high_risk_shipments = sql`
+  SELECT
+    id,
+    weight_kg,
+    risk_score,
+    priority_tier
+  FROM ${shipments}
+  WHERE risk_score >= 10.0
+`
+let live_tier_counts = sql`
+  SELECT
+    priority_tier AS tier,
+    COUNT(*) AS n
+  FROM ${shipments}
+  GROUP BY priority_tier
+`
+let fleet_total = total_fleet_weight(shipments.weight_kg group all)
+// Explicitly select this probe to exercise a rejected shipment.
+let bad = [{ id: "ship_bad", weight_kg: -5.0, distance_km: 200.0 }]
+let with_invalid = [...input_rows, ...bad] extend {
+  risk_score = compute_risk(with_invalid.weight_kg, with_invalid.distance_km)
+}
+
+tune compute_risk, summarize_manifest, assign_tier { retries = 1 }

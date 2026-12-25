@@ -1,0 +1,30 @@
+[project]
+branch = "main"
+
+[python]
+lockfile = "uv.lock"
+
+[run.demo]
+targets = [
+  "pipeline.tlane:epoch_metrics",
+  "pipeline.tlane:ckpts",
+  "pipeline.tlane:states",
+  "pipeline.tlane:verified",
+  "pipeline.tlane:train_summary",
+]
+
+[run.resume]
+targets = [
+  "pipeline.tlane:replay_metrics",
+  "pipeline.tlane:replay_ckpts",
+  "pipeline.tlane:replay_verified",
+  "pipeline.tlane:replay_summary",
+  "pipeline.tlane:after_resume",
+]
+
+[run.interrupted]
+targets = [
+  "pipeline.tlane:partial",
+  "pipeline.tlane:interrupted",
+  "pipeline.tlane:progress",
+]

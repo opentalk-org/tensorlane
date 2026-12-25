@@ -1,0 +1,42 @@
+[package]
+name = "tl"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tl-server.workspace = true
+tl-app.workspace = true
+tl-gateway.workspace = true
+tl-node.workspace = true
+tl-cli = { path = "../tl-cli" }
+
+[dev-dependencies]
+tl-syntax.workspace = true
+blake3.workspace = true
+serde_json.workspace = true
+tl-catalog.workspace = true
+tl-job.workspace = true
+tl-work.workspace = true
+tl-plan.workspace = true
+tl-gc.workspace = true
+tl-coord.workspace = true
+futures-core.workspace = true
+tempfile = "3"
+tl-lang.workspace = true
+tl-sql.workspace = true
+tl-source.workspace = true
+tl-graph.workspace = true
+tl-repo.workspace = true
+tl-store.workspace = true
+tl-pack.workspace = true
+tl-storage.workspace = true
+tl-api.workspace = true
+tl-net.workspace = true
+tl-run.workspace = true
+tl-core.workspace = true
+arrow-array.workspace = true
+tokio = { version = "1", features = ["macros", "net", "rt", "time"] }
+
+[[test]]
+name = "tts_benchmark"
+path = "../../pipelines/tts-benchmark/tests/lineage.rs"

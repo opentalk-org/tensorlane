@@ -1,0 +1,93 @@
+import "pipelines/tts-benchmark/graph/inputs.tlane" as inputs
+import "pipelines/tts-benchmark/graph/synthesis.tlane" as synthesis
+
+from "pipelines/tts-benchmark/benchmark/listening.py" import elo
+
+type Rating {
+  entrant: str
+  rating: float
+  games: int
+  wins: int
+  draws: int
+}
+
+external votes: {
+  key vote_id: str
+  sequence: int
+  dimension: str
+  prompt_id: str
+  a: str
+  seed_a: int
+  b: str
+  seed_b: int
+  choice: str
+}
+// Validate against take membership and speaker metadata without fetching generated WAVs.
+let entrants = sql`
+  SELECT
+    clip.variant_id,
+    clip.prompt_id,
+    clip.seed,
+    voice.language,
+    voice.mode,
+    voice.speaker,
+    voice.target_hash
+  FROM ${synthesis.takes} clip
+  JOIN ${inputs.recordings} voice
+    ON clip.variant_id = voice.variant_id
+`
+
+let ballots = sql`
+  SELECT
+    vote.vote_id,
+    vote.sequence,
+    vote.dimension,
+    vote.a,
+    vote.b,
+    vote.choice,
+    COALESCE(first_take.language, '') AS language,
+    COALESCE(first_take.mode, '') AS mode,
+    CASE
+      WHEN first_take.variant_id IS NULL OR second_take.variant_id IS NULL THEN 'missing_audio'
+      WHEN vote.a = vote.b OR first_take.mode <> second_take.mode OR first_take.language <>
+        second_take.language THEN 'unmatched'
+      WHEN vote.choice NOT IN ('a', 'b', 'tie') THEN 'choice'
+      WHEN vote.dimension NOT IN ('naturalness', 'accuracy', 'similarity') THEN 'dimension'
+      WHEN vote.dimension = 'similarity' AND (first_take.speaker <> second_take.speaker OR
+          first_take.target_hash IS NULL OR second_take.target_hash IS NULL OR first_take.target_hash <>
+          second_take.target_hash) THEN 'reference'
+      ELSE NULL
+    END AS rejection
+  FROM ${votes} vote
+  LEFT JOIN ${entrants} first_take
+    ON first_take.variant_id = vote.a
+      AND first_take.seed = vote.seed_a
+      AND first_take.prompt_id = vote.prompt_id
+  LEFT JOIN ${entrants} second_take
+    ON second_take.variant_id = vote.b
+      AND second_take.seed = vote.seed_b
+      AND second_take.prompt_id = vote.prompt_id
+`
+let accepted = sql`
+  SELECT
+    sequence,
+    vote_id,
+    a,
+    b,
+    choice,
+    language,
+    mode,
+    dimension
+  FROM ${ballots}
+  WHERE rejection IS NULL
+`
+let ratings = elo(
+  accepted.sequence,
+  accepted.vote_id,
+  accepted.a,
+  accepted.b,
+  accepted.choice group by accepted.language,
+  accepted.mode,
+  accepted.dimension,
+  @key="entrant",
+)

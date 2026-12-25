@@ -1,0 +1,35 @@
+[package]
+name = "tl-store"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+tl-catalog.workspace = true
+tl-db.workspace = true
+tl-owner.workspace = true
+tl-table.workspace = true
+tl-history.workspace = true
+tl-assign.workspace = true
+tl-collect.workspace = true
+tl-pack.workspace = true
+futures-core.workspace = true
+tl-core.workspace = true
+tl-graph.workspace = true
+tl-run.workspace = true
+tl-work.workspace = true
+tl-storage.workspace = true
+arrow-array.workspace = true
+
+uuid = {version = "1", features = ["v4"]}
+arrow-select="59"
+arrow-row="59"
+blake3.workspace = true
+futures="0.3"
+bytes="1"
+[dev-dependencies]
+tempfile="3"
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+tl-stream.workspace = true
+rusqlite = { version = "0.44", features = ["bundled"] }
+tokio = {version="1",features=["rt-multi-thread","macros"]}

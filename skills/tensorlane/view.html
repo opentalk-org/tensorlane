@@ -1,0 +1,58 @@
+<!doctype html>
+<!-- A page for `tl ui show page.html`: copy it, change QUERY and draw().
+     Everything must be inside this file: outside scripts, styles, fonts and
+     requests are blocked. `tl` reads the shown project; the address of this
+     page in the browser keeps working until `tl ui` stops. To keep a page, save
+     it as views/<name>.html in the project. -->
+<html lang="en">
+<meta charset="utf-8">
+<title>Rows by group</title>
+<style>
+  :root { color-scheme: dark; --bg: #0d1116; --panel: #151b23; --line: #2f353c; --fg: #e5e8ec; --dim: #a6acb4; --accent: #609efa; --bad: #f17871; }
+  body { margin: 0; padding: 24px 28px; background: var(--bg); color: var(--fg); font: 14px/1.5 system-ui, sans-serif; }
+  h1 { margin: 0 0 16px; font-size: 18px; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { padding: 7px 12px; border-bottom: 1px solid var(--line); text-align: left; }
+  th { color: var(--dim); font-weight: 500; }
+  td { white-space: nowrap; }
+  td.number { width: 1%; text-align: right; font-variant-numeric: tabular-nums; }
+  td.wide { width: 70%; }
+  tr.picked { background: #1c314e; }
+  tbody tr { cursor: pointer; }
+  .bar { height: 10px; border-radius: 2px; background: var(--accent); }
+  .error { color: var(--bad); white-space: pre-wrap; }
+</style>
+<h1>Rows by group</h1>
+<div id="out">Loading…</div>
+<script src="/tl.js"></script>
+<script>
+  const QUERY = `SELECT domain AS name, count(*) AS value FROM "data.tlane:recordings" GROUP BY domain ORDER BY value DESC LIMIT 50`
+  const out = document.getElementById('out')
+  let picked = null
+
+  // Build elements with textContent: values from tables are data, not HTML.
+  const el = (tag, text = '', className = '') => Object.assign(document.createElement(tag), { textContent: text, className })
+
+  function draw(rows) {
+    if (!rows.length) return out.replaceChildren('No rows')
+    const most = Math.max(...rows.map(r => r.value)), table = el('table'), head = el('tr'), body = el('tbody')
+    head.append(el('th', 'Name'), Object.assign(el('th', 'Rows'), { colSpan: 2 }))
+    for (const r of rows) {
+      const row = el('tr'), bar = el('div', '', 'bar'), cell = el('td', '', 'wide')
+      bar.style.width = 100 * r.value / most + '%'
+      cell.append(bar)
+      row.append(el('td', r.name), el('td', r.value, 'number'), cell)
+      row.onclick = () => { body.querySelector('.picked')?.classList.remove('picked'); row.className = 'picked'; picked = r.name }
+      body.append(row)
+    }
+    const top = el('thead')
+    top.append(head)
+    table.append(top, body)
+    out.replaceChildren(table)
+  }
+
+  tl.connect().sql(QUERY).all().then(draw, e => out.replaceChildren(el('p', e.message, 'error')))
+  // What `tl ui state` adds to this page's title and text.
+  tl.describe(() => ({ picked }))
+</script>
+</html>

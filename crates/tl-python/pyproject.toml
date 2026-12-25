@@ -1,0 +1,16 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "tl-python"
+version = "0.1.0"
+requires-python = ">=3.11"
+description = "Native Arrow bindings for Tensorlane Python workers"
+dependencies = ["pyarrow>=18"]
+
+[tool.maturin]
+locked = true
+
+[tool.uv]
+cache-keys = [{file = "pyproject.toml"}, {file = "Cargo.toml"}, {file = "Cargo.lock"}, {file = "src/**/*.rs"}]

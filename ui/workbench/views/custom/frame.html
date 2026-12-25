@@ -1,0 +1,33 @@
+<!doctype html>
+<meta charset="utf-8">
+<script>
+  // Parse only in this opaque sandbox. Keep the helper at the author's
+  // script position, so the very next script can call tl synchronously. A
+  // page without it gets it first, to describe itself to `tl ui state`.
+  function inlineClient(html, client) {
+    const doc = new DOMParser().parseFromString(html, 'text/html')
+    let changed = false
+    for (const script of doc.querySelectorAll('script[src]')) {
+      const url = URL.parse(script.getAttribute('src'), location.href)
+      if (url?.origin !== location.origin || url.pathname !== '/tl.js') continue
+      script.removeAttribute('src')
+      script.textContent = client.replace(/<\/script/gi, '<\\/script')
+      changed = true
+    }
+    if (!changed) {
+      const script = doc.createElement('script')
+      script.textContent = client.replace(/<\/script/gi, '<\\/script')
+      doc.head.prepend(script)
+    }
+    return (doc.doctype ? '<!doctype html>' : '') + doc.documentElement.outerHTML
+  }
+
+  addEventListener('message', event => {
+    if (parent === window || event.source !== parent || event.origin !== location.origin) return
+    if (typeof event.data?.html !== 'string' || typeof event.data.client !== 'string') return
+    const html = inlineClient(event.data.html, event.data.client)
+    document.open()
+    document.write(html)
+    document.close()
+  })
+</script>

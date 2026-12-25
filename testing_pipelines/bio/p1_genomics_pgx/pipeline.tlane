@@ -1,0 +1,146 @@
+import "types.tlane"
+
+from "ops/cohort.py" import make_variants, make_gene_panel, make_drug_rules
+from "ops/reports.py" import (
+  clinvar_enrich,
+  protein_domain_batch as protein_domain_check,
+  cohort_risk_summary,
+  expand_dosing_recs as dosing_recommendations,
+  gene_burden_stream as gene_burden_rank,
+  clinical_brief_adhoc,
+)
+from "ops/scores.py" import (
+  parse_hgvs_batch as parse_hgvs,
+  qc_metrics_batch as qc_metrics,
+  ConsequenceScorer,
+  PathogenicityScorer,
+  af_rarity_batch as af_rarity_score,
+  gene_baseline_batch as gene_baseline_risk,
+  drug_severity_batch as drug_severity,
+  compute_composite_priority as composite_priority,
+)
+
+op consequence_score = ConsequenceScorer(splice_weight = 0.92, lof_weight = 0.98)
+op pathogenicity_model = PathogenicityScorer(version_bias = 0.05)
+let calls = make_variants(0, 200, seed = 42, @key="id")
+let panel = make_gene_panel(@key="id")
+let rules = make_drug_rules(@key="id")
+let variants = calls extend {
+  (chrom_num, variant_type, length_delta, is_snv, hgvs_key) = parse_hgvs(
+    calls.chrom,
+    calls.pos,
+    calls.ref,
+    calls.alt,
+    @batch<=512,
+  )
+  (vaf, qc_score, qc_pass) = qc_metrics(calls.depth, calls.alt_reads, calls.qual, calls.mq, @batch<=512)
+  (impact_score, consequence_class) = consequence_score(calls.consequence_raw, variants.is_snv, @batch<=512)
+  af_rarity = af_rarity_score(calls.af, @batch<=512)
+  (path_score, acmg_class, actionable) = pathogenicity_model(
+    variants,
+    variants,
+    variants.af_rarity,
+    @batch<=256,
+  )
+  composite_priority = composite_priority(variants.path_score, variants.af_rarity, @batch<=512)
+}
+let gene_panel = panel extend {
+  risk_weight = gene_baseline_risk(panel.pli_score, panel.haploinsufficient, panel.panel_tier, @batch<=64)
+}
+let drug_rules = rules extend {
+  severity = drug_severity(rules.dose_factor, rules.consequence_class, @batch<=32)
+}
+let gene_summary = sql`
+  SELECT
+    gene,
+    COUNT(*) AS variant_count,
+    AVG(path_score) AS mean_path_score,
+    SUM(CASE
+        WHEN actionable THEN 1
+        ELSE 0
+      END) AS actionable_count
+  FROM ${variants}
+  GROUP BY gene
+`
+let high_impact_candidates = sql`
+  SELECT
+    var.id,
+    var.gene,
+    var.pos,
+    var.alt,
+    var.cohort_id,
+    var.hgvs_key,
+    var.consequence_class,
+    var.path_score,
+    panel.pathway,
+    panel.risk_weight AS gene_risk
+  FROM ${variants} var
+  JOIN ${gene_panel} panel
+    ON var.gene = panel.gene
+  WHERE var.actionable AND panel.panel_tier <= 2
+  ORDER BY var.id
+`
+let cohort_val = cohort_risk_summary(
+  high_impact_candidates pick { path_score, gene_risk, pathway } group all,
+)
+let dosing_recs = dosing_recommendations(
+  high_impact_candidates.id,
+  high_impact_candidates.gene,
+  high_impact_candidates.pos,
+  high_impact_candidates.alt,
+  high_impact_candidates.hgvs_key,
+  high_impact_candidates.consequence_class,
+  high_impact_candidates.path_score,
+  high_impact_candidates.gene_risk,
+  @key="rec_id",
+) extend {
+  (clinvar_stars, clinvar_sig, reviewed) = clinvar_enrich(
+    dosing_recs.variant_id,
+    dosing_recs.alt,
+    dosing_recs.hgvs_key,
+  )
+  (domain_id, ddg_kcal, in_active_site) = protein_domain_check(
+    dosing_recs.pos,
+    dosing_recs.gene,
+    dosing_recs.priority,
+    @batch<=128,
+  )
+  brief = clinical_brief_adhoc(dosing_recs.gene, dosing_recs.priority, dosing_recs.ddg_kcal)
+}
+let gene_burden = gene_burden_rank(dosing_recs group by dosing_recs.gene, @key="id")
+let patient_report = sql`
+  SELECT
+    rec.rec_id || ':' || rule.id AS id,
+    rec.variant_id AS variant_id,
+    rec.gene AS gene,
+    rule.drug_name AS drug_name,
+    rule.dose_factor AS dose_factor,
+    rule.severity AS severity,
+    rec.priority AS priority,
+    rec.evidence_stars AS evidence_stars
+  FROM ${dosing_recs} rec
+  JOIN ${drug_rules} rule
+    ON rec.gene = rule.gene
+      AND rec.consequence_class = rule.consequence_class
+`
+let top_genes = sql`
+  SELECT
+    gs.gene,
+    gs.variant_count,
+    gs.actionable_count,
+    gp.pathway,
+    RANK() OVER (PARTITION BY gp.pathway ORDER BY gs.actionable_count DESC) AS pw_rank
+  FROM ${gene_summary} gs
+  JOIN ${gene_panel} gp
+    ON gs.gene = gp.gene
+  ORDER BY gs.actionable_count DESC, gs.gene ASC
+  LIMIT 10
+`
+
+tune qc_metrics, drug_severity { retries = 2 }
+tune clinvar_enrich { concurrency = 16, retries = 3, ram = 256MB }
+tune gene_burden_rank, cohort_risk_summary { ram = 256MB }
+tune parse_hgvs, qc_metrics, consequence_score, af_rarity_score, pathogenicity_model, gene_baseline_risk, drug_severity, protein_domain_check, dosing_recommendations {
+  replicas = 2,
+  ram = 512MB,
+}

@@ -1,0 +1,31 @@
+[project]
+branch = "main"
+
+[run.demo]
+targets = [
+  "pipeline.tlane:media",
+  "pipeline.tlane:assets",
+  "pipeline.tlane:scenes",
+  "pipeline.tlane:rinfo",
+  "pipeline.tlane:passed",
+  "pipeline.tlane:binfo",
+  "pipeline.tlane:media_chunks",
+  "pipeline.tlane:zip_test",
+]
+
+[run.phase_a]
+targets = [
+  "pipeline.tlane:media",
+  "pipeline.tlane:assets",
+  "pipeline.tlane:scenes",
+  "pipeline.tlane:rinfo",
+  "pipeline.tlane:passed",
+  "pipeline.tlane:binfo",
+  "pipeline.tlane:media_chunks",
+]
+
+[run.zip_check]
+targets = ["pipeline.tlane:zip_test"]
+
+[run.retention]
+targets = ["pipeline.tlane:canary"]

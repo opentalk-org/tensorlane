@@ -1,0 +1,74 @@
+type VariantCall {
+  id: str
+  chrom: str
+  pos: int
+  ref: str
+  alt: str
+  gene: str
+  depth: int
+  alt_reads: int
+  qual: float
+  mq: float
+  af: float
+  consequence_raw: str
+  cohort_id: str
+}
+type GenePanelEntry {
+  id: str
+  gene: str
+  pathway: str
+  pli_score: float
+  haploinsufficient: bool
+  panel_tier: int
+}
+type DrugRule {
+  id: str
+  gene: str
+  consequence_class: str
+  drug_name: str
+  dose_factor: float
+  clinical_note: str
+}
+type ConsequenceScore {
+  impact_score: float
+  consequence_class: str
+}
+type QcMetrics {
+  vaf: float
+  qc_score: float
+  qc_pass: bool
+}
+type DosingRec {
+  rec_id: str
+  variant_id: str
+  gene: str
+  pos: int
+  alt: str
+  hgvs_key: str
+  consequence_class: str
+  priority: float
+  evidence_stars: int
+}
+type GeneBurden {
+  id: str
+  rec_count: int
+  unique_variants: int
+  max_priority: float
+  mean_priority: float
+}
+type CohortRiskSummary {
+  total_candidates: int
+  mean_path_score: float
+  mean_gene_risk: float
+  top_pathway: str
+}
+type Risk {
+  path_score: float
+  gene_risk: float
+  pathway: str
+}
+type Recommendation {
+  gene: str
+  priority: float
+  variant_id: str
+}

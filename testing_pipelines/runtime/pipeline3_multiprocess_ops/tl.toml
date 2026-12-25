@@ -1,0 +1,22 @@
+[project]
+branch = "main"
+
+[run.demo]
+targets = [
+  "pipeline.tlane:shipments",
+  "pipeline.tlane:shipment_legs",
+  "pipeline.tlane:high_risk_shipments",
+  "pipeline.tlane:live_tier_counts",
+  "pipeline.tlane:fleet_total",
+]
+
+[run.initial_ingest]
+targets = [
+  "pipeline.tlane:with_invalid",
+  "pipeline.tlane:shipment_legs",
+  "pipeline.tlane:high_risk_shipments",
+  "pipeline.tlane:fleet_total",
+]
+
+[run.second_batch]
+targets = ["pipeline.tlane:shipments.risk_score"]

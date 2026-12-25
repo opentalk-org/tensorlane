@@ -1,0 +1,36 @@
+// Fresh timings only. One row per measured dispatch, never one copy per take.
+external measurements: {
+  key dispatch_id: str
+  provider: str
+  revision: str
+  language: str
+  mode: str
+  hardware: str
+  precision: str
+  batch_size: int
+  startup_s: float?
+  wall_s: float
+  audio_s: float
+  peak_vram: int?
+}
+let performance = sql`
+  SELECT
+    provider,
+    revision,
+    language,
+    mode,
+    hardware,
+    precision,
+    batch_size,
+    COUNT(*) AS batches,
+    MAX(startup_s) AS startup_s,
+    MAX(peak_vram) AS peak_vram,
+    SUM(wall_s) / SUM(audio_s) AS rtf,
+    SUM(audio_s) / SUM(wall_s) AS speedup,
+    APPROX_PERCENTILE_CONT(wall_s, 0.5) AS dispatch_p50_s,
+    APPROX_PERCENTILE_CONT(wall_s, 0.95) AS dispatch_p95_s
+  FROM ${measurements}
+  WHERE wall_s > 0 AND audio_s > 0
+  GROUP BY provider, revision, language, mode, hardware, precision, batch_size
+  ORDER BY language, mode, provider, revision, hardware, precision, batch_size
+`

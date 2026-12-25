@@ -1,0 +1,39 @@
+from "ops.py" import synth_wav, score_clip
+
+type Clip {
+  key id: str
+  prompt: str
+  model: str
+  freq_hz: float
+}
+
+external clips: Clip
+external votes: {
+  key vote_id: str
+  clip_id: str
+  score: int
+  rater: str
+}
+external recordings: {
+  key rec_id: str
+  prompt: str
+  audio: blob
+  rms: float
+  accepted: bool
+}
+
+let rendered = clips extend {
+  audio = synth_wav(clips.freq_hz)
+  rms = score_clip(rendered.audio)
+}
+
+let leaderboard = sql`
+  SELECT
+    clips_src.model AS model,
+    COUNT(votes_src.vote_id) AS votes,
+    AVG(CAST(votes_src.score AS DOUBLE)) AS mean_mos
+  FROM ${clips} clips_src
+  LEFT JOIN ${votes} votes_src ON votes_src.clip_id = clips_src.id
+  GROUP BY clips_src.model
+  ORDER BY mean_mos DESC
+`

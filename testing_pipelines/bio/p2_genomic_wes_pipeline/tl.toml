@@ -1,0 +1,65 @@
+[project]
+branch = "main"
+
+[run.demo]
+targets = [
+  "pipeline.tlane:samples",
+  "pipeline.tlane:raw_reads",
+  "pipeline.tlane:trimmed_blob",
+  "pipeline.tlane:alignment",
+  "pipeline.tlane:chrom_depths",
+  "pipeline.tlane:variants",
+  "pipeline.tlane:sv_events",
+  "pipeline.tlane:high_risk_snps",
+  "pipeline.tlane:high_risk_svs",
+  "pipeline.tlane:snp_findings",
+  "pipeline.tlane:sv_findings",
+  "pipeline.tlane:clinical_findings",
+  "pipeline.tlane:cohort_dashboard",
+  "pipeline.tlane:chrom_burden",
+  "pipeline.tlane:checkpoints",
+  "pipeline.tlane:cohort_stats",
+  "pipeline.tlane:sample_reports",
+  "pipeline.tlane:slice_chr17_top25",
+]
+
+[run.p2_full]
+targets = [
+  "pipeline.tlane:samples",
+  "pipeline.tlane:raw_reads",
+  "pipeline.tlane:trimmed_blob",
+  "pipeline.tlane:alignment",
+  "pipeline.tlane:chrom_depths",
+  "pipeline.tlane:variants",
+  "pipeline.tlane:sv_events",
+  "pipeline.tlane:high_risk_snps",
+  "pipeline.tlane:high_risk_svs",
+  "pipeline.tlane:snp_findings",
+  "pipeline.tlane:sv_findings",
+  "pipeline.tlane:clinical_findings",
+  "pipeline.tlane:cohort_dashboard",
+  "pipeline.tlane:chrom_burden",
+  "pipeline.tlane:checkpoints",
+  "pipeline.tlane:cohort_stats",
+  "pipeline.tlane:sample_reports",
+  "pipeline.tlane:slice_chr17_top25",
+]
+
+[run.p2_dev_limit12]
+targets = [
+  "pipeline.tlane:dev_samples",
+  "pipeline.tlane:dev_reads",
+  "pipeline.tlane:dev_trimmed",
+  "pipeline.tlane:dev_alignment",
+  "pipeline.tlane:dev_depths",
+  "pipeline.tlane:dev_variants",
+  "pipeline.tlane:dev_events",
+]
+
+# Run p2_full first. KEEP assumes compute_allele_freq still gives identical results.
+[run.p2_keep_and_sliced_refresh]
+targets = [
+  "pipeline.tlane:variants.vaf",
+  "pipeline.tlane:variants.consequence",
+]
+cache = "KEEP ops/calls.py:compute_allele_freq; REFRESH pipeline.tlane:variants.consequence WHERE id IN (SELECT id FROM \"pipeline.tlane:slice_chr17_top25\")"

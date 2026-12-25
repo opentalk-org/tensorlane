@@ -1,0 +1,39 @@
+[project]
+branch = "main"
+
+[run.demo]
+targets = [
+  "pipeline.tlane:damaged_tiles",
+  "pipeline.tlane:baseline_val",
+  "pipeline.tlane:enriched_scenes",
+  "pipeline.tlane:hotspot_patches",
+  "pipeline.tlane:risk_summary_val",
+  "pipeline.tlane:change_alerts",
+  "pipeline.tlane:wildfire_watch_list",
+  "pipeline.tlane:parcel_scene_matches",
+]
+
+[run.p2_phase1_batch_split]
+targets = [
+  "pipeline.tlane:unfiltered",
+  "pipeline.tlane:dem",
+  "pipeline.tlane:weather_stations",
+  "pipeline.tlane:parcels",
+]
+
+[run.p2_phase2_graph]
+targets = ["pipeline.tlane:analysis"]
+
+[run.p2_phase2_baseline]
+targets = ["pipeline.tlane:baseline_val"]
+
+[run.p2_phase2_enriched]
+targets = ["pipeline.tlane:anomaly", "pipeline.tlane:enriched_scenes"]
+
+[run.p2_phase2_full]
+targets = [
+  "pipeline.tlane:hotspot_patches",
+  "pipeline.tlane:risk_summary_val",
+  "pipeline.tlane:change_alerts",
+  "pipeline.tlane:wildfire_watch_list",
+]

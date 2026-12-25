@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Beat the model</title>
+<style>
+  :root { color-scheme: dark; --bg: #0d1116; --panel: #151b23; --line: #2f353c; --fg: #e5e8ec; --dim: #a6acb4; --blue: #609efa; --good: #77c77b; --gold: #e0b25a; --bad: #f17871; }
+  * { box-sizing: border-box; }
+  body { max-width: 980px; margin: 0 auto; padding: 28px 24px; background: var(--bg); color: var(--fg); font: 14px/1.5 system-ui, sans-serif; }
+  h1 { margin: 0 0 16px; font-size: 20px; }
+  button { font: inherit; color: var(--fg); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; text-align: left; cursor: pointer; }
+  button:hover { border-color: var(--dim); }
+  button[aria-pressed=true] { border-color: var(--blue); background: #1c314e; }
+  #prompts { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px; margin-bottom: 16px; }
+  textarea { width: 100%; min-height: 92px; padding: 12px 14px; font: 15px/1.5 inherit; font-family: inherit; color: var(--fg); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; resize: vertical; }
+  :is(textarea, button, input):focus-visible { outline: 2px solid var(--blue); outline-offset: 1px; }
+  .line { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; margin: 10px 0 20px; }
+  .word { padding: 3px 9px; font: 12px ui-monospace, monospace; color: var(--dim); }
+  .word.hit { color: var(--good); border-color: var(--good); }
+  .count { margin-left: auto; color: var(--dim); font-variant-numeric: tabular-nums; }
+  .score { font-size: 40px; font-weight: 650; line-height: 1; font-variant-numeric: tabular-nums; }
+  .legend i { display: inline-block; width: 9px; height: 9px; margin-right: 6px; border-radius: 2px; }
+  .k { background: var(--blue); } .l { background: var(--gold); } .b { background: var(--good); }
+  label { display: flex; gap: 12px; align-items: center; margin-left: auto; color: var(--dim); }
+  .row { display: grid; grid-template-columns: 54px 64px 220px minmax(0, 1fr); gap: 14px; align-items: center; padding: 10px 14px; border: 1px solid var(--line); border-bottom-width: 0; background: var(--panel); }
+  .row:first-child { border-radius: 8px 8px 0 0; } .row:last-child { border-bottom-width: 1px; border-radius: 0 0 8px 8px; }
+  .row.you { background: #1c314e; }
+  .row b { font-variant-numeric: tabular-nums; }
+  .track { display: flex; height: 10px; border-radius: 2px; overflow: hidden; background: var(--line); }
+  .text { overflow-wrap: anywhere; } .dim { color: var(--dim); }
+  #error { color: var(--bad); }
+  @media (max-width: 700px) { .row { grid-template-columns: 54px 64px 1fr; } .text { grid-column: 1 / -1; } label { margin-left: 0; } }
+</style>
+<h1>Beat the model</h1>
+<div id="prompts">Loading…</div>
+<textarea id="mine" aria-label="Your answer" placeholder="Write your answer…" maxlength="2000" disabled></textarea>
+<div class="line"><span id="words" class="line" style="margin:0"></span><span id="count" class="count"></span></div>
+<div class="line">
+  <span id="score" class="score">0.000</span>
+  <span class="legend"><i class="k"></i>keywords</span><span class="legend"><i class="l"></i>length</span><span class="legend"><i class="b"></i>uses the prompt’s first word</span>
+  <label>Keywords count for <output id="share"></output><input id="weight" type="range" min="10" max="90" step="5" value="65" disabled></label>
+</div>
+<p id="error" role="alert"></p>
+<div id="ranking"></div>
+<script>
+  const $ = id => document.getElementById(id)
+  const el = (tag, className = '', ...kids) => { const e = document.createElement(tag); e.className = className; e.append(...kids); return e }
+  const drafts = new Map()
+  let prompts = [], open = null, asked = 0
+
+  async function call(path, body) {
+    const r = await fetch(path, body && { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+    const value = await r.json()
+    if (!r.ok) throw Error(value.error)
+    return value
+  }
+  function pick(prompt) {
+    open = prompt
+    $('mine').disabled = $('weight').disabled = false
+    $('mine').value = drafts.get(prompt.id) ?? ''
+    $('prompts').replaceChildren(...prompts.map(p => {
+      const b = el('button', '', p.prompt)
+      b.setAttribute('aria-pressed', p === open)
+      b.onclick = () => { pick(p); $('mine').focus() }
+      return b
+    }))
+    update()
+  }
+  async function update() {
+    const turn = ++asked, mine = $('mine').value, said = mine.toLowerCase(), n = mine.split(/\s+/).filter(Boolean).length
+    drafts.set(open.id, mine)
+    $('share').textContent = $('weight').value + '%'
+    $('count').textContent = `${n} words, 12 is ideal`
+    $('words').replaceChildren(...open.keywords.map(word => {
+      const b = el('button', 'word' + (said.includes(word.toLowerCase()) ? ' hit' : ''), word)
+      b.onclick = () => { $('mine').value = (mine.trimEnd() + ' ' + word).trimStart(); $('mine').focus(); update() }
+      return b
+    }))
+    const answers = [{ you: true, response: mine }, ...open.answers.map(response => ({ response }))]
+    try {
+      const scores = await call('score', { keyword_weight: $('weight').value / 100,
+        items: answers.map(a => ({ prompt: open.prompt, response: a.response, keywords: open.keywords })) })
+      if (turn !== asked) return
+      $('error').textContent = ''
+      answers.forEach((a, i) => Object.assign(a, scores[i]))
+      // An empty answer is no answer, even though its length earns a little.
+      const blank = !mine.trim()
+      $('score').textContent = blank ? '0.000' : answers[0].reward.toFixed(3)
+      const ranked = (blank ? answers.slice(1) : answers).sort((a, b) => b.reward - a.reward)
+      $('score').style.color = !blank && ranked[0].you ? 'var(--good)' : ''
+      $('ranking').replaceChildren(...ranked.map(a => {
+        const track = el('div', 'track')
+        for (const [key, name] of [['keywords', 'k'], ['length', 'l'], ['bonus', 'b']]) {
+          const part = el('div', name); part.style.width = 100 * a[key] + '%'; track.append(part)
+        }
+        return el('div', 'row' + (a.you ? ' you' : ''), el('b', '', a.reward.toFixed(3)), el('span', a.you ? '' : 'dim', a.you ? 'You' : 'Model'), track, el('span', 'text', a.response))
+      }))
+    } catch (e) { if (turn === asked) $('error').textContent = e.message }
+  }
+  $('mine').oninput = $('weight').oninput = update
+  call('answers').then(rows => {
+    const byId = new Map()
+    for (const r of rows) {
+      if (!byId.has(r.prompt_id)) byId.set(r.prompt_id, { id: r.prompt_id, prompt: r.prompt, keywords: r.expected_keywords, answers: [] })
+      byId.get(r.prompt_id).answers.push(r.response)
+    }
+    prompts = [...byId.values()]
+    prompts.length ? pick(prompts[0]) : $('prompts').replaceChildren('No answers yet. Run: tl run demo')
+  }, e => { $('prompts').replaceChildren(); $('error').textContent = e.message })
+</script>
+</html>

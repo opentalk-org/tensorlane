@@ -1,0 +1,121 @@
+from "ops/pipeline.py" import (
+  make_dataset_rows,
+  initialize,
+  train_stream,
+  verify_checkpoint_op,
+  summarize,
+  latest_state,
+)
+
+type TrainSample {
+  id: str
+  idx: int
+  feat: tensor[f32, 6]
+  height: int
+  width: int
+  patch: tensor
+  opt_tensor: tensor?
+  raw_file: blob
+  meta_dir: blob
+  tag: str
+}
+type EpochMetric {
+  id: str
+  epoch: int
+  loss: float
+  checksum: str
+}
+type TrainSummary {
+  epochs_done: int
+  final_epoch: int
+  mean_loss: float
+}
+type VerifiedCheckpoint {
+  verified_epoch: int
+  manifest_sha: str
+  grad_norm: float
+  passthrough_manifest: blob
+}
+type ModelCheckpoint {
+  id: str
+  epoch: int
+  weights_2d: tensor[f32, 3, 6]
+  manifest: blob
+  artifact_dir: blob
+  extra_grad: tensor[f32, 2, 3]?
+}
+type ResumeState {
+  epoch: int
+  weights_2d: tensor[f32, 3, 6]
+  extra_grad: tensor[f32, 2, 3]?
+}
+
+let train_data = make_dataset_rows(12, 123, @key="id")
+let initial = initialize()
+let (epoch_metrics: EpochMetric, ckpts: ModelCheckpoint, states: ResumeState) = train_stream(
+  train_data,
+  initial,
+  epoch_size = 4,
+  fail_epoch = -1 group all,
+)
+let verified = verify_checkpoint_op(ckpts)
+let train_summary = summarize(epoch_metrics group all)
+// Resume from the second complete epoch and its consumed-input boundary.
+let prefix = sql`
+  SELECT
+    id,
+    idx,
+    feat,
+    height,
+    width,
+    patch,
+    opt_tensor,
+    raw_file,
+    meta_dir,
+    tag
+  FROM ${train_data}
+  WHERE idx < 8
+  ORDER BY idx
+`
+let suffix = sql`
+  SELECT
+    id,
+    idx,
+    feat,
+    height,
+    width,
+    patch,
+    opt_tensor,
+    raw_file,
+    meta_dir,
+    tag
+  FROM ${train_data}
+  WHERE idx >= 8
+  ORDER BY idx
+`
+let (earlier: EpochMetric, saved: ModelCheckpoint, snapshots: ResumeState) = train_stream(
+  prefix,
+  initial,
+  epoch_size = 4,
+  fail_epoch = -1 group all,
+)
+let restored = latest_state(snapshots group all)
+let (later: EpochMetric, resumed: ModelCheckpoint, after_resume: ResumeState) = train_stream(
+  suffix,
+  restored,
+  epoch_size = 4,
+  fail_epoch = -1 group all,
+)
+let replay_metrics = [...earlier, ...later]
+let replay_ckpts = [...saved, ...resumed]
+let replay_verified = verify_checkpoint_op(replay_ckpts)
+let replay_summary = summarize(replay_metrics group all)
+let (partial: EpochMetric, interrupted: ModelCheckpoint, progress: ResumeState) = train_stream(
+  train_data,
+  initial,
+  epoch_size = 4,
+  fail_epoch = 2 group all,
+)
+
+tune train_stream { retries = 1 }
+tune verify_checkpoint_op { retries = 2 }

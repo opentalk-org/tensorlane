@@ -1,0 +1,115 @@
+from "ops/pipeline.py" import (
+  make_feature_rows,
+  compute_stats,
+  calibrate_params,
+  normalize,
+  CalibratedScorer,
+  make_docs,
+  expand,
+  samples,
+  feat_op,
+  downstream_op,
+  sensors,
+  clean_sensor,
+  use_clean,
+  sum_clean,
+  BanditActor,
+)
+
+type FeatureRow {
+  id: str
+  grp: str
+  x: float
+  vec: tensor[f32, 4]
+}
+type DocItem {
+  id: str
+  val: int
+  even: bool
+}
+type SampleItem {
+  id: str
+  x: float
+}
+type SensorReading {
+  id: str
+  x: float
+  corrupt: bool
+}
+type FeatureStats {
+  mean: float
+  std: float
+  n: int
+  min_x: float
+  max_x: float
+}
+type CalibParams {
+  center: float
+  scale: float
+  n: int
+}
+type NormalizedFeature {
+  id: str
+  grp: str
+  z: float
+  v_norm: tensor[f32, 4]
+  ver: str
+}
+type ExpandedChunk {
+  id: str
+  even: bool
+  parent_id: str
+  idx: int
+  score: int
+  ver: str
+}
+type BanditPull {
+  arm: int,
+  count: int,
+  mean: float,
+  steps: int
+}
+type BanditState {
+  counts: list[int],
+  rewards: list[float],
+  steps: int
+}
+
+// Sample statistics and normalization use the same twenty rows.
+let raw_features = make_feature_rows(20, 7, @key="id")
+let calib_split = raw_features
+let stats_val = compute_stats(calib_split.x group all)
+let calib_val = calibrate_params(stats_val, prior = 0.1)
+op scorer = CalibratedScorer(weight = 1.0)
+let norm = normalize(raw_features, calib_val, stats_val.mean, revision = 1)
+let scores = scorer(raw_features.x, calib_val)
+let slice_a = sql`SELECT id FROM ${norm} WHERE grp='A'`
+let docs = make_docs(8, @key="id")
+let chunks = expand(docs, revision = 1, @key="id")
+let slice_even = sql`SELECT id FROM ${docs} WHERE even`
+fn extract(rows) {
+  let values = rows extend {
+    feat = feat_op(rows.x)
+    down = downstream_op(values.feat)
+  }
+  return values
+}
+let input_rows = samples(20, @key="id")
+let sample = sql`SELECT id,x FROM ${input_rows} ORDER BY x, id LIMIT 10`
+let sampled = extract(sample)
+let sampled_tbl = extract(input_rows)
+fn process(rows) {
+  let cleaned = rows extend {
+    clean = clean_sensor(rows.x, rows.corrupt)
+    used = use_clean(cleaned.clean)
+  }
+  let total = sum_clean(cleaned.clean group all)
+  return (cleaned, total)
+}
+let (sensor_data, total_val) = process(sensors(10, -1, @key="id"))
+let (partial_data, partial_total) = process(sensors(10, 4, @key="id"))
+actor bandit = BanditActor(arms = 3)
+let rewards = [{ arm: 0, reward: 1.0 }, { arm: 1, reward: 0.5 }, { arm: 0, reward: 0.0 }]
+let pulls = bandit(rewards.arm, rewards.reward)
+
+tune clean_sensor { retries = 2 }

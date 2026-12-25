@@ -1,0 +1,356 @@
+from "ops/crosses.py" import (
+  x01_mon_dev,
+  x02_mon_pay,
+  x03_dev_pay,
+  x04_usd_hist,
+  x05_mon_geo,
+  x06_geo_dev,
+  x07_geo_pay,
+  x08_geo_flag_pay,
+  x09_fx_geo,
+  x10_log_ent,
+  x11_vel_promo,
+  x12_bin_ua,
+  x13_tier_acct,
+  x14_emb_hist,
+  x15_geo_vel,
+  x16_crypto_geo,
+  x17_quad_a,
+  x18_quad_b,
+  x19_quad_c,
+  x20_quad_d,
+  x21_quad_e,
+  x22_quad_f,
+  x23_quad_g,
+  x24_full_feature_pack,
+)
+from "ops/features.py" import (
+  make_orders,
+  f01_usd_amount,
+  f02_log_amount,
+  f03_unit_price,
+  f04_round_amount_flag,
+  f05_fx_spread_bps,
+  f06_ticket_tier,
+  f07_ip_octet_class,
+  f08_country_risk_wt,
+  f09_tz_offset_delta,
+  f10_asn_reputation,
+  f11_proxy_signal,
+  f12_geo_hash_vec,
+  f13_ua_family,
+  f14_screen_bucket,
+  f15_device_entropy,
+  f16_cookie_age_score,
+  f17_session_velocity,
+  f18_device_embed_vec,
+  f19_bin_issuer_risk,
+  f20_avs_cvv_matrix,
+  f21_acct_age_decay,
+  f22_email_domain_risk,
+  f23_promo_abuse_sig,
+  f24_pay_history_profile,
+)
+from "ops/rules.py" import (
+  r01_high_ticket_dev,
+  r02_ato_signal,
+  r03_card_testing,
+  r04_bin_velocity,
+  r05_geo_anomaly,
+  r06_cross_border_pay,
+  r07_dual_flag_rule,
+  r08_crypto_burst,
+  r09_policy_mon,
+  r10_policy_dev,
+  r11_policy_promo,
+  r12_policy_issuer,
+  r13_policy_net,
+  r14_policy_hist,
+  r15_policy_geo_strict,
+  r16_policy_pack_check,
+  l01_ensemble_score,
+  l02_policy_score,
+  l03_final_decision,
+  l04_audit_reason_v1,
+  l04_audit_reason_v2,
+  l05_portfolio_value,
+  l06_high_risk_alerts,
+)
+from "ops/transforms.py" import (
+  m01_usd_z,
+  m02_unit_ratio,
+  m03_round_tier,
+  m04_fx_usd_cost,
+  m05_log_sq,
+  m06_amt_cap,
+  m07_tier_spread,
+  m08_mon_composite,
+  m09_ip_ctry,
+  m10_asn_clean,
+  m11_proxy_tz,
+  m12_geo_vec_l1,
+  m13_geo_vec_max,
+  m14_asn_proxy,
+  m15_geo_composite_v1,
+  m15_geo_composite_v2,
+  m16_geo_alert_flag,
+  m17_ua_screen,
+  m18_ent_cookie,
+  m19_vel_cookie,
+  m20_emb_energy,
+  m21_emb_head,
+  m22_ua_vel,
+  m23_dev_composite,
+  m24_device_pack,
+  m25_bin_avs,
+  m26_acct_email,
+  m27_promo_acct,
+  m28_hist_avg_sig,
+  m29_hist_spike,
+  m30_crypto_avs,
+  m31_pay_composite,
+  m32_pay_flag,
+)
+
+type FeatureOrder {
+  id: str
+  order_ts: int
+  customer_id: str
+  merchant: str
+  country: str
+  currency: str
+  amount_cents: int
+  items_count: int
+  payment_method: str
+  ip_addr: str
+  ua: str
+  screen_w: int
+  cookie_days: int
+  session_clicks: int
+  acct_days: int
+  email_domain: str
+  promo_uses: int
+  avs_ok: bool
+  cvv_ok: bool
+  bin_num: int
+  tz_delta_h: int
+}
+type DeviceEmbedVec {
+  ua: str
+  emb: list[float]
+  norm: float
+}
+type PayHistoryProfile {
+  method: str
+  avg: float
+  max: int
+  deltas: list[float]
+  curve: list[float]
+}
+type DevicePack {
+  score: float
+  ua: str
+  emb: list[float]
+}
+type FullFeaturePack {
+  ua: str
+  s_a: float
+  s_c: float
+  s_g: float
+  emb: list[float]
+}
+type AuditReasonV1 {
+  version: str
+  decision: str
+  ens: float
+  pol: float
+  ua: str
+  top_emb: list[float]
+}
+type PortfolioOrderRow {
+  l03: str
+  l01: float
+}
+type PortfolioValue {
+  rows: int
+  counts: list[DecisionCount]
+  mean_ens: float
+}
+type HighRiskAlert {
+  id: str
+  order_id: str
+  merchant: str
+  decision: str
+  score: float
+}
+type DecisionCount {
+  decision: str,
+  n: int
+}
+type PaymentHistory {
+  hist_amts: list[int]
+}
+type GeoHash {
+  coordinates: list[float]
+}
+type AuditReasonV2 {
+  version: str,
+  decision: str,
+  ens: float,
+  pol: float,
+  margin: float,
+  ua: str,
+  top_emb: list[float]
+}
+
+// Keep wide values on independent aligned ports.
+let (raw, history) = make_orders(600, 0, 2026)
+let orders = raw extend {
+  f01 = f01_usd_amount(raw.amount_cents, raw.currency, @batch<=64)
+  f02 = f02_log_amount(raw.amount_cents, @batch<=64)
+  f03 = f03_unit_price(raw.amount_cents, raw.items_count, @batch<=64)
+  f04 = f04_round_amount_flag(raw.amount_cents, @batch<=64)
+  f05 = f05_fx_spread_bps(raw.currency, @batch<=64)
+  f06 = f06_ticket_tier(raw.amount_cents, @batch<=64)
+  f07 = f07_ip_octet_class(raw.ip_addr, @batch<=64)
+  f08 = f08_country_risk_wt(raw.country, @batch<=64)
+  f09 = f09_tz_offset_delta(raw.tz_delta_h, @batch<=64)
+  f10 = f10_asn_reputation(raw.id, raw.ip_addr, faults = false)
+  f11 = f11_proxy_signal(raw.ip_addr, raw.country)
+  f13 = f13_ua_family(raw.ua, @batch<=64)
+  f14 = f14_screen_bucket(raw.screen_w, @batch<=64)
+  f15 = f15_device_entropy(raw.ua, raw.screen_w, @batch<=64)
+  f16 = f16_cookie_age_score(raw.cookie_days, @batch<=64)
+  f17 = f17_session_velocity(raw.session_clicks, @batch<=64)
+  f19 = f19_bin_issuer_risk(raw.bin_num, @batch<=64)
+  f20 = f20_avs_cvv_matrix(raw.avs_ok, raw.cvv_ok, @batch<=64)
+  f21 = f21_acct_age_decay(raw.acct_days, @batch<=64)
+  f22 = f22_email_domain_risk(raw.email_domain, @batch<=64)
+  f23 = f23_promo_abuse_sig(raw.promo_uses, @batch<=64)
+  m01 = m01_usd_z(orders.f01, orders.f02, @batch<=64)
+  m02 = m02_unit_ratio(orders.f01, orders.f03, @batch<=64)
+  m03 = m03_round_tier(orders.f04, orders.f06, @batch<=64)
+  m04 = m04_fx_usd_cost(orders.f01, orders.f05, @batch<=64)
+  m05 = m05_log_sq(orders.f02, @batch<=64)
+  m06 = m06_amt_cap(orders.f01, @batch<=64)
+  m07 = m07_tier_spread(orders.f06, orders.f05, @batch<=64)
+  m08 = m08_mon_composite(orders.m01, orders.m03, orders.m06, @batch<=64)
+  m09 = m09_ip_ctry(orders.f07, orders.f08, @batch<=64)
+  m10 = m10_asn_clean(orders.f10, orders.f08, @batch<=64)
+  m11 = m11_proxy_tz(orders.f11, orders.f09, @batch<=64)
+  m12 = m12_geo_vec_l1(f12.coordinates, @batch<=64)
+  m13 = m13_geo_vec_max(f12.coordinates, @batch<=64)
+  m14 = m14_asn_proxy(orders.f10, orders.f11, @batch<=64)
+  m15 = m15_geo_composite_v1(orders.m09, orders.m10, orders.m11, orders.m12, @batch<=64)
+  m16 = m16_geo_alert_flag(orders.m14, orders.m15, @batch<=64)
+  m17 = m17_ua_screen(orders.f13, orders.f14, @batch<=64)
+  m18 = m18_ent_cookie(orders.f15, orders.f16, @batch<=64)
+  m19 = m19_vel_cookie(orders.f17, orders.f16, @batch<=64)
+  m20 = m20_emb_energy(f18, @batch<=64)
+  m21 = m21_emb_head(f18, @batch<=64)
+  m22 = m22_ua_vel(orders.f13, orders.f17, @batch<=64)
+  m23 = m23_dev_composite(orders.m17, orders.m18, orders.m20, @batch<=64)
+  m25 = m25_bin_avs(orders.f19, orders.f20, @batch<=64)
+  m26 = m26_acct_email(orders.f21, orders.f22, @batch<=64)
+  m27 = m27_promo_acct(orders.f23, orders.f21, @batch<=64)
+  m28 = m28_hist_avg_sig(f24, @batch<=64)
+  m29 = m29_hist_spike(f24, @batch<=64)
+  m30 = m30_crypto_avs(f24, orders.f20, @batch<=64)
+  m31 = m31_pay_composite(orders.m25, orders.m26, orders.m29, @batch<=64)
+  m32 = m32_pay_flag(orders.m30, orders.m31, @batch<=64)
+  x01 = x01_mon_dev(orders.m08, orders.m23, @batch<=64)
+  x02 = x02_mon_pay(orders.m08, orders.m31, @batch<=64)
+  x03 = x03_dev_pay(orders.m23, orders.m31, @batch<=64)
+  x04 = x04_usd_hist(orders.m02, orders.m28, @batch<=64)
+  x05 = x05_mon_geo(orders.m08, orders.m15, @batch<=64)
+  x06 = x06_geo_dev(orders.m15, orders.m23, @batch<=64)
+  x07 = x07_geo_pay(orders.m15, orders.m31, @batch<=64)
+  x08 = x08_geo_flag_pay(orders.m16, orders.m32, @batch<=64)
+  x09 = x09_fx_geo(orders.m04, orders.m09, @batch<=64)
+  x10 = x10_log_ent(orders.m05, orders.m18, @batch<=64)
+  x11 = x11_vel_promo(orders.m19, orders.m27, @batch<=64)
+  x12 = x12_bin_ua(orders.m25, orders.m17, @batch<=64)
+  x13 = x13_tier_acct(orders.m07, orders.m26, @batch<=64)
+  x14 = x14_emb_hist(orders.m21, orders.m29, @batch<=64)
+  x15 = x15_geo_vel(orders.m11, orders.m22, @batch<=64)
+  x16 = x16_crypto_geo(orders.m30, orders.m13, @batch<=64)
+  x17 = x17_quad_a(orders.x01, orders.x02, @batch<=64)
+  x18 = x18_quad_b(orders.x03, orders.x04, @batch<=64)
+  x19 = x19_quad_c(orders.x05, orders.x06, @batch<=64)
+  x20 = x20_quad_d(orders.x07, orders.x09, @batch<=64)
+  x21 = x21_quad_e(orders.x10, orders.x11, @batch<=64)
+  x22 = x22_quad_f(orders.x12, orders.x13, @batch<=64)
+  x23 = x23_quad_g(orders.x14, orders.x15, orders.x16, @batch<=64)
+  r01 = r01_high_ticket_dev(orders.x17, @batch<=64)
+  r02 = r02_ato_signal(orders.x18, @batch<=64)
+  r03 = r03_card_testing(orders.x21, @batch<=64)
+  r04 = r04_bin_velocity(orders.x22, @batch<=64)
+  r05 = r05_geo_anomaly(orders.x19, @batch<=64)
+  r06 = r06_cross_border_pay(orders.x20, @batch<=64)
+  r07 = r07_dual_flag_rule(orders.x08, orders.x19, @batch<=64)
+  r08 = r08_crypto_burst(orders.x23, @batch<=64)
+  r09 = r09_policy_mon(orders.x01, orders.x02, @batch<=64)
+  r10 = r10_policy_dev(orders.x03, orders.x10, @batch<=64)
+  r11 = r11_policy_promo(orders.x11, orders.x14, @batch<=64)
+  r12 = r12_policy_issuer(orders.x12, orders.x13, @batch<=64)
+  r13 = r13_policy_net(orders.x15, orders.x16, @batch<=64)
+  r14 = r14_policy_hist(orders.x04, orders.x09, @batch<=64)
+  r15 = r15_policy_geo_strict(orders.x05, orders.x07, @batch<=64)
+  r16 = r16_policy_pack_check(x24, @batch<=64)
+  l01 = l01_ensemble_score(
+    orders.r01,
+    orders.r02,
+    orders.r03,
+    orders.r04,
+    orders.r05,
+    orders.r06,
+    orders.r07,
+    orders.r08,
+    @batch<=64,
+  )
+  l02 = l02_policy_score(
+    orders.r09,
+    orders.r10,
+    orders.r11,
+    orders.r12,
+    orders.r13,
+    orders.r14,
+    orders.r15,
+    orders.r16,
+    @batch<=64,
+  )
+  l03 = l03_final_decision(orders.l01, orders.l02, @batch<=64)
+}
+let f12 = f12_geo_hash_vec(raw.ip_addr, raw.country, @batch<=64)
+let f18 = f18_device_embed_vec(raw.ua, raw.session_clicks, raw.cookie_days, @batch<=64)
+let f24 = f24_pay_history_profile(history.hist_amts, raw.payment_method, @batch<=64)
+let m24 = m24_device_pack(f18, orders.m23, @batch<=64)
+let x24 = x24_full_feature_pack(m24, orders.x17, orders.x19, orders.x23, @batch<=64)
+let l04 = l04_audit_reason_v1(orders.l01, orders.l02, orders.l03, x24, @batch<=64)
+let l05_val = l05_portfolio_value(orders pick { l03, l01 } group all)
+let alerts = l06_high_risk_alerts(orders.id, orders.merchant, orders.l03, orders.l01, @key="id")
+let v_decision_rollup = sql`
+  SELECT
+    l03 AS decision,
+    COUNT(*) AS n_orders,
+    ROUND(AVG(l01),2) AS avg_ens
+  FROM ${orders}
+  GROUP BY l03
+`
+let v_flagged_orders = sql`
+  SELECT
+    id,
+    merchant,
+    l01 AS ens_score,
+    l02 AS pol_score,
+    l03 AS decision
+  FROM ${orders}
+  WHERE l03 IN ('block','review')
+`
+// Inspect the revised score and audit fields before replacing either operation.
+let revised_geo = m15_geo_composite_v2(orders.m09, orders.m10, orders.m11, orders.m12, @batch<=64)
+let revised_audit = l04_audit_reason_v2(orders.l01, orders.l02, orders.l03, x24, @batch<=64)
+let asn_failures = f10_asn_reputation(raw.id, raw.ip_addr, faults = true)
+
+tune f10_asn_reputation { concurrency = 16 retries = 2 }
+tune f11_proxy_signal { concurrency = 16 }

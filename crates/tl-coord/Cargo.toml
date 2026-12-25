@@ -1,0 +1,37 @@
+[package]
+name = "tl-coord"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tl-lsp.workspace = true
+tl-leaf.workspace = true
+tl-gc.workspace = true
+serde_json.workspace = true
+tl-repo.workspace = true
+uuid = {version="1",features=["v4"]}
+tl-lang.workspace = true
+tokio = { version = "1", features = ["rt", "sync", "macros", "time"] }
+tl-store.workspace = true
+tl-pack.workspace = true
+tl-stream.workspace = true
+tl-api.workspace = true
+tl-sql.workspace = true
+tl-catalog.workspace = true
+arrow-array.workspace = true
+arrow-schema = "59"
+futures-core.workspace = true
+tl-core.workspace = true
+tl-graph.workspace = true
+tl-job.workspace = true
+tl-run.workspace = true
+tl-work.workspace = true
+tl-plan.workspace = true
+
+[dev-dependencies]
+tl-node.workspace = true
+tl-source.workspace = true
+tl-storage.workspace=true
+tempfile="3"
+tokio={version="1",features=["rt","macros"]}
+futures="0.3"

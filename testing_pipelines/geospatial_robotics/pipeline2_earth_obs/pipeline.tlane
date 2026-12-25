@@ -1,0 +1,141 @@
+from "ops/inputs.py" import (make_parcel_rows, render_tile, preview)
+from "ops/leaves.py" import (
+  validate_tile_header,
+  radiometric_calibrate_batch,
+  compute_cloud_mask,
+  compute_ndvi_stats_batch,
+  compute_evi_index,
+  detect_moisture_stress,
+  segment_canopy_batch,
+  classify_phenology,
+  estimate_yield_v2,
+  assess_parcel_risk,
+  generate_crop_alerts,
+  score_alert_urgency,
+  dispatch_alert_payload,
+  build_region_digest,
+  compute_portfolio_kpi,
+)
+
+type EarthObsParcel {
+  key id: str
+  region: str
+  crop_type: str
+  acreage_ha: float
+  tile_tier: str
+  tile_mb: float
+  n_pixels: int
+  seed: int
+}
+type TileHeader {
+  n_pixels: int
+  n_bands: int
+  tier: str
+  byte_count: int
+}
+type RadiometricCalibrated {
+  mean_r: float
+  mean_g: float
+  mean_b: float
+  mean_nir: float
+  ndvi_bytes: bytes
+  tile_mb: float
+}
+type CloudMaskResult {
+  cloud_frac: float
+  usable: bool
+  mean_r: float
+  mean_b: float
+  mean_nir: float
+}
+type NdviStats {
+  ndvi_mean: float
+  ndvi_p10: float
+  ndvi_p90: float
+  ndvi_std: float
+  n_samples: int
+}
+type MoistureStress {
+  stress_score: float
+  stressed: bool
+  deficit: float
+  ndvi_mean: float
+  evi: float
+}
+type CanopySegmentation {
+  canopy_cover: float
+  dense_cover: float
+  tier: str
+}
+type YieldEstimate {
+  tons_per_ha: float
+  total_tons: float
+  model_ver: str
+}
+type ParcelRisk {
+  risk_score: float
+  risk_band: str
+}
+type PortfolioKpi {
+  parcels: int
+  total_acreage_ha: float
+  total_yield_tons: float
+  high_risk_parcels: int
+}
+type CropAlert {
+  id: str
+  parcel_id: str
+  region: str
+  crop_type: str
+  severity: str
+  code: str
+  score: float
+}
+type RegionDigest {
+  id: str
+  parcel_count: int
+  total_yield_tons: float
+  mean_ndvi: float
+  stressed_count: int
+}
+
+let parcels = make_parcel_rows(0, 80, 1000, @key="id")
+let tile = render_tile(parcels.seed, parcels.n_pixels)
+let header = validate_tile_header(tile, parcels.tile_tier)
+let thumbnails = preview(parcels.id)
+let calibrated = radiometric_calibrate_batch(tile, header, parcels.tile_mb, @batch<=12)
+let rad = compute_cloud_mask(thumbnails, calibrated)
+let ndvi_stats = compute_ndvi_stats_batch(calibrated.ndvi_bytes, @batch<=16)
+let evi = compute_evi_index(rad)
+let moisture = detect_moisture_stress(ndvi_stats, evi, parcels.crop_type)
+let canopy = segment_canopy_batch(calibrated.ndvi_bytes, parcels.tile_tier, @batch<=8)
+let phenology = classify_phenology(moisture, canopy)
+let yield_est = estimate_yield_v2(parcels.acreage_ha, parcels.crop_type, phenology, moisture, canopy)
+let risk = assess_parcel_risk(yield_est, moisture, rad)
+let alerts = generate_crop_alerts(
+  parcels.id,
+  parcels.region,
+  parcels.crop_type,
+  moisture,
+  risk,
+  rad,
+  @key="id",
+) extend {
+  urgency = score_alert_urgency(alerts.severity, alerts.score)
+  payload = dispatch_alert_payload(alerts.parcel_id, alerts.code, alerts.severity, alerts.urgency)
+}
+let region_digest = build_region_digest(parcels.region, yield_est, moisture group by parcels.region)
+let regional_yield_view = sql`
+  SELECT
+    region,
+    COUNT(*) AS n_parcels,
+    ROUND(SUM(acreage_ha),1) AS total_ha
+  FROM ${parcels}
+  GROUP BY region
+  ORDER BY region
+`
+let portfolio_kpi = compute_portfolio_kpi(parcels.acreage_ha, yield_est, risk group all)
+
+tune * { retries = 2 }
+
+tune segment_canopy_batch { retries = 4 }

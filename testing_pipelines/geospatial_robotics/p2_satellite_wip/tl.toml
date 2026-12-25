@@ -1,0 +1,25 @@
+[project]
+branch = "main"
+
+[run.demo]
+targets = [
+  "pipeline.tlane:tiles",
+  "pipeline.tlane:rejected",
+  "pipeline.tlane:parcels",
+  "pipeline.tlane:regional_advisories",
+  "pipeline.tlane:report",
+]
+
+[run.p2_full]
+targets = [
+  "pipeline.tlane:tiles",
+  "pipeline.tlane:parcels",
+  "pipeline.tlane:regional_advisories",
+  "pipeline.tlane:report",
+]
+
+[run.p2_single_use_diag]
+targets = ["pipeline.tlane:parcels.spot_check_anomaly"]
+
+[run.p2_isolate_failures]
+targets = ["pipeline.tlane:unfiltered_tiles"]

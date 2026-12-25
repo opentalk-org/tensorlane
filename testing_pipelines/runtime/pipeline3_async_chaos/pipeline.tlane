@@ -1,0 +1,48 @@
+from "ops/pipeline.py" import make_docs, enrich_doc, expand_findings
+
+type AsyncDoc {
+  key id: str
+  category: str
+  text: str
+}
+type Finding {
+  fid: str
+  doc_id: str
+  category: str
+  label: str
+  score: int
+}
+
+let input_docs = make_docs(32, @key="id")
+let docs = input_docs extend {
+  (score, tag) = enrich_doc(input_docs.id, input_docs.text)
+}
+let findings = expand_findings(docs.id, docs.category, docs.score, docs.tag, @key="fid")
+let hp_findings = sql`
+  SELECT
+    finding.fid,
+    finding.doc_id,
+    finding.category,
+    finding.label,
+    finding.score,
+    doc.text
+  FROM ${findings} finding
+  JOIN ${docs} doc
+    ON finding.doc_id = doc.id
+`
+let f_branch = sql`SELECT fid AS id, doc_id, category, label AS summary FROM ${findings}`
+let d_branch = sql`
+  SELECT
+    id,
+    id AS doc_id,
+    category,
+    text AS summary
+  FROM ${docs}
+  WHERE tag IS NOT NULL
+`
+let knowledge_feed = [...f_branch, ...d_branch]
+let finding_counts = sql`SELECT category, COUNT(*) AS cnt FROM ${findings} GROUP BY category`
+let refresh_slice = sql`SELECT id FROM ${docs} WHERE id IN ('d00', 'd01', 'd02', 'd03', 'd04')`
+
+tune enrich_doc { concurrency = 16 retries = 3 timeout = 350ms }
+tune expand_findings { concurrency = 8 retries = 2 }

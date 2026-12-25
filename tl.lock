@@ -1,0 +1,88 @@
+[packages]
+"Cargo.lock" = "8d9706aac893278a3c65ac398522980a66d75e3243e277b332a16f0ac17d17d2"
+"Cargo.toml" = "5354b761da786b26080b0ae461c30762b44881ac2259d8a89d691dc678d46fe5"
+"benches/parity/stub/Cargo.lock" = "1ba01cc2210d5c8c3399d8d9f4c4beb786c46663e6974710e3133079051ac2b5"
+"benches/parity/stub/Cargo.toml" = "4143b979f1220590a2762e5245881f4d40f1dc76d94051c252d59fd71916f829"
+"benches/speed/reference.py" = "48d741e201080aa04d748bffdd1297d7fb5560f3b473479db1c08c3b4e980c95"
+"benches/speed/reference.py.lock" = "a40684e39c22bbc5dff86e5c42013fbe58dd48fd8a7c291b35b8f04af50ad3ae"
+"crates/rs-worker-derive/Cargo.toml" = "d3bd64d6a092d627f42adff1852839076f0c09f4d08ef7222b61f730a0b5b062"
+"crates/rs-worker/Cargo.toml" = "3399624a110ff7af62912790b412d727dd3c6120eebcd1a0439a4eb9b7f1d238"
+"crates/tl-api/Cargo.toml" = "739d17571557b26b0145033b9edda348a3e946899afebf53e21b41e055e6f3fc"
+"crates/tl-catalog/Cargo.toml" = "fc42f2277d1c960b47c5ef8c39fd3a6f88c45b7fb276ff7f7f3eea56297bd8d1"
+"crates/tl-cli/Cargo.toml" = "4d52006e9515d915554ac111659d28f416f608c871c4441cdcdc5684792ee18e"
+"crates/tl-coord/Cargo.toml" = "43312273c0b9c12b62ca3e26db69183decd6aa59f2305601f035de9326aa9794"
+"crates/tl-core/Cargo.toml" = "b3c322463a0343c4df507e544dc168292d96eb7b69e16776f2ab70b3b51f6abf"
+"crates/tl-exec/Cargo.toml" = "2041aa31d211bbc89e45705239b88e4ca388647a1ceabaa4e71d83fe12482251"
+"crates/tl-gc/Cargo.toml" = "77b1312131f0e62f0fb9d83d863d89ed819da7d35874979f800febc54f15d36f"
+"crates/tl-graph/Cargo.toml" = "565fba4e2f012df4f2eb0b5d27ee33580e60b1ce5255e35434b4eeb13e62d70f"
+"crates/tl-job/Cargo.toml" = "944013c31733ee6f2ccabb189e65cd0e2de462e10830b676631737a25a769473"
+"crates/tl-lang/Cargo.toml" = "2ced257cd3f39cc42f420f47f1ba363d805d917f0d1c243fba23bbcf678e84bd"
+"crates/tl-net/Cargo.toml" = "2f936cdf345b29da680aca4f089cbb699f18aa0a89b1cedc4f2a73a3bdd10715"
+"crates/tl-node/Cargo.toml" = "315b7acfefd4dfecd4ebefca65d09366420bbf20ca9f3acb6549d5a207ec9a6a"
+"crates/tl-plan/Cargo.toml" = "9943cec628062de39fd6c604adc51c9d38c9a8d1e1a0e705e7644a7021d46c8b"
+"crates/tl-python/Cargo.lock" = "3acc4d4616e5d63ba09886508612b0718a1f55c399bd0010f2926c4b8d38f9be"
+"crates/tl-python/Cargo.toml" = "0d3f7128c06982b439c701c4830df52c7c3704f2a964f3a567566afb2d607964"
+"crates/tl-python/pyproject.toml" = "a912d58315e06fa7bb4bc3229838b9924cda05a6ce9b0c53c9c4f725da6d679b"
+"crates/tl-python/uv.lock" = "4d7b3c67e7e02bfbdadadd119bcf4e4896f9036ce15e4bb729057e5c706e32a1"
+"crates/tl-repo/Cargo.toml" = "5698a6fc15602db26ff0126011ee6249eb1fc124f2ceb87252b370c86d20f1a1"
+"crates/tl-run/Cargo.toml" = "ba46f3f10711de1d0b0f5ed296233b19a5e478ca2a2d0a58d7a0e1ea257c20b7"
+"crates/tl-server/Cargo.toml" = "9e601460b07e9a066305568da75037a7c3635d8596aef63d445703953047478c"
+"crates/tl-source/Cargo.toml" = "8a94f070d1beb9d3dd9fc39329ded023feeb2f440dca21ca8782d1f299fb6311"
+"crates/tl-sql/Cargo.toml" = "d2fc06cb3ba0b1c08bf4bbc66cee440a42244af6d9a8d8d829efd5c6a8b1b82e"
+"crates/tl-storage/Cargo.toml" = "564649466f61a33005588887314c5e2d36c3a5dc536e5543a3841c5d5e8b881f"
+"crates/tl-store/Cargo.toml" = "1edce248f2889abf020e5b3f1bac177b3a1a77cef2e61c0a9e01c3e054deaec6"
+"crates/tl-work/Cargo.toml" = "edbffb09822bb5bfdd654380c98828a42eb27efd6762e4e72ae2b0ce2957cf23"
+"crates/tl/Cargo.toml" = "2674376f2f7019c79a89a28943386789a70b3b101364109b6b64955bf2263d62"
+"crates/tl/tests/host/r2/run.py" = "83e14a5ac8c2ed592947e4a4bf6e946c6c4f0187c498712968d1eb2a50cdc66f"
+"crates/tl/tests/host/r2/run.py.lock" = "69f919ff8d4810645de8aa84e507dd2bb2eb8be7eaf534f4c938538c8fb25152"
+"editors/zed/Cargo.lock" = "228b73a43bf543e966fedefb748d77a557204b08662f764af3e70564826475c5"
+"editors/zed/Cargo.toml" = "b47a6335cb0b8a30bcd2fd76ef439c8884442e15a598e19911b53375a533f6a5"
+"pipelines/tts-benchmark/models/pyproject.toml" = "810d4de937df1b67a085833da9b8c1946590f7f59396a1b508df503a5eed8942"
+"pipelines/tts-benchmark/models/speech/tts/kokoro.py" = "403bf4496e5e56190b25de771eb47cb55d1354f89bde824d2aa4a117f0eaf88c"
+"pipelines/tts-benchmark/models/speech/tts/kokoro.py.lock" = "be056523593fbe99b71e06b938760269d67356a8a762bb6f098c916cb7aa4fe8"
+"pipelines/tts-benchmark/models/speech/tts/moss_tts_nano.py" = "aef0c1f4bebc413d53f0a641b52a64f9f9b808c503f72a738b338c4e8bce4692"
+"pipelines/tts-benchmark/models/speech/tts/moss_tts_nano.py.lock" = "428de50a5d0e7f3f9042ac475cd67dd6c20352f48fb7432a88da961d6c3c67f8"
+"pipelines/tts-benchmark/models/speech/tts/moss_tts_nano_voices.py" = "aef0c1f4bebc413d53f0a641b52a64f9f9b808c503f72a738b338c4e8bce4692"
+"pipelines/tts-benchmark/models/speech/tts/moss_tts_nano_voices.py.lock" = "428de50a5d0e7f3f9042ac475cd67dd6c20352f48fb7432a88da961d6c3c67f8"
+"pipelines/tts-benchmark/pyproject.toml" = "8b92e0069af7e7472a6269b7bf169146a2857df2aae7c4a3378a1cceb6c58002"
+"pipelines/tts-benchmark/uv.lock" = "55c523474bf9d354b07dc9a12b4fbcdf7873500d3b80b5b4d1fbad20dc65ef8e"
+"py/pyproject.toml" = "200f0b450941a8baeb5db204c84cc1e8b20a8bb51a713e3fcf699f8c99719bc4"
+"py/uv.lock" = "e4480b3c9d1263a2e0718fdca98d86a1df87194fa0480055652f4b004037a987"
+"scripts/api.py" = "729de54ba3551f65f2a0da596a73a0561009fe0fb18b4f3508af06caa4947eec"
+"scripts/api.py.lock" = "d0a5fba7e5a02a7dc7fb7df6cc5cd271c243e548ee13eab9acec0b35d3754849"
+"ui/tests/server.py" = "83e14a5ac8c2ed592947e4a4bf6e946c6c4f0187c498712968d1eb2a50cdc66f"
+"ui/tests/server.py.lock" = "69f919ff8d4810645de8aa84e507dd2bb2eb8be7eaf534f4c938538c8fb25152"
+
+[deps]
+
+[roots."pipelines/reference/ops.tlane:jobs"]
+id = "78b2365e895b6c9e7e4b1fc7b5e45b658718486e42dcc5ba4c2b45bec97caa9b"
+schema = "eab396808264b67b70033156da06c312909a1dfcc3ad7e9d23f4526f98d280fc"
+
+[roots."pipelines/reference/retrieval.tlane:edits"]
+id = "e3a0d577812a0d7c2d43317468f6cf3989612d3a995805a5bb54404bd2707e14"
+schema = "754a9ba53a8115d3935433417d25792c049ba99ec9ba7e6a9b6f5728f6acce16"
+
+[roots."pipelines/tts-benchmark/data/prompts.jsonl"]
+id = "9926fe97cfb63a3fd582dce7e9a94ce3896bbab07a9437a7b09963d6ee4731f4"
+schema = "93879bf533f700a83f6b1ef23be7b690dd0b88401190f0ea16a1710b0bd95751"
+
+[roots."pipelines/tts-benchmark/data/providers.jsonl"]
+id = "61cc05fb52c9a557809be98df54e0783cfa6db85463c0576c8d4c480a0fe1cfc"
+schema = "f2954b035b6f873cc0ecf84b5c10ef78832cc5ca768de29eea9794adb0fee88e"
+
+[roots."pipelines/tts-benchmark/graph/accuracy.tlane:corrections"]
+id = "dd75236421187e7f54078f6c6de0ac23280c599048dfcf6a5c77387a4beea458"
+schema = "11ef649cd9354c45ae883bc9760447891189c4944135ce99f9fe05658725f941"
+
+[roots."pipelines/tts-benchmark/graph/inputs.tlane:variants"]
+id = "3229f05795ac943958ddaf6843775cd4ca2e29a1baccfb6edca94dca55db396c"
+schema = "3d9a1a0876c1cb5f32f939e6500d259bf7a8fc9b2f36748d1387179bd134ee9d"
+
+[roots."pipelines/tts-benchmark/graph/listening.tlane:votes"]
+id = "be74bc8d8adbfe21a3dd2d7170248007144eff44a691543f1f05c7dfd46b455b"
+schema = "dfcc0091ec478c981366e8e510392bf7c7bf30aa59474cfc3cf32f741f61e240"
+
+[roots."pipelines/tts-benchmark/graph/performance.tlane:measurements"]
+id = "d4b964afa04b91d062869c45814a7f2a08c4de2c9e6d351f124c772841043385"
+schema = "54fcccb9e2dee52e25d32436f217876c035e9b9a1619f9aca56747b0ea875634"

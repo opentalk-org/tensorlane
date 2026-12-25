@@ -1,0 +1,40 @@
+/* Dependencies: import boxes in the lineage graph and the dependency map. */
+.frame.dep { border-style: solid; border-color: color-mix(in srgb, var(--purple) 50%, var(--line)); background: color-mix(in srgb, var(--purple) 5%, transparent); }
+.frame.dep .label { color: color-mix(in srgb, var(--purple) 80%, var(--fg-1)); }
+.dep-badge { display: inline-flex; align-items: center; gap: 6px; font-family: var(--font); font-weight: 500; }
+.pill.behind { background: var(--stale-soft); color: var(--stale); }
+.pill.dev { background: var(--new-soft); color: var(--new); }
+.dep-jump { height: 20px; padding: 0 6px; }
+.dep-back { display: inline-flex; align-items: center; gap: 6px; margin-right: 6px; }
+
+.dep-page { display: flex; flex: 1; min-height: 0; }
+.dep-canvas { flex: 1; overflow: auto; position: relative; background: var(--bg-0); }
+.modal .dbody h4 { margin: 14px 0 6px; font-size: var(--fs-sm); color: var(--fg-2); }
+.dep-world { position: relative; }
+.dep-wires { position: absolute; left: 0; top: 0; overflow: visible; }
+.dep-edge { fill: none; stroke: var(--line-strong); stroke-width: 1.6; cursor: pointer; pointer-events: stroke; }
+.dep-edge.behind { stroke: var(--stale); }
+.dep-edge.dev { stroke: var(--new); stroke-dasharray: 5 4; }
+.dep-labels, .dep-labels > * { position: absolute; left: 0; top: 0; }
+.dep-label { translate: -50% -50%; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; padding: 1px 7px; border-radius: 9px;
+  border: 1px solid var(--line); background: var(--bg-2); color: var(--fg-1); font: var(--fs-xs) var(--mono); cursor: pointer; }
+.dep-label.behind { border-color: var(--stale); }
+.dep-label.dev { border-color: var(--new); color: var(--new); }
+.dep-node { position: absolute; left: 0; top: 0; box-sizing: border-box; display: flex; flex-direction: column; justify-content: center; gap: 3px;
+  padding: 6px 12px; border: 1px solid var(--line-strong); border-radius: 9px; background: var(--bg-2); cursor: pointer; }
+.dep-node:hover { border-color: var(--accent); }
+.dep-node.current { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); cursor: default; }
+.dep-node.external { border-style: dashed; cursor: default; background: var(--bg-1); }
+.dep-node .faint { font-size: var(--fs-xs); }
+.dep-node strong { white-space: nowrap; font-size: 13px; }
+.dep-sub { display: flex; align-items: center; gap: 8px; min-width: 0; white-space: nowrap; }
+.dep-impact { margin-left: auto; padding: 0; border: 0; background: none; color: var(--accent); font: var(--fs-xs) var(--font); cursor: pointer; }
+.dep-impact:hover { text-decoration: underline; }
+.dep-dialog { min-width: 520px; }
+.dep-facts { display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; margin: 0; font-size: var(--fs-sm); }
+.dep-facts dt { color: var(--fg-2); }
+.dep-facts dd { margin: 0; overflow-wrap: anywhere; }
+.dep-tables { margin: 0; padding-left: 16px; font-size: var(--fs-sm); }
+.dep-impact { width: 100%; border-collapse: collapse; font-size: var(--fs-sm); }
+.dep-impact th, .dep-impact td { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+.dep-impact .num { text-align: right; white-space: nowrap; }

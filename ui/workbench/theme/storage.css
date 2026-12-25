@@ -1,0 +1,46 @@
+/* Storage (views/storage/*). Every list is one grid: the same columns, row
+   height, text size and left edge, from the total down to past cleanups. */
+.sto { flex: 1; min-height: 0; overflow: auto; container-type: inline-size; }
+.sto .fleet-strip { padding: 0 0 0 2px; min-height: 32px; align-items: center; }
+.sto .fleet-fact { font-size: 12.5px; }
+.sto-grid { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 12.5px; }
+.sto > .sto-grid, .sto > div > .sto-grid { min-width: 1000px; }
+.sto-grid col.sto-name { width: 28%; } .sto-grid col.sto-num { width: 9%; } .sto-grid col.sto-keep { width: 19%; }
+.sto-grid col.sto-when { width: 11%; } .sto-grid col.sto-acts { width: 6%; }
+.sto-grid :is(th, td) { height: 32px; padding: 0 12px; box-sizing: border-box; text-align: left; vertical-align: middle; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-bottom: 1px solid var(--line); }
+.sto-grid th { height: 28px; font-size: 11px; font-weight: 600; color: var(--fg-2); background: var(--bg-1); }
+.sto-grid .num { text-align: right; font-variant-numeric: tabular-nums; }
+.sto-grid :is(th, td).num + :is(th, td):not(.num) { padding-left: 36px; }
+.sto-grid .acts { text-align: right; padding: 0 8px; overflow: visible; }
+.sto-grid td.acts { position: relative; }
+.sto-grid td.acts .confirm { position: absolute; inset: 0 8px 1px auto; display: flex; align-items: center; padding-left: 12px; background: var(--bg-3); }
+.sto-total td { font-weight: 600; }
+.sto-row { cursor: pointer; }
+.sto-row:hover, .sto-version:hover { background: var(--bg-2); }
+.sto-row.open { background: var(--bg-1); }
+.sto-first svg.i { width: 14px; height: 14px; margin-right: 8px; vertical-align: -2px; color: var(--fg-2); }
+.sto-version { background: var(--bg-1); }
+.sto-version .sto-first { padding-left: 56px; }
+.sto-version .fleet-run-open { max-width: 100%; }
+.sto > .sto-grid { margin-top: 24px; border-top: 1px solid var(--line); }
+.sto-free { color: var(--ok); }
+.sto .bad { color: var(--fail); } .sto .warn { color: var(--stale); }
+.sto .bad svg.i, .sto-note svg.i { width: 12px; height: 12px; }
+.sto-note { display: inline-flex; align-items: center; gap: 6px; color: var(--fg-2); font-size: 12px; }
+.sto-empty { padding: 32px 12px; color: var(--fg-2); font-size: 12.5px; }
+.sto-banner { display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 0 12px; font-size: 12.5px; color: var(--fg-1); border-bottom: 1px solid var(--line); }
+.sto-banner svg.i { color: var(--fg-2); flex: none; }
+
+/* Confirmations and the rule form. */
+dialog.modal:has(.sto-confirm) { width: min(600px, 92vw); }
+.sto-confirm { display: flex; flex-direction: column; gap: 14px; }
+.sto-facts { display: grid; grid-template-columns: 200px 1fr; gap: 8px 10px; font-size: 12.5px; }
+.sto-list { max-height: 320px; overflow: auto; border: 1px solid var(--line); border-radius: var(--radius); }
+.sto-list tr:last-child td { border-bottom: 0; }
+.sto-actions { display: flex; align-items: center; gap: 8px; }
+.sto-form { display: flex; flex-direction: column; gap: 10px; font-size: 12.5px; }
+.sto-field { display: grid; grid-template-columns: 200px minmax(0, 1fr) 110px; align-items: center; gap: 10px; min-height: 28px; }
+.sto-form details { display: flex; flex-direction: column; } .sto-form summary { cursor: pointer; color: var(--fg-2); }
+.sto-form details .sto-field { margin-top: 8px; }
+.sto-result b { margin-right: 6px; color: var(--ok); }
+.sto-field .field { width: 100%; height: 28px; box-sizing: border-box; padding: 0 8px; font: inherit; }

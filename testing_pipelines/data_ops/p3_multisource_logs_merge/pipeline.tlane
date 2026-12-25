@@ -1,0 +1,205 @@
+from "ops/inputs.py" import (make_web_logs, make_auth_logs, make_db_logs)
+from "ops/leaves.py" import (
+  parse_web_log,
+  enrich_web_ip,
+  score_web_risk,
+  parse_auth_log,
+  enrich_auth_ip,
+  score_auth_risk,
+  parse_db_log,
+  score_db_risk,
+  emit_canonical,
+  user_session_stream,
+  security_posture_value,
+)
+
+type WebLog {
+  key id: str
+  ts: int
+  raw_line: str
+  user_agent: str
+  host: str
+  x_forwarded_for: str
+  tls_version: str
+  tls_cipher: str
+  tls_ja3: str
+  body_blob: str
+}
+type AuthLog {
+  key id: str
+  ts: int
+  raw_token: str
+  idp: str
+  device_trust: str
+  country: str
+  asn: int
+}
+type DbLog {
+  key id: str
+  ts: int
+  raw_audit: str
+  query_plan: str
+}
+type ParsedWebLog {
+  id: str
+  ts: int
+  src_ip: str
+  user_id: str
+  method: str
+  path: str
+  status: int
+  latency_ms: int
+  ua: str
+  payload_bytes: int
+}
+type WebIpIntel {
+  threat_score: float
+  is_tor_exit: bool
+}
+type ScoredEvent {
+  user_id: str
+  src_ip: str
+  action: str
+  risk_score: float
+  payload_bytes: int
+  is_suspicious: bool
+}
+type ParsedAuthLog {
+  id: str
+  ts: int
+  user_id: str
+  src_ip: str
+  action: str
+  mfa: bool
+  device_trust: str
+  country: str
+  payload_bytes: int
+}
+type AuthIpIntel {
+  threat_score: float
+  geo_anomaly: bool
+}
+type ParsedDbLog {
+  id: str
+  ts: int
+  user_id: str
+  src_ip: str
+  db_op: str
+  rows_scanned: int
+  touches_secrets: bool
+  payload_bytes: int
+}
+type CanonicalEvent {
+  id: str
+  ts: int
+  user_id: str
+  src_ip: str
+  source_kind: str
+  action: str
+  risk_score: float
+  payload_bytes: int
+  is_suspicious: bool
+}
+type UserSessionAlert {
+  id: str
+  latest_source: str
+  sources_touched: int
+  events_in_session: int
+  suspicious_cnt: int
+  max_risk: float
+  total_kb: float
+}
+type SecurityPosture {
+  total_events: int
+  high_risk_events: int
+  distinct_risky_users: int
+  web_events: int
+  auth_events: int
+  db_events: int
+  total_payload_mb: float
+  max_risk: float
+}
+type InvalidLog {
+  id: str
+  reason: str
+}
+
+let web_logs = make_web_logs(0, 1500, @key="id")
+let auth_logs = make_auth_logs(0, 1000, @key="id")
+let db_logs = make_db_logs(0, 800, @key="id")
+let (web: ParsedWebLog, bad_web: InvalidLog) = parse_web_log(
+  web_logs.id,
+  web_logs.ts,
+  web_logs.raw_line,
+  web_logs.user_agent,
+  web_logs.body_blob,
+)
+let web_intel = enrich_web_ip(web)
+let web_scores = score_web_risk(web, web_intel)
+let web_events = emit_canonical(web.id, web.ts, web_scores, "web")
+let (auth: ParsedAuthLog, bad_auth: InvalidLog) = parse_auth_log(
+  auth_logs.id,
+  auth_logs.ts,
+  auth_logs.raw_token,
+  auth_logs.device_trust,
+  auth_logs.country,
+)
+let auth_intel = enrich_auth_ip(auth)
+let auth_scores = score_auth_risk(auth, auth_intel)
+let auth_events = emit_canonical(auth.id, auth.ts, auth_scores, "auth")
+let (db: ParsedDbLog, bad_db: InvalidLog) = parse_db_log(
+  db_logs.id,
+  db_logs.ts,
+  db_logs.raw_audit,
+  db_logs.query_plan,
+)
+let db_scores = score_db_risk(db)
+let db_events = emit_canonical(db.id, db.ts, db_scores, "db")
+let rejected = [...bad_web, ...bad_auth, ...bad_db]
+let events = [...web_events, ...auth_events, ...db_events]
+let high_risk_events_view = sql`
+  SELECT
+    id,
+    ts,
+    user_id,
+    src_ip,
+    source_kind,
+    action,
+    risk_score,
+    payload_bytes,
+    is_suspicious
+  FROM ${events}
+  WHERE risk_score >= 60.0
+`
+let source_risk_view = sql`
+  SELECT
+    source_kind,
+    COUNT(*) AS ev_cnt,
+    AVG(risk_score) AS avg_risk,
+    SUM(CASE
+        WHEN is_suspicious THEN 1
+        ELSE 0
+      END) AS susp_cnt
+  FROM ${events}
+  GROUP BY source_kind
+`
+// Spread preserves writer order. Session calculations need event time instead.
+let timeline = sql`
+  SELECT
+    id,
+    ts,
+    user_id,
+    src_ip,
+    source_kind,
+    action,
+    risk_score,
+    payload_bytes,
+    is_suspicious
+  FROM ${events}
+  ORDER BY ts, id
+`
+let user_sessions = user_session_stream(timeline group by timeline.user_id, @key="id")
+let posture_val = security_posture_value(events group all)
+
+tune parse_web_log, parse_auth_log, parse_db_log { retries = 2 }
+tune enrich_web_ip, enrich_auth_ip { concurrency = 16 }

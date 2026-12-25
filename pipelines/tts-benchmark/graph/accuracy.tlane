@@ -1,0 +1,68 @@
+import "pipelines/tts-benchmark/graph/inputs.tlane" as inputs
+import "pipelines/tts-benchmark/graph/synthesis.tlane" as synthesis
+
+from "pipelines/tts-benchmark/models/speech/analysis/metrics.py" import transcription
+from "pipelines/tts-benchmark/models/speech/analysis/transcript.py" import Parakeet
+
+// A rubric edit changes scoring only. The text actually spoken stays in inputs.prompts.
+external corrections: {
+  key prompt_id: str
+  expected: str
+}
+let targets = sql`
+  SELECT
+    prompt.prompt_id,
+    prompt.language,
+    COALESCE(fix.expected, prompt.text) AS expected
+  FROM ${inputs.prompts} prompt
+  LEFT JOIN ${corrections} fix
+    ON prompt.prompt_id = fix.prompt_id
+`
+op transcribe = Parakeet(
+  device = "cpu",
+  revision = "541d1f99c6b0c3cd0b11a95167540bb8edefd82b",
+  batch_seconds = 300,
+)
+let transcripts = synthesis.takes extend {
+  (hypothesis, tokens, token_starts, token_ends) = transcribe(synthesis.clips.audio, @batch<=32)
+}
+// Project text only. Changing a correction never requires loading a waveform or token times.
+let aligned = sql`
+  SELECT
+    heard.variant_id,
+    heard.prompt_id,
+    heard.seed,
+    heard.hypothesis,
+    target.expected,
+    target.language
+  FROM ${transcripts} heard
+  JOIN ${targets} target
+    ON heard.prompt_id = target.prompt_id
+`
+let errors = aligned extend {
+  (substitutions, insertions, deletions, words, char_edits, characters, truncated, looping) = transcription(
+    aligned.expected,
+    aligned.hypothesis,
+    aligned.language,
+  )
+}
+// Select this target for a text-only report. Missing takes stay in the planned population.
+let wer = sql`
+  SELECT
+    request.provider,
+    request.revision,
+    request.language,
+    request.mode,
+    request.state,
+    COUNT(*) AS planned,
+    COUNT(score.words) AS scored,
+    1.0 * SUM(score.substitutions + score.insertions + score.deletions) / NULLIF(SUM(score.words), 0) AS wer,
+    1.0 * SUM(score.char_edits) / NULLIF(SUM(score.characters), 0) AS cer
+  FROM ${inputs.requests} request
+  LEFT JOIN ${errors} score
+    ON request.variant_id = score.variant_id
+      AND request.prompt_id = score.prompt_id
+      AND request.seed = score.seed
+  GROUP BY request.provider, request.revision, request.language, request.mode, request.state
+  ORDER BY request.language, request.mode, request.provider, request.revision
+`

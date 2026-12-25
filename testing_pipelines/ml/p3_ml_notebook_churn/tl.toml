@@ -1,0 +1,36 @@
+[project]
+branch = "main"
+
+[run.demo]
+targets = [
+  "pipeline.tlane:samples",
+  "pipeline.tlane:vectors",
+  "pipeline.tlane:features",
+  "pipeline.tlane:train_split",
+  "pipeline.tlane:val_split",
+  "pipeline.tlane:val_acc",
+  "pipeline.tlane:val_cal",
+]
+
+[run.notebook_eval]
+targets = [
+  "pipeline.tlane:samples",
+  "pipeline.tlane:vectors",
+  "pipeline.tlane:features",
+  "pipeline.tlane:train_split",
+  "pipeline.tlane:val_split",
+  "pipeline.tlane:val_acc",
+  "pipeline.tlane:val_cal",
+]
+
+[run.explore]
+targets = [
+  "pipeline.tlane:word_count",
+  "pipeline.tlane:numeric_delta",
+]
+
+[run.revisions]
+targets = [
+  "pipeline.tlane:revised_acc",
+  "pipeline.tlane:revised_cal",
+]

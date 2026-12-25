@@ -1,0 +1,115 @@
+from "ops/inputs.py" import (make_parcels, make_orders)
+from "ops/leaves.py" import (
+  compute_dynamic_cost,
+  pack_skewed_raw,
+  pack_computed_cost,
+  callable_cost_fn,
+  pack_callable_cost,
+  oom_scorer,
+  downstream_consumer,
+  FlakyBatch,
+  perm_crash_batch,
+  SlowBatch,
+  stage1_validate,
+  stage2a_air,
+  stage2b_sea,
+  stage3_customs,
+  stage4_expand,
+)
+
+type Parcel {
+  key id: str
+  weight_cost: float
+  weight_kg: float
+  priority: int
+  fragile: bool
+}
+type OomItem {
+  key id: str
+  kind: str
+  weight_cost: float
+}
+type CrashItem {
+  key id: str
+  tag: str
+}
+type TimeoutItem {
+  key id: str
+  mode: str
+}
+type SupplyOrder {
+  key id: str
+  sku: str
+  qty: int
+}
+type SkewedPackResult {
+  id: str
+  cost: float
+  fee: float
+}
+type OrderValidation {
+  sku: str
+  qty: int
+  valid: bool
+}
+type CustomsInfo {
+  sku: str
+  mode: str
+  cost: float
+  savings: float
+}
+type ShipmentLeg {
+  sku: str
+  leg: str
+  mode: str
+  cost: float
+}
+
+let parcels = make_parcels(@key="id") extend {
+  computed_cost = compute_dynamic_cost(parcels.weight_kg, parcels.priority)
+  fragile_cost = callable_cost_fn(parcels.weight_kg, parcels.fragile)
+  comp_res = pack_computed_cost(parcels.computed_cost, @batch<=8)
+  call_res = pack_callable_cost(
+    parcels.id,
+    parcels.weight_kg,
+    parcels.fragile,
+    parcels.fragile_cost,
+    @batch<=8,
+  )
+}
+let raw_res = pack_skewed_raw(parcels.id, parcels.weight_cost, @batch<=8)
+let orders = make_orders(@key="id")
+let val = stage1_validate(orders.sku, orders.qty)
+let air = stage2a_air(val)
+let sea = stage2b_sea(val)
+let customs = stage3_customs(air, sea, orders.sku)
+let legs = stage4_expand(customs, @key="leg")
+let leg_summary = sql`SELECT sku, COUNT(*) AS leg_count, SUM(cost) AS total_cost FROM ${legs} GROUP BY sku`
+// Select these fault scenarios separately. Terminal errors must prevent publication.
+let oom_tbl: OomItem = [
+  { id: "m1", kind: "ok", weight_cost: 5.0 },
+  { id: "m2", kind: "heavy_pair", weight_cost: 90.0 },
+  { id: "m3", kind: "toxic_oom", weight_cost: 110.0 },
+]
+let oom_out = oom_scorer(oom_tbl.id, oom_tbl.kind, oom_tbl.weight_cost, @batch<=16)
+let ds_out = downstream_consumer(oom_out)
+actor flaky_crash_batch = FlakyBatch()
+let flaky_crash_tbl: CrashItem = [
+  { id: "fc0", tag: "ok" },
+  { id: "fc1", tag: "ok" },
+  { id: "fc2", tag: "crash_sometimes" },
+  { id: "fc3", tag: "ok" },
+  { id: "fc4", tag: "ok" },
+  { id: "fc5", tag: "ok" },
+]
+let flaky = flaky_crash_batch(flaky_crash_tbl.id, flaky_crash_tbl.tag, @batch<=8)
+let perm_crash_tbl: CrashItem = [{ id: "pc0", tag: "ok" }, { id: "pc1", tag: "crash_always" }]
+let permanent = perm_crash_batch(perm_crash_tbl.id, perm_crash_tbl.tag, @batch<=8)
+actor flaky_timeout_batch = SlowBatch()
+let timeout_tbl: TimeoutItem = [{ id: "t1", mode: "slow_once" }, { id: "t2", mode: "slow_always" }]
+let timed = flaky_timeout_batch(timeout_tbl.id, timeout_tbl.mode, @batch<=4)
+
+tune oom_scorer, perm_crash_batch { retries = 2 }
+tune flaky_crash_batch { retries = 20 }
+tune flaky_timeout_batch { timeout = 600ms, retries = 3 }
+tune stage1_validate, stage2a_air, stage2b_sea, stage3_customs, stage4_expand { replicas = 1, ram = 512MB }

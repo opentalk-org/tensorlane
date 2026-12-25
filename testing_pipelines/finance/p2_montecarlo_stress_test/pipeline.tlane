@@ -1,0 +1,115 @@
+from "ops/stress.py" import (
+  make_portfolios,
+  validate_portfolio,
+  fetch_pricing_curve,
+  compute_risk_budget,
+  batch_regime_calibration,
+  expand_mc_scenarios,
+  simulate_path,
+  calc_var_cvar,
+  calc_drawdown_profile,
+  calc_tail_kurtosis,
+  calc_spectral_risk,
+  stress_loss_severity,
+  batch_tail_bucket,
+  portfolio_book_summary,
+)
+
+type Portfolio {
+  key id: str
+  name: str
+  strategy: str
+  notional: float
+  n_scenarios: int
+  horizon_len: int
+  leverage: float
+  divisor: float
+}
+type McScenario {
+  pf_id: str
+  scen_idx: int
+  shock_regime: str
+  risk_budget: float
+  horizon_len: int
+  vol_scale: float
+}
+type ReturnPath {
+  returns: list[float]
+}
+type PortfolioBookSummary {
+  n_portfolios: int
+  mean_peak_sev: float
+  max_peak_sev: float
+  p90_peak_sev: float
+}
+
+let initial_portfolios = make_portfolios(80, seed = 2026, @key="id")
+let portfolios = initial_portfolios extend {
+  gross_exposure = validate_portfolio(initial_portfolios.notional, initial_portfolios.leverage)
+  curve_bps = fetch_pricing_curve(initial_portfolios.id, initial_portfolios.strategy)
+  risk_budget = compute_risk_budget(
+    portfolios.gross_exposure,
+    portfolios.curve_bps,
+    initial_portfolios.divisor,
+  )
+  vol_scale = batch_regime_calibration(portfolios.gross_exposure, portfolios.curve_bps, @batch<=16)
+}
+let paths = expand_mc_scenarios(
+  portfolios.id,
+  portfolios.n_scenarios,
+  portfolios.horizon_len,
+  portfolios.vol_scale,
+  portfolios.risk_budget,
+  @key="scen_idx",
+)
+let scenarios = paths extend {
+  returns = simulate_path(
+    paths.pf_id,
+    paths.scen_idx,
+    paths.shock_regime,
+    paths.vol_scale,
+    paths.horizon_len,
+    seed = 2026,
+  )
+  (var95, var99, cvar99) = calc_var_cvar(scenarios.returns, paths.risk_budget)
+  max_drawdown = calc_drawdown_profile(scenarios.returns)
+  tail_jb = calc_tail_kurtosis(scenarios.returns)
+  spectral_risk = calc_spectral_risk(scenarios.returns)
+  severity_score = stress_loss_severity(
+    scenarios.cvar99,
+    scenarios.max_drawdown,
+    scenarios.tail_jb,
+    scenarios.spectral_risk,
+  )
+  risk_tier = batch_tail_bucket(scenarios.severity_score, scenarios.max_drawdown, @batch<=256)
+}
+let pf_stress_summary = sql`
+  SELECT
+    pf_id,
+    COUNT(*) AS n_scens,
+    AVG(max_drawdown) AS avg_dd,
+    MAX(max_drawdown) AS worst_dd,
+    AVG(severity_score) AS mean_severity,
+    MAX(severity_score) AS peak_severity
+  FROM ${scenarios}
+  GROUP BY pf_id
+`
+let tail_risk_rank = sql`
+  SELECT
+    stress.pf_id,
+    pf.strategy,
+    pf.notional,
+    stress.n_scens,
+    stress.worst_dd,
+    stress.peak_severity,
+    ROW_NUMBER() OVER (ORDER BY stress.peak_severity DESC, stress.pf_id) AS risk_rank
+  FROM ${pf_stress_summary} stress
+  JOIN ${portfolios} pf
+    ON stress.pf_id = pf.id
+  ORDER BY risk_rank
+`
+let book_risk = portfolio_book_summary(pf_stress_summary.peak_severity group all)
+
+tune fetch_pricing_curve { concurrency = 8, retries = 3 }
+tune compute_risk_budget, batch_regime_calibration { retries = 2 }
+tune expand_mc_scenarios { retries = 1 }

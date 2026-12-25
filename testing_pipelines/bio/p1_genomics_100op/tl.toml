@@ -1,0 +1,22 @@
+[project]
+branch = "main"
+
+[run.demo]
+targets = [
+  "annotation.tlane:variants",
+  "annotation.tlane:qc_variants",
+  "pipeline.tlane:gene_findings",
+  "pipeline.tlane:cohort_findings",
+  "pipeline.tlane:summary",
+  "pipeline.tlane:top_genes",
+  "pipeline.tlane:ancestry_breakdown",
+]
+
+[run.cold_full_106op]
+targets = [
+  "annotation.tlane:variants",
+  "annotation.tlane:qc_variants",
+  "pipeline.tlane:gene_findings",
+  "pipeline.tlane:cohort_findings",
+  "pipeline.tlane:summary",
+]

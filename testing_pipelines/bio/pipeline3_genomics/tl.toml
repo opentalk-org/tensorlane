@@ -1,0 +1,72 @@
+[project]
+branch = "main"
+
+[run.demo]
+targets = [
+  "pipeline.tlane:samples",
+  "pipeline.tlane:variants",
+  "pipeline.tlane:criteria",
+  "pipeline.tlane:transcripts",
+  "pipeline.tlane:gene_burden",
+  "pipeline.tlane:cohort_release",
+  "pipeline.tlane:gene_agg_view",
+  "pipeline.tlane:ranked_variants_view",
+  "pipeline.tlane:high_cadd_slice",
+]
+
+[run.p3_full_60]
+branch = "p3_full_60"
+targets = [
+  "pipeline.tlane:samples",
+  "pipeline.tlane:variants",
+  "pipeline.tlane:criteria",
+  "pipeline.tlane:transcripts",
+  "pipeline.tlane:gene_burden",
+  "pipeline.tlane:cohort_release",
+  "pipeline.tlane:gene_agg_view",
+]
+
+[run.p3_limit_10]
+targets = [
+  "pipeline.tlane:small_samples",
+  "pipeline.tlane:small_variants",
+  "pipeline.tlane:small_criteria",
+  "pipeline.tlane:small_transcripts",
+  "pipeline.tlane:small_burden",
+  "pipeline.tlane:small_release",
+  "pipeline.tlane:small_summary",
+]
+
+[run.p3_ranked_window_view]
+targets = [
+  "pipeline.tlane:ranked_variants_view",
+]
+
+# Run demo first. A compatible change must preserve both sift and impl.
+[run.p3_keep_sift_refactor]
+targets = [
+  "pipeline.tlane:samples",
+  "pipeline.tlane:variants",
+]
+cache = "KEEP ops/variants.py:predict_sift_score"
+
+[run.p3_slice_refresh]
+targets = [
+  "pipeline.tlane:variants.sift",
+  "pipeline.tlane:variants.cadd_score",
+]
+cache = "REFRESH pipeline.tlane:variants.cadd_score WHERE cadd_score >= 22.0"
+
+[run.p3_whole_refresh]
+targets = [
+  "pipeline.tlane:variants.sift",
+  "pipeline.tlane:variants.cadd_score",
+]
+cache = "REFRESH pipeline.tlane:variants.cadd_score"
+
+# Publish the p3_full_60 branch before comparing it with the current cohort.
+[run.p3_pinned_delta]
+targets = [
+  "pipeline.tlane:pinned_release_v1",
+  "pipeline.tlane:pinned_release_delta",
+]

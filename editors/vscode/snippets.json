@@ -1,0 +1,99 @@
+{
+  "Import operation": {
+    "prefix": "from",
+    "body": "from \"${1:ops.py}\" import ${2:operation}"
+  },
+  "Declare input": {
+    "prefix": "external",
+    "body": "external ${1:rows}: { key id: str, ${2:value}: ${3:float} }"
+  },
+  "Pick columns": {
+    "prefix": "pick",
+    "body": "pick { ${1:id}, ${2:value} }"
+  },
+  "Pick optional spread columns": {
+    "prefix": "pickspread",
+    "body": "let ${1:rows} = [...${2:train}, ...${3:test}] pick { ${4:id}, ${5:aug}?, ${6:text} }"
+  },
+  "Omit columns": {
+    "prefix": "omit",
+    "body": "omit { ${1:unused} }"
+  },
+  "Extend": {
+    "prefix": "extend",
+    "body": [
+      "let ${1:result} = ${2:rows} extend {",
+      "  ${3:score} = ${4:score}(${2}.${5:value})",
+      "}"
+    ]
+  },
+  "Group": {
+    "prefix": "group",
+    "body": "let ${1:out} = ${2:reduce}(${3:rows} group by ${3}.${4:id})"
+  },
+  "Cogroup": {
+    "prefix": "cogroup",
+    "body": "let ${1:out} = ${2:reconcile}(${3:a}, ${4:b} cogroup by ${3}.${5:id} == ${4}.${6:uid})"
+  },
+  "Query": {
+    "prefix": "sql",
+    "body": "let ${1:view} = sql`SELECT ${2:*} FROM \\${${3:source}\\}`"
+  },
+  "Tune": {
+    "prefix": "tune",
+    "body": "tune ${1:operation} { concurrency = ${2:4} }"
+  },
+  "Tune persistence": {
+    "prefix": "tunepersist",
+    "body": "tune ${1:target} { persist = \"${2|auto,store,disk,temp|}\" }"
+  },
+  "Group all": {
+    "prefix": "groupall",
+    "body": "let ${1:result} = ${2:reduce}(${3:rows} group all)"
+  },
+  "Independent inputs": {
+    "prefix": "cogroupall",
+    "body": "let ${1:model} = ${2:train}(${3:train_data}, ${4:valid_data} cogroup all)"
+  },
+  "Broadcast input": {
+    "prefix": "broadcast",
+    "body": "broadcast(${1:lookup})"
+  },
+  "Latest input": {
+    "prefix": "latest",
+    "body": "latest(${1:models})"
+  },
+  "Record type": {
+    "prefix": "type",
+    "body": [
+      "type ${1:Item} {",
+      "  key ${2:id}: ${3:str},",
+      "  ${4:value}: ${5:float}",
+      "}"
+    ]
+  },
+  "Typed outputs": {
+    "prefix": "ports",
+    "body": "let (${1:ok}: ${2:Success}, ${3:fail}: ${4:Failure}) = ${5:process}(${6:rows})"
+  },
+  "Aligned outputs": {
+    "prefix": "tuple",
+    "body": "let (${1:lhs}, ${2:rhs}) = ${3:split}(${4:rows})"
+  },
+  "Temporary table": {
+    "prefix": "temp",
+    "body": "temp let ${1:result} = ${2:transform}(${3:rows})"
+  },
+  "Stored table": {
+    "prefix": "store",
+    "body": "store let ${1:result} = ${2:transform}(${3:rows})"
+  },
+  "Disk-cached table": {
+    "prefix": "disk",
+    "body": "disk let ${1:result} = ${2:transform}(${3:rows})"
+  },
+  "Table union": {
+    "prefix": "union",
+    "body": "let ${1:all_rows} = [...${2:first}, ...${3:second}]"
+  }
+}

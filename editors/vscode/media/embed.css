@@ -1,0 +1,12 @@
+/* Inside VS Code the Workbench takes the editor's surface, text colour and
+   fonts. Its own palette (theme/tokens.css) keeps every status, node kind
+   and syntax role, in the light or dark variant that matches VS Code. */
+:root[data-theme] {
+  --bg-1: var(--vscode-editor-background);
+  --fg-0: var(--vscode-editor-foreground);
+  --focus: var(--vscode-focusBorder);
+  --font: var(--vscode-font-family);
+  --mono: var(--vscode-editor-font-family);
+}
+/* VS Code pads a webview page by 20px on each side. */
+body { padding: 0; }

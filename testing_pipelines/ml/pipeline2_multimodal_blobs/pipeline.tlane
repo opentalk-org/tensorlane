@@ -1,0 +1,70 @@
+from "ops/pipeline.py" import (
+  make_media_rows,
+  inspect_range_read,
+  passthrough_nested,
+  inspect_dir_blob,
+  slice_media,
+  pack_zip,
+  read_zip,
+  make_canary,
+)
+
+type MediaAsset {
+  id: str
+  kind: str
+}
+type ZipItem {
+  id: str
+  label: str
+}
+type CanaryBlob {
+  id: str
+  f: blob
+}
+type RangeReadInfo {
+  media_id: str
+  end_pos: int
+  stat_size: int
+  full_len: int
+  head_hex: str
+  tail_hex: str
+  mid_hex: str
+  full_sha: str
+}
+type NestedAsset {
+  orig: blob?
+  copies: list[blob]
+}
+type DirBlobInfo {
+  media_id: str
+  scene: str
+  fps: int
+  f0_len: int
+  f0_sha: str
+}
+type MediaChunk {
+  chunk_id: str
+  media_id: str
+  idx: int
+  payload: blob
+  size: int
+  sha: str
+}
+type MediaBody {
+  asset: blob?
+}
+type Scene {
+  bundle: blob?
+}
+
+let (media, assets, scenes) = make_media_rows(7)
+let rinfo = inspect_range_read(media.id, assets.asset)
+let passed = passthrough_nested(assets.asset)
+let binfo = inspect_dir_blob(media.id, scenes.bundle)
+let media_chunks = slice_media(media.id, assets.asset, @key="chunk_id")
+let zip_items: ZipItem = [{ id: "z1", label: "smoke" }]
+let zip_test = zip_items extend {
+  zp = pack_zip(zip_items.id)
+  txt = read_zip(zip_test.zp)
+}
+let canary = make_canary()

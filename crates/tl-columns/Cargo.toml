@@ -1,0 +1,25 @@
+[package]
+name = "tl-columns"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+tl-core.workspace = true
+tl-graph.workspace = true
+tl-run.workspace = true
+arrow-array.workspace = true
+blake3.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+lance-file = "15"
+lance-core = "15"
+lance-encoding = "15"
+arrow-schema = { version = "59", features = ["serde"] }
+arrow-select = "59"
+arrow-row = "59"
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", default-features = false }
+[dev-dependencies]
+arrow-buffer = "59"
+tokio = { version = "1", features = ["rt", "macros"] }

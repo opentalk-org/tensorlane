@@ -1,0 +1,33 @@
+type LabDraw {
+  id: str
+  patient_id: str
+  arm: str
+  dose_mg: float
+  weight_kg: float
+  serum_conc: float
+  hours_post_dose: float
+  units: str
+}
+type NormAssay {
+  conc_ug_l: float,
+  dose_per_kg: float?,
+  valid_weight: bool
+}
+type PKResult {
+  id: str
+  patient_id: str
+  arm: str
+  dose_mg: float
+  weight_kg: float
+  serum_conc: float
+  hours_post_dose: float
+  units: str
+  conc_ug_l: float
+  dose_per_kg: float?
+  valid_weight: bool
+  ke: float
+  half_life_h: float
+  auc_est: float
+  clearance_l_h: float
+  imputed: bool
+}

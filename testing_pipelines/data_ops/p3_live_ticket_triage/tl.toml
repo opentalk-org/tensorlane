@@ -1,0 +1,29 @@
+[project]
+branch = "main"
+
+[run.demo]
+targets = [
+  "pipeline.tlane:tickets",
+  "pipeline.tlane:tags",
+  "pipeline.tlane:active_triage",
+  "pipeline.tlane:team_counts",
+  "pipeline.tlane:sla_alerts",
+]
+
+[run.live_triage_follow]
+targets = [
+  "pipeline.tlane:tickets",
+  "pipeline.tlane:tags",
+  "pipeline.tlane:active_triage",
+  "pipeline.tlane:team_counts",
+  "pipeline.tlane:sla_alerts",
+]
+
+[run.iterative_batch_reclassify]
+targets = [
+  "pipeline.tlane:updated",
+  "pipeline.tlane:new_tags",
+  "pipeline.tlane:new_counts",
+  "pipeline.tlane:reclassified",
+  "pipeline.tlane:new_alerts",
+]

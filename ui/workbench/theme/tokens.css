@@ -1,0 +1,71 @@
+/* Design tokens. Dark is the default; light mirrors the same roles. Views use
+   roles only (never raw colors), so a theme is this file and nothing else. */
+:root, [data-theme=dark] {
+  /* Old Fieldgraph palette (metrics-viewer cool grey): chrome on surface,
+     work areas on inset, accent blue. */
+  color-scheme: dark;
+  --bg-0: #151b23;          /* chrome: top, activity, side, tabs, status */
+  --bg-1: #0d1116;          /* work area: editor, graph, grids */
+  --bg-2: #151b23;          /* raised: cards, inputs */
+  --bg-3: #2a3037;          /* hover */
+  --bg-4: #1c314e;          /* selected */
+  --line: #2f353c;
+  --line-strong: #454c55;
+  --fg-0: #e5e8ec;
+  --fg-1: #b9bec4;
+  --fg-2: #a6acb4;
+  --fg-3: #949aa3;          /* quietest text: 4.5:1 on every surface */
+  --wire: #646971;          /* graph lines, not text */
+  --accent: #609efa;
+  --accent-fg: #09121f;
+  --accent-soft: #1c314e;
+  --focus: #84b6ff;
+
+  --ok: #59c886;   --ok-soft: rgba(89, 200, 134, .14);
+  --stale: #e9b452; --stale-soft: rgba(233, 180, 82, .14);
+  --new: #609efa;  --new-soft: rgba(96, 158, 250, .14);
+  --run: #609efa;  --run-soft: rgba(96, 158, 250, .14);
+  --fail: #f17871; --fail-soft: rgba(241, 120, 113, .14);
+  --idle: #646971;
+  --purple: #9792ec;
+
+  /* What a thing is. Green, amber and red only ever say what happened to it. A scalar is coloured as the operation behind it, a loop as a union: both are structure. */
+  --k-input: #93c95a;
+  --k-python: #609efa;
+  --k-sql: #9792ec;
+  --k-union: #39c5cf;
+
+  /* Syntax roles (old source-code.css). */
+  --s-keyword: #9792ec; --s-type: #0db5b5; --s-table: #0db5b5; --s-op: #609efa;
+  --s-string: #71b262; --s-number: #ffb06e; --s-comment: #999fa7; --s-operator: #ffb06e;
+  --s-property: #9cdcfe; --s-function: #609efa; --s-sql: #609efa;
+
+  --shadow: 0 4px 16px rgb(0 0 0 / .32), 0 0 0 1px var(--line);
+  --shadow-dlg: 0 12px 40px rgb(0 0 0 / .48);
+  --grid-dot: rgba(255, 255, 255, .05);
+}
+[data-theme=light] {
+  color-scheme: light;
+  --bg-0: #eef0f3; --bg-1: #f7f8fa; --bg-2: #ffffff; --bg-3: #eceff4; --bg-4: #dfe4ec;
+  --line: #e1e4ea; --line-strong: #cdd2db;
+  --fg-0: #161a22; --fg-1: #424a59; --fg-2: #525a6a; --fg-3: #5b6373; --wire: #9aa1b0;
+  --accent: #0f8f80; --accent-fg: #ffffff; --accent-soft: rgba(15, 143, 128, .12); --focus: #0f8f80;
+  --ok: #1f9d63; --ok-soft: rgba(31, 157, 99, .12);
+  --stale: #b7791f; --stale-soft: rgba(183, 121, 31, .13);
+  --new: #2f6fdb; --new-soft: rgba(47, 111, 219, .11);
+  --run: #0b8fb0; --run-soft: rgba(11, 143, 176, .12);
+  --fail: #d23f3f; --fail-soft: rgba(210, 63, 63, .11);
+  --idle: #8a91a1;
+  --k-input: #4c8518; --k-python: #2f6fdb; --k-sql: #9b4fd0; --k-union: #12917f;
+  --s-keyword: #8e3fc9; --s-type: #0f7f74; --s-table: #2f5fd0; --s-op: #a3620b;
+  --s-string: #2e7d32; --s-number: #c2410c; --s-comment: #5b6373; --s-operator: #0a6f9a;
+  --s-property: #2a3140; --s-function: #a3620b; --s-sql: #8e3fc9;
+  --shadow: 0 8px 28px rgba(20, 26, 40, .16), 0 0 0 1px var(--line-strong);
+  --grid-dot: rgba(0, 0, 0, .07);
+}
+:root {
+  --font: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
+  --fs: 13px; --fs-sm: 12px; --fs-xs: 11px; --fs-mono: 12px;
+  --row: 28px; --bar: 36px; --radius: 6px; --radius-lg: 10px;
+}

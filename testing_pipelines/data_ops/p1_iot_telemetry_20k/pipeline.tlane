@@ -1,0 +1,190 @@
+from "ops/inputs.py" import (make_devices, make_readings)
+from "ops/leaves.py" import (
+  decode_packet,
+  calibrate_temp,
+  calibrate_vib,
+  extract_diag_score,
+  batch_fft_features,
+  async_calib_lookup,
+  compute_composite_risk,
+  flag_anomaly,
+  device_rolling_anomaly,
+  fleet_health_summary,
+)
+
+type Device {
+  key id: str
+  device_id: str
+  zone: str
+  model: str
+  temp_offset: float
+  vib_scale: float
+}
+type SensorReading {
+  key id: str
+  device_id: str
+  ts: int
+  raw_temp: float
+  raw_vib: float
+  voltage: float
+  packet_hex: str
+  firmware: str
+  rssi: int
+  battery_pct: float
+  overheat: bool
+  low_batt: bool
+}
+type FftFeatures {
+  id: str
+  temp_dev: float
+  vib_dev: float
+  spectral_energy: float
+}
+type ReadingStreamRow {
+  id: str
+  ts: int
+  composite_risk: float
+}
+type RollingAlert {
+  id: str
+  ts: int
+  risk: float
+  roll_mean: float
+  z_score: float
+  seq_in_dev: int
+}
+type DeviceEnrichedRow {
+  device_id: str
+  zone: str
+  reading_count: int
+  avg_risk: float?
+  anomaly_rows: int?
+}
+type FleetHealthSummary {
+  devices: int
+  total_readings: int
+  total_anomalies: int
+  fleet_score: float
+  worst_zone: str
+}
+
+let devices = make_devices(40, @key="device_id")
+let packets = make_readings(0, 20000, 40, @key="id") extend {
+  (ok, recovered, crc) = decode_packet(packets.packet_hex)
+}
+let rejected = sql`SELECT id, device_id, ts, packet_hex FROM ${packets} WHERE NOT ok`
+let valid = sql`
+  SELECT
+    id,
+    device_id,
+    ts,
+    raw_temp,
+    raw_vib,
+    voltage,
+    recovered,
+    rssi,
+    battery_pct,
+    overheat,
+    low_batt
+  FROM ${packets}
+  WHERE ok
+  ORDER BY ts, id
+`
+let calibrated = valid extend {
+  (health, flagged) = extract_diag_score(valid.rssi, valid.battery_pct, valid.overheat, valid.low_batt)
+  cal_temp = calibrate_temp(valid.raw_temp, valid.voltage, valid.recovered)
+  cal_vib = calibrate_vib(valid.raw_vib, valid.voltage)
+  calib_adj = async_calib_lookup(valid.device_id, calibrated.cal_temp)
+}
+// Spectral power depends on the whole window. A vector batch could change the result.
+let fft_feat = batch_fft_features(
+  calibrated.id,
+  calibrated.cal_temp,
+  calibrated.cal_vib,
+  @batch=256,
+  @key="id",
+)
+let inputs = sql`
+  SELECT
+    reading.id,
+    reading.device_id,
+    reading.ts,
+    reading.cal_temp,
+    reading.cal_vib,
+    reading.calib_adj,
+    reading.health,
+    reading.flagged,
+    fft.temp_dev,
+    fft.vib_dev,
+    fft.spectral_energy
+  FROM ${calibrated} reading
+  JOIN ${fft_feat} fft
+    ON reading.id = fft.id
+  ORDER BY reading.ts, reading.id
+`
+let readings = inputs extend {
+  composite_risk = compute_composite_risk(
+    inputs.cal_temp,
+    inputs.cal_vib,
+    inputs.health,
+    inputs.vib_dev,
+    inputs.spectral_energy,
+    inputs.calib_adj,
+  )
+  (is_anomaly, severity) = flag_anomaly(readings.composite_risk, threshold = 0.65, critical = 0.90)
+}
+let rolling_alerts = device_rolling_anomaly(readings, window_size = 20 group by readings.device_id, @key="id")
+let device_summary_view = sql`
+  SELECT
+    device_id,
+    COUNT(*) AS reading_count,
+    AVG(cal_temp) AS avg_temp,
+    MAX(cal_temp) AS max_temp,
+    AVG(composite_risk) AS avg_risk,
+    SUM(CASE
+        WHEN is_anomaly THEN 1
+        ELSE 0
+      END) AS anomaly_rows
+  FROM ${readings}
+  GROUP BY device_id
+`
+let device_enriched_view = sql`
+  SELECT
+    summary.device_id,
+    dev.zone,
+    dev.model,
+    summary.reading_count,
+    summary.avg_temp,
+    summary.max_temp,
+    summary.avg_risk,
+    summary.anomaly_rows
+  FROM ${device_summary_view} summary
+  JOIN ${devices} dev
+    ON summary.device_id=dev.device_id
+  ORDER BY summary.device_id
+`
+let high_risk_alerts_view = sql`
+  SELECT
+    id,
+    device_id,
+    ts,
+    risk,
+    roll_mean,
+    z_score
+  FROM ${rolling_alerts}
+  WHERE z_score>=2.5
+`
+let fleet_val = fleet_health_summary(device_enriched_view group all)
+let zone_val = sql`
+  SELECT
+    zone,
+    COUNT(*) AS devices,
+    SUM(anomaly_rows) AS anomalies,
+    ROUND(AVG(avg_risk),4) AS avg_risk
+  FROM ${device_enriched_view}
+  GROUP BY zone
+  ORDER BY zone
+`
+
+tune decode_packet { retries = 2 }
+tune async_calib_lookup { concurrency = 16 }

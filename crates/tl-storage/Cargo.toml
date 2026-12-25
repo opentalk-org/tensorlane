@@ -1,0 +1,21 @@
+[package]
+name = "tl-storage"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tl-core.workspace = true
+tempfile = "3"
+tokio = { version = "1", features = ["sync", "rt", "time"] }
+uuid = { version = "1", features = ["v4"] }
+xattr = "1"
+aws-credential-types = "1.3.0"
+aws-sigv4 = "1.5.1"
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-native-roots"] }
+quick-xml = { version = "0.39", features = ["serialize"] }
+serde.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+httpdate = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

@@ -1,0 +1,113 @@
+/* Shell layout and primitive controls. */
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  background: var(--bg-0); color: var(--fg-0); font: var(--fs)/1.45 var(--font);
+  -webkit-font-smoothing: antialiased; overflow: hidden;
+}
+button, input, select, textarea { font: inherit; color: inherit; }
+code, kbd, .mono { font-family: var(--mono); font-size: var(--fs-mono); }
+svg.i { width: 15px; height: 15px; flex: none; stroke: currentColor; fill: none;
+  stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+::selection { background: var(--accent-soft); }
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-thumb { background: var(--bg-4); border: 3px solid transparent; background-clip: padding-box; border-radius: 9px; }
+::-webkit-scrollbar-corner, ::-webkit-scrollbar-track { background: transparent; }
+[hidden] { display: none !important; }
+
+/* Buttons. `.ghost` is the default chrome button; `.primary` is the one action. */
+.btn { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 9px; border: 1px solid transparent;
+  border-radius: var(--radius); background: transparent; color: var(--fg-1); cursor: pointer; white-space: nowrap; }
+.btn:hover:not(:disabled) { background: var(--bg-3); color: var(--fg-0); }
+.btn:active:not(:disabled) { background: var(--bg-4); }
+.btn:disabled { opacity: .45; cursor: default; }
+.btn.icon { width: 26px; padding: 0; justify-content: center; }
+.btn.outline { border-color: var(--line-strong); background: var(--bg-2); }
+.btn.primary { background: var(--accent); color: var(--accent-fg); font-weight: 600; }
+.btn.primary:hover:not(:disabled) { background: var(--focus); color: var(--accent-fg); }
+.btn.danger { color: var(--fail); }
+.btn[aria-pressed=true] { background: var(--bg-3); color: var(--fg-0); }
+kbd { padding: 1px 5px; border-radius: 4px; border: 1px solid var(--line-strong); color: var(--fg-2); font-size: var(--fs-xs); }
+
+.field { height: 26px; padding: 0 8px; border: 1px solid var(--line-strong); border-radius: var(--radius);
+  background: var(--bg-2); outline: none; min-width: 0; }
+.field:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.field::placeholder { color: var(--fg-3); }
+
+/* Section headers inside panes. */
+.head { display: flex; align-items: center; gap: 4px; height: 30px; padding: 0 6px 0 12px; flex: none;
+  color: var(--fg-2); font-size: var(--fs-xs); font-weight: 650; letter-spacing: .06em; text-transform: uppercase; }
+.head .grow, .grow { flex: 1; min-width: 0; }
+.scroll { overflow: auto; min-height: 0; }
+
+/* Status vocabulary: one dot style for every surface. */
+.dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--idle); display: inline-block; }
+.dot.cached, .dot.succeeded, .dot.complete { background: var(--ok); }
+.dot.stale { background: var(--stale); }
+.dot.new { background: var(--new); }
+.dot.failed, .dot.error { background: var(--fail); }
+.dot.running { background: var(--run); box-shadow: 0 0 0 0 var(--run); animation: pulse 1.4s infinite; }
+@keyframes pulse { 70% { box-shadow: 0 0 0 5px transparent; } }
+.pill { display: inline-flex; align-items: center; gap: 5px; height: 19px; padding: 0 7px; border-radius: 10px;
+  font-size: var(--fs-xs); font-weight: 600; background: var(--bg-3); color: var(--fg-1); white-space: nowrap; }
+.pill.cached, .pill.succeeded { background: var(--ok-soft); color: var(--ok); }
+.pill.stale { background: var(--stale-soft); color: var(--stale); }
+.pill.new { background: var(--new-soft); color: var(--new); }
+.pill.running { background: var(--run-soft); color: var(--run); }
+.pill.failed { background: var(--fail-soft); color: var(--fail); }
+.hash { font-family: var(--mono); font-size: var(--fs-xs); color: var(--fg-2); }
+.muted { color: var(--fg-2); }
+.faint { color: var(--fg-3); }
+.num { font-variant-numeric: tabular-nums; }
+
+/* Loading, empty and error states. Every async view renders one of these. */
+.state { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px;
+  height: 100%; min-height: 120px; padding: 24px; color: var(--fg-2); text-align: center; }
+.state strong { color: var(--fg-1); font-weight: 600; }
+.state.error strong { color: var(--fail); }
+.state p { margin: 0; max-width: 46ch; }
+.spinner { width: 16px; height: 16px; border-radius: 50%; border: 2px solid var(--bg-4); border-top-color: var(--accent);
+  animation: spin .8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.skeleton { background: linear-gradient(90deg, var(--bg-2), var(--bg-3), var(--bg-2)); background-size: 200% 100%;
+  animation: shimmer 1.2s infinite; border-radius: 4px; }
+@keyframes shimmer { to { background-position: -200% 0; } }
+
+/* Floating surfaces: menus, popovers, toasts, tooltips. */
+.float { position: fixed; z-index: 50; background: var(--bg-2); border-radius: var(--radius-lg); box-shadow: var(--shadow); }
+.menu { padding: 4px; min-width: 180px; }
+.menu button { display: flex; width: 100%; align-items: center; gap: 8px; height: 28px; padding: 0 10px; border: 0;
+  border-radius: 5px; background: none; text-align: left; cursor: pointer; color: var(--fg-1); }
+.menu button:hover, .menu button.active { background: var(--bg-3); color: var(--fg-0); }
+.menu button.danger { color: var(--fail); }
+.menu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 0; }
+#toasts { position: fixed; right: 14px; bottom: 34px; z-index: 60; display: flex; flex-direction: column; gap: 8px; }
+.toast { position: static; display: flex; gap: 10px; align-items: flex-start; max-width: 420px; padding: 10px 12px; }
+.toast.error { border-left: 3px solid var(--fail); }
+.tip { position: fixed; z-index: 70; pointer-events: none; padding: 5px 8px; border-radius: 5px; background: var(--bg-4);
+  color: var(--fg-0); font-size: var(--fs-sm); box-shadow: var(--shadow); max-width: 360px; }
+/* Modal dialogs. */
+dialog.modal { border: 1px solid var(--line-strong); border-radius: var(--radius-lg); background: var(--bg-2); color: var(--fg-0); box-shadow: var(--shadow);
+  padding: 0; width: min(760px, 94vw); max-height: 82vh; display: flex; flex-direction: column; }
+dialog.modal:not([open]) { display: none; }
+dialog.modal::backdrop { background: rgba(0, 0, 0, .45); }
+.dhead { display: flex; align-items: center; gap: 8px; height: 44px; padding: 0 8px 0 16px; border-bottom: 1px solid var(--line); flex: none; }
+.dbody { padding: 14px 16px 18px; overflow: auto; display: flex; flex-direction: column; gap: 12px; }
+.dbody h3 { margin: 4px 0 0; font-size: var(--fs-md); }
+.dbody details summary { cursor: pointer; color: var(--fg-1); padding: 4px 0; }
+.row { display: flex; align-items: center; gap: 8px; }
+select.field { height: 28px; }
+/* Connect agent (screen/person.js). */
+.agent-row { display: flex; flex-direction: column; gap: 5px; color: var(--fg-1); }
+.agent-line { display: flex; gap: 6px; }
+.agent-line .field { flex: 1; min-width: 0; }
+/* Mode marks (modes.js): History stored/unstored, Plan reuse/partial/recompute/new,
+   Live done/running/waiting. Hollow marks are "nothing there (yet)". */
+.dot.stored, .dot.done { background: var(--ok); }
+/* Reused: present but not computed by this plan or run. */
+.dot.reuse { background: transparent; box-shadow: inset 0 0 0 2px var(--ok); }
+.dot.unstored, .dot.waiting { background: transparent; box-shadow: inset 0 0 0 1.5px var(--idle); }
+.dot.recompute { background: var(--stale); }
+.dot.partial { background: linear-gradient(90deg, var(--stale) 50%, transparent 50%); box-shadow: inset 0 0 0 1.5px var(--stale); }
+.dot.local { background: transparent; box-shadow: inset 0 0 0 1.5px var(--accent); }

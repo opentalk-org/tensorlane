@@ -1,0 +1,140 @@
+from "ops/inputs.py" import (generate_urls)
+from "ops/leaves.py" import (
+  normalize_url,
+  extract_domain,
+  check_robots,
+  fetch_page,
+  parse_html,
+  extract_entities_batched,
+  compute_content_hash,
+  extract_links,
+  classify_link,
+  score_page,
+  diagnose_bad_url,
+)
+
+type CrawlUrl {
+  key id: str
+  url: str
+  behavior: str
+  size_hint: str
+}
+type FetchedPage {
+  id: str
+  norm_url: str
+  size_hint: str
+  attempts: int
+  status: int
+  html: str
+  layout: str
+  domain: str
+  latency_ms: float
+}
+type ParsedHtml {
+  id: str
+  norm_url: str
+  domain: str
+  size_hint: str
+  title: str
+  body: str
+  hrefs: list[str]
+  layout: str
+}
+type ExtractedLink {
+  page_id: str
+  link_idx: int
+  source_domain: str
+  target_url: str
+}
+type BadUrlDiagnosis {
+  id: str
+  url: str
+  op_name: str
+  action: str
+}
+type CrawlError {
+  id: str
+  url: str
+  op_name: str
+  error_type: str
+  message: str
+}
+type Entities {
+  names: list[str]
+}
+type ScoredPage {
+  id: str
+  norm_url: str
+  domain: str
+  content_hash: str
+  score: float
+}
+
+let urls = generate_urls(1000, 101, @key="id") extend {
+  norm_url = normalize_url(urls.url)
+  domain = extract_domain(urls.norm_url)
+  allowed = check_robots(urls.domain, urls.norm_url)
+}
+let (fetched: FetchedPage, bad_urls_diag: CrawlError) = fetch_page(
+  urls.id,
+  urls.norm_url,
+  urls.behavior,
+  urls.size_hint,
+  urls.allowed,
+  max_attempts = 3,
+)
+temp let parsed = parse_html(fetched)
+// Four is the safe width even when every input contains a large document.
+let entities = extract_entities_batched(parsed.body, parsed.size_hint, @batch<=4)
+let content_hash = compute_content_hash(parsed.body)
+let pages = score_page(parsed, entities.names, content_hash)
+let links = extract_links(parsed.id, parsed.hrefs, parsed.domain, @key="link_idx") extend {
+  link_class = classify_link(links.target_url, links.source_domain)
+}
+let deduped_pages = sql`
+  SELECT
+    id,
+    norm_url,
+    domain,
+    content_hash,
+    score
+  FROM (
+    SELECT
+      id,
+      norm_url,
+      domain,
+      content_hash,
+      score,
+      ROW_NUMBER() OVER (PARTITION BY content_hash ORDER BY id) AS rn
+    FROM ${pages}
+  ) ranked
+  WHERE rn=1
+`
+let domain_summary = sql`
+  SELECT
+    domain,
+    COUNT(*) AS unique_pages,
+    AVG(score) AS avg_score
+  FROM ${deduped_pages}
+  GROUP BY domain
+`
+let external_links = sql`
+  SELECT
+    page_id,
+    link_idx,
+    source_domain,
+    target_url
+  FROM ${links}
+  WHERE link_class='external_ref'
+`
+let error_diagnosis = diagnose_bad_url(
+  bad_urls_diag.id,
+  bad_urls_diag.url,
+  bad_urls_diag.op_name,
+  bad_urls_diag.error_type,
+  bad_urls_diag.message,
+  @key="id",
+)
+
+tune fetch_page { concurrency = 16, timeout = 350ms, retries = 3 }
+tune extract_entities_batched { retries = 2 }

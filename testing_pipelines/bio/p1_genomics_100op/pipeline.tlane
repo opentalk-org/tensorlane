@@ -1,0 +1,131 @@
+import "annotation.tlane"
+import "types.tlane"
+
+from "ops/cohort.py" import make_patients
+from "ops/findings.py" import (
+  expand_gene_findings,
+  gf_drug_match,
+  gf_dose_factor,
+  gf_efficacy_score,
+  gf_toxicity_risk,
+  gf_trial_eligible,
+  gf_evidence_tier,
+  gf_net_benefit,
+  gf_summary_tag,
+  cf_renal_adjust,
+  cf_age_risk,
+  cf_family_boost,
+  cf_contraindication,
+  cf_adjusted_benefit,
+  cf_urgency_tier,
+  cf_billing_code,
+  cf_clinician_note,
+  cohort_summary,
+)
+
+let patients = make_patients(n = 200, seed = 42, @key="id")
+// Stage 4: 1->N Expansion & Therapy Annotation (9 ops)
+let gene_findings = expand_gene_findings(
+  qc_variants.id,
+  qc_variants.patient_id,
+  qc_variants.gene,
+  qc_variants.clin_acmg_class,
+  qc_variants.synth_cal_prob,
+  qc_variants.synth_actionability,
+  qc_variants.synth_qualifies_report,
+  @key="id",
+) extend {
+  gf_drug_match = gf_drug_match(gene_findings.therapy, gene_findings.actionability)
+  gf_dose_factor = gf_dose_factor(gene_findings.therapy, gene_findings.rank_in_variant)
+  gf_efficacy_score = gf_efficacy_score(gene_findings.gf_drug_match, gene_findings.cal_prob)
+  gf_toxicity_risk = gf_toxicity_risk(gene_findings.therapy, gene_findings.gf_dose_factor)
+  gf_trial_eligible = gf_trial_eligible(gene_findings.acmg_cls, gene_findings.cal_prob)
+  gf_evidence_tier = gf_evidence_tier(gene_findings.acmg_cls, gene_findings.gf_drug_match)
+  gf_net_benefit = gf_net_benefit(
+    gene_findings.gf_efficacy_score,
+    gene_findings.gf_toxicity_risk,
+    gene_findings.gf_dose_factor,
+  )
+  gf_summary_tag = gf_summary_tag(
+    gene_findings.gene,
+    gene_findings.therapy,
+    gene_findings.gf_evidence_tier,
+  )
+}
+// Stage 5: Stored SQL join view with 8 computed triage columns + rollup Value
+let cohort_findings = sql`
+  SELECT
+    gf.id,
+    gf.variant_id,
+    gf.gene,
+    gf.therapy,
+    gf.gf_net_benefit,
+    gf.gf_evidence_tier,
+    gf.gf_trial_eligible,
+    pat.age,
+    pat.sex,
+    pat.ancestry,
+    pat.phenotype_code,
+    pat.egfr,
+    pat.family_history
+  FROM ${gene_findings} gf
+  JOIN ${patients} pat
+    ON gf.patient_id = pat.id
+` extend {
+  cf_renal_adjust = cf_renal_adjust(cohort_findings.egfr, cohort_findings.therapy)
+  cf_age_risk = cf_age_risk(cohort_findings.age, cohort_findings.gf_evidence_tier)
+  cf_family_boost = cf_family_boost(
+    cohort_findings.family_history,
+    cohort_findings.gf_evidence_tier,
+  )
+  cf_contraindication = cf_contraindication(
+    cohort_findings.egfr,
+    cohort_findings.age,
+    cohort_findings.therapy,
+  )
+  cf_adjusted_benefit = cf_adjusted_benefit(
+    cohort_findings.gf_net_benefit,
+    cohort_findings.cf_renal_adjust,
+    cohort_findings.cf_family_boost,
+    cohort_findings.cf_contraindication,
+  )
+  cf_urgency_tier = cf_urgency_tier(
+    cohort_findings.cf_adjusted_benefit,
+    cohort_findings.cf_age_risk,
+    cohort_findings.gf_trial_eligible,
+  )
+  cf_billing_code = cf_billing_code(
+    cohort_findings.cf_urgency_tier,
+    cohort_findings.phenotype_code,
+  )
+  cf_clinician_note = cf_clinician_note(
+    cohort_findings.gene,
+    cohort_findings.therapy,
+    cohort_findings.cf_urgency_tier,
+    cohort_findings.cf_adjusted_benefit,
+    cohort_findings.cf_contraindication,
+  )
+}
+let summary = cohort_summary(
+  gene_findings pick { gf_evidence_tier, gf_trial_eligible, gf_net_benefit, gene } group all,
+)
+// SQL inspections
+let top_genes = sql`
+  SELECT
+    gene,
+    count(*) AS findings,
+    round(avg(cf_adjusted_benefit), 4) AS avg_ben
+  FROM ${cohort_findings}
+  GROUP BY gene
+  ORDER BY findings DESC, gene ASC
+  LIMIT 5
+`
+let ancestry_breakdown = sql`
+  SELECT
+    ancestry,
+    cf_urgency_tier,
+    count(*) AS n
+  FROM ${cohort_findings}
+  GROUP BY ancestry, cf_urgency_tier
+  ORDER BY ancestry, cf_urgency_tier
+`

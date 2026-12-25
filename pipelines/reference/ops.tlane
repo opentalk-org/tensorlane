@@ -1,0 +1,47 @@
+from "pipelines/reference/ops.py" import assemble, run_cases, advance, timed
+
+let cases = [
+  { source: "add 1,mul 3", argument: 2, expected: 9 },
+  { source: "mul 4,add 5", argument: 3, expected: 17 },
+  { source: "mul 0", argument: 12, expected: 0 },
+]
+let artifacts = assemble(cases.source)
+let checks = run_cases(artifacts.value, cases.argument, cases.expected, @ranks=2)
+let expected = [
+  { account: 1, cents: 100 },
+  { account: 2, cents: 200 },
+  { account: 2, cents: 150 },
+]
+let posted = [{ account: 1, cents: 100 }, { account: 2, cents: 300 }, { account: 3, cents: 15 }]
+let exceptions = sql`
+  WITH billed AS (
+    SELECT
+      account,
+      SUM(cents) AS total
+    FROM ${expected}
+    GROUP BY account
+  )
+  SELECT
+    COALESCE(billed.account, ledger.account) AS account,
+    COALESCE(billed.total, 0) - COALESCE(ledger.cents, 0) AS difference
+  FROM billed
+  FULL JOIN ${posted} ledger
+    ON billed.account = ledger.account
+  WHERE COALESCE(billed.total, 0) <> COALESCE(ledger.cents, 0)
+  ORDER BY account
+`
+let seed = [1]
+let progression = loop(max_iters = 5) {
+  let previous = [...seed, ...next_value]
+  let next_value = advance(previous.value group all)
+  return previous
+}
+external jobs: {
+  key id: int,
+  payload: int,
+  delay_ms: int
+}
+let squares = timed(jobs.payload, jobs.delay_ms)
+
+tune progression { keep_checkpoints = 2 }
+tune squares { timeout = 1s retries = 2 }

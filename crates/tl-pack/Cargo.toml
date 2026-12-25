@@ -1,0 +1,28 @@
+[package]
+name = "tl-pack"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tl-catalog.workspace = true
+tl-columns.workspace = true
+tl-core.workspace = true
+tl-graph.workspace = true
+tl-run.workspace = true
+tl-storage.workspace = true
+tl-work.workspace = true
+arrow-array.workspace = true
+arrow-buffer = "59"
+arrow-ipc = "59"
+arrow-schema = "59"
+arrow-select = "59"
+blake3.workspace = true
+bytes = "1"
+futures = "0.3"
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "sync"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros"] }

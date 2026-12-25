@@ -1,0 +1,23 @@
+# In-memory S3-compatible endpoint and raw floor client for the parity benchmarks.
+# Standalone (not a workspace member): bench tooling, never linked into the product.
+[workspace]
+
+[package]
+name = "parity-stub"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+bytes = "1"
+http-body-util = "0.1"
+httpdate = "1"
+hyper = { version = "1", features = ["server", "client", "http1"] }
+# Large bodies live in unlinked file mappings so the stub never holds GiBs of anonymous memory.
+memmap2 = "0.9"
+hyper-util = { version = "0.1", features = ["tokio"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "macros", "sync", "time"] }
+
+[profile.release]
+debug = false

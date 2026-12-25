@@ -1,0 +1,50 @@
+[project]
+branch = "main"
+
+[run.demo]
+targets = [
+  "pipeline.tlane:header",
+  "pipeline.tlane:calibrated",
+  "pipeline.tlane:rad",
+  "pipeline.tlane:ndvi_stats",
+  "pipeline.tlane:evi",
+  "pipeline.tlane:moisture",
+  "pipeline.tlane:canopy",
+  "pipeline.tlane:phenology",
+  "pipeline.tlane:yield_est",
+  "pipeline.tlane:risk",
+  "pipeline.tlane:alerts",
+  "pipeline.tlane:region_digest",
+  "pipeline.tlane:regional_yield_view",
+  "pipeline.tlane:portfolio_kpi",
+]
+
+[run.p2_cold_15ops]
+targets = [
+  "pipeline.tlane:header",
+  "pipeline.tlane:calibrated",
+  "pipeline.tlane:rad",
+  "pipeline.tlane:ndvi_stats",
+  "pipeline.tlane:evi",
+  "pipeline.tlane:moisture",
+  "pipeline.tlane:canopy",
+  "pipeline.tlane:phenology",
+  "pipeline.tlane:yield_est",
+  "pipeline.tlane:risk",
+  "pipeline.tlane:alerts.payload",
+  "pipeline.tlane:region_digest",
+  "pipeline.tlane:regional_yield_view",
+  "pipeline.tlane:portfolio_kpi",
+]
+
+[run.p2_overwrite_yield_v2]
+targets = [
+  "pipeline.tlane:yield_est",
+  "pipeline.tlane:risk",
+  "pipeline.tlane:alerts.payload",
+  "pipeline.tlane:portfolio_kpi",
+]
+cache = "REFRESH pipeline.tlane:portfolio_kpi"
+
+[run.p2_overwrite_digest]
+targets = ["pipeline.tlane:region_digest"]

@@ -1,0 +1,201 @@
+from "ops/inputs.py" import (make_lidar_rows, make_vision_rows, make_override_rows, make_missions)
+from "ops/leaves.py" import (
+  adapt_lidar,
+  adapt_vision,
+  adapt_override,
+  normalize_pose_batch,
+  battery_burn_batch,
+  obstacle_risk_batch,
+  route_optimizer_batch,
+  fleet_health_reduce,
+  classify_mission_batch,
+  dispatch_score_batch,
+  mission_dispatch_expand,
+  ChargingBayActor,
+)
+
+type LidarReading {
+  key id: str
+  bot_id: str
+  zone: str
+  px: float
+  py: float
+  vel: float
+  soc: float
+  min_lidar_m: float
+  load_kg: float
+}
+type VisionReading {
+  key id: str
+  unit: str
+  sector: str
+  coord_x: float
+  coord_y: float
+  speed: float
+  batt: float
+  clearance: float
+  cargo_kg: float
+}
+type OverrideReading {
+  key id: str
+  robot: str
+  area: str
+  x_m: float
+  y_m: float
+  speed_mps: float
+  battery_pct: float
+  clearance_m: float
+  payload_kg: float
+}
+type LiveMission {
+  key id: str
+  zone: str
+  mission_type: str
+  weight_kg: float
+  distance_m: float
+  deadline_s: int
+}
+type FleetEvent {
+  id: str
+  robot_id: str
+  zone: str
+  x: float
+  y: float
+  speed_mps: float
+  battery_pct: float
+  obstacle_dist: float
+  payload_kg: float
+}
+type NormalizedPose {
+  grid_cell: str
+  dist_dock: float
+  kinetic_idx: float
+}
+type BatteryBurn {
+  burn_w: float
+  range_min: float
+  needs_charge: bool
+}
+type ObstacleRisk {
+  ttc_s: float
+  risk_score: float
+  brake_alert: bool
+}
+type RoutePlan {
+  action: str
+  speed_cap: float
+  dock_eta_s: float
+  id: str
+  robot_id: str
+  zone: str
+  battery_pct: float
+  risk_score: float
+  needs_charge: bool
+}
+type FleetHealth {
+  zones: int
+  total_events: int
+  needs_charge: int
+  mean_risk: float
+}
+type MissionClass {
+  priority_tier: int
+  heavy: bool
+}
+type DispatchScore {
+  dispatch_score: float
+  urgent: bool
+}
+type DispatchTicket {
+  id: str
+  mission_id: str
+  zone: str
+  dispatch_score: float
+  urgent: bool
+}
+type BayAllocation {
+  robot_id: str
+  bay: int
+  reused: bool
+  battery_pct: float
+}
+type ZoneSummary {
+  event_count: int
+  charge_needed: int?
+  mean_risk: float?
+}
+
+let lidar_raw = make_lidar_rows(0, 1200, 11, @key="id")
+let vision_raw = make_vision_rows(0, 1200, 22, @key="id")
+let override_raw = make_override_rows(0, 600, 33, @key="id")
+let lidar_adapted = adapt_lidar(lidar_raw)
+let vision_adapted = adapt_vision(vision_raw)
+let override_adapted = adapt_override(override_raw)
+let raw_events = [...lidar_adapted, ...vision_adapted, ...override_adapted]
+let pose = normalize_pose_batch(raw_events.x, raw_events.y, raw_events.speed_mps, @batch<=256)
+let battery = battery_burn_batch(
+  raw_events.battery_pct,
+  raw_events.payload_kg,
+  raw_events.speed_mps,
+  @batch<=256,
+)
+let risk = obstacle_risk_batch(
+  raw_events.obstacle_dist,
+  raw_events.speed_mps,
+  raw_events.payload_kg,
+  @batch<=256,
+)
+let fleet_events = route_optimizer_batch(
+  pose,
+  battery,
+  risk,
+  raw_events.id,
+  raw_events.robot_id,
+  raw_events.zone,
+  raw_events.battery_pct,
+  @batch<=256,
+)
+let zone_summary = sql`
+  SELECT
+    zone,
+    COUNT(*) AS event_count,
+    AVG(risk_score) AS mean_risk,
+    SUM(CASE
+        WHEN needs_charge THEN 1
+        ELSE 0
+      END) AS charge_needed
+  FROM ${fleet_events}
+  GROUP BY zone
+  ORDER BY zone
+`
+let fleet_health_val = fleet_health_reduce(zone_summary pick { event_count, charge_needed, mean_risk } group all)
+let high_risk_slice = sql`SELECT id FROM ${fleet_events} WHERE risk_score >= 0.70`
+let first_events = sql`SELECT id, robot_id, risk_score, action FROM ${fleet_events} ORDER BY id LIMIT 60`
+actor charging_scheduler = ChargingBayActor(bays = 8)
+let queue = sql`
+  SELECT
+    robot_id,
+    MIN(battery_pct) AS remaining
+  FROM ${fleet_events}
+  WHERE needs_charge
+  GROUP BY robot_id
+  ORDER BY remaining, robot_id
+  LIMIT 8
+`
+let allocations = charging_scheduler(queue.robot_id, queue.remaining)
+let live_missions = make_missions(0, 15, @key="id")
+let cls = classify_mission_batch(
+  live_missions.mission_type,
+  live_missions.weight_kg,
+  live_missions.deadline_s,
+  @batch<=32,
+)
+let score = dispatch_score_batch(cls, live_missions.distance_m, live_missions.deadline_s, @batch<=32)
+let dispatch_log = mission_dispatch_expand(live_missions.id, live_missions.zone, score, @key="id")
+let live_alerts = sql`SELECT mission_id, zone, dispatch_score FROM ${dispatch_log} WHERE urgent`
+
+tune normalize_pose_batch, battery_burn_batch, obstacle_risk_batch, route_optimizer_batch {
+  replicas = 2,
+  ram = 512MB,
+}
+tune charging_scheduler { concurrency = 1 }

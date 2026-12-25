@@ -1,0 +1,14 @@
+[package]
+name = "tl-job"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tl-core.workspace = true
+tl-graph.workspace = true
+tl-run.workspace = true
+tl-work.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

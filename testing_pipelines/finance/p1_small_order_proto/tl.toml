@@ -1,0 +1,12 @@
+[project]
+branch = "main"
+
+[run.demo]
+targets = ["pipeline.tlane:norm", "pipeline.tlane:risk", "pipeline.tlane:orders", "pipeline.tlane:summary", "pipeline.tlane:merchant_risk"]
+
+[run.cold_run]
+targets = ["pipeline.tlane:norm", "pipeline.tlane:risk", "pipeline.tlane:orders", "pipeline.tlane:summary"]
+
+[run.single_use_diag]
+targets = ["pipeline.tlane:orders.diag"]
+

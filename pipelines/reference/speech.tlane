@@ -1,0 +1,21 @@
+from "pipelines/reference/speech.py" import (
+  clips,
+  separate,
+  acoustic_model,
+  recognizer,
+  listen,
+  cluster,
+  turn,
+  reply,
+  translate,
+)
+
+let (tokens, recording) = clips()
+let enhanced = separate(recording.value)
+let (lexicon, tts) = acoustic_model(tokens.value, enhanced.value group all)
+let (classes, asr) = recognizer(tokens.value, enhanced.value group all)
+let speakers = cluster(enhanced.value group all)
+let boundaries = turn(enhanced.value)
+let transcript = listen(enhanced.value, broadcast(classes.value), broadcast(asr.value))
+let assistant = reply(transcript.value, broadcast(lexicon.value), broadcast(tts.value) group all)
+let translated = translate(transcript.value)

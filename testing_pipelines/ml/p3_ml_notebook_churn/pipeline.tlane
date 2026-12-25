@@ -1,0 +1,96 @@
+from "ops/pipeline.py" import (
+  make_samples,
+  clean_text_v1 as clean_text,
+  impute_and_clip_v1 as impute_and_clip,
+  HashingVectorizerOp,
+  combine_features_v1 as combine_features,
+  clean_text_v2,
+  impute_and_clip_v2,
+  combine_features_v2,
+  batch_encode_labels,
+  score_linear_model,
+  pred_class,
+  eval_accuracy,
+  eval_calibration,
+  tmp_word_count,
+  tmp_num_ratio,
+)
+
+type Sample {
+  id: str
+  raw_text: str
+  num_a: float
+  num_b: float
+  category: str
+  label: str
+  split_bucket: int
+}
+type ValSplitRow {
+  label_id: int
+  pred_prob: float
+  pred_label: int
+}
+type AccuracyEval {
+  n_val: int
+  accuracy: float
+  pred_dist: list[int]
+}
+type CalibrationEval {
+  n_val: int
+  brier: float
+  logloss: float
+}
+type TextVector {
+  text_vec: list[float]
+}
+type Features {
+  feature_vec: list[float]
+}
+
+op vectorizer = HashingVectorizerOp(n_features = 48, ngram_max = 2)
+let inputs = make_samples(2000, 0, @key="id")
+let samples = inputs extend {
+  clean_text = clean_text(inputs.raw_text)
+  num_feat = impute_and_clip(inputs.num_a, inputs.num_b)
+  label_id = batch_encode_labels(inputs.label, @batch<=128)
+  pred_prob = score_linear_model(features.feature_vec)
+  pred_label = pred_class(samples.pred_prob)
+}
+let vectors = vectorizer(samples.clean_text)
+let features = combine_features(vectors.text_vec, samples.num_feat, samples.category)
+let train_split = sql`
+  SELECT
+    id,
+    label_id,
+    pred_prob,
+    pred_label,
+    num_feat
+  FROM ${samples}
+  WHERE split_bucket<8
+`
+let val_split = sql`
+  SELECT
+    id,
+    label_id,
+    pred_prob,
+    pred_label,
+    num_feat
+  FROM ${samples}
+  WHERE split_bucket>=8
+`
+let val_acc = eval_accuracy(val_split group all)
+let val_cal = eval_calibration(val_split group all)
+let revised = inputs extend {
+  clean_text = clean_text_v2(inputs.raw_text)
+  num_feat = impute_and_clip_v2(inputs.num_a, inputs.num_b)
+  pred_prob = score_linear_model(revised_features.feature_vec)
+  pred_label = pred_class(revised.pred_prob)
+  label_id = batch_encode_labels(inputs.label, @batch<=128)
+}
+let revised_vectors = vectorizer(revised.clean_text)
+let revised_features = combine_features_v2(revised_vectors.text_vec, revised.num_feat, revised.category)
+let revised_val = sql`SELECT label_id,pred_prob,pred_label FROM ${revised} WHERE split_bucket>=8`
+let revised_acc = eval_accuracy(revised_val group all)
+let revised_cal = eval_calibration(revised_val group all)
+let word_count = tmp_word_count(samples.clean_text)
+let numeric_delta = tmp_num_ratio(samples.num_a, samples.num_b)

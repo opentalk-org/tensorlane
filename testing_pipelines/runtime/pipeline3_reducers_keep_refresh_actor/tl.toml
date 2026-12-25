@@ -1,0 +1,68 @@
+[project]
+branch = "main"
+
+[python]
+lockfile = "uv.lock"
+
+[run.demo]
+targets = [
+  "pipeline.tlane:stats_val",
+  "pipeline.tlane:calib_val",
+  "pipeline.tlane:norm",
+  "pipeline.tlane:scores",
+  "pipeline.tlane:chunks",
+  "pipeline.tlane:sampled_tbl",
+  "pipeline.tlane:sensor_data",
+  "pipeline.tlane:total_val",
+  "pipeline.tlane:pulls",
+]
+
+[run.norm_v1]
+targets = [
+  "pipeline.tlane:stats_val",
+  "pipeline.tlane:calib_val",
+  "pipeline.tlane:norm",
+]
+
+# Requires a previous successful run and a compatible change that preserves results.
+[run.norm_keep]
+targets = ["pipeline.tlane:norm"]
+cache = "KEEP ops/pipeline.py:normalize"
+
+[run.norm_slice_refresh]
+targets = ["pipeline.tlane:norm"]
+cache = "REFRESH pipeline.tlane:norm WHERE grp = 'A'"
+
+[run.norm_whole_refresh]
+targets = ["pipeline.tlane:norm"]
+cache = "REFRESH pipeline.tlane:norm"
+
+[run.exp_v1]
+targets = ["pipeline.tlane:chunks"]
+
+# Requires a previous successful run and a compatible change that preserves results.
+[run.exp_keep]
+targets = ["pipeline.tlane:chunks"]
+cache = "KEEP ops/pipeline.py:expand"
+
+[run.exp_slice_shrink]
+targets = ["pipeline.tlane:chunks"]
+cache = "REFRESH pipeline.tlane:chunks WHERE even"
+
+[run.sample_10]
+targets = ["pipeline.tlane:sampled.feat"]
+
+[run.full_after_sample]
+targets = ["pipeline.tlane:sampled_tbl"]
+
+[run.partial_run]
+targets = ["pipeline.tlane:partial_data"]
+
+[run.reducer_on_partial]
+targets = ["pipeline.tlane:partial_total"]
+
+[run.recovered_run]
+targets = [
+  "pipeline.tlane:sensor_data",
+  "pipeline.tlane:total_val",
+]

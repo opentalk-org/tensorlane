@@ -1,0 +1,193 @@
+// Attach explicitly to one Workbench per repository. Leave language requests offline.
+const { contains } = require('./launch')
+const { table } = require('./src/overlay')
+const { execFile } = require('node:child_process')
+const { promisify } = require('node:util')
+
+const execute = promisify(execFile)
+const title = (node, state) => {
+  const n = node.recompute_rows
+  const count = (Number.isSafeInteger(n) && n >= 0 || typeof n === 'string' && /^\d+$/.test(n))
+    ? ` · ${n} to recompute` : ''
+  return `${state.branch}@${state.commit?.slice(0, 8) || 'unpublished'} · ${node.status || 'unknown'}${count}`
+}
+function command(key, title, ...args) {
+  return { command: 'tensorlane.' + key, title, arguments: args }
+}
+
+exports.attach = function (vscode, folder, binary, client, shared, changed, root, local) {
+  const { window, workspace } = vscode
+  let remote, timer, disposed
+  const supported = new Set()
+  const scope = root.fsPath
+  const state = () => remote?.state
+  const dirty = () => workspace.textDocuments.some(d =>
+    d.isDirty && contains(root, d.uri))
+  function notify() {
+    changed.fire()
+    for (const provider of client.getFeature('textDocument/codeLens')?.getAllProviders() || [])
+      provider.onDidChangeCodeLensEmitter.fire()
+  }
+  async function refresh(branch = state()?.branch, commit) {
+    if (!remote) return local?.refresh(true)
+    clearTimeout(timer)
+    const snapshot = await remote?.refresh(branch, commit)
+    if (!snapshot || disposed) return
+    updated(snapshot, commit)
+  }
+  function updated(snapshot, commit) {
+    notify()
+    if (snapshot.jobs?.some(j => ['queued', 'running'].includes(j.status))) {
+      timer = setTimeout(() => refresh(snapshot.branch, commit).catch(error => {
+        if (error.name !== 'AbortError') window.showWarningMessage('Tensorlane refresh stopped. ' + error.message)
+      }), 5000)
+    }
+  }
+  const api = {
+    notify,
+    async discover() {
+      const { stdout } = await execute(binary, ['--help'], { cwd: scope, timeout: 5000, windowsHide: true })
+      for (const match of stdout.matchAll(/^\s+(plan|run|retry|cancel|sql)\s/gm)) supported.add(match[1])
+      for (const name of supported) await vscode.commands.executeCommand('setContext', 'tensorlane.' + name + 'Available', true)
+      notify()
+      local?.start()
+    },
+    async connect() {
+      const url = await window.showInputBox({ prompt: 'Workbench origin', placeHolder: 'http://127.0.0.1:7749' })
+      if (!url) return
+      const project = await window.showInputBox({ prompt: 'Hosted project name, or leave empty for local' })
+      if (project === undefined) return
+      const token = await window.showInputBox({ password: true, prompt: 'Access token for this session' })
+      if (token === undefined) return
+      const next = shared.workbench(url.trim(), token, project.trim())
+      const snapshot = await next.refresh()
+      if (!snapshot || disposed) return next.cancel()
+      clearTimeout(timer)
+      remote?.cancel()
+      remote = next
+      // The embedded Workbench forwards to the same origin and project prefix.
+      const name = project.trim()
+      local?.connect(next, { origin: new URL(url.trim()).origin, token,
+        prefix: name ? '/v1/' + encodeURIComponent(name) + '/ui/' : '/api/' })
+      updated(snapshot)
+    },
+    refresh,
+    async select() {
+      const data = state()
+      if (!data) return local.select()
+      const options = [
+        ...new Set([data.branch, ...(data.branches || [])])
+      ].map(branch => ({ label: branch, description: 'Head', branch }))
+      for (const c of data.history || [])
+        options.push({ label: c.id.slice(0, 12), description: c.message, branch: data.branch, commit: c.id })
+      const pick = await window.showQuickPick(options)
+      if (pick) await refresh(pick.branch, pick.commit)
+    },
+    async inspect(table) {
+      return local.workbench.inspect(table)
+    },
+    async task(verb, target) {
+      if (!['check', 'codegen'].includes(verb) && !supported.has(verb))
+        throw Error(`The selected tl binary does not support ${verb}`)
+      if (target && !/^[^\0-\x1f-][^\0-\x1f]*$/.test(target)) throw Error('Invalid target')
+      if (verb === 'sql') return local.workbench.inspect(target)
+      if (verb === 'plan') return local.workbench.plan(target)
+      if (verb === 'run') return local.run(target)
+      if (verb === 'cancel' || verb === 'retry') return local.job(verb,target)
+      if (verb !== 'check' && dirty())
+        throw Error('Save project edits before running a disk-based command')
+      const args = verb === 'codegen' ? ['check', '--codegen'] : [verb, ...(target ? [target] : [])]
+      const task = new vscode.Task({ type: 'tensorlane', verb }, folder, args.join(' '),
+        'Tensorlane', new vscode.ProcessExecution(binary, args, { cwd: scope }), '$tensorlane')
+      return vscode.tasks.executeTask(task)
+    },
+    async submit(key, id, action) {
+      const endpoint = remote
+      const snapshot = state()
+      const node = shared.archived(snapshot, id, key)
+      if (!node || !snapshot.commit || dirty()) throw Error('Save project edits and refresh the active target')
+      const label = action === 'slice' ? 'Refresh' : 'Keep'
+      const slice = action === 'slice' ? await window.showInputBox({ prompt: 'Rows to refresh', value: '50',
+        validateInput: n => /^[1-9]\d*$/.test(n) && Number.isSafeInteger(+n) ? null : 'Enter a positive row count' }) : null
+      if (slice === undefined) return
+      const choice = await window.showWarningMessage(
+        `${label} ${key} on ${snapshot.branch} at ${snapshot.commit.slice(0, 12)}?`, { modal: true }, label)
+      if (choice !== label || remote !== endpoint || disposed || dirty()) return
+      const result = await endpoint.run(node, key, action, Number(slice))
+      window.showInformationMessage('Tensorlane run ' + result.run_id)
+      await refresh()
+    },
+    /**
+     * Local tables get no buttons above them: the Workbench holds those actions. Keep and Refresh slice of a hosted project live only
+     * here. The server's graph lens says where each table is.
+     */
+    async lenses(doc, token, next) {
+      const lenses = await next(doc, token) || []
+      const data = state()
+      const result = []
+      for (const lens of lenses) {
+        if (lens.command?.command !== 'tensorlane.graph') { result.push(lens); continue }
+        const [key, id, temp] = lens.command.arguments
+        const node = !temp && shared.archived(data, id, key)
+        if (!node || !data.commit || doc.isDirty || data !== remote.snapshot()) continue
+        for (const action of ['keep', 'slice'])
+          if (!shared.actionBlocker(node, action, data.head !== data.commit))
+            result.push(new vscode.CodeLens(lens.range,
+              command('submit', action === 'slice' ? 'Refresh slice' : 'Keep', doc.uri.toString(), key, id, action)))
+      }
+      return result
+    },
+    invalidate() { remote?.cancel();local?.invalidate() },
+    async hover(doc, position, token) {
+      const session = remote
+      if (dirty()) return
+      if (!session) return local?.hover(doc,position,token)
+      const version = doc.version
+      const target = await client.sendRequest('tensorlane/target', {
+        textDocument: { uri: doc.uri.toString() }, position: { line: position.line, character: position.character }
+      }, token).catch(error => {
+        if (!token.isCancellationRequested && ![-32800, -32801].includes(error.code)) throw error
+      })
+      if (!target || token.isCancellationRequested) return
+      // VS Code waits on hover providers. Bound the remote contribution even
+      // when a shared metadata refresh is still in flight.
+      const data = session.snapshot() || await Promise.race([
+        session.live().catch(() => undefined),
+        new Promise(resolve => setTimeout(resolve, 650))
+      ])
+      if (!data || doc.version !== version || token.isCancellationRequested || remote !== session ||
+          session.snapshot() !== data || dirty()) return
+      const source = doc.getText()
+      const verified = shared.verified(data, target, source)
+      const node = verified || data.nodes.find(n=>n.id===target.producer)
+      if (!node) return
+      const md = new vscode.MarkdownString()
+      const producers = Object.keys(target.ops).length
+      const combined = verified && !target.column && producers > 1
+      const description = combined ? data.branch + '@' + data.commit.slice(0, 8) +
+        ' · ' + producers + ' producers complete' : title(node, data)
+      md.appendText(description + ' · checked ' + new Date(session.checkedAt).toLocaleTimeString())
+      if (!combined && node.reason) md.appendText(' · ' + String(node.reason))
+      if (verified && workspace.getConfiguration('tensorlane', doc.uri).get('hoverRows', true)) {
+        const cancel = new AbortController()
+        const sub = token.onCancellationRequested(() => cancel.abort())
+        try {
+          const values = await session.preview(target, source, cancel.signal)
+          if (values) {
+            const rows = target.column ? values.map(r => r[target.column]).filter(v => v !== undefined) : values
+            if (rows.length && md.appendMarkdown) table(md,values)
+            else if (rows.length) md.appendCodeblock(JSON.stringify(rows, null, 2), 'json')
+            else if (!values.length) md.appendText(' · No rows in this page')
+          }
+        } catch (e) {
+          if (e.name !== 'AbortError') md.appendText(' · Preview unavailable')
+        } finally { sub.dispose() }
+      }
+      if (!token.isCancellationRequested && remote === session && session.snapshot() === data &&
+          doc.version === version && !dirty()) return new vscode.Hover(md)
+    },
+    disconnect() { clearTimeout(timer); remote?.cancel(); remote = undefined; local?.connect(undefined); notify() },
+    dispose() { disposed = true; clearTimeout(timer); remote?.cancel(); local?.dispose() }
+  }
+  return api
+}

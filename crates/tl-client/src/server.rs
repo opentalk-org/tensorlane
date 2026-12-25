@@ -1,0 +1,164 @@
+//! What spans projects: the list of a hosted server, and for a window over a
+//! folder of them (`tl ui --scan`) also search, dependencies and its open tabs.
+use crate::{
+    Project,
+    connect::{client, trimmed},
+    error::{Error, Kind, Result},
+    wire::{Place, READ, Wire, missing},
+};
+use reqwest::Client;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+pub struct Server {
+    http: Client,
+    address: String,
+    tokens: Vec<Option<String>>,
+    wires: Vec<Wire>,
+}
+
+/// `address` is that of the server or window, without a project. A token opens
+/// one project of a hosted server. `ca` is a certificate as PEM or DER.
+pub fn server(address: &str, tokens: &[&str], ca: Option<&[u8]>) -> Result<Server> {
+    if !address.starts_with("http") {
+        return Err(Error::new(Kind::Definition, "which server? expected https://host"));
+    }
+    let (http, address) = (client(ca)?, trimmed(address));
+    let mut known: Vec<_> = tokens.iter().map(|token| Some((*token).to_owned())).collect();
+    if known.is_empty() {
+        known.push(std::env::var("TL_TOKEN").ok());
+    }
+    let mut server = Server { http, address, tokens: known, wires: Vec::new() };
+    server.wires = server.tokens.iter().map(|token| server.wire("projects", token.clone())).collect();
+    Ok(server)
+}
+
+impl Server {
+    fn wire(&self, project: &str, token: Option<String>) -> Wire {
+        let (http, url, project) = (self.http.clone(), self.address.clone(), project.to_owned());
+        Wire::new(move || {
+            let (http, url) = (http.clone(), Some(url.clone()));
+            let place = Place { http, url, project: project.clone(), token: token.clone(), branch: None };
+            Box::pin(async { Ok(place) })
+        })
+    }
+    async fn ask<T: DeserializeOwned>(&self, wire: &Wire, route: &str, body: Value) -> Result<T> {
+        let answer = wire.send(route, body.to_string(), READ).await?.response.text().await;
+        let answer = answer.map_err(|error| Error::lost(error.to_string(), false))?;
+        Ok(serde_json::from_str(answer.lines().next().unwrap_or_default())?)
+    }
+    async fn listed(&self, wire: &Wire) -> Result<Vec<Value>> {
+        let mut answer: Value = self.ask(wire, "", json!({ "fingerprints": [] })).await?;
+        Ok(serde_json::from_value(answer["projects"].take())?)
+    }
+    pub async fn projects(&self) -> Result<Vec<Value>> {
+        let mut all = Vec::new();
+        for wire in &self.wires {
+            all.extend(self.listed(wire).await?);
+        }
+        Ok(all)
+    }
+    /// With several tokens, the first that this project takes opens it.
+    pub async fn project(&self, name: &str) -> Result<Project> {
+        let with = |token: &Option<String>| Project {
+            wire: Arc::new(self.wire(name, token.clone())),
+            branch: None,
+            commit: None,
+        };
+        let (last, others) = self.tokens.split_last().ok_or_else(|| missing("a token"))?;
+        for token in others {
+            let project = with(token);
+            match project.permissions().await {
+                Ok(_) => return Ok(project),
+                Err(error) if matches!(error.kind, Kind::PermissionDenied | Kind::NotFound) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(with(last))
+    }
+    /// Tables, columns and operations by name. `pending` projects are not indexed yet: ask again.
+    pub async fn search(&self, query: &str) -> Result<Value> {
+        self.ask(&self.wires[0], "search", json!({ "query": query })).await
+    }
+    pub async fn dependencies(&self) -> Result<Value> {
+        self.ask(&self.wires[0], "dependencies", json!({})).await
+    }
+    /// What the checkout of `project` would recompute in the projects that use it.
+    pub async fn impact(&self, project: &str) -> Result<Value> {
+        self.ask(&self.wires[0], "impact", json!({ "project": project })).await
+    }
+
+    pub fn screen(&self) -> Screen<'_> {
+        Screen(self)
+    }
+}
+
+/// The open Workbench tabs of a window.
+pub struct Screen<'a>(&'a Server);
+
+impl Screen<'_> {
+    async fn window(&self, route: &str, body: Value) -> Result<Value> {
+        let place = self.0.wires[0].place().await?;
+        let request = place.http.post(format!("{}/screen/{route}", self.0.address));
+        let mut request = request.header("Content-Type", "application/json").body(body.to_string());
+        if let Some(token) = &place.token {
+            request = request.bearer_auth(token);
+        }
+        let lost = |error: reqwest::Error| Error::lost(format!("no answer: {error}"), true);
+        let answer = request.send().await.map_err(lost)?;
+        let (status, text) = (answer.status(), answer.text().await.map_err(lost)?);
+        if status.is_success() {
+            return Ok(serde_json::from_str(&text)?);
+        }
+        let said = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|value| Some(value["error"].as_str()?.to_owned()));
+        let kind = if status.as_u16() == 403 { Kind::PermissionDenied } else { Kind::Execution };
+        let unknown = if text.is_empty() { "only `tl ui` has open tabs".into() } else { text };
+        Err(Error::new(kind, said.unwrap_or(unknown)))
+    }
+    /// The one used last first.
+    pub async fn tabs(&self) -> Result<Vec<Value>> {
+        let mut tabs: Vec<Value> =
+            serde_json::from_value(self.window("tabs", json!({})).await?["tabs"].take())?;
+        tabs.sort_by(|a, b| {
+            a["focused_s"]
+                .as_f64()
+                .unwrap_or(f64::MAX)
+                .total_cmp(&b["focused_s"].as_f64().unwrap_or(f64::MAX))
+        });
+        Ok(tabs)
+    }
+    async fn tell(&self, tab: Option<&str>, ask: Value, wait_ms: u32) -> Result<Value> {
+        let tab = match tab {
+            Some(tab) => tab.to_owned(),
+            None => {
+                let used = self.tabs().await?.first().and_then(|tab| Some(tab["tab"].as_str()?.to_owned()));
+                used.ok_or_else(|| Error::new(Kind::NotFound, "no Workbench tab is open"))?
+            }
+        };
+        let mut answers =
+            self.window("ask", json!({ "tabs": [tab], "ask": ask, "wait_ms": wait_ms })).await?;
+        let answer = answers["answers"][&tab].take();
+        match answer["error"].as_str() {
+            Some(error) => Err(Error::new(Kind::Execution, error)),
+            None => Ok(answer),
+        }
+    }
+    /// What a tab shows. `full` adds the visible rows and text.
+    pub async fn state(&self, tab: Option<&str>, full: bool) -> Result<Value> {
+        self.tell(tab, json!({ "kind": "state", "full": full }), 5000).await
+    }
+    /// Open a table, file or operation, as `tl ui show` does. `options` holds its other options.
+    pub async fn show(&self, target: Option<&str>, tab: Option<&str>, options: Value) -> Result<Value> {
+        let mut ask = json!({ "kind": "show" });
+        if let Some(target) = target {
+            ask["target"] = target.into();
+        }
+        for (name, value) in options.as_object().into_iter().flatten() {
+            ask[name] = value.clone();
+        }
+        self.tell(tab, ask, 25000).await
+    }
+}

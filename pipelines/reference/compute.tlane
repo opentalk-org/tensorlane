@@ -1,0 +1,17 @@
+from "pipelines/reference/compute.py" import render, estimate, average, propagation, optimize, transcode
+
+let lines = [0, 1, 2, 3, 4, 5, 6, 7]
+let (indices, pixels) = render(lines.value, 8, @ranks=2)
+let scenario = estimate(lines.value, 2048)
+let pi = average(scenario.value group all)
+let links = [
+  { src: 0, dst: 1 },
+  { src: 0, dst: 2 },
+  { src: 1, dst: 2 },
+  { src: 2, dst: 0 },
+  { src: 2, dst: 3 },
+]
+let pagerank = propagation(links.src, links.dst, 25 group all)
+let candidates = [0.1, 0.3, 0.5, 0.7, 0.9]
+let (trial, posterior) = optimize(candidates.value, 39 group all)
+let audio = transcode(pixels.value)

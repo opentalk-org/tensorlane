@@ -1,0 +1,72 @@
+[project]
+branch = "main"
+
+[run.demo]
+targets = [
+  "pipeline.tlane:parsed_alerts",
+  "pipeline.tlane:enriched_alerts",
+  "pipeline.tlane:fingerprinted_alerts",
+  "pipeline.tlane:scored_alerts",
+  "pipeline.tlane:classified_alerts",
+  "pipeline.tlane:deduped_alerts",
+  "pipeline.tlane:dedup_states",
+  "pipeline.tlane:affected_services",
+  "pipeline.tlane:blast_assessed",
+  "pipeline.tlane:high_sev_alerts_view",
+  "pipeline.tlane:service_impact_view",
+  "pipeline.tlane:team_oncall_load_view",
+  "pipeline.tlane:esc_summary",
+  "pipeline.tlane:sla_val",
+  "pipeline.tlane:incidents",
+]
+
+[run.full_2000]
+targets = [
+  "pipeline.tlane:parsed_alerts",
+  "pipeline.tlane:enriched_alerts",
+  "pipeline.tlane:fingerprinted_alerts",
+  "pipeline.tlane:scored_alerts",
+  "pipeline.tlane:classified_alerts",
+  "pipeline.tlane:deduped_alerts",
+  "pipeline.tlane:dedup_states",
+  "pipeline.tlane:affected_services",
+  "pipeline.tlane:blast_assessed",
+  "pipeline.tlane:high_sev_alerts_view",
+  "pipeline.tlane:service_impact_view",
+  "pipeline.tlane:team_oncall_load_view",
+  "pipeline.tlane:esc_summary",
+  "pipeline.tlane:sla_val",
+]
+
+[run.wip_limit_100]
+targets = [
+  "pipeline.tlane:parsed_wip",
+  "pipeline.tlane:enriched_wip",
+  "pipeline.tlane:fingerprinted_wip",
+  "pipeline.tlane:scored_wip",
+  "pipeline.tlane:classified_wip",
+  "pipeline.tlane:deduped_wip",
+  "pipeline.tlane:states_wip",
+  "pipeline.tlane:affected_wip",
+  "pipeline.tlane:blast_wip",
+  "pipeline.tlane:high_wip",
+  "pipeline.tlane:impact_wip",
+  "pipeline.tlane:oncall_wip",
+  "pipeline.tlane:summary_wip",
+  "pipeline.tlane:sla_wip",
+]
+
+[run.failures]
+targets = ["pipeline.tlane:parse_failures"]
+
+[run.lifecycle]
+targets = [
+  "pipeline.tlane:incidents",
+  "pipeline.tlane:escalated",
+  "pipeline.tlane:resolved",
+]
+
+[run.pager]
+targets = [
+  "pipeline.tlane:notifications",
+]

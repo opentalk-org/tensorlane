@@ -1,0 +1,28 @@
+[project]
+branch = "main"
+
+[run.demo]
+targets = [
+  "pipeline.tlane:events",
+  "pipeline.tlane:rejected",
+  "pipeline.tlane:high_risk_events_view",
+  "pipeline.tlane:source_risk_view",
+  "pipeline.tlane:user_sessions",
+  "pipeline.tlane:posture_val",
+]
+
+[run.unify_logs]
+targets = [
+  "pipeline.tlane:web_logs",
+  "pipeline.tlane:auth_logs",
+  "pipeline.tlane:db_logs",
+  "pipeline.tlane:web_events",
+  "pipeline.tlane:auth_events",
+  "pipeline.tlane:db_events",
+  "pipeline.tlane:events",
+  "pipeline.tlane:rejected",
+  "pipeline.tlane:high_risk_events_view",
+  "pipeline.tlane:source_risk_view",
+  "pipeline.tlane:user_sessions",
+  "pipeline.tlane:posture_val",
+]

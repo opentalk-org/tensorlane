@@ -1,0 +1,40 @@
+from "pipelines/reference/corpus.py" import crawl, extract, normalize, consensus, paired, apply_changes
+
+let urls = [
+  { path: "/", body: "<a href='/a'>Cloud</a> <a href='/b'>Radar</a>" },
+  { path: "/a", body: "<a href='/'>Echo</a>" },
+  { path: "/b", body: "<b>ECHO</b>" },
+  { path: "/unused", body: "Unlinked" },
+]
+let (paths, crawl_pages) = crawl(urls.path, urls.body, "/" group all)
+let prose = extract(crawl_pages.value)
+let podcasts = ["Echo", "Storm"]
+let collected = [...prose, ...podcasts]
+let canonical = normalize(collected.value)
+let unique_documents = sql`SELECT DISTINCT value FROM ${canonical} ORDER BY value`
+let old = ["echo", "sun"]
+let differences = sql`
+  SELECT
+    COALESCE(previous.value, revision.value) AS document,
+    previous.value IS NULL AS added
+  FROM ${old} previous
+  FULL OUTER JOIN ${unique_documents} revision
+    ON previous.value = revision.value
+  WHERE previous.value IS NULL OR revision.value IS NULL
+  ORDER BY document
+`
+let annotations = [
+  { doc: 1, label: "cloud" },
+  { doc: 1, label: "storm" },
+  { doc: 1, label: "cloud" },
+  { doc: 2, label: "echo" },
+]
+let labels = consensus(annotations.label group by annotations.doc)
+let updates = [
+  { doc: 1, action: "upsert", title: "batch" },
+  { doc: 2, action: "upsert", title: "outdated" },
+  { doc: 1, action: "upsert", title: "stream" },
+  { doc: 2, action: "delete", title: "" },
+]
+let current_titles = apply_changes(updates.action, updates.title group by updates.doc)
+let (captions, audio) = paired(unique_documents.value)

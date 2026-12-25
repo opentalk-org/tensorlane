@@ -1,0 +1,136 @@
+import "pipelines/tts-benchmark/graph/catalog.tlane" as catalog
+
+from "pipelines/tts-benchmark/models/audio/recordings.py" import recording_hash
+
+type Prompt {
+  key prompt_id: str
+  category: str
+  language: str
+  text: str
+}
+
+// One voice assignment per revision, language, speaker and reference rotation.
+external variants: {
+  key variant_id: str
+  provider: str
+  revision: str
+  language: str
+  mode: str
+  speaker: str
+  voice_id: str?
+  weights: blob
+  reference_audio: blob?
+  reference_text: str?
+  target_audio: blob?
+}
+let prompts: Prompt = jsonl("pipelines/tts-benchmark/data/prompts.jsonl")
+let seeds = [17, 43]
+let recordings = variants extend {
+  reference_hash = recording_hash(variants.reference_audio)
+  target_hash = recording_hash(variants.target_audio)
+}
+
+let assignments = sql`
+  SELECT
+    voice.variant_id,
+    voice.provider,
+    voice.revision,
+    voice.language,
+    voice.mode,
+    voice.speaker,
+    spec.state,
+    spec.uses_seed,
+    CASE
+      WHEN spec.state IS NULL THEN 'unknown_provider'
+      WHEN spec.state = 'blocked' THEN 'blocked'
+      WHEN voice.language NOT IN ('en', 'pl') OR (voice.language = 'en' AND NOT spec.english) OR
+        (voice.language = 'pl' AND NOT spec.polish) THEN 'language'
+      WHEN voice.mode NOT IN ('builtin', 'clone') OR (voice.mode = 'clone' AND NOT spec.cloning) OR
+        (voice.mode = 'builtin' AND NOT spec.builtin_voice) THEN 'mode'
+      WHEN voice.mode = 'builtin' AND (voice.reference_audio IS NOT NULL OR voice.reference_text IS NOT NULL)
+        THEN 'unexpected_conditioning'
+      WHEN voice.mode = 'builtin' AND spec.needs_voice AND COALESCE(TRIM(voice.voice_id), '') = ''
+        THEN 'missing_voice'
+      WHEN voice.voice_id IS NOT NULL AND (NOT spec.accepts_voice OR voice.mode = 'clone')
+        THEN 'unexpected_voice'
+      WHEN voice.provider = 'sanotts_heart_nano' AND LOWER(voice.voice_id) NOT IN
+        ('af_heart','heartnano','default') THEN 'unknown_voice'
+      WHEN voice.provider IN ('inflect_micro', 'inflect_nano') AND voice.voice_id NOT IN ('','default')
+        THEN 'unknown_voice'
+      WHEN voice.provider = 'piper' AND voice.voice_id <> CASE
+        WHEN voice.language = 'en' THEN 'en_US-lessac-medium'
+        ELSE 'pl_PL-gosia-medium'
+      END THEN 'unknown_voice'
+      WHEN voice.provider = 'kokoro' AND voice.voice_id NOT IN ('af_heart','am_adam') THEN 'unknown_voice'
+      WHEN voice.provider = 'supertonic' AND voice.voice_id NOT IN
+        ('F1','F2','F3','F4','F5','M1','M2','M3','M4','M5') THEN 'unknown_voice'
+      WHEN voice.mode = 'clone' AND (voice.reference_audio IS NULL OR voice.target_audio IS NULL OR
+          voice.reference_hash = voice.target_hash) THEN 'missing_or_reused_recording'
+      WHEN voice.mode = 'clone' AND spec.needs_text AND COALESCE(TRIM(voice.reference_text), '') = ''
+        THEN 'missing_transcript'
+      WHEN NOT spec.enabled THEN 'worker_not_enabled'
+      ELSE NULL
+    END AS exclusion
+  FROM ${recordings} voice
+  LEFT JOIN ${catalog.providers} spec
+    ON voice.provider = spec.provider
+`
+let excluded = sql`
+  SELECT
+    variant_id,
+    provider,
+    exclusion
+  FROM ${assignments}
+  WHERE exclusion IS NOT NULL
+  ORDER BY variant_id
+`
+let eligible = sql`
+  SELECT
+    variant_id,
+    provider,
+    revision,
+    language,
+    mode,
+    speaker,
+    state,
+    uses_seed
+  FROM ${assignments}
+  WHERE exclusion IS NULL
+`
+// The take key is (variant_id, prompt_id, seed). Carry no recordings through this product.
+let requests = sql`
+  SELECT
+    voice.variant_id,
+    voice.provider,
+    voice.revision,
+    voice.language,
+    voice.mode,
+    voice.speaker,
+    voice.state,
+    prompt.prompt_id,
+    prompt.category,
+    prompt.text,
+    trial.value AS seed
+  FROM ${eligible} voice
+  JOIN ${prompts} prompt
+    ON voice.language = prompt.language
+  CROSS JOIN ${seeds} trial
+  WHERE voice.uses_seed OR trial.value = 17
+`
+let coverage = sql`
+  SELECT
+    spec.provider,
+    spec.state,
+    spec.enabled,
+    spec.detail,
+    COUNT(voice.variant_id) AS supplied,
+    SUM(CASE
+        WHEN voice.variant_id IS NOT NULL AND voice.exclusion IS NULL THEN 1
+        ELSE 0
+      END) AS eligible_count
+  FROM ${catalog.providers} spec
+  LEFT JOIN ${assignments} voice
+    ON spec.provider = voice.provider
+  GROUP BY spec.provider, spec.state, spec.enabled, spec.detail
+  ORDER BY spec.provider
+`

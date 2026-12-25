@@ -1,0 +1,41 @@
+[project]
+branch = "main"
+
+[run.demo]
+targets = [
+  "pipeline.tlane:snapshots",
+  "pipeline.tlane:balances",
+  "pipeline.tlane:parallel_balances",
+  "pipeline.tlane:quotes",
+  "pipeline.tlane:errors",
+  "pipeline.tlane:audit",
+  "pipeline.tlane:jobs_a.y",
+  "pipeline.tlane:jobs_b.y",
+  "pipeline.tlane:jobs_c.score",
+  "pipeline.tlane:jobs_d1.y",
+  "pipeline.tlane:jobs_d2.y",
+  "pipeline.tlane:jobs_e.y",
+]
+
+[run.disjoint_a]
+targets = ["pipeline.tlane:jobs_a.y"]
+
+[run.disjoint_b]
+targets = ["pipeline.tlane:jobs_b.y"]
+
+[run.conflict_1]
+targets = ["pipeline.tlane:jobs_c.score"]
+
+[run.to_cancel]
+targets = ["pipeline.tlane:jobs_d1.y"]
+
+[run.survivor]
+targets = ["pipeline.tlane:jobs_d2.y"]
+
+[run.same_1]
+targets = ["pipeline.tlane:jobs_e.y"]
+
+[run.conflict_2]
+targets = [
+  "pipeline.tlane:revised_scores",
+]

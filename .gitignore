@@ -1,37 +1,10 @@
-# Local environment and caches
-.direnv/
-.dnvr/
-.envrc
-.env
-.env.*
-!.env.example
-!.env.template
-.venv/
-.cache/
-.client-cache/
+/target/
+/crates/tl-python/target/
 .tensorlane/
-
-# Rust and Python build outputs
-target/
-/build/
-/dist/
-*.egg-info/
+tl.local.toml
+.venv/
 __pycache__/
-*.py[cod]
-/client/tensorlane/_native*.so
-/client/tensorlane/_native*.pyd
-
-# Test and tooling caches
+*.pyc
 .pytest_cache/
-.mypy_cache/
 .ruff_cache/
-.coverage
-.coverage.*
-htmlcov/
-
-# Generated plots and benchmark results
-/plots/
-/reports/
-
-# macOS metadata
-.DS_Store
+*.so

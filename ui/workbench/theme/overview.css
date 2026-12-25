@@ -1,0 +1,20 @@
+/* Projects overview (shell/overview.js) and cross-project search (shell/search.js). */
+.ovw-search { width: 100%; height: 30px; }
+.ovw-results { display: flex; flex-direction: column; max-height: 60vh; overflow: auto; }
+.ovw-results:empty { display: none; }
+.ovw-hit { display: flex; align-items: center; gap: 8px; height: 28px; padding: 0 8px; border-radius: var(--radius);
+  color: var(--fg-1); text-decoration: none; }
+.ovw-hit svg { width: 14px; height: 14px; flex: none; color: var(--fg-3); }
+.ovw-hit:hover, .ovw-hit.active { background: var(--bg-3); color: var(--fg-0); }
+.ovw-hit-name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ovw-hit-kind, .ovw-hit-where { font-size: 11px; white-space: nowrap; }
+.ovw-hit-where { overflow: hidden; text-overflow: ellipsis; max-width: 50%; }
+.ovw-results-foot { font-size: 11px; padding: 0 2px; }
+.ovw-results-foot:empty { display: none; }
+
+/* "All projects" beside the project switcher's footer (shell/projects.js). */
+.proj-foot-row { display: flex; align-items: center; border-top: 1px solid var(--line); }
+.proj-foot-row .proj-foot { flex: 1; border-top: 0; }
+.proj-all { flex: none; padding: 4px 8px 2px; font-size: 11px; color: var(--accent); text-decoration: none; }
+.proj-all:hover { text-decoration: underline; }
+

@@ -1,1 +1,0 @@
-ALTER TABLE runs ADD COLUMN IF NOT EXISTS config String DEFAULT '';

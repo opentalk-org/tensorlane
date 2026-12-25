@@ -1,0 +1,35 @@
+[project]
+branch = "main"
+
+[python]
+lockfile = "uv.lock"
+
+[run.demo]
+targets = [
+  "pipeline.tlane:docs",
+  "pipeline.tlane:meta",
+  "pipeline.tlane:chunks",
+  "pipeline.tlane:embeddings",
+  "pipeline.tlane:high_quality_chunks",
+  "pipeline.tlane:stats_val",
+  "pipeline.tlane:doc_rollup",
+]
+
+[run.cold_all]
+targets = [
+  "pipeline.tlane:docs",
+  "pipeline.tlane:meta",
+  "pipeline.tlane:chunks",
+  "pipeline.tlane:embeddings",
+  "pipeline.tlane:high_quality_chunks",
+  "pipeline.tlane:stats_val",
+  "pipeline.tlane:doc_rollup",
+]
+
+[run.exploratory_shingle]
+targets = ["pipeline.tlane:chunks.shingle_sig"]
+
+[run.revisions]
+targets = [
+  "pipeline.tlane:revised_chunks",
+]

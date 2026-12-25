@@ -1,0 +1,34 @@
+[package]
+name = "tl-cli"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tl-lsp.workspace = true
+tl-syntax.workspace = true
+clap = {version = "4.6", features = ["derive"]}
+tl-net.workspace = true
+tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
+rustix = { version = "1", features = ["process", "fs"] }
+arrow-array.workspace = true
+arrow-ipc = "59"
+arrow-buffer = "59"
+arrow-json = "59"
+arrow-csv = "59"
+arrow-cast = { version = "59", features = ["prettyprint"] }
+url = "2"
+tl-repo.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+tl-api.workspace = true
+tl-core.workspace = true
+tl-run.workspace = true
+tl-source.workspace = true
+tl-lang.workspace = true
+tl-sql.workspace = true
+# Private per-session directory for the hosted actor socket, removed on drop.
+tempfile = "3"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }

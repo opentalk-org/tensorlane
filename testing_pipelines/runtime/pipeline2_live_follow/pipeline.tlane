@@ -1,0 +1,80 @@
+from "ops/pipeline.py" import compute_fees_batch, expand_fills, track_positions
+
+type Order {
+  key id: str
+  account: str
+  side: str
+  qty: int
+  price_cents: int
+}
+type RiskLimit {
+  key id: str
+  max_pos: int
+}
+type FillLeg {
+  id: str
+  order_id: str
+  account: str
+  leg: str
+  qty_delta: int
+  cash_delta: int
+}
+type PositionUpdate {
+  id: str
+  net_qty: int
+  net_cash_cents: int
+  orders_seen: int
+}
+type PositionCheckpoint {
+  net_qty: int
+  net_cash_cents: int
+  orders_seen: int
+}
+
+// Each wave is a finite snapshot.
+let initial: Order = [
+  { id: "O01", account: "A1", side: "BUY", qty: 10, price_cents: 1000 },
+  { id: "O02", account: "A2", side: "SELL", qty: 20, price_cents: 2000 },
+]
+let orders = initial extend {
+  fee_cents = compute_fees_batch(initial.qty, initial.price_cents, @batch<=4)
+}
+let fills = expand_fills(orders, orders.fee_cents, @key="id")
+let wave: Order = [
+  { id: "O01", account: "ACC_1", side: "BUY", qty: 100, price_cents: 5000 },
+  { id: "O02", account: "ACC_2", side: "SELL", qty: 50, price_cents: 8000 },
+  { id: "O03", account: "ACC_1", side: "SELL", qty: 40, price_cents: 5200 },
+  { id: "O04", account: "ACC_3", side: "BUY", qty: 200, price_cents: 2500 },
+]
+let risk_limits: RiskLimit = [
+  { id: "ACC_1", max_pos: 500 },
+  { id: "ACC_2", max_pos: 300 },
+  { id: "ACC_3", max_pos: 1000 },
+]
+let live_orders = wave extend {
+  fee_cents = compute_fees_batch(wave.qty, wave.price_cents, @batch<=4)
+}
+let (account_positions: PositionUpdate, checkpoints: PositionCheckpoint) = track_positions(
+  live_orders,
+  live_orders.fee_cents group by live_orders.account,
+)
+let enriched_orders = sql`
+  SELECT
+    ord.id,
+    ord.account,
+    ord.side,
+    ord.qty,
+    ord.price_cents,
+    lim.max_pos
+  FROM ${live_orders} ord
+  LEFT JOIN ${risk_limits} lim
+    ON ord.account = lim.id
+`
+let order_totals = sql`
+  SELECT
+    account,
+    SUM(qty) AS total_qty,
+    COUNT(*) AS order_count
+  FROM ${live_orders}
+  GROUP BY account
+`

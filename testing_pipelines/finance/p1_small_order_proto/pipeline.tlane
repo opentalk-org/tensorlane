@@ -1,0 +1,68 @@
+from "ops/orders.py" import orders_feed, normalize_order, risk_score, summarize_risk, diag_flag
+
+type Order {
+  key id: str
+  order_ts: int
+  customer_id: str
+  merchant: str
+  country: str
+  currency: str
+  amount_cents: int
+  items_count: int
+  payment_method: str
+  ip_risk: float
+  is_new_account: bool
+}
+type NormalizedOrder {
+  amount_usd: float
+  unit_usd: float
+  country_norm: str
+  is_crypto: bool
+}
+type RiskRow {
+  id: str
+  amount_usd: float
+  score: float
+  band: str
+}
+type RiskSummary {
+  orders: int
+  high_risk: int
+  medium_risk: int
+  mean_score: float
+  gmv_at_risk_usd: float
+}
+
+let initial_orders = orders_feed(200, seed = 42, @key="id")
+let norm = normalize_order(
+  initial_orders.amount_cents,
+  initial_orders.currency,
+  initial_orders.items_count,
+  initial_orders.country,
+  initial_orders.payment_method,
+  @batch<=64,
+)
+// Set version to 2 for the alternative scoring policy.
+let risk = risk_score(
+  initial_orders.id,
+  norm,
+  initial_orders.ip_risk,
+  initial_orders.is_new_account,
+  version = 1,
+  @batch<=64,
+)
+let orders = initial_orders extend {
+  diag = diag_flag(risk.band, norm.country_norm, initial_orders.merchant)
+}
+let summary = summarize_risk(risk group all)
+let merchant_risk = sql`
+  SELECT
+    merchant,
+    COUNT(*) AS n_orders,
+    ROUND(AVG(score), 2) AS avg_score
+  FROM ${risk} scores
+  JOIN ${initial_orders} source
+    ON scores.id = source.id
+  GROUP BY merchant
+  ORDER BY avg_score DESC, merchant
+`

@@ -1,0 +1,239 @@
+from "ops/inputs.py" import (stations, land_parcels, observations, render_scene)
+from "ops/leaves.py" import (
+  RadiometricCalibrator,
+  cloud_mask_batch,
+  spectral_indices_batch,
+  thermal_anomaly_batch,
+  fetch_elevation,
+  regional_baseline_reduce,
+  AnomalyDetector,
+  weather_fire_index_batch,
+  parcel_vulnerability_batch,
+  extract_hotspot_patches,
+  patch_severity_batch,
+  temporal_change_tracker,
+  region_risk_summary_reduce,
+)
+
+type SatelliteScene {
+  key id: str
+  region: str
+  day: int
+  solar_zenith: float
+  sensor: str
+  corrupted: bool
+  ordinal: int
+}
+type WeatherStation {
+  key id: str
+  region: str
+  biome: str
+  temp_c: float
+  humidity_pct: float
+  wind_kph: float
+  drought_index: float
+}
+type LandParcel {
+  key id: str
+  region: str
+  land_use: str
+  area_ha: float
+  fuel_load: float
+  grid_cell: int
+}
+type CloudMask {
+  cloud_frac: float
+  usable: bool
+}
+type SpectralIndices {
+  ndvi_mean: float
+  ndvi_p10: float
+  nbr_mean: float
+  nbr_min: float
+  burn_peak: float
+  usable: bool
+  burn_grid: list[float]
+}
+type ThermalAnomaly {
+  ndvi_mean: float
+  nbr_mean: float
+  burn_peak: float
+  thermal_idx: float
+  usable: bool
+}
+type ElevationInfo {
+  elev_m: float
+  slope_deg: float
+  steep: bool
+}
+type RegionBaselineStats {
+  base_ndvi: float
+  base_thermal: float
+  n: int
+}
+type RegionalBaseline {
+  region: str
+  base_ndvi: float
+  base_thermal: float
+  n: int
+}
+type AnomalyResult {
+  id: str
+  region: str
+  day: int
+  usable: bool
+  ndvi_mean: float
+  burn_peak: float
+  burn_grid: list[float]
+  ndvi_drop: float
+  therm_excess: float
+  anomaly_score: float
+}
+type HotspotPatch {
+  patch_id: str
+  scene_id: str
+  region: str
+  day: int
+  grid_cell: int
+  burn_val: float
+  fwi: float
+  anomaly_score: float
+}
+type PatchSeverity {
+  patch_id: str
+  scene_id: str
+  region: str
+  day: int
+  grid_cell: int
+  burn_val: float
+  fwi: float
+  anomaly_score: float
+  severity: float
+  risk_level: str
+}
+type ChangeAlert {
+  id: str
+  day: int
+  ema_burn: float
+  delta_burn: float
+  escalating: bool
+}
+type RegionRiskSummary {
+  total_patches: int
+  extreme_patches: int
+  high_patches: int
+  mean_severity: float
+}
+
+op calibrate_radiance = RadiometricCalibrator(gain = 1.02, offset = -0.01)
+op anomaly_detector = AnomalyDetector(steep_factor = 1.25)
+let raw_scenes = observations(320, @key="id")
+let damaged_tiles = sql`SELECT id,region,day FROM ${raw_scenes} WHERE corrupted`
+let scenes = sql`
+  SELECT
+    id,
+    region,
+    day,
+    solar_zenith,
+    sensor,
+    corrupted,
+    ordinal
+  FROM ${raw_scenes}
+  WHERE NOT corrupted
+  ORDER BY day, id
+`
+fn calibrate(source) {
+  let tiles = render_scene(source.ordinal, source.day, 2025)
+  return calibrate_radiance(tiles, source.corrupted, source.sensor, @batch<=16)
+}
+let cal = calibrate(scenes)
+// The raw inputs contain one corrupt header. Select this target to test failed batches.
+let unfiltered = calibrate(raw_scenes)
+temp let cloud = cloud_mask_batch(cal, @batch<=32)
+temp let spectral = spectral_indices_batch(cal, cloud, @batch<=32)
+let analysis = thermal_anomaly_batch(spectral, scenes.solar_zenith, @batch<=32)
+let dem = fetch_elevation(scenes.id, scenes.region)
+// Broadcast eight regional summaries. Keep the 8x8 grid out of the reduction.
+let baseline_val = regional_baseline_reduce(analysis.ndvi_mean, analysis.thermal_idx group by scenes.region)
+let anomaly = anomaly_detector(scenes, analysis, spectral.burn_grid, dem, broadcast(baseline_val), @batch<=32)
+let weather_stations = stations(@key="id") extend {
+  fwi = weather_fire_index_batch(
+    weather_stations.temp_c,
+    weather_stations.humidity_pct,
+    weather_stations.wind_kph,
+    weather_stations.drought_index,
+    @batch<=16,
+  )
+}
+let parcels = land_parcels(120, 2025, @key="id") extend {
+  vulnerability = parcel_vulnerability_batch(parcels.area_ha, parcels.fuel_load, @batch<=64)
+}
+let enriched_scenes = sql`
+  SELECT
+    scene.id,
+    scene.region,
+    scene.day,
+    scene.ndvi_mean,
+    scene.burn_peak,
+    scene.burn_grid,
+    scene.anomaly_score,
+    station.fwi,
+    station.biome
+  FROM ${anomaly} scene
+  JOIN ${weather_stations} station
+    ON scene.region=station.region
+  WHERE scene.usable
+`
+let patches = extract_hotspot_patches(
+  enriched_scenes.id,
+  enriched_scenes.region,
+  enriched_scenes.day,
+  enriched_scenes.burn_grid,
+  enriched_scenes.fwi,
+  enriched_scenes.anomaly_score,
+  @key="patch_id",
+)
+let hotspot_patches = patch_severity_batch(patches, @batch<=128)
+let risk_summary_val = region_risk_summary_reduce(hotspot_patches group all)
+let change_alerts = temporal_change_tracker(
+  scenes.id,
+  scenes.day,
+  analysis.burn_peak,
+  alpha = 0.3 group by scenes.region,
+  @key="id",
+)
+let wildfire_watch_list = sql`
+  SELECT
+    patch.patch_id || ':' || pa.id AS id,
+    patch.region,
+    patch.day,
+    pa.land_use,
+    pa.vulnerability,
+    patch.severity,
+    patch.risk_level
+  FROM ${hotspot_patches} patch
+  JOIN ${parcels} pa
+    ON patch.region=pa.region
+      AND patch.grid_cell=pa.grid_cell
+  WHERE patch.severity>=0.55
+`
+let parcel_scene_matches = sql`
+  SELECT
+    enr.id || ':' || pa.id AS id,
+    enr.region,
+    enr.day,
+    pa.land_use,
+    enr.anomaly_score
+  FROM ${enriched_scenes} enr
+  JOIN ${parcels} pa
+    ON enr.region=pa.region
+  WHERE enr.day=39
+`
+
+tune calibrate_radiance { retries = 2 }
+tune fetch_elevation { concurrency = 12 }
+tune temporal_change_tracker { retries = 3 }
+tune render_scene, calibrate_radiance, cloud_mask_batch, spectral_indices_batch, thermal_anomaly_batch, weather_fire_index_batch, parcel_vulnerability_batch, extract_hotspot_patches, patch_severity_batch {
+  replicas = 2,
+  ram = 512MB,
+}

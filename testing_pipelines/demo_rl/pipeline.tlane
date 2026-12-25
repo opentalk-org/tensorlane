@@ -1,0 +1,111 @@
+import "data.tlane" as data
+import "types.tlane"
+
+from "ops/train.py" import (
+  RewardScorer,
+  preprocess_sft,
+  collate_sft,
+  train_sft,
+  latest_checkpoint,
+  generate_rollouts,
+  preprocess_rl,
+  collate_rl,
+  grpo_step,
+  eval_policy,
+)
+
+let rl_prompts: RlPrompt = [
+  {
+    id: "p_01",
+    prompt: "Explain how Fieldgraph avoids recomputing unchanged audio segments.",
+    expected_keywords: ["cache", "per-cell", "op-key", "deterministic"],
+    difficulty: 0.45,
+  },
+  {
+    id: "p_02",
+    prompt: "Describe how GRPO normalizes rewards within a candidate group.",
+    expected_keywords: ["group", "mean", "advantage", "policy"],
+    difficulty: 0.65,
+  },
+  {
+    id: "p_03",
+    prompt: "Why do version tags help reproduce speech model evaluations?",
+    expected_keywords: ["snapshot", "immutable", "eval-v1", "reproducible"],
+    difficulty: 0.55,
+  },
+]
+let sft_samples = preprocess_sft(
+  data.high_snr_clips.audio,
+  data.high_snr_clips.clean_text,
+  data.high_snr_clips.embedding,
+)
+let sft_batches = collate_sft(sft_samples, batch_size = 4 group all, @key="id")
+let (sft_runs: RunRecord, sft_metrics: MetricRecord, base_ckpts: CheckpointRecord) = train_sft(
+  sft_batches,
+  lr = 0.15,
+  steps = 12 group all,
+  @key="id",
+)
+deterministic actor reward_actor = RewardScorer(length_weight = 0.35, keyword_weight = 0.65)
+// Use the newest checkpoint in the previous snapshot, starting from SFT.
+let (rollouts, rl_batches, ckpts, metrics) = loop(max_iters = 4) {
+  let ckpts = [...base_ckpts, ...prior_updates, ...next_ckpt]
+  let prior_updates = sql`
+    SELECT
+      id,
+      stage,
+      step,
+      weights,
+      val_loss
+    FROM ${ckpts}
+    WHERE stage = 'grpo'
+    ORDER BY step
+  `
+  let history = [...sft_metrics, ...prior_metrics, ...step_metrics]
+  let prior_metrics = sql`
+    SELECT
+      id,
+      stage,
+      step,
+      loss,
+      accuracy,
+      mean_reward
+    FROM ${history}
+    WHERE stage = 'grpo'
+    ORDER BY step
+  `
+  let rollouts = generate_rollouts(rl_prompts, ckpts, group_size = 4 cogroup all, @key="id") extend {
+    reward = reward_actor(rollouts.prompt, rollouts.response, rollouts.expected_keywords)
+  }
+  let samples = preprocess_rl(rollouts.prompt_id, rollouts.prompt, rollouts.response, rollouts.reward)
+  let rl_batches = collate_rl(samples group by samples.prompt_id)
+  let (next_ckpt: CheckpointRecord, step_metrics: MetricRecord) = grpo_step(
+    rl_batches,
+    ckpts,
+    lr = 0.12 cogroup all,
+    @key="id",
+  )
+  return (rollouts, rl_batches, ckpts, history)
+}
+let hard_prompts = sql`
+  SELECT
+    prompts.id,
+    prompts.prompt,
+    prompts.expected_keywords,
+    prompts.difficulty,
+    coalesce(avg(rollout.reward), 0.0) AS avg_reward
+  FROM ${rl_prompts} prompts
+  LEFT JOIN ${rollouts} rollout
+    ON prompts.id = rollout.prompt_id
+  GROUP BY prompts.id, prompts.prompt, prompts.expected_keywords, prompts.difficulty
+  HAVING coalesce(avg(rollout.reward), 0.0) < 0.85
+  ORDER BY prompts.id
+`
+let final_ckpt = latest_checkpoint(ckpts group all)
+let report = eval_policy(data.gold_eval, ckpts cogroup all)
+
+tune preprocess_sft, preprocess_rl { concurrency = 4, retries = 2 }
+tune generate_rollouts { retries = 2, timeout = 60s, persist = "disk" }
+tune reward_actor { retries = 1, timeout = 500ms }
+tune grpo_step { retries = 2, timeout = 120s }
+tune ckpts { keep_checkpoints = 4 }

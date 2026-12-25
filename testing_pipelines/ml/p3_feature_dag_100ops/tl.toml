@@ -1,0 +1,41 @@
+[project]
+branch = "main"
+
+[run.demo]
+targets = [
+  "pipeline.tlane:orders",
+  "pipeline.tlane:f12",
+  "pipeline.tlane:f18",
+  "pipeline.tlane:f24",
+  "pipeline.tlane:m24",
+  "pipeline.tlane:x24",
+  "pipeline.tlane:l04",
+  "pipeline.tlane:alerts",
+  "pipeline.tlane:v_decision_rollup",
+  "pipeline.tlane:v_flagged_orders",
+  "pipeline.tlane:l05_val",
+]
+
+[run.cold_102ops]
+targets = [
+  "pipeline.tlane:orders",
+  "pipeline.tlane:f12",
+  "pipeline.tlane:f18",
+  "pipeline.tlane:f24",
+  "pipeline.tlane:m24",
+  "pipeline.tlane:x24",
+  "pipeline.tlane:l04",
+  "pipeline.tlane:alerts",
+  "pipeline.tlane:v_decision_rollup",
+  "pipeline.tlane:v_flagged_orders",
+  "pipeline.tlane:l05_val",
+]
+
+[run.failures]
+targets = ["pipeline.tlane:asn_failures"]
+
+[run.revisions]
+targets = [
+  "pipeline.tlane:revised_geo",
+  "pipeline.tlane:revised_audit",
+]

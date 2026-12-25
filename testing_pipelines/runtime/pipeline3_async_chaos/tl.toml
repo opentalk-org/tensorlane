@@ -1,0 +1,55 @@
+[project]
+branch = "main"
+
+[run.demo]
+targets = [
+  "pipeline.tlane:docs",
+  "pipeline.tlane:findings",
+  "pipeline.tlane:hp_findings",
+  "pipeline.tlane:f_branch",
+  "pipeline.tlane:d_branch",
+  "pipeline.tlane:knowledge_feed",
+  "pipeline.tlane:finding_counts",
+]
+
+[run.phase_a]
+targets = [
+  "pipeline.tlane:docs",
+  "pipeline.tlane:findings",
+  "pipeline.tlane:hp_findings",
+  "pipeline.tlane:f_branch",
+  "pipeline.tlane:d_branch",
+  "pipeline.tlane:knowledge_feed",
+]
+
+[run.phase_c1_slice_enrich]
+targets = [
+  "pipeline.tlane:docs",
+  "pipeline.tlane:findings",
+  "pipeline.tlane:hp_findings",
+  "pipeline.tlane:f_branch",
+  "pipeline.tlane:d_branch",
+  "pipeline.tlane:knowledge_feed",
+]
+cache = "REFRESH pipeline.tlane:docs.score WHERE id IN ('d00','d01','d02','d03','d04')"
+
+[run.phase_c2_slice_expand]
+targets = [
+  "pipeline.tlane:findings",
+  "pipeline.tlane:hp_findings",
+  "pipeline.tlane:f_branch",
+  "pipeline.tlane:knowledge_feed",
+]
+cache = "REFRESH pipeline.tlane:findings WHERE doc_id IN ('d00','d01','d02','d03','d04')"
+
+# Requires a previous successful run and a compatible change that preserves results.
+[run.phase_c3_keep]
+targets = [
+  "pipeline.tlane:docs",
+  "pipeline.tlane:findings",
+  "pipeline.tlane:hp_findings",
+  "pipeline.tlane:f_branch",
+  "pipeline.tlane:d_branch",
+  "pipeline.tlane:knowledge_feed",
+]
+cache = "KEEP ops/pipeline.py:enrich_doc"

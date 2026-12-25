@@ -1,0 +1,218 @@
+from "ops/inputs.py" import (make_beacon_rows, make_vessels)
+from "ops/leaves.py" import (
+  fetch_ais_position,
+  fetch_port_weather,
+  check_sanctions_api,
+  estimate_fuel_burn,
+  compute_eta_window_v2,
+  score_voyage_risk,
+  expand_manifests,
+  optimize_container_stowage,
+  classify_hazmat_batch,
+  compute_customs_duty,
+  plan_berth_priority,
+  enrich_live_beacon,
+  detect_route_deviation,
+  make_voyage_plan_row,
+  aggregate_vessel_cargo,
+  fleet_kpi_summary,
+  PortSlotAllocator,
+)
+
+type Vessel {
+  key id: str
+  imo: str
+  lane: str
+  dest_port: str
+  teu_capacity: int
+  distance_nm: float
+  cruise_knots: float
+  flag_state: str
+}
+type AisBeacon {
+  key id: str
+  vessel_id: str
+  speed_kt: float
+  heading_deg: float
+  corridor_deg: float
+}
+type AisPosition {
+  progress_frac: float
+  remaining_nm: float
+  actual_knots: float
+  lat: float
+  lon: float
+}
+type PortWeather {
+  wave_m: float
+  wind_kt: float
+  port_congestion_h: float
+  storm_advisory: bool
+}
+type SanctionsResult {
+  cleared: bool
+  risk_pts: int
+  screening_ref: str
+}
+type FuelBurn {
+  hours_at_sea: float
+  fuel_mt: float
+  co2_mt: float
+}
+type EtaWindow {
+  eta_hours: float
+  delay_hours: float
+  model_ver: int
+}
+type ManifestContainer {
+  id: str
+  vessel_id: str
+  dest_port: str
+  commodity: str
+  weight_tons: float
+  declared_value_usd: float
+  hazmat_code: str
+  reefer: bool
+}
+type StowagePlan {
+  stow_tier: str
+  stability_cost: float
+  id: str
+}
+type VesselCargoSummary {
+  id: str
+  dest_port: str
+  container_count: int
+  total_weight_tons: float
+  total_duty_usd: float
+  hazmat_count: int
+}
+type FleetKpiSummary {
+  vessels: int
+  containers: int
+  total_weight_tons: float
+  avg_vessel_weight_tons: float
+  total_duty_usd: float
+}
+type BerthPriority {
+  id: str
+  vessel_id: str
+  dest_port: str
+  cranes_needed: int
+  priority: str
+  weight_vs_fleet: float
+}
+type SlotAllocation {
+  slot_id: str
+  vessel_id: str
+  port: str
+  cranes: int
+}
+type EnrichedBeacon {
+  heading_error_deg: float
+  underway: bool
+  speed_bucket: str
+}
+type VoyagePlanRow {
+  id: str
+  vessel_id: str
+  dest_port: str
+  teu_capacity: int
+  fuel_mt: float
+  co2_mt: float
+  eta_hours: float
+  delay_hours: float
+  risk: float
+}
+type Cargo {
+  vessel_id: str
+  dest_port: str
+  weight_tons: float
+  duty_usd: float
+  hazmat_class: str
+}
+
+let vessels = make_vessels(240, 0, @key="id")
+let ais = fetch_ais_position(vessels.id, vessels.distance_nm, vessels.cruise_knots)
+let weather = fetch_port_weather(vessels.dest_port, vessels.lane)
+let sanctions = check_sanctions_api(vessels.imo, vessels.flag_state)
+fn voyage_planning_graph(fleet, location, forecast, screening) {
+  let fuel = estimate_fuel_burn(fleet.teu_capacity, location, forecast)
+  let eta = compute_eta_window_v2(fuel, forecast)
+  let risk = score_voyage_risk(eta, screening, forecast)
+  return make_voyage_plan_row(fleet.id, fleet.dest_port, fleet.teu_capacity, fuel, eta, risk)
+}
+let voyage_plans = voyage_planning_graph(vessels, ais, weather, sanctions)
+let containers = expand_manifests(vessels.id, vessels.dest_port, vessels.teu_capacity, @key="id") extend {
+  hazmat_class = classify_hazmat_batch(
+    containers.id,
+    containers.commodity,
+    containers.hazmat_code,
+    @batch<=48,
+  )
+  duty_usd = compute_customs_duty(containers.commodity, containers.declared_value_usd, containers.dest_port)
+}
+// Two heaviest containers still fit the 75-ton solver budget.
+let stowage = optimize_container_stowage(containers.id, containers.weight_tons, containers.reefer, @batch<=2)
+let inspections = sql`
+  SELECT
+    id,
+    vessel_id,
+    dest_port
+  FROM ${containers}
+  WHERE hazmat_class='INVALID_DECLARATION'
+`
+let vessel_cargo = aggregate_vessel_cargo(
+  containers pick { vessel_id, dest_port, weight_tons, duty_usd, hazmat_class } group by containers.vessel_id,
+)
+let fleet_kpi = fleet_kpi_summary(vessel_cargo group all)
+let berth_plans = plan_berth_priority(
+  vessel_cargo.vessel_id,
+  vessel_cargo.dest_port,
+  vessel_cargo.total_weight_tons,
+  vessel_cargo.hazmat_count,
+  fleet_kpi,
+  @key="id",
+)
+actor port_slots = PortSlotAllocator(max_cranes_per_port = 40)
+// Hold vessels with unresolved declarations outside the crane queue.
+let cleared = sql`
+  SELECT
+    plans.vessel_id,
+    plans.dest_port,
+    plans.cranes_needed
+  FROM ${berth_plans} plans
+  LEFT JOIN ${inspections} pending
+    ON pending.vessel_id=plans.vessel_id
+  WHERE pending.vessel_id IS NULL
+  ORDER BY plans.priority, plans.vessel_id
+`
+let allocations = port_slots(cleared.vessel_id, cleared.dest_port, cleared.cranes_needed)
+let raw_beacons = make_beacon_rows(10, @key="id")
+let enriched = enrich_live_beacon(raw_beacons.speed_kt, raw_beacons.heading_deg, raw_beacons.corridor_deg)
+let beacons = raw_beacons extend {
+  alert = detect_route_deviation(enriched)
+}
+let port_report = sql`
+  SELECT
+    vp.dest_port,
+    COUNT(*) AS vessels,
+    ROUND(AVG(vp.eta_hours),1) AS avg_eta_h,
+    ROUND(AVG(vp.risk),1) AS avg_risk,
+    ROUND(SUM(vc.total_duty_usd),2) AS total_duty_usd
+  FROM ${voyage_plans} vp
+  JOIN ${vessel_cargo} vc
+    ON vp.vessel_id=vc.vessel_id
+  GROUP BY vp.dest_port
+  ORDER BY total_duty_usd DESC, vp.dest_port
+`
+
+tune fetch_ais_position, fetch_port_weather, check_sanctions_api {
+  concurrency = 16,
+  replicas = 2,
+  ram = 256MB,
+}
+tune check_sanctions_api, optimize_container_stowage { retries = 3 }
+tune classify_hazmat_batch { retries = 2 }
+tune compute_customs_duty { concurrency = 24, replicas = 2 }
+tune port_slots { concurrency = 1 }

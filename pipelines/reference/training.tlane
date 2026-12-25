@@ -1,0 +1,38 @@
+from "pipelines/reference/training.py" import (
+  train,
+  dpo,
+  grpo,
+  distill,
+  acquire,
+  generate,
+  evaluate,
+  merge,
+  online,
+  multimodal,
+  complete,
+)
+
+let dataset = [
+  { prompt: "hot", pixel: 194, token: 1 },
+  { prompt: "cold", pixel: 47, token: 0 },
+  { prompt: "very hot", pixel: 251, token: 1 },
+  { prompt: "icy cold", pixel: 14, token: 0 },
+]
+let candidates = ["too cold", "tepid", "too hot"]
+let supervised = train(dataset.prompt, dataset.token, 0.05 group all)
+let preferred = dpo(supervised.value, dataset.prompt, dataset.token group all)
+let optimized = grpo(supervised.value, dataset.prompt, dataset.token, 42 group all)
+let student = distill(preferred.value, dataset.prompt group all)
+let uncertain = acquire(student.value, candidates.value group all)
+let (examples, answers) = generate(student.value, candidates.value, 17 group all)
+let rates = [0.01, 0.05, 0.1]
+let weights = train(broadcast(dataset.prompt), broadcast(dataset.token), rates.value)
+let scores = rates extend {
+  loss = evaluate(weights.value, broadcast(dataset.prompt), broadcast(dataset.token))
+}
+let best = sql`SELECT value AS rate, loss FROM ${scores} ORDER BY loss ASC LIMIT 1`
+let merged = merge(weights.value group all)
+let validation = evaluate(merged.value, dataset.prompt, dataset.token group all)
+let updates = online(dataset.prompt, dataset.token group all)
+let (language, vision) = multimodal(dataset.prompt, dataset.pixel, dataset.token group all)
+let responses = complete(candidates.value, merged.value)

@@ -1,0 +1,159 @@
+from "ops/inputs.py" import (make_flight_events)
+from "ops/leaves.py" import (
+  fuel_burn_rate,
+  wind_adjusted_eta,
+  turbulence_severity,
+  hold_pattern_flag,
+  runway_slot_cost,
+  event_priority,
+  track_airport_ops,
+  alert_gate_impact,
+  alert_passenger_exposure,
+  alert_dispatch_code,
+  CrewDispatchActor,
+  parse_adsb,
+  separation_risk,
+  sector_monitor,
+  dispatch_controller,
+  flight_simulator,
+)
+
+type FlightEvent {
+  key id: str
+  flight_id: str
+  airport: str
+  airline: str
+  seq: int
+  phase: str
+  altitude_ft: int
+  speed_kt: int
+  fuel_lbs: int
+  delay_min: int
+  turbulence_idx: float
+}
+type SectorBeacon {
+  key id: str
+  flight_id: str
+  sector: str
+  alt_ft: int
+  speed_kt: int
+  prox_nm: float
+}
+type DelayAlert {
+  id: str
+  flight_id: str
+  cum_delay: int
+  severity_level: str
+  event_seq: int
+}
+type CrewAssignment {
+  flight_id: str
+  crew_id: str
+  new_duty_hours: float
+}
+type SectorMetric {
+  id: str
+  flight_id: str
+  packets_seen: int
+  high_risk_count: int
+}
+type FlowCommand {
+  id: str
+  round_num: int
+  spacing_sec: int
+}
+type FlightTelemetry {
+  id: str
+  round_num: int
+  congestion: float
+  spacing_sec: int
+}
+type AirportInput {
+  id: str
+  flight_id: str
+  airport: str
+  seq: int
+  delay_min: int
+  hold_pattern_flag: bool
+}
+
+let flight_events = make_flight_events(180, 303, @key="id") extend {
+  fuel_burn_rate = fuel_burn_rate(flight_events.altitude_ft, flight_events.speed_kt, flight_events.phase)
+  wind_adjusted_eta = wind_adjusted_eta(flight_events.delay_min, flight_events.speed_kt, flight_events.phase)
+  turbulence_severity = turbulence_severity(flight_events.turbulence_idx, flight_events.altitude_ft)
+  hold_pattern_flag = hold_pattern_flag(flight_events.phase, flight_events.delay_min, flight_events.fuel_lbs)
+  runway_slot_cost = runway_slot_cost(
+    flight_events.airport,
+    flight_events.delay_min,
+    flight_events.hold_pattern_flag,
+  )
+  event_priority = event_priority(
+    flight_events.delay_min,
+    flight_events.turbulence_severity,
+    flight_events.hold_pattern_flag,
+  )
+}
+let airport_alerts = track_airport_ops(
+  flight_events pick { id, flight_id, airport, seq, delay_min, hold_pattern_flag } group by flight_events.airport,
+  @key="id",
+) extend {
+  gate_impact = alert_gate_impact(airport_alerts.cum_delay, airport_alerts.severity_level)
+  passenger_exposure = alert_passenger_exposure(airport_alerts.gate_impact, airport_alerts.airport)
+  dispatch_code = alert_dispatch_code(
+    airport_alerts.airport,
+    airport_alerts.flight_id,
+    airport_alerts.severity_level,
+    airport_alerts.gate_impact,
+  )
+}
+let dal_slice = sql`SELECT id FROM ${flight_events} WHERE airline='DAL'`
+let first_flights = sql`
+  SELECT
+    id,
+    fuel_burn_rate,
+    wind_adjusted_eta,
+    turbulence_severity,
+    hold_pattern_flag,
+    runway_slot_cost,
+    event_priority
+  FROM ${flight_events}
+  ORDER BY seq
+  LIMIT 40
+`
+actor crew_dispatch = CrewDispatchActor(max_duty_hours = 12.0)
+let roster = [
+  { flight_id: "DAL100", crew_id: "CREW_A", hours: 4.5 },
+  { flight_id: "UAL200", crew_id: "CREW_B", hours: 3.5 },
+  { flight_id: "AAL302", crew_id: "CREW_C", hours: 1.75 },
+]
+let assignments = crew_dispatch(roster.flight_id, roster.crew_id, roster.hours)
+let raw_sector_feed: SectorBeacon = [
+  { id: "W0_0", flight_id: "DAL100", sector: "ZNY", alt_ft: 18000, speed_kt: 320, prox_nm: 2.5 },
+  { id: "W0_1", flight_id: "UAL200", sector: "ZLA", alt_ft: 35000, speed_kt: 460, prox_nm: 9.0 },
+]
+let live_transponders = raw_sector_feed extend {
+  kinematic = parse_adsb(raw_sector_feed.alt_ft, raw_sector_feed.speed_kt)
+  sep_risk = separation_risk(live_transponders.kinematic, raw_sector_feed.prox_nm)
+}
+let sector_stream = sector_monitor(raw_sector_feed group by raw_sector_feed.sector, @key="id")
+let active_warnings = sql`
+  SELECT
+    id,
+    flight_id,
+    sector,
+    sep_risk
+  FROM ${live_transponders}
+  WHERE sep_risk>=0.60
+`
+// Use the most recent feedback row on each of five controller rounds.
+let seed_command: FlowCommand = { id: "cmd_0", round_num: 0, spacing_sec: 90 }
+let initial = flight_simulator(seed_command)
+let flow_control = loop(max_iters = 5) {
+  let history = [...initial, ...telemetry]
+  let command = dispatch_controller(history group all)
+  let telemetry = flight_simulator(command)
+  return command
+}
+
+tune track_airport_ops { retries = 2 }
+tune flow_control { keep_checkpoints = 5 }

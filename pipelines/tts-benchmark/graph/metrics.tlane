@@ -1,0 +1,66 @@
+import "pipelines/tts-benchmark/graph/accuracy.tlane" as accuracy
+import "pipelines/tts-benchmark/graph/evaluation.tlane" as evaluation
+import "pipelines/tts-benchmark/graph/speakers.tlane" as speakers
+
+from "pipelines/tts-benchmark/models/speech/analysis/metrics.py" import phonemize, ipa_distance
+
+// Pronounce the reference once per prompt, independent of voice and take.
+let pronunciation = accuracy.targets extend {
+  ipa = phonemize(accuracy.targets.expected, accuracy.targets.language)
+}
+// The final join reads scalar scores only.
+let aligned = sql`
+  SELECT
+    clip.variant_id,
+    clip.prompt_id,
+    clip.seed,
+    clip.duration_s,
+    clip.sample_rate,
+    clip.clipping,
+    clip.rms_db,
+    clip.pitch_hz,
+    clip.pitch_range,
+    clip.event_probability,
+    clip.arousal,
+    clip.dominance,
+    clip.valence,
+    clip.utmos,
+    clip.nisqa,
+    clip.noisiness,
+    clip.discontinuity,
+    clip.coloration,
+    clip.loudness,
+    target.ipa,
+    clip.observed_ipa,
+    clip.speech_s,
+    clip.silence_fraction,
+    clip.pause_s,
+    60.0 * heard.words / clip.duration_s AS words_min,
+    speaker.similarity,
+    speaker.ecapa_similarity,
+    speaker.voice_drift,
+    heard.expected,
+    heard.hypothesis,
+    heard.substitutions,
+    heard.insertions,
+    heard.deletions,
+    heard.words,
+    heard.char_edits,
+    heard.characters,
+    heard.truncated,
+    heard.looping
+  FROM ${evaluation.features} clip
+  JOIN ${accuracy.errors} heard
+    ON clip.variant_id = heard.variant_id
+      AND clip.prompt_id = heard.prompt_id
+      AND clip.seed = heard.seed
+  JOIN ${speakers.scores} speaker
+    ON clip.variant_id = speaker.variant_id
+      AND clip.prompt_id = speaker.prompt_id
+      AND clip.seed = speaker.seed
+  JOIN ${pronunciation} target
+    ON clip.prompt_id = target.prompt_id
+`
+let scores = aligned extend {
+  (ipa_edits, ipa_chars) = ipa_distance(aligned.ipa, aligned.observed_ipa)
+}

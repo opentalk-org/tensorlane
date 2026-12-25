@@ -1,0 +1,129 @@
+==================
+Invocation-wide clauses and contextual names
+==================
+
+let all = [1]
+let count = count_items(all group all, @order="ready")
+let grouped = f(t.x, scale=2 group by t.user, t.day, @key="id")
+let balance = g(a.x, b.y, c cogroup by a.id == b.uid == c.customer and a.day == b.date == c.day)
+let parts = h(t, @ranks=2)
+let vectors = h(t, @batch<=10)
+let ordinary = f(t, batch=2, key="x", order=1, ranks=3 group by t.id, @batch=4, @order="ready")
+
+---
+
+(source_file
+  (let_binding
+    (pattern
+      (identifier))
+    (list
+      (integer)))
+  (let_binding
+    (pattern
+      (identifier))
+    (call
+      (identifier)
+      (arguments
+        (identifier)
+        (scope)
+        (invocation_option
+          (string)))))
+  (let_binding
+    (pattern
+      (identifier))
+    (call
+      (identifier)
+      (arguments
+        (member
+          (identifier)
+          (identifier))
+        (option
+          (identifier)
+          (integer))
+        (scope
+          (group_column
+            (identifier)
+            (identifier))
+          (group_column
+            (identifier)
+            (identifier)))
+        (invocation_option
+          (string)))))
+  (let_binding
+    (pattern
+      (identifier))
+    (call
+      (identifier)
+      (arguments
+        (member
+          (identifier)
+          (identifier))
+        (member
+          (identifier)
+          (identifier))
+        (identifier)
+        (scope
+          (equality
+            (group_column
+              (identifier)
+              (identifier))
+            (group_column
+              (identifier)
+              (identifier))
+            (group_column
+              (identifier)
+              (identifier)))
+          (equality
+            (group_column
+              (identifier)
+              (identifier))
+            (group_column
+              (identifier)
+              (identifier))
+            (group_column
+              (identifier)
+              (identifier)))))))
+  (let_binding
+    (pattern
+      (identifier))
+    (call
+      (identifier)
+      (arguments
+        (identifier)
+        (invocation_option
+          (integer)))))
+  (let_binding
+    (pattern
+      (identifier))
+    (call
+      (identifier)
+      (arguments
+        (identifier)
+        (invocation_option
+          (integer)))))
+  (let_binding
+    (pattern
+      (identifier))
+    (call
+      (identifier)
+      (arguments
+        (identifier)
+        (option
+          (identifier)
+          (integer))
+        (option
+          (string))
+        (option
+          (identifier)
+          (integer))
+        (option
+          (identifier)
+          (integer))
+        (scope
+          (group_column
+            (identifier)
+            (identifier)))
+        (invocation_option
+          (integer))
+        (invocation_option
+          (string))))))

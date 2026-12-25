@@ -1,0 +1,53 @@
+from "ops/customs.py" import shipments_feed, classify_hs, estimate_duty, exposure_summary
+
+type Shipment {
+  key id: str
+  description: str
+  category: str
+  origin_country: str
+  declared_value_usd: float
+  weight_kg: float
+}
+type HsClassification {
+  hs_code: str
+  chapter: str
+  effective_rate: float
+  schedule_ver: str
+}
+type ShipmentAuditRow {
+  declared_value_usd: float
+  duty: float
+}
+type ExposureAudit {
+  shipment_count: int
+  total_value_usd: float
+  total_duty_usd: float
+  high_duty_count: int
+}
+
+let initial_shipments = shipments_feed(120, @key="id")
+let hs = classify_hs(initial_shipments.description, initial_shipments.origin_country)
+let shipments = initial_shipments extend {
+  duty = estimate_duty(
+    initial_shipments.declared_value_usd,
+    initial_shipments.weight_kg,
+    hs.chapter,
+    hs.effective_rate,
+  )
+}
+let min_duty = 100.0
+let duty_summary = sql`
+  SELECT
+    origin_country,
+    COUNT(*) AS n_shipments,
+    ROUND(SUM(duty), 2) AS total_duty,
+    ROUND(AVG(duty), 2) AS avg_duty
+  FROM ${shipments}
+  WHERE duty >= ${min_duty}
+  GROUP BY origin_country
+  ORDER BY total_duty DESC, origin_country
+`
+let exposure_audit = exposure_summary(shipments pick { declared_value_usd, duty }, high_duty = 250.0 group all)
+
+tune classify_hs { concurrency = 10, retries = 2 }
+tune estimate_duty { retries = 2 }

@@ -1,0 +1,18 @@
+[package]
+name = "tl-exec"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+futures-core.workspace = true
+arrow-array.workspace = true
+tl-core.workspace = true
+tl-graph.workspace = true
+tl-run.workspace = true
+tl-work.workspace = true
+arrow-cast = "59"
+arrow-data = "59"
+arrow-schema = "59"
+arrow-select = "59"
+serde_json.workspace = true
+futures-util = {version = "0.3", default-features = false, features = ["alloc"]}

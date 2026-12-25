@@ -1,0 +1,41 @@
+[package]
+name = "tl-server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tempfile = "3"
+toml.workspace = true
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
+hyper = { version = "1", features = ["server","client","http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+arrow-json = "59"
+tl-coord.workspace = true
+tl-api.workspace = true
+tl-net.workspace = true
+tl-store.workspace = true
+tl-pack.workspace = true
+tl-stream.workspace = true
+tl-columns.workspace = true
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+rustix = { version = "1", features = ["process", "fs", "system"] }
+serde_json = { workspace = true, features = ["float_roundtrip", "raw_value"] }
+arrow-array.workspace = true
+arrow-schema = "59"
+serde.workspace = true
+arrow-ipc = "59"
+futures = "0.3"
+tl-core.workspace = true
+tl-job.workspace = true
+tl-run.workspace = true
+tl-storage.workspace = true
+tl-repo.workspace = true
+bytes = "1"
+
+[dev-dependencies]
+tl-lang.workspace = true
+tl-node.workspace = true
+tl-repo.workspace = true
+tokio = { version = "1", features = ["test-util"] }

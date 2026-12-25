@@ -1,0 +1,37 @@
+[project]
+branch = "main"
+
+[run.demo]
+targets = [
+  "pipeline.tlane:variants",
+  "pipeline.tlane:gene_panel",
+  "pipeline.tlane:drug_rules",
+  "pipeline.tlane:gene_summary",
+  "pipeline.tlane:high_impact_candidates",
+  "pipeline.tlane:cohort_val",
+  "pipeline.tlane:dosing_recs",
+  "pipeline.tlane:gene_burden",
+  "pipeline.tlane:patient_report",
+  "pipeline.tlane:top_genes",
+]
+
+[run.p1_stage_a]
+targets = [
+  "pipeline.tlane:variants",
+  "pipeline.tlane:gene_panel",
+  "pipeline.tlane:drug_rules",
+  "pipeline.tlane:gene_summary",
+  "pipeline.tlane:high_impact_candidates",
+]
+
+[run.p1_stage_b]
+targets = [
+  "pipeline.tlane:cohort_val",
+  "pipeline.tlane:dosing_recs",
+  "pipeline.tlane:gene_burden",
+]
+
+[run.p1_adhoc_brief]
+targets = [
+  "pipeline.tlane:dosing_recs.brief",
+]

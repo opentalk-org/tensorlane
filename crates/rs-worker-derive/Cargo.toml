@@ -1,0 +1,11 @@
+[package]
+name = "rs-worker-derive"
+edition.workspace = true
+version.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+quote = "1"
+syn = "2"

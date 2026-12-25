@@ -1,0 +1,136 @@
+/* Pipeline graph: node-editor cards with typed column sockets. */
+:root, [data-theme=dark] {
+  --t-str: #5fcf9b; --t-num: #f0a05a; --t-list: #6aa8ff; --t-bytes: #c48cf0; --t-bool: #e6cf5c;
+  --t-time: #4fc7d9; --t-obj: #f07fae; --t-row: #8b93a7;
+}
+[data-theme=light] {
+  --t-str: #1d9a63; --t-num: #c66a15; --t-list: #2f6fdb; --t-bytes: #9246c9; --t-bool: #a28a10;
+  --t-time: #0e8ea3; --t-obj: #c63d78; --t-row: #6b7385;
+}
+.graph { position: absolute; inset: 0; overflow: hidden; background: var(--bg-0);
+  background-image: radial-gradient(var(--grid-dot) 1px, transparent 1.2px); background-size: 22px 22px; }
+.viewport { position: absolute; inset: 0; overflow: hidden; cursor: default; outline: none; touch-action: none; }
+.viewport.dragging { cursor: grabbing; }
+.world { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+.wires { position: absolute; left: 0; top: 0; width: 1px; height: 1px; overflow: visible; pointer-events: none; }
+.cards, .frames { position: absolute; left: 0; top: 0; }
+
+/* File frames group cards by their defining file. */
+.frame { position: absolute; left: 0; top: 0; border: 1px dashed var(--line-strong); border-radius: 12px;
+  background: color-mix(in srgb, var(--bg-1) 45%, transparent); }
+.frame .label { position: absolute; top: 9px; left: 14px; display: flex; align-items: center; gap: 6px;
+  color: var(--fg-2); font: 600 var(--fs-sm) var(--mono); }
+.frame .label svg { width: 13px; height: 13px; }
+
+/* Cards. */
+.card { position: absolute; left: 0; top: 0; background: var(--bg-2); border: 1px solid var(--line-strong);
+  border-radius: 9px; box-shadow: 0 2px 10px rgba(0, 0, 0, .25); cursor: pointer; user-select: none;
+  transition: opacity .12s, box-shadow .12s, border-color .12s; overflow: visible; }
+.card:hover { border-color: var(--wire); }
+.card.selected { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft), 0 6px 22px rgba(0, 0, 0, .35); z-index: 2; }
+.card.dim { opacity: .22; }
+.card.hit { border-color: var(--stale); }
+.card.temp { border-style: dashed; }
+.card .hd { position: relative; display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 10px 0 12px;
+  border-bottom: 1px solid var(--line); border-radius: 9px 9px 0 0;
+  background: linear-gradient(90deg, color-mix(in srgb, var(--kind) 18%, var(--bg-2)), var(--bg-2) 70%); }
+.card .hd::before { content: ""; position: absolute; left: -1px; top: -1px; bottom: 0; width: 3px; border-radius: 9px 0 0 0; background: var(--kind); }
+.card.input { --kind: var(--k-input); } .card.python { --kind: var(--k-python); } .card.sql { --kind: var(--k-sql); }
+.card.loop { --kind: var(--k-union); } .card.union { --kind: var(--k-union); } .card.scalar { --kind: var(--k-python); }
+.card .name { font-weight: 650; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.card .alias { color: var(--fg-3); font-size: var(--fs-xs); }
+.card .rows { color: var(--fg-2); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; white-space: nowrap; flex: none; }
+.card .opline { display: flex; align-items: center; gap: 7px; height: 22px; padding: 0 12px; font-size: var(--fs-xs);
+  color: var(--fg-2); border-bottom: 1px solid var(--line); white-space: nowrap; overflow: hidden; }
+.card .opline .fn { color: var(--s-op); font-family: var(--mono); font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
+.card .opline .shape { color: var(--fg-3); overflow: hidden; text-overflow: ellipsis; }
+.card.op .opline .fn { color: var(--kind); }
+.card .col { display: flex; align-items: center; gap: 6px; height: 21px; padding: 0 12px; font: var(--fs-sm) var(--mono); color: var(--fg-1); }
+.card .col:first-of-type { margin-top: 4px; }
+.card .col:hover { background: var(--bg-3); }
+.card .col.selected { background: var(--accent-soft); color: var(--fg-0); }
+.card .keyi { width: 11px; height: 11px; color: var(--stale); margin-right: -2px; }
+.card .cname { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.card .ctype { margin-left: auto; color: var(--fg-3); font-size: var(--fs-xs); white-space: nowrap; padding-left: 6px; }
+
+/* Sockets on the card edge, colored by type family. */
+.sock { position: absolute; width: 8px; height: 8px; border-radius: 50%; background: var(--bg-1); border: 1.5px solid var(--t-row); pointer-events: none; }
+.sock.in { left: -5px; } .sock.out { right: -5px; }
+.sock.row { width: 10px; height: 10px; border-radius: 3px; margin-top: -1px; }
+.sock.in.row { left: -6px; } .sock.out.row { right: -6px; }
+.t-str { --t: var(--t-str); } .t-num { --t: var(--t-num); } .t-list { --t: var(--t-list); } .t-bytes { --t: var(--t-bytes); }
+.t-bool { --t: var(--t-bool); } .t-time { --t: var(--t-time); } .t-obj { --t: var(--t-obj); } .t-row { --t: var(--t-row); }
+.sock[class*=" t-"] { border-color: var(--t); }
+
+/* Wires. */
+.wire { fill: none; stroke: color-mix(in srgb, var(--t, var(--t-row)) 55%, var(--bg-2)); stroke-width: 1.6; transition: opacity .12s; }
+.wire.row, .wire.feed { stroke: var(--wire); stroke-width: 2.2; }
+.wire.row { stroke-dasharray: 5 4; }
+.wire.hot { stroke: var(--t, var(--fg-1)); stroke-width: 2; opacity: 1; }
+.wire.trunk { stroke: var(--wire); stroke-width: 2.5; }
+.badge rect { fill: var(--bg-3); stroke: var(--line-strong); }
+.badge text { fill: var(--fg-1); font: 600 10px var(--font); }
+.wire.dim, .badge.dim { opacity: .08; }
+
+/* Far zoom: headers only. */
+.viewport.far .card .col, .viewport.far .card .opline, .viewport.far .card .sec { visibility: hidden; }
+/* The header fills the card and names keep their size on screen (graph/view.js --unzoom). */
+.viewport.far .card .hd { position: absolute; inset: 0; height: auto; padding: 8px 10px; align-items: flex-start; border-bottom: 0; border-radius: 9px; }
+.viewport.far .card .hd > :not(.name, .dot, .st) { display: none; }
+/* The state is a dot in the corner; its word returns with the columns. */
+.viewport.far .card .hd > .st { position: static; font-size: 0; }
+.viewport.far .card .hd .dot { position: absolute; right: 14px; bottom: 14px; width: calc(7px * var(--unzoom)); height: calc(7px * var(--unzoom)); }
+.viewport.far .card .name { font-size: min(calc(10.5px * var(--unzoom)), 42px); line-height: 1.05; white-space: normal; overflow-wrap: anywhere; max-height: 100%; }
+.viewport.far .frame .label { font-size: min(calc(11px * var(--unzoom)), 30px); top: 4px; white-space: nowrap; }
+.viewport.far .frame .label svg { width: 1em; height: 1em; }
+
+/* Overlays. */
+.gtools { position: absolute; top: 10px; left: 10px; display: flex; align-items: center; gap: 2px; padding: 3px; z-index: 3; max-width: calc(100% - 20px); }
+.gtools > * { flex: none; }
+.gtools > .searchwrap { flex: 0 1 auto; min-width: 0; }
+.gtools .searchwrap { display: flex; align-items: center; gap: 6px; padding: 0 6px 0 8px; color: var(--fg-3); }
+.gtools .search { border: 0; background: transparent; box-shadow: none; width: 210px; min-width: 60px; flex: 0 1 auto; padding: 0; }
+.gtools .vsep { width: 1px; height: 18px; background: var(--line-strong); margin: 0 4px; }
+.gtools .zoom { width: 48px; justify-content: center; font-variant-numeric: tabular-nums; font-size: var(--fs-sm); padding: 0; }
+.minimap { position: absolute; right: 12px; bottom: 12px; width: 168px; height: 108px; overflow: hidden; z-index: 3; cursor: pointer;
+  background: var(--bg-2); }
+.minimap.left { right: auto; left: 12px; }
+.minimap.top { bottom: auto; top: 10px; }
+.minimap canvas { width: 168px; height: 108px; display: block; }
+
+/* Card sections (render.js): one per producer of a multi-producer table,
+   styled like the op line; the state word matches the code view's badges. */
+.card .sec { display: flex; align-items: center; gap: 7px; height: 22px; box-sizing: border-box; padding: 0 12px; font-size: var(--fs-xs);
+  color: var(--fg-2); border-top: 1px solid var(--line); white-space: nowrap; overflow: hidden; }
+.card .sec .fn { color: var(--s-op); font-family: var(--mono); font-weight: 600; flex: none; max-width: 70%; overflow: hidden; text-overflow: ellipsis; }
+.card .sec .fn.plain { color: var(--fg-2); font-family: var(--font); font-weight: 500; }
+.card .sec .shape { color: var(--fg-3); overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+:is(.card, .frame) .st { display: inline-flex; align-items: center; gap: 5px; flex: none; font-size: var(--fs-xs); font-style: italic; color: var(--fg-3); }
+:is(.card, .frame) .st:is(.stored, .reuse, .done) { color: color-mix(in srgb, var(--ok) 80%, var(--fg-3)); }
+:is(.card, .frame) .st:is(.recompute, .partial) { color: var(--stale); }
+:is(.card, .frame) .st:is(.new, .running) { color: var(--new); }
+:is(.card, .frame) .st.failed { color: var(--fail); }
+/* Key columns: brighter name after the key mark. */
+.card .col.key .cname { color: var(--fg-0); font-weight: 600; }
+/* Unwired sockets stay faint until the card is hovered or selected. */
+.sock:not(.wired) { opacity: .28; transform: scale(.75); transition: opacity .12s, transform .12s; }
+.card:hover .sock, .card.selected .sock { opacity: 1; transform: none; }
+.card .fn.link { cursor: pointer; }
+.card .fn.link:hover { text-decoration: underline; text-underline-offset: 2px; }
+/* A producer line's input socket: square-ish like the row socket, in the op color. */
+.sock.fn { border-color: var(--s-op); border-radius: 3px; }
+/* Hover: what reads what inside a card (render.js `readsOf`). */
+.card .col.reads { background: color-mix(in srgb, var(--s-op) 14%, transparent); }
+.card .col.reads .cname { color: var(--fg-0); }
+.card .sec .dot { flex: none; }
+/* A fn call or a loop is boxed inside its file: solid, tinted by its kind. */
+.frame.fn, .frame.loop { border-style: solid; border-radius: 10px; }
+.frame.fn { border-color: color-mix(in srgb, var(--s-op) 45%, var(--line)); background: color-mix(in srgb, var(--s-op) 5%, transparent); }
+.frame.loop { border-color: color-mix(in srgb, var(--k-union) 50%, var(--line)); background: color-mix(in srgb, var(--k-union) 6%, transparent); }
+.frame.fn .label { color: color-mix(in srgb, var(--s-op) 80%, var(--fg-1)); font-weight: 500; }
+.frame.loop .label { color: color-mix(in srgb, var(--k-union) 80%, var(--fg-1)); }
+.card .sec.reads { background: color-mix(in srgb, var(--s-op) 14%, transparent); }
+/* A loop's previous-iteration read: a dashed back edge under the body (graph/loops.js). */
+.wire.prev { stroke: color-mix(in srgb, var(--k-union) 75%, var(--fg-3)); stroke-width: 1.8; stroke-dasharray: 2 4; }
+.prev-label { fill: color-mix(in srgb, var(--k-union) 85%, var(--fg-1)); font: 600 10px var(--mono); }
+.card .alias.export { color: color-mix(in srgb, var(--k-union) 85%, var(--fg-2)); font-weight: 600; }

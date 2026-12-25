@@ -1,0 +1,64 @@
+type ClinicalSample {
+  id: str
+  patient_code: str
+  cohort: str
+  panel: str
+  mean_depth: float
+  q30_rate: float
+  n_calls_seed: int
+}
+type SampleQcMetrics {
+  qc_pass: bool
+  qc_grade: str
+  usable_depth: float
+}
+type CalledVariant {
+  variant_id: str
+  sample_id: str
+  cohort: str
+  panel: str
+  gene: str
+  chrom: str
+  pos: int
+  ref: str
+  alt: str
+  vaf: float
+  qual: float
+}
+type GeneLocus {
+  exon: int
+  coding: bool
+  domain: str
+  vtype: str
+}
+type TranscriptAnnotation {
+  tx_id: str
+  variant_id: str
+  sample_id: str
+  gene: str
+  chrom: str
+  pos: int
+  ref: str
+  alt: str
+  cadd_score: float
+  transcript: str
+  canonical: bool
+  effect: str
+}
+type GeneBurdenRow {
+  id: str
+  variant_count: int
+  high_cadd_count: int
+  max_cadd: float
+}
+type CohortReleaseRow {
+  id: str
+  tier: str
+  transcript_count: int
+  share: float
+}
+type AcmgCriteria {
+  tx_id: str,
+  tags: list[str],
+  score_weight: int
+}

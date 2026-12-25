@@ -1,0 +1,154 @@
+from "ops/inputs.py" import (make_tiles, make_raster_payload)
+from "ops/leaves.py" import (
+  fetch_weather_context,
+  compute_ndvi_batch,
+  calibrate_reflectance,
+  cloud_adjusted_ndvi,
+  compute_flood_mask_batch,
+  soil_moisture_index,
+  tile_health_grade,
+  tile_alert_flag,
+  segment_parcels,
+  parcel_water_stress,
+  parcel_flood_damage,
+  parcel_yield_forecast_v2,
+  parcel_irrigation_plan,
+  parcel_risk_summary,
+  spot_check_anomaly,
+  basin_report,
+)
+
+type SatelliteTile {
+  key id: str
+  region: str
+  crop_type: str
+  cloud_pct: float
+  lat: float
+  lon: float
+  captured_day: int
+  payload_bytes: int
+  poison_mode: str
+}
+type WeatherContext {
+  rain_mm: float
+  temp_c: float
+  et0: float
+}
+type SpectralIndices {
+  ndvi: float
+  ndwi: float
+  n_bytes: float
+}
+type ParcelRow {
+  id: str
+  tile_id: str
+  region: str
+  crop_type: str
+  parcel_ndvi: float
+  parcel_moisture: float
+  parcel_flood: float
+  acreage: float
+}
+type BasinInputRow {
+  parcel_yield_forecast: float
+  parcel_irrigation_plan: str
+}
+type BasinReport {
+  total_parcels: int
+  total_yield_tons: float
+  drainage_count: int
+  irrigate_count: int
+}
+
+let all_tiles = make_tiles(60, 0, 77, @key="id")
+let rejected = sql`
+  SELECT
+    id,
+    poison_mode
+  FROM ${all_tiles}
+  WHERE poison_mode IN ('perm_cal_fail','batch_oom')
+`
+fn tile_analysis(source) {
+  let raster = make_raster_payload(source.id, source.payload_bytes)
+  let weather = fetch_weather_context(source.id, source.lat, source.lon, source.captured_day)
+  let spectral = compute_ndvi_batch(raster, @batch<=16)
+  let enriched = source extend {
+    cal_ndvi = calibrate_reflectance(source.id, spectral, source.poison_mode, attempts = 3)
+    adj_ndvi = cloud_adjusted_ndvi(enriched.cal_ndvi, source.cloud_pct)
+    flood_frac = compute_flood_mask_batch(source.id, spectral, weather, source.poison_mode, @batch<=8)
+    moisture = soil_moisture_index(weather, enriched.flood_frac, enriched.adj_ndvi)
+    grade = tile_health_grade(enriched.adj_ndvi, enriched.moisture, enriched.flood_frac)
+    alert = tile_alert_flag(enriched.grade, source.cloud_pct)
+  }
+  return enriched
+}
+// Select unfiltered_tiles to exercise both failing operations.
+let unfiltered_tiles = tile_analysis(all_tiles)
+let usable = sql`
+  SELECT
+    id,
+    region,
+    crop_type,
+    cloud_pct,
+    lat,
+    lon,
+    captured_day,
+    payload_bytes,
+    poison_mode
+  FROM ${all_tiles}
+  WHERE poison_mode IN ('none','flaky_twice')
+  ORDER BY id
+`
+let tiles = tile_analysis(usable)
+let parcels = segment_parcels(
+  tiles.id,
+  tiles.region,
+  tiles.crop_type,
+  tiles.adj_ndvi,
+  tiles.moisture,
+  tiles.flood_frac,
+  tiles.grade,
+  @key="id",
+) extend {
+  parcel_water_stress = parcel_water_stress(parcels.parcel_moisture, parcels.crop_type)
+  parcel_flood_damage = parcel_flood_damage(parcels.parcel_flood, parcels.crop_type)
+  parcel_yield_forecast = parcel_yield_forecast_v2(
+    parcels.parcel_ndvi,
+    parcels.parcel_water_stress,
+    parcels.parcel_flood_damage,
+    parcels.acreage,
+  )
+  parcel_irrigation_plan = parcel_irrigation_plan(
+    parcels.parcel_water_stress,
+    parcels.parcel_flood_damage,
+    parcels.acreage,
+  )
+  parcel_risk_summary = parcel_risk_summary(
+    parcels.region,
+    parcels.crop_type,
+    parcels.parcel_yield_forecast,
+    parcels.parcel_irrigation_plan,
+  )
+  spot_check_anomaly = spot_check_anomaly(
+    parcels.parcel_ndvi,
+    parcels.parcel_water_stress,
+    parcels.parcel_yield_forecast,
+  )
+}
+let regional_advisories = sql`
+  SELECT
+    id,
+    tile_id,
+    region,
+    crop_type,
+    parcel_yield_forecast,
+    parcel_irrigation_plan,
+    parcel_risk_summary
+  FROM ${parcels}
+  WHERE parcel_water_stress >= 0.30 OR parcel_flood_damage >= 0.25
+`
+let report = basin_report(parcels pick { parcel_yield_forecast, parcel_irrigation_plan } group all)
+
+tune fetch_weather_context { concurrency = 8 }
+tune calibrate_reflectance { retries = 3 }
+tune compute_flood_mask_batch { retries = 2 }

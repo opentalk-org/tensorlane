@@ -1,0 +1,14 @@
+[project]
+branch = "main"
+
+[run.demo]
+targets = ["pipeline.tlane:hs", "pipeline.tlane:shipments", "pipeline.tlane:duty_summary", "pipeline.tlane:exposure_audit"]
+
+[run.p1_cold]
+targets = ["pipeline.tlane:hs", "pipeline.tlane:shipments"]
+
+[run.p1_single_use_op]
+targets = ["pipeline.tlane:exposure_audit"]
+
+[run.p1_fixed_recovery]
+targets = ["pipeline.tlane:shipments.duty"]

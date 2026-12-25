@@ -1,0 +1,5 @@
+[packages]
+"pyproject.toml" = "ccc0c45a031b8cf018ed47ce29f3e628189f82ed8e5957728d98f8c1a0d53a8b"
+"uv.lock" = "33bdf143d962818424002aa23d50b1aa8e88c812c24a5f8c4ae460154e6bfe3f"
+
+[deps]

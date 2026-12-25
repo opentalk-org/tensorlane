@@ -1,0 +1,25 @@
+from "pipelines/reference/state.py" import learn, duel, backtest, motion, anomalies, enrich, RunningScale
+
+let episodes = [18, 19, 20, 21]
+let policies = learn(episodes.value, @ranks=2)
+let moves = [
+  { a: 1, b: 0 },
+  { a: 2, b: 1 },
+  { a: 3, b: 0 },
+  { a: 1, b: 2 },
+]
+let (first_player, second_player) = duel(moves.a, moves.b group all)
+let closes = [12.0, 12.5, 14.0, 14.5, 16.0, 14.5, 15.0]
+let equity = backtest(closes.value, 0.1 group all)
+let silhouettes = [0, 1, 3, 7, 7, 15]
+let activity = motion(silhouettes.value group all)
+let telemetry = [12.0, 12.1, 12.0, 18.0, 11.9, 12.1, 12.0, 12.0]
+let alarms = anomalies(telemetry.value, @batch=4)
+// Online normalization keeps state across physical vectors of three readings.
+deterministic actor scaler = RunningScale(warmup = 12.0)
+let normalized = scaler(telemetry.value, @batch<=3)
+let responses = [
+  { station: "north", body: "{\"station\":\"north\",\"fahrenheit\":50}" },
+  { station: "south", body: "{\"station\":\"south\",\"fahrenheit\":86}" },
+]
+let temperatures = enrich(responses.body, responses.station)

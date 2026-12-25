@@ -1,0 +1,106 @@
+from "ops/pipeline.py" import (
+  make_events,
+  normalize_bid,
+  score_fraud,
+  enrich_event_record,
+  attribute_campaign,
+  triage_alert,
+)
+
+type AdEvent {
+  id: str
+  campaign_id: str
+  region: str
+  event_type: str
+  bid_cents: int
+  currency: str
+  click_ms: int
+  ip_bucket: str
+  revenue_usd: float
+}
+type BidInfo {
+  usd: float
+  region: str
+  high_value: bool
+}
+type EnrichedEvent {
+  event_type: str
+  campaign_id: str
+  region: str
+  usd: float
+  risk: float
+  revenue_usd: float
+}
+type AttributionState {
+  impressions: int
+  spend: float
+  conversions: int
+  revenue: float
+  max_risk: float
+  seen: int
+}
+type ImpressionMetric {
+  id: str
+  impressions: int
+  total_spend: float
+}
+type ConversionMetric {
+  id: str
+  conversions: int
+  revenue: float
+}
+type FraudAlert {
+  id: str
+  severity: str
+  max_risk: float
+}
+
+fn regional_pipeline(events) {
+  temp let bids = normalize_bid(events.bid_cents, events.currency, events.region)
+  let risk = score_fraud(bids, events.click_ms, events.ip_bucket)
+  let staged = enrich_event_record(
+    events.event_type,
+    events.campaign_id,
+    bids,
+    risk.value,
+    events.revenue_usd,
+  )
+  let (
+    impressions: ImpressionMetric,
+    conversions: ConversionMetric,
+    alerts: FraudAlert,
+    state: AttributionState,
+  ) = attribute_campaign(staged group by staged.campaign_id, staged.region)
+  let triage = alerts extend {
+    value = triage_alert(alerts.region, alerts.campaign_id, alerts.severity, alerts.max_risk)
+  }
+  return (staged, impressions, conversions, alerts, triage, state)
+}
+let us_events = make_events("US", "USD", @key="id")
+let eu_events = make_events("EU", "EUR", @key="id")
+let (us_staged, us_impressions, us_conversions, us_alerts, us_triage, us_state) = regional_pipeline(us_events)
+let (eu_staged, eu_impressions, eu_conversions, eu_alerts, eu_triage, eu_state) = regional_pipeline(eu_events)
+let global_alerts = [...us_alerts, ...eu_alerts]
+let us_roi = sql`
+  SELECT
+    imp.campaign_id,
+    imp.impressions,
+    imp.total_spend,
+    COALESCE(conv.conversions,0) AS conversions,
+    COALESCE(conv.revenue,0.0) AS revenue
+  FROM ${us_impressions} imp
+  LEFT JOIN ${us_conversions} conv
+    ON imp.campaign_id=conv.campaign_id
+      AND imp.region=conv.region
+`
+let live_alert_summary = sql`
+  SELECT
+    region,
+    COUNT(*) AS alert_count,
+    MAX(max_risk) AS peak_risk
+  FROM ${global_alerts}
+  GROUP BY region
+`
+
+tune normalize_bid, enrich_event_record, attribute_campaign, triage_alert { replicas = 2 ram = 512MB }
+tune score_fraud { replicas = 1 ram = 512MB }

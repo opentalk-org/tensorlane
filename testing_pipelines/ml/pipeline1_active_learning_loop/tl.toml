@@ -1,0 +1,21 @@
+[project]
+branch = "main"
+
+[python]
+lockfile = "uv.lock"
+
+[run.demo]
+targets = [
+  "pipeline.tlane:policy_updates_tbl",
+  "pipeline.tlane:final_loss",
+  "pipeline.tlane:evals",
+]
+
+[run.rl_initial]
+targets = [
+  "pipeline.tlane:policy_updates_tbl",
+  "pipeline.tlane:final_loss",
+]
+
+[run.post_calib]
+targets = ["pipeline.tlane:evals.calib_loss"]

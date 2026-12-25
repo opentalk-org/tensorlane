@@ -1,0 +1,31 @@
+[project]
+branch = "main"
+
+[run.demo]
+targets = [
+  "pipeline.tlane:vessels",
+  "pipeline.tlane:voyage_plans",
+  "pipeline.tlane:containers",
+  "pipeline.tlane:stowage",
+  "pipeline.tlane:inspections",
+  "pipeline.tlane:vessel_cargo",
+  "pipeline.tlane:fleet_kpi",
+  "pipeline.tlane:berth_plans",
+  "pipeline.tlane:allocations",
+  "pipeline.tlane:beacons",
+  "pipeline.tlane:port_report",
+]
+
+[run.p3_initial_full_run]
+targets = [
+  "pipeline.tlane:vessels",
+  "pipeline.tlane:voyage_plans",
+  "pipeline.tlane:containers",
+  "pipeline.tlane:stowage",
+  "pipeline.tlane:vessel_cargo",
+  "pipeline.tlane:fleet_kpi",
+  "pipeline.tlane:berth_plans",
+]
+
+[run.p3_live_beacons_follow]
+targets = ["pipeline.tlane:beacons"]

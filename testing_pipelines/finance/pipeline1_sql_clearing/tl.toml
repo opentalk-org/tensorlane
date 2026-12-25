@@ -1,0 +1,19 @@
+[project]
+branch = "main"
+
+[run.demo]
+targets = [
+  "pipeline.tlane:risk_info", "pipeline.tlane:ledger_legs", "pipeline.tlane:enriched_legs",
+  "pipeline.tlane:all_postings", "pipeline.tlane:account_balances", "pipeline.tlane:ranked_postings",
+  "pipeline.tlane:risk_alerts", "pipeline.tlane:high_val_stored", "pipeline.tlane:wash_trade_pairs"
+]
+
+[run.wave1_all]
+targets = [
+  "pipeline.tlane:risk_info", "pipeline.tlane:ledger_legs", "pipeline.tlane:enriched_legs",
+  "pipeline.tlane:all_postings", "pipeline.tlane:account_balances", "pipeline.tlane:ranked_postings",
+  "pipeline.tlane:risk_alerts", "pipeline.tlane:high_val_stored"
+]
+
+[run.wave1_self_join]
+targets = ["pipeline.tlane:wash_trade_pairs"]

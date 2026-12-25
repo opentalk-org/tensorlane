@@ -1,0 +1,11 @@
+[package]
+name = "tl-app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rustix = { version = "1", features = ["process"] }
+serde_json.workspace = true
+tl-api.workspace = true
+tl-core.workspace = true
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "signal", "sync", "time"] }

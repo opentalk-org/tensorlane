@@ -1,0 +1,77 @@
+from "ops/pipeline.py" import jobs, OrderBookActor, ResumableRiskActor, QuoteActor, AuditActor, slow_risk_v1, slow_risk_v2
+
+type JobInput {
+  key id: str
+  x: int
+}
+type OrderBookSnapshot {
+  seq: int
+  cash: int
+  open: int
+}
+type Balance {
+  account: str,
+  amount: int
+}
+type RiskStateView {
+  balances: list[Balance],
+  seq: int,
+  pid: int
+}
+type Quote {
+  bid: int,
+  ask: int
+}
+type QuoteError {
+  code: int
+}
+type AuditResult {
+  seq: int,
+  audited: bool,
+  cash: int
+}
+
+actor order_book = OrderBookActor(initial_cash = 10000000)
+actor risk_actor = ResumableRiskActor()
+actor mt_risk_actor = ResumableRiskActor()
+actor poly_actor = QuoteActor()
+actor timed_actor = AuditActor(initial_cash = 1000000)
+let commands = [
+  { id: "one", action: "BUY", qty: 2, price: 200 },
+  { id: "two", action: "SELL", qty: 1, price: 250 },
+  { id: "one", action: "CANCEL", qty: 0, price: 0 },
+]
+let snapshots = order_book(commands.id, commands.action, commands.qty, commands.price)
+let fills = [{ account: "A", delta: 100 }, { account: "B", delta: -50 }, { account: "A", delta: -40 }]
+let balances = risk_actor(fills.account, fills.delta)
+let parallel_balances = mt_risk_actor(fills.account, fills.delta)
+let requests = [0, 1, 2, 3]
+let (quotes: Quote, errors: QuoteError) = poly_actor(requests.value)
+let audit = timed_actor(0.01)
+let input_a = jobs("a", 0, 6, @key="id")
+let jobs_a = input_a extend {
+  y = slow_risk_v1(input_a.x)
+}
+let input_b = jobs("b", 10, 6, @key="id")
+let jobs_b = input_b extend {
+  y = slow_risk_v1(input_b.x)
+}
+let input_c = jobs("c", 20, 6, @key="id")
+let jobs_c = input_c extend {
+  score = slow_risk_v1(input_c.x)
+}
+let revised_scores = slow_risk_v2(input_c.x)
+let input_d1 = jobs("d1", 30, 6, @key="id")
+let jobs_d1 = input_d1 extend {
+  y = slow_risk_v1(input_d1.x)
+}
+let input_d2 = jobs("d2", 40, 6, @key="id")
+let jobs_d2 = input_d2 extend {
+  y = slow_risk_v1(input_d2.x)
+}
+let input_e = jobs("e", 50, 6, @key="id")
+let jobs_e = input_e extend {
+  y = slow_risk_v1(input_e.x)
+}
+
+tune timed_actor { timeout = 200ms retries = 1 }

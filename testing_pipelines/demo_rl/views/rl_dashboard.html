@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>demo_rl — RL Training &amp; Audio Eval View</title>
+  <style>
+    :root { color-scheme: dark; }
+    body { font-family: system-ui, -apple-system, sans-serif; margin: 20px; background: #0d1117; color: #e6edf3; }
+    h1 { font-size: 1.25rem; margin: 0 0 8px; }
+    h2 { font-size: 1rem; margin: 20px 0 8px; color: #9ecbff; }
+    .bar { display: flex; gap: 10px; align-items: center; margin-bottom: 14px; flex-wrap: wrap; }
+    button { background: #1f6feb; color: #fff; border: 0; border-radius: 6px; padding: 6px 12px; cursor: pointer; font-size: 0.85rem; }
+    button.sec { background: #21262d; border: 1px solid #30363d; }
+    .pill { font-size: 0.8rem; padding: 3px 9px; border-radius: 999px; background: #161b22; border: 1px solid #30363d; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+    .card { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 12px; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+    th, td { border-bottom: 1px solid #21262d; padding: 7px 8px; text-align: left; vertical-align: top; }
+    th { color: #8b949e; font-weight: 600; }
+    svg { width: 100%; height: 150px; background: #0d1117; border-radius: 6px; }
+    audio { height: 28px; max-width: 220px; }
+    code { font-family: ui-monospace, monospace; font-size: 0.8rem; }
+  </style>
+</head>
+<body>
+  <h1>demo_rl — GRPO Metrics, Rollouts &amp; Audio Eval</h1>
+  <div class="bar">
+    <button id="refresh">Refresh</button>
+    <button id="copySchema" class="sec">Copy Schema JSON</button>
+    <span id="status" class="pill">Loading…</span>
+  </div>
+
+  <div class="grid">
+    <div class="card">
+      <h2>Loss Curve (SFT &rarr; GRPO)</h2>
+      <svg id="lossChart" viewBox="0 0 400 150"></svg>
+    </div>
+    <div class="card">
+      <h2>Mean Reward Curve</h2>
+      <svg id="rewardChart" viewBox="0 0 400 150"></svg>
+    </div>
+  </div>
+
+  <h2>Gold Eval Audio Clips</h2>
+  <table id="audioTable"><thead><tr><th>ID</th><th>Domain</th><th>Speaker</th><th>Reference</th><th>Audio</th></tr></thead><tbody></tbody></table>
+
+  <h2>Hard Prompts (avg reward &lt; 0.85)</h2>
+  <table id="hardTable"><thead><tr><th>ID</th><th>Difficulty</th><th>Avg Reward</th><th>Prompt</th></tr></thead><tbody></tbody></table>
+
+  <h2>Latest GRPO Rollouts</h2>
+  <table id="rolloutsTable"><thead><tr><th>ID</th><th>Prompt</th><th>Reward</th><th>Response</th></tr></thead><tbody></tbody></table>
+
+  <script src="/tl.js"></script>
+  <script>
+    const db = tl.connect();
+    const statusEl = document.getElementById('status');
+    const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
+    function drawLine(svgId, points, color) {
+      const svg = document.getElementById(svgId);
+      if (!points.length) { svg.innerHTML = '<text x="16" y="80" fill="#8b949e" font-size="12">No points yet</text>'; return; }
+      const vals = points.map(p => Number(p.y));
+      const min = Math.min(...vals), max = Math.max(...vals);
+      const span = (max - min) || 1;
+      const coords = points.map((p, i) => {
+        const x = 18 + (i / Math.max(1, points.length - 1)) * 364;
+        const y = 132 - ((Number(p.y) - min) / span) * 110;
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
+      }).join(' ');
+      svg.innerHTML = `
+        <polyline fill="none" stroke="${color}" stroke-width="2.2" points="${coords}" />
+        <text x="10" y="16" fill="#8b949e" font-size="10">max ${max.toFixed(3)}</text>
+        <text x="10" y="145" fill="#8b949e" font-size="10">min ${min.toFixed(3)} (${points.length} steps)</text>`;
+    }
+
+    async function load() {
+      statusEl.textContent = 'Querying demo_rl…';
+      const [metrics, audio, hard, rollouts] = await Promise.all([
+        db.sql('SELECT stage, step, loss, accuracy, mean_reward FROM "pipeline.tlane:metrics" ORDER BY stage, step').all(),
+        db.sql('SELECT id, domain, speaker_id, reference, audio FROM "data.tlane:gold_eval" ORDER BY id').all(),
+        db.sql('SELECT id, difficulty, avg_reward, prompt FROM "pipeline.tlane:hard_prompts" ORDER BY id').all(),
+        db.sql('SELECT id, prompt_id, reward, response FROM "pipeline.tlane:rollouts" ORDER BY reward DESC LIMIT 20').all(),
+      ]);
+      drawLine('lossChart', metrics.map((r, i) => ({ x: i, y: r.loss })), '#f97583');
+      drawLine('rewardChart', metrics.map((r, i) => ({ x: i, y: r.mean_reward })), '#56d364');
+
+      const tbody = document.querySelector('#audioTable tbody');
+      tbody.innerHTML = audio.map(r => {
+        const player = r.audio ? '<audio controls></audio>' : '';
+        return `<tr><td><code>${esc(r.id)}</code></td><td>${esc(r.domain)}</td><td>${esc(r.speaker_id)}</td><td>${esc(r.reference)}</td><td>${player}</td></tr>`;
+      }).join('');
+      const files = audio.map(r => r.audio).filter(Boolean);
+      tbody.querySelectorAll('audio').forEach(async (el, i) => { el.src = await db.files.url(files[i]); });
+
+      document.querySelector('#hardTable tbody').innerHTML = hard.map(r =>
+        `<tr><td><code>${esc(r.id)}</code></td><td>${Number(r.difficulty).toFixed(2)}</td><td>${Number(r.avg_reward).toFixed(3)}</td><td>${esc(r.prompt)}</td></tr>`
+      ).join('');
+
+      document.querySelector('#rolloutsTable tbody').innerHTML = rollouts.map(r =>
+        `<tr><td><code>${esc(r.id)}</code></td><td><code>${esc(r.prompt_id)}</code></td><td>${Number(r.reward).toFixed(3)}</td><td>${esc(r.response)}</td></tr>`
+      ).join('');
+
+      statusEl.textContent = `${metrics.length} metric steps · ${audio.length} audio clips · ${rollouts.length} rollouts`;
+    }
+
+    document.getElementById('refresh').onclick = load;
+    document.getElementById('copySchema').onclick = async () => {
+      const s = await db.schema();
+      await navigator.clipboard?.writeText(JSON.stringify(s, null, 2));
+      statusEl.textContent = 'Copied schema JSON';
+    };
+    load().catch(err => { statusEl.textContent = 'Error: ' + err.message; });
+  </script>
+</body>
+</html>

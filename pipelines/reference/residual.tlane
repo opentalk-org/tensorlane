@@ -1,0 +1,30 @@
+from "pipelines/reference/residual.py" import affine, activate, combine
+
+fn residual(x, gain, bias) {
+  let left = affine(x.value, gain, bias)
+  let right = affine(x.value, bias, gain)
+  let hidden = activate(left.value)
+  let next_state = combine(hidden.value, right.value)
+  let output = combine(next_state.value, x.value)
+  return output
+}
+fn block(x) {
+  let a = residual(x, 0.9, 0.12)
+  let b = residual(a, 0.3, 0.21)
+  let c = residual(b, 0.7, 0.08)
+  let d = residual(c, 0.8, 0.17)
+  return d
+}
+fn tower(x) {
+  let a = block(x)
+  let b = block(a)
+  let c = block(b)
+  let d = block(c)
+  let e = block(d)
+  return e
+}
+let signals = [0.2, 0.6, 0.8]
+let inverted = affine(signals.value, -1.0, 1.0)
+let positive = tower(signals)
+let negative = tower(inverted)
+let score = combine(positive.value, negative.value)

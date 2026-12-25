@@ -1,0 +1,180 @@
+from "ops/orders.py" import make_merchants, make_orders
+from "ops/triage.py" import (
+  merchant_tier,
+  normalize_order,
+  parse_payment_payload,
+  hash_device_features,
+  enrich_ip_intel,
+  flaky_gateway_check,
+  geo_mismatch_score,
+  behavioral_score,
+  fraud_composite_score,
+  triage_decision,
+  expand_line_items,
+  score_line_item,
+  merchant_velocity,
+  portfolio_summary,
+  line_item_summary,
+  exploratory_vip_audit,
+)
+
+type Merchant {
+  key id: str
+  category: str
+  chargeback_rate_bps: int
+  tenure_days: int
+}
+type FraudOrder {
+  key id: str
+  order_ts: int
+  customer_id: str
+  merchant: str
+  country: str
+  currency: str
+  amount_cents: int
+  items_count: int
+  skus_csv: str
+  payment_method: str
+  pay_meta: str
+  device_fp: str
+  ip_addr: str
+  is_new_account: bool
+}
+type LineItem {
+  id: str
+  order_id: str
+  merchant: str
+  sku: str
+  unit_usd: float
+  idx: int
+}
+type VelocityOrderRow {
+  id: str
+  amount_usd: float
+  order_ts: int
+}
+type VelocityEvent {
+  id: str
+  order_id: str
+  seq: int
+  rolling_usd: float
+  dt_s: int
+  burst_ratio: float
+}
+type PortfolioOrderRow {
+  triage: str
+  fraud_score: float
+}
+type PortfolioSummary {
+  total: int
+  approve: int
+  review: int
+  block: int
+  gateway_error: int
+  mean_fraud_score: float
+}
+type LineItemSummaryRow {
+  item_risk: float
+  unit_usd: float
+}
+type LineItemSummary {
+  line_items: int
+  high_risk_items: int
+  total_unit_usd: float
+}
+
+let initial_merchants = make_merchants(40, seed = 101, @key="id")
+let merchants = initial_merchants extend {
+  tier = merchant_tier(
+    initial_merchants.chargeback_rate_bps,
+    initial_merchants.tenure_days,
+    initial_merchants.category,
+  )
+}
+let inputs = make_orders(3_000, broadcast(merchants.id), seed = 777, @key="id")
+let orders = inputs extend {
+  (amount_usd, unit_usd, country_norm, is_crypto) = normalize_order(
+    inputs.amount_cents,
+    inputs.currency,
+    inputs.items_count,
+    inputs.country,
+    inputs.payment_method,
+    @batch<=64,
+  )
+  (bin_prefix, avs_mismatch, cvv_mismatch, pay_risk) = parse_payment_payload(
+    inputs.pay_meta,
+    inputs.payment_method,
+    @batch<=64,
+  )
+  (fp_hash, buckets, norm_sq) = hash_device_features(inputs.device_fp, inputs.customer_id, @batch<=64)
+  (ip_country, is_vpn, is_tor, ip_score, latency_ms) = enrich_ip_intel(inputs.ip_addr, inputs.country)
+  (gw_ok, auth_code, gw_risk, attempts) = flaky_gateway_check(inputs.id, inputs.amount_cents)
+  geo_score = geo_mismatch_score(
+    orders.country_norm,
+    orders.ip_country,
+    orders.ip_score,
+    orders.is_vpn,
+    orders.is_tor,
+    @batch<=64,
+  )
+  behav_score = behavioral_score(orders.norm_sq, orders.pay_risk, inputs.is_new_account, @batch<=64)
+  fraud_score = fraud_composite_score(
+    orders.geo_score,
+    orders.behav_score,
+    orders.gw_risk,
+    orders.amount_usd,
+    version = 1,
+    @batch<=64,
+  )
+  triage = triage_decision(orders.fraud_score, orders.gw_ok, @batch<=64)
+  vip_audit = exploratory_vip_audit(orders.amount_usd, orders.triage, @batch<=64)
+}
+let expanded = expand_line_items(orders.id, orders.merchant, orders.skus_csv, orders.unit_usd, @key="id")
+let line_items = expanded extend {
+  item_risk = score_line_item(expanded.sku, expanded.unit_usd, @batch<=64)
+}
+let velocity_events = merchant_velocity(orders group by orders.merchant, @key="order_id")
+let v_orders_enriched = sql`
+  SELECT
+    ord.id,
+    ord.merchant,
+    merch.category,
+    merch.tier,
+    ord.fraud_score,
+    ord.triage
+  FROM ${orders} ord
+  JOIN ${merchants} merch
+    ON ord.merchant = merch.id
+`
+let v_merchant_rollup = sql`
+  SELECT
+    merchant,
+    COUNT(*) AS n_orders,
+    ROUND(AVG(fraud_score), 2) AS avg_fraud,
+    SUM(CASE
+        WHEN triage = 'block' THEN 1
+        ELSE 0
+      END) AS blocked_cnt,
+    SUM(CASE
+        WHEN triage = 'gateway_error' THEN 1
+        ELSE 0
+      END) AS gw_err_cnt
+  FROM ${orders}
+  GROUP BY merchant
+`
+let v_high_risk_queue = sql`
+  SELECT
+    id,
+    merchant,
+    customer_id,
+    fraud_score,
+    triage
+  FROM ${orders}
+  WHERE triage IN ('block', 'review', 'gateway_error')
+  ORDER BY fraud_score DESC, id
+`
+let port_val = portfolio_summary(orders pick { triage, fraud_score } group all)
+let item_val = line_item_summary(line_items pick { item_risk, unit_usd } group all)
+
+tune enrich_ip_intel { concurrency = 16 }
+tune flaky_gateway_check { concurrency = 16, retries = 3 }

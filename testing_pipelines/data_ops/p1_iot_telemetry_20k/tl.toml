@@ -1,0 +1,37 @@
+[project]
+branch = "main"
+
+[run.demo]
+targets = [
+  "pipeline.tlane:readings",
+  "pipeline.tlane:rejected",
+  "pipeline.tlane:rolling_alerts",
+  "pipeline.tlane:device_summary_view",
+  "pipeline.tlane:device_enriched_view",
+  "pipeline.tlane:high_risk_alerts_view",
+  "pipeline.tlane:fleet_val",
+  "pipeline.tlane:zone_val",
+]
+
+[run.cold_20k]
+targets = [
+  "pipeline.tlane:readings",
+  "pipeline.tlane:rolling_alerts",
+  "pipeline.tlane:device_summary_view",
+  "pipeline.tlane:device_enriched_view",
+  "pipeline.tlane:high_risk_alerts_view",
+  "pipeline.tlane:fleet_val",
+]
+
+[run.wip_zone_report]
+targets = ["pipeline.tlane:zone_val"]
+
+[run.overwrite_keep]
+targets = [
+  "pipeline.tlane:readings.is_anomaly",
+  "pipeline.tlane:device_summary_view",
+  "pipeline.tlane:device_enriched_view",
+  "pipeline.tlane:fleet_val",
+]
+# Requires a previous successful run of demo and a verified equivalent implementation.
+cache = "KEEP ops/leaves.py:flag_anomaly"

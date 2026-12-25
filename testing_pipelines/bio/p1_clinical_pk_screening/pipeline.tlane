@@ -1,0 +1,24 @@
+import "types.tlane"
+
+from "ops/assays.py" import make_lab_rows, normalize_assay, estimate_pk_clearance, flag_toxicity_risk
+
+let draws = make_lab_rows(n = 60, seed = 20260401, @key="id")
+let normalized = normalize_assay(draws.dose_mg, draws.weight_kg, draws.serum_conc, draws.units)
+let pk = estimate_pk_clearance(draws, normalized)
+let lab_draws = pk extend {
+  tox_flag = flag_toxicity_risk(pk.arm, pk.auc_est, pk.half_life_h)
+}
+let arm_summary = sql`
+  SELECT
+    arm,
+    count(*) AS n_draws,
+    round(avg(clearance_l_h), 3) AS avg_cl,
+    round(avg(half_life_h), 3) AS avg_t_half
+  FROM ${pk}
+  GROUP BY arm
+  ORDER BY arm
+`
+
+tune * { replicas = 2, ram = 512MB }
+
+tune estimate_pk_clearance { retries = 3 }

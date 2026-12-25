@@ -1,0 +1,28 @@
+[project]
+branch = "main"
+
+[run.demo]
+targets = [
+  "pipeline.tlane:pages",
+  "pipeline.tlane:links",
+  "pipeline.tlane:deduped_pages",
+  "pipeline.tlane:domain_summary",
+  "pipeline.tlane:external_links",
+  "pipeline.tlane:error_diagnosis",
+]
+
+[run.cold_with_crashes]
+targets = [
+  "pipeline.tlane:pages",
+  "pipeline.tlane:links",
+  "pipeline.tlane:deduped_pages",
+  "pipeline.tlane:domain_summary",
+  "pipeline.tlane:external_links",
+]
+
+[run.diagnose_failures]
+targets = ["pipeline.tlane:error_diagnosis"]
+
+[run.explicit_refresh_score]
+targets = ["pipeline.tlane:pages.score"]
+cache = "REFRESH pipeline.tlane:pages.score"

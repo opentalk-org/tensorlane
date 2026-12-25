@@ -1,0 +1,178 @@
+import "types.tlane"
+
+from "ops/calls.py" import (
+  specimens as make_samples,
+  reads,
+  make_gene_panel,
+  decompress_qc,
+  trim_adapters,
+  align_reads,
+  call_variants,
+  compute_allele_freq,
+  annotate_consequence,
+  PathogenicityScorer,
+  extract_structural_events,
+  score_sv_impact,
+)
+from "ops/reports.py" import (
+  project_snp_finding,
+  project_sv_finding,
+  flag_actionable,
+  per_chrom_burden,
+  cohort_allele_stats,
+  generate_sample_report,
+)
+
+op score_pathogenicity = PathogenicityScorer(
+  nonsense = 0.72,
+  frameshift = 0.70,
+  splice_site = 0.66,
+  missense = 0.45,
+  synonymous = 0.12,
+)
+let specimens = make_samples(80, @key="id")
+let gene_panel = make_gene_panel(@key="id")
+fn analyze(rows) {
+  let raw = reads(rows.idx, salt = 0)
+  let samples = rows extend {
+    (raw_bytes, gc_frac, comp_ratio, read_count, digest, qc_pass) = decompress_qc(
+      raw.value,
+      rows.read_len,
+      @batch<=16,
+    )
+  }
+  let trimmed = trim_adapters(raw.value, samples.qc_pass)
+  let (alignment, coverage) = align_reads(trimmed.value, rows.target_depth)
+  let variants = call_variants(rows.id, rows.panel, alignment.align_sig, @key="id") extend {
+    (vaf, total_depth, strand_bias, high_conf) = compute_allele_freq(
+      variants.alt_reads,
+      variants.ref_reads,
+      variants.map_qual,
+    )
+    (consequence, is_lof, hgvs_tag) = annotate_consequence(
+      variants.gene,
+      variants.pos,
+      variants.ref,
+      variants.alt,
+      @batch<=32,
+    )
+    pathogenicity = score_pathogenicity(
+      variants.vaf,
+      variants.strand_bias,
+      variants.consequence,
+      variants.map_qual,
+    )
+  }
+  let sv_events = extract_structural_events(rows.id, alignment.align_sig, @key="id") extend {
+    (score, disruptive) = score_sv_impact(sv_events.sv_type, sv_events.length_kb, sv_events.copy_number)
+  }
+  return (samples, raw, trimmed, alignment, coverage, variants, sv_events)
+}
+let (samples, raw_reads, trimmed_blob, alignment, chrom_depths, variants, sv_events) = analyze(specimens)
+let subset = sql`
+  SELECT
+    id,
+    idx,
+    patient_code,
+    panel,
+    instrument,
+    flowcell,
+    read_len,
+    target_depth
+  FROM ${specimens}
+  ORDER BY id
+  LIMIT 12
+`
+let (dev_samples, dev_reads, dev_trimmed, dev_alignment, dev_depths, dev_variants, dev_events) = analyze(
+  subset,
+)
+let clinically_relevant_genes = sql`
+  SELECT
+    id,
+    gene,
+    chrom,
+    clinical_tier,
+    pathogenic_cutoff
+  FROM ${gene_panel}
+  WHERE clinical_tier IN ('Tier1', 'Tier2')
+`
+let high_risk_snps = sql`
+  SELECT
+    var.id,
+    var.sample_id,
+    var.chrom,
+    var.gene,
+    var.pathogenicity
+  FROM ${variants} var
+  JOIN ${clinically_relevant_genes} panel
+    ON var.gene = panel.gene
+  WHERE var.pathogenicity >= panel.pathogenic_cutoff
+`
+let high_risk_svs = sql`
+  SELECT
+    id,
+    sample_id,
+    chrom,
+    gene,
+    score,
+    disruptive
+  FROM ${sv_events}
+  WHERE disruptive
+`
+let snp_findings = project_snp_finding(
+  variants.id,
+  variants.sample_id,
+  variants.chrom,
+  variants.gene,
+  variants.pathogenicity,
+  @key="id",
+)
+let sv_findings = project_sv_finding(
+  sv_events.id,
+  sv_events.sample_id,
+  sv_events.chrom,
+  sv_events.gene,
+  sv_events.score,
+  sv_events.disruptive,
+  @key="id",
+)
+let clinical_findings = [...snp_findings, ...sv_findings] extend {
+  action_tier = flag_actionable(clinical_findings.finding_type, clinical_findings.severity_score)
+}
+let cohort_dashboard = sql`
+  SELECT
+    sample_id,
+    count(*) AS total_findings,
+    round(max(severity_score), 4) AS max_severity
+  FROM ${clinical_findings}
+  GROUP BY sample_id
+  ORDER BY sample_id
+`
+let (chrom_burden: ChromBurden, checkpoints: ChromState) = per_chrom_burden(
+  variants.chrom,
+  variants.pathogenicity,
+  interval = 25 group by variants.chrom,
+)
+let cohort_stats = cohort_allele_stats(variants pick { vaf, pathogenicity, high_conf } group all)
+let sample_reports = generate_sample_report(
+  samples.id,
+  samples.patient_code,
+  samples.panel,
+  samples.qc_pass,
+  alignment.mean_depth,
+  broadcast(cohort_stats),
+  @key="id",
+)
+let slice_chr17_top25 = sql`
+  SELECT
+    id
+  FROM ${variants}
+  WHERE chrom = 'chr17'
+  ORDER BY id
+  LIMIT 25
+`
+
+tune * { ram = 256MB, replicas = 2 }
+
+tune cohort_allele_stats { replicas = 1 }
+tune score_pathogenicity { retries = 2 }

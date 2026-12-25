@@ -1,0 +1,63 @@
+from "ops/pipeline.py" import (
+  make_seeds,
+  initialize,
+  latest_policy,
+  rollout_actor,
+  train_policy,
+  calibrate_loss_batch,
+)
+
+type SeedRow {
+  id: str
+  x: tensor[f32, 4]
+  target: float
+  domain: str
+}
+type PolicyUpdate {
+  id: str
+  step: int
+  weights: tensor[f32, 4]
+  bias: float
+}
+type RolloutEval {
+  id: str
+  step: int
+  sample_id: str
+  x: tensor[f32, 4]
+  pred: float
+  target: float
+  loss: float
+  priority: float
+}
+
+let seed_data = make_seeds(8, 42, @key="id")
+let first_policy = initialize()
+let training = loop(max_iters = 4) {
+  // Keep the seed exactly once when carrying the previous iteration forward.
+  let policies = [...first_policy, ...updates]
+  let active = latest_policy(policies group all)
+  let observations = rollout_actor(active, broadcast(seed_data), @key="id")
+  let hard_samples = sql`
+    SELECT
+      id,
+      step,
+      sample_id,
+      x,
+      pred,
+      target,
+      loss,
+      priority
+    FROM ${observations}
+    WHERE priority>0.0
+    ORDER BY sample_id
+  `
+  let (updates, loss) = train_policy(policies, hard_samples, batch_per_step = 4, lr = 0.05 cogroup all)
+}
+let policy_updates_tbl = training.policies
+let final_loss = training.loss
+let evals = rollout_actor(policy_updates_tbl, broadcast(seed_data), @key="id") extend {
+  calib_loss = calibrate_loss_batch(evals.loss, evals.step, @batch<=4)
+}
+
+tune training { keep_checkpoints = 4 }
+tune train_policy, rollout_actor { retries = 3 }

@@ -1,0 +1,162 @@
+from "ops/market.py" import make_meta_rows, make_bar_rows
+from "ops/signals.py" import (
+  calc_return,
+  calc_log_vol,
+  calc_spread_cost,
+  ema_vol_stream,
+  cross_sectional_zscore,
+  macro_regime_overlay,
+  alpha_score,
+  risk_adjusted_size,
+  generate_trade_signals,
+  exec_slippage_model,
+  compute_sharpe,
+  diag_tail_flag,
+)
+
+type TickerMeta {
+  key id: str
+  ticker: str
+  sector: str
+  beta: float
+  adv_usd: float
+  fee_bps: float
+}
+type MarketBar {
+  key id: str
+  ticker: str
+  bar_idx: int
+  open_px: float
+  high_px: float
+  low_px: float
+  close_px: float
+  volume: float
+  bid_ask_bps: float
+}
+type BarStreamRow {
+  id: str
+  bar_idx: int
+  close_px: float
+  ret: float
+  log_vol: float
+  spread_cost: float
+}
+type EmaBar {
+  id: str
+  bar_id: str
+  bar_idx: int
+  close_px: float
+  ret: float
+  log_vol: float
+  spread_cost: float
+  momentum: float
+  ewma_vol: float
+}
+type ZScore {
+  ticker: str
+  z_score: float
+}
+type TradeSignal {
+  ticker: str
+  bar_idx: int
+  leg: str
+  side: str
+  qty: float
+  ref_px: float
+  bar_ret: float
+  alpha: float
+}
+type SharpeSummary {
+  n_trades: int
+  sharpe: float
+  win_rate: float
+  total_pnl: float
+  max_dd: float
+}
+
+let meta = make_meta_rows(seed = 42, @key="id")
+fn research(inputs) {
+  let prices = inputs extend {
+    ret = calc_return(inputs.open_px, inputs.close_px)
+    log_vol = calc_log_vol(inputs.high_px, inputs.low_px, inputs.volume)
+    spread_cost = calc_spread_cost(inputs.bid_ask_bps, inputs.volume)
+  }
+  let moving = ema_vol_stream(prices group by prices.ticker, @key="bar_id")
+  // The comparison set is every ticker at one time, independent of vector width.
+  let zscores = cross_sectional_zscore(
+    moving.ticker,
+    moving.momentum,
+    moving.ewma_vol group by moving.bar_idx,
+    @key="ticker",
+  )
+  let scored = sql`
+    SELECT
+      ema.id,
+      ema.bar_id,
+      ema.ticker,
+      ema.bar_idx,
+      ema.close_px,
+      ema.ret,
+      ema.log_vol,
+      ema.spread_cost,
+      ema.momentum,
+      ema.ewma_vol,
+      scores.z_score
+    FROM ${moving} ema
+    JOIN ${zscores} scores
+      ON ema.ticker = scores.ticker
+        AND ema.bar_idx = scores.bar_idx
+  `
+  let features = scored extend {
+    macro_mult = macro_regime_overlay(scored.ticker, scored.bar_idx)
+    alpha = alpha_score(scored.z_score, features.macro_mult, scored.spread_cost, version = 1)
+    target_pos = risk_adjusted_size(features.alpha, scored.ewma_vol)
+    diag_flag = diag_tail_flag(features.alpha, scored.z_score)
+  }
+  let legs = generate_trade_signals(
+    features.ticker,
+    features.bar_idx,
+    features.alpha,
+    features.target_pos,
+    features.close_px,
+    features.ret,
+    @key="leg",
+  )
+  let trades = legs extend {
+    est_pnl = exec_slippage_model(legs.side, legs.qty, legs.ref_px, legs.bar_ret, legs.alpha)
+  }
+  let enriched = sql`
+    SELECT
+      sig.ticker,
+      sig.bar_idx,
+      sig.leg,
+      sig.side,
+      sig.qty,
+      sig.est_pnl,
+      ticker_meta.sector,
+      ticker_meta.beta,
+      ticker_meta.fee_bps,
+      (sig.est_pnl - ABS(sig.qty) * sig.ref_px * ticker_meta.fee_bps * 0.0001) AS net_pnl
+    FROM ${trades} sig
+    JOIN ${meta} ticker_meta
+      ON sig.ticker = ticker_meta.ticker
+    ORDER BY sig.bar_idx, sig.ticker, sig.leg DESC
+  `
+  let by_sector = sql`
+    SELECT
+      sector,
+      COUNT(*) AS n_trades,
+      SUM(net_pnl) AS total_pnl,
+      AVG(net_pnl) AS avg_pnl
+    FROM ${enriched}
+    GROUP BY sector
+  `
+  let sharpe = compute_sharpe(enriched.net_pnl group all)
+  return (prices, features, trades, enriched, by_sector, sharpe)
+}
+let full = make_bar_rows(10_000, seed = 1000, @key="id")
+let sample = make_bar_rows(500, seed = 1000, @key="id")
+let (bars, ema_bars, signals, signals_enriched, sector_pnl, sharpe_val) = research(full)
+let (sample_bars, sample_ema, sample_signals, sample_enriched, sample_pnl, sample_sharpe) = research(sample)
+
+tune macro_regime_overlay { concurrency = 12 }

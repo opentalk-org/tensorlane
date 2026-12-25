@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Answers by prompt</title>
+<style>
+  :root { color-scheme: dark; --bg: #0d1116; --panel: #151b23; --line: #2f353c; --fg: #e5e8ec; --dim: #a6acb4; --accent: #609efa; --good: #77c77b; --bad: #f17871; }
+  body { margin: 0; padding: 24px 28px; background: var(--bg); color: var(--fg); font: 14px/1.5 system-ui, sans-serif; }
+  h1 { margin: 0 0 18px; font-size: 18px; }
+  section { margin-bottom: 18px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  header { display: flex; gap: 16px; align-items: baseline; padding: 12px 16px; }
+  h2 { flex: 1; margin: 0; font-size: 15px; font-weight: 600; }
+  header span { color: var(--dim); font-variant-numeric: tabular-nums; }
+  .answer { display: grid; grid-template-columns: 52px 160px minmax(0, 1fr) auto; gap: 16px; align-items: center; padding: 9px 16px; border-top: 1px solid var(--line); }
+  .reward { text-align: right; font-variant-numeric: tabular-nums; }
+  .track { height: 8px; border-radius: 2px; background: var(--line); }
+  .bar { height: 100%; border-radius: 2px; background: var(--accent); }
+  .best .bar { background: var(--good); }
+  .best .reward { color: var(--good); font-weight: 600; }
+  .words { display: flex; gap: 12px; font: 12px ui-monospace, monospace; }
+  .hit { color: var(--good); }
+  .miss { color: var(--dim); text-decoration: line-through; }
+  .error { color: var(--bad); white-space: pre-wrap; }
+  @media (max-width: 900px) { .answer { grid-template-columns: 52px minmax(0, 1fr); } .track { display: none; } .words { grid-column: 2; flex-wrap: wrap; } }
+</style>
+<h1>Answers by prompt</h1>
+<main id="out">Loading…</main>
+<script src="/tl.js"></script>
+<script>
+  const QUERY = `SELECT prompt_id, prompt, expected_keywords, candidate_idx, response, reward
+    FROM "pipeline.tlane:rollouts" ORDER BY prompt_id, reward DESC, candidate_idx`
+  const out = document.getElementById('out')
+  const el = (tag, className = '', ...kids) => { const e = document.createElement(tag); e.className = className; e.append(...kids); return e }
+  let shown = []
+
+  function answer(r, best) {
+    const bar = el('div', 'bar'), said = r.response.toLowerCase()
+    bar.style.width = 100 * Math.max(0, Math.min(1, r.reward)) + '%'
+    const words = [...r.expected_keywords].map(w => el('span', said.includes(w.toLowerCase()) ? 'hit' : 'miss', w))
+    return el('div', 'answer' + (r.reward === best ? ' best' : ''),
+      el('div', 'reward', r.reward.toFixed(3)), el('div', 'track', bar), el('div', '', r.response), el('div', 'words', ...words))
+  }
+  function draw(rows) {
+    if (!rows.length) return out.replaceChildren('No rollouts yet. Run: tl run demo')
+    const prompts = Map.groupBy(rows, r => r.prompt_id)
+    shown = [...prompts].map(([id, all]) => ({ id, best: all[0].reward, answers: all.length }))
+    out.replaceChildren(...[...prompts].map(([id, all]) => {
+      const mean = all.reduce((sum, r) => sum + r.reward, 0) / all.length
+      return el('section', '', el('header', '', el('h2', '', all[0].prompt), el('span', '', 'average ' + mean.toFixed(3))),
+        ...all.map(r => answer(r, all[0].reward)))
+    }))
+  }
+  tl.connect().sql(QUERY).all().then(draw, e => out.replaceChildren(el('p', 'error', e.message)))
+  tl.describe(() => ({ prompts: shown }))
+</script>
+</html>

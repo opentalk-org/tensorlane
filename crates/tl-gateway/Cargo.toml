@@ -1,0 +1,25 @@
+[package]
+name = "tl-gateway"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+arrow-array.workspace = true
+arrow-cast = { version = "59", features = ["prettyprint"] }
+arrow-schema = "59"
+bytes = "1"
+futures = "0.3"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-native-roots"] }
+serde.workspace = true
+serde_json.workspace = true
+tl-api.workspace = true
+tl-coord.workspace = true
+tl-core.workspace = true
+tl-net.workspace = true
+tl-run.workspace = true
+tl-server.workspace = true
+tl-sql.workspace = true
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }

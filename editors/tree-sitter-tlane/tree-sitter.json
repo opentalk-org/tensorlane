@@ -1,0 +1,15 @@
+{
+  "grammars": [{
+    "name": "tlane",
+    "camelcase": "TLane",
+    "scope": "source.tlane",
+    "path": ".",
+    "file-types": ["tlane"],
+    "highlights": "queries/highlights.scm",
+    "injections": "queries/injections.scm"
+  }],
+  "metadata": {
+    "version": "0.1.0",
+    "description": "Tensorlane dataflow definitions"
+  }
+}

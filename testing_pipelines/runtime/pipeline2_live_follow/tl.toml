@@ -1,0 +1,37 @@
+[project]
+branch = "main"
+
+[run.demo]
+targets = [
+  "pipeline.tlane:orders",
+  "pipeline.tlane:fills",
+  "pipeline.tlane:live_orders.fee_cents",
+  "pipeline.tlane:account_positions",
+  "pipeline.tlane:checkpoints",
+  "pipeline.tlane:enriched_orders",
+  "pipeline.tlane:order_totals",
+]
+
+[run.test_1ton_follow]
+targets = [
+  "pipeline.tlane:orders.fee_cents",
+  "pipeline.tlane:fills",
+]
+
+[run.live_engine]
+targets = [
+  "pipeline.tlane:live_orders.fee_cents",
+  "pipeline.tlane:account_positions",
+  "pipeline.tlane:checkpoints",
+  "pipeline.tlane:enriched_orders",
+  "pipeline.tlane:order_totals",
+]
+
+[run.catchup_finite]
+targets = [
+  "pipeline.tlane:live_orders.fee_cents",
+  "pipeline.tlane:account_positions",
+  "pipeline.tlane:checkpoints",
+  "pipeline.tlane:enriched_orders",
+  "pipeline.tlane:order_totals",
+]

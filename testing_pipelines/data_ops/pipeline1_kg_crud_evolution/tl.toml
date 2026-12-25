@@ -1,0 +1,26 @@
+[project]
+branch = "main"
+
+[run.demo]
+targets = [
+  "pipeline.tlane:docs",
+  "pipeline.tlane:chunks",
+  "pipeline.tlane:entities",
+  "pipeline.tlane:kg_edges",
+  "pipeline.tlane:active_entities",
+  "pipeline.tlane:docs_live_summary",
+  "pipeline.tlane:entity_summary",
+  "pipeline.tlane:search_index",
+]
+
+[run.phase_a]
+targets = [
+  "pipeline.tlane:docs",
+  "pipeline.tlane:chunks",
+  "pipeline.tlane:entities",
+  "pipeline.tlane:kg_edges",
+  "pipeline.tlane:active_entities",
+  "pipeline.tlane:chunk_search",
+  "pipeline.tlane:ent_search",
+  "pipeline.tlane:search_index",
+]

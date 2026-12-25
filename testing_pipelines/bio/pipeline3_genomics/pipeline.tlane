@@ -1,0 +1,148 @@
+import "types.tlane"
+
+from "ops/summary.py" import gene_burden_stream, cohort_release_stream
+from "ops/variants.py" import (
+  make_samples,
+  qc_sample_metrics,
+  call_variants,
+  normalize_allele,
+  map_gene_locus,
+  lookup_pop_af,
+  predict_sift_score,
+  predict_polyphen_score,
+  compute_cadd_score,
+  annotate_transcripts,
+  assign_acmg_criteria,
+  classify_clinical_tier,
+  format_hgvs_note,
+  audit_actionability,
+)
+
+let specimens = make_samples(0, 60, @key="id")
+fn analyze(rows) {
+  let samples = rows extend {
+    (qc_pass, qc_grade, usable_depth) = qc_sample_metrics(rows.mean_depth, rows.q30_rate)
+  }
+  let variants = call_variants(
+    samples.id,
+    samples.cohort,
+    samples.panel,
+    samples.n_calls_seed,
+    samples,
+    @key="variant_id",
+  ) extend {
+    (vtype, allele_len_delta, norm_pos) = normalize_allele(variants.ref, variants.alt, variants.pos)
+    (exon, coding, domain) = map_gene_locus(variants.norm_pos)
+    pop_af = lookup_pop_af(variants.gene, variants.pos, variants.alt)
+    (sift, impl) = predict_sift_score(variants, variants.vaf, @batch<=32)
+    polyphen = predict_polyphen_score(variants, variants.pop_af, @batch<=32)
+    cadd_score = compute_cadd_score(variants.pop_af, variants.sift, variants.polyphen, variants.vtype)
+  }
+  let annotations = annotate_transcripts(
+    variants.variant_id,
+    variants.sample_id,
+    variants.gene,
+    variants.chrom,
+    variants.pos,
+    variants.ref,
+    variants.alt,
+    variants.cadd_score,
+    variants pick { exon, coding, domain, vtype },
+    @key="tx_id",
+  )
+  let criteria = assign_acmg_criteria(
+    annotations.tx_id,
+    annotations.cadd_score,
+    annotations.effect,
+    annotations.canonical,
+  )
+  let transcripts = annotations extend {
+    tier = classify_clinical_tier(criteria.tags, transcripts.cadd_score, transcripts.canonical)
+    hgvs = format_hgvs_note(
+      transcripts.gene,
+      transcripts.transcript,
+      transcripts.pos,
+      transcripts.ref,
+      transcripts.alt,
+      transcripts.tier,
+    )
+    (actionable, review_queue, note_len) = audit_actionability(
+      transcripts.gene,
+      transcripts.tier,
+      transcripts.hgvs,
+    )
+  }
+  let burden = gene_burden_stream(variants.gene, variants.cadd_score group by variants.gene)
+  let release = cohort_release_stream(transcripts.tier group all, @key="id")
+  let summary = sql`
+    SELECT
+      gene,
+      COUNT(*) AS n_variants,
+      ROUND(AVG(cadd_score), 3) AS mean_cadd,
+      ROUND(MAX(cadd_score), 3) AS max_cadd
+    FROM ${variants}
+    GROUP BY gene
+    ORDER BY gene
+  `
+  return (samples, variants, criteria, transcripts, burden, release, summary)
+}
+let (samples, variants, criteria, transcripts, gene_burden, cohort_release, gene_agg_view) = analyze(
+  specimens,
+)
+let first_ten = sql`
+  SELECT
+    id,
+    patient_code,
+    cohort,
+    panel,
+    mean_depth,
+    q30_rate,
+    n_calls_seed
+  FROM ${specimens}
+  ORDER BY id
+  LIMIT 10
+`
+let (
+  small_samples,
+  small_variants,
+  small_criteria,
+  small_transcripts,
+  small_burden,
+  small_release,
+  small_summary,
+) = analyze(
+  first_ten,
+)
+let ranked_variants_view = sql`
+  SELECT
+    variant_id,
+    sample_id,
+    gene,
+    cadd_score,
+    ROW_NUMBER() OVER (PARTITION BY gene ORDER BY cadd_score DESC, variant_id) AS gene_rank
+  FROM ${variants}
+`
+let high_cadd_slice = sql`
+  SELECT
+    variant_id
+  FROM ${variants}
+  WHERE cadd_score >= 22.0
+`
+// Select this comparison only after publishing the p3_full_60 reference.
+let pinned_release_v1 = variants@"p3_full_60"
+let pinned_release_delta = sql`
+  SELECT
+    cur.variant_id,
+    cur.sample_id,
+    cur.gene,
+    cur.cadd_score AS cur_cadd,
+    old.cadd_score AS pinned_cadd
+  FROM ${variants} cur
+  LEFT JOIN ${pinned_release_v1} old
+    ON cur.variant_id = old.variant_id
+`
+
+tune * { retries = 2 }
+
+tune lookup_pop_af { concurrency = 12 }
+tune audit_actionability { timeout = 400ms }

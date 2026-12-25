@@ -1,0 +1,8 @@
+[package]
+name = "tl-gc"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tl-core.workspace = true
+tl-run.workspace = true

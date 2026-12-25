@@ -1,0 +1,20 @@
+[project]
+branch = "main"
+
+[run.demo]
+targets = [
+  "pipeline.tlane:bars", "pipeline.tlane:ema_bars", "pipeline.tlane:signals",
+  "pipeline.tlane:signals_enriched", "pipeline.tlane:sector_pnl", "pipeline.tlane:sharpe_val"
+]
+
+[run.wip_sample]
+targets = [
+  "pipeline.tlane:sample_bars", "pipeline.tlane:sample_ema", "pipeline.tlane:sample_signals",
+  "pipeline.tlane:sample_enriched", "pipeline.tlane:sample_pnl", "pipeline.tlane:sample_sharpe"
+]
+
+[run.full_10k]
+targets = [
+  "pipeline.tlane:bars", "pipeline.tlane:ema_bars", "pipeline.tlane:signals",
+  "pipeline.tlane:signals_enriched", "pipeline.tlane:sector_pnl", "pipeline.tlane:sharpe_val"
+]

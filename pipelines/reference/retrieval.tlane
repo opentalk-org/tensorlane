@@ -1,0 +1,33 @@
+from "pipelines/reference/retrieval.py" import score, postings, edges, nearest, cluster, propose, review
+
+external edits: {
+  key id: int,
+  body: str
+}
+let initial = [
+  { id: 1, body: "A fox eats fruit" },
+  { id: 2, body: "A fox eats berries" },
+  { id: 3, body: "Water freezes into ice" },
+  { id: 4, body: "Water melts ice" },
+]
+let pages = [...initial, ...edits]
+let (terms, documents, counts) = postings(pages.id, pages.body)
+let index_rows = terms extend {
+  (document, frequency) = score(documents.value, counts.value)
+}
+let search = sql`
+  SELECT
+    document,
+    SUM(frequency) AS score
+  FROM ${index_rows}
+  WHERE value IN ('fox', 'fruit')
+  GROUP BY document
+  ORDER BY score DESC, document ASC
+`
+let prompts = ["fox fruit", "ice freezes"]
+let passages = nearest(prompts.value, broadcast(pages.body))
+let (subjects, objects) = edges(pages.body)
+let clusters = cluster(pages.body group all)
+let tasks = [{ m: 2, b: 5 }, { m: 3, b: 1 }]
+let candidates = propose(tasks.m, tasks.b)
+let accepted = review(candidates.value, tasks.m, tasks.b)

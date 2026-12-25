@@ -1,0 +1,292 @@
+from "ops/alerts.py" import (
+  make_alerts,
+  parse_alert,
+  enrich_host_metadata,
+  normalize_fingerprint,
+  compute_alert_score,
+  classify_priority,
+  dedup_alerts_stream,
+  expand_affected_services,
+  estimate_blast_radius,
+  escalation_stream_agg,
+  sla_breach_summary,
+)
+from "ops/incidents.py" import IncidentStateMachine
+
+type Alert {
+  id: str
+  host: str
+  ts: int
+  raw_payload: str
+}
+type ParsedAlert {
+  id: str
+  alert_id: str
+  host: str
+  ts: int
+  metric: str
+  value: float
+  threshold: float
+  service: str
+  env: str
+  code: str
+}
+type ClassifiedAlert {
+  id: str
+  alert_id: str
+  fingerprint: str
+  ts: int
+  metric: str
+  service: str
+  env: str
+  owner_team: str
+  tier: int
+  sla_minutes: int
+  score: float
+  priority: str
+  page_oncall: bool
+}
+type DedupState {
+  last_ts: int
+  last_score: float
+  emitted: int
+}
+type DedupedAlert {
+  id: str
+  alert_id: str
+  service: str
+  metric: str
+  env: str
+  owner_team: str
+  tier: int
+  sla_minutes: int
+  score: float
+  priority: str
+  page_oncall: bool
+  ts: int
+}
+type AffectedService {
+  id: str
+  alert_id: str
+  root_service: str
+  impacted_service: str
+  hop: int
+  priority: str
+  base_score: float
+  owner_team: str
+}
+type BlastRadius {
+  id: str
+  alert_id: str
+  impacted_service: str
+  hop: int
+  base_score: float
+  priority: str
+  owner_team: str
+  impact_score: float
+  customer_visible: bool
+}
+type EscalationSummary {
+  deduped: int
+  p1: int
+  p2: int
+  paged: int
+  total_hi: int
+  top_services: list[Count]
+}
+type SlaBreachSummary {
+  teams_impacted: int
+  customer_visible_events: int
+  max_impact_score: float
+  by_team: list[Count]
+}
+type IncidentSummary {
+  total: int
+  open_or_escalated: int
+  resolved: int
+  call_count: int
+}
+type Count {
+  name: str,
+  n: int
+}
+type IncidentRecord {
+  id: str,
+  service: str,
+  priority: str,
+  score: float,
+  status: str,
+  escalations: int,
+  resolution: str?
+}
+
+fn analyze(rows) {
+  let parsed = parse_alert(rows)
+  let enriched = parsed extend {
+    (owner_team, tier, region, sla_minutes) = enrich_host_metadata(enriched.host)
+  }
+  let fingerprinted = enriched extend {
+    fingerprint = normalize_fingerprint(
+      fingerprinted.host,
+      fingerprinted.env,
+      fingerprinted.service,
+      fingerprinted.metric,
+    )
+  } pick {
+    id,
+    alert_id,
+    fingerprint,
+    ts,
+    metric,
+    value,
+    threshold,
+    service,
+    env,
+    code,
+    owner_team,
+    tier,
+    sla_minutes,
+  }
+  let scored = fingerprinted extend {
+    score = compute_alert_score(
+      scored.value,
+      scored.threshold,
+      scored.tier,
+      scored.env,
+      scored.code,
+      revision = 1,
+    )
+  } omit { value, threshold, code }
+  let classified = scored extend {
+    (priority, page_oncall) = classify_priority(classified.score, classified.tier)
+  }
+  let (deduped: DedupedAlert, states: DedupState) = dedup_alerts_stream(
+    classified group by classified.fingerprint,
+  )
+  let affected = expand_affected_services(deduped, @key="id")
+  let blast = estimate_blast_radius(affected)
+  let high = sql`
+    SELECT
+      id,
+      alert_id,
+      service,
+      metric,
+      env,
+      owner_team,
+      tier,
+      sla_minutes,
+      score,
+      priority,
+      page_oncall,
+      ts
+    FROM ${deduped}
+    WHERE priority IN ('P1', 'P2')
+  `
+  let impact = sql`
+    SELECT
+      impacted_service,
+      COUNT(*) AS impact_events,
+      MAX(base_score) AS max_base_score,
+      SUM(CASE
+          WHEN customer_visible THEN 1
+          ELSE 0
+        END) AS cust_visible_cnt
+    FROM ${blast}
+    GROUP BY impacted_service
+  `
+  let oncall = sql`
+    SELECT
+      owner_team,
+      COUNT(*) AS hi_alerts,
+      MAX(score) AS max_score,
+      MIN(sla_minutes) AS tightest_sla
+    FROM ${high}
+    GROUP BY owner_team
+  `
+  let summary = escalation_stream_agg(deduped group all)
+  let breaches = sla_breach_summary(blast group all)
+  return (
+    parsed,
+    enriched,
+    fingerprinted,
+    scored,
+    classified,
+    deduped,
+    states,
+    affected,
+    blast,
+    high,
+    impact,
+    oncall,
+    summary,
+    breaches,
+  )
+}
+let alerts = make_alerts(0, 2000, false, @key="id")
+let (
+  parsed_alerts,
+  enriched_alerts,
+  fingerprinted_alerts,
+  scored_alerts,
+  classified_alerts,
+  deduped_alerts,
+  dedup_states,
+  affected_services,
+  blast_assessed,
+  high_sev_alerts_view,
+  service_impact_view,
+  team_oncall_load_view,
+  esc_summary,
+  sla_val,
+) = analyze(alerts)
+let first_hundred = sql`SELECT id,host,ts,raw_payload FROM ${alerts} ORDER BY ts,id LIMIT 100`
+let (
+  parsed_wip,
+  enriched_wip,
+  fingerprinted_wip,
+  scored_wip,
+  classified_wip,
+  deduped_wip,
+  states_wip,
+  affected_wip,
+  blast_wip,
+  high_wip,
+  impact_wip,
+  oncall_wip,
+  summary_wip,
+  sla_wip,
+) = analyze(first_hundred)
+actor incident_mgr = IncidentStateMachine()
+let incidents = incident_mgr(
+  high_sev_alerts_view.alert_id,
+  high_sev_alerts_view.service,
+  high_sev_alerts_view.priority,
+  high_sev_alerts_view.score,
+)
+let escalated = incident_mgr(
+  incidents.id,
+  incidents.service,
+  incidents.priority,
+  incidents.score,
+  action = "escalate",
+)
+let resolved = incident_mgr(
+  escalated.id,
+  escalated.service,
+  escalated.priority,
+  escalated.score,
+  action = "resolve",
+)
+let notifications = incident_mgr(
+  incidents.id,
+  incidents.service,
+  incidents.priority,
+  incidents.score,
+  action = "notify",
+)
+// Keep deliberate malformed payloads out of successful runs.
+let fault_rows = make_alerts(0, 2000, true, @key="id")
+let parse_failures = parse_alert(fault_rows)
+
+tune parse_alert { retries = 2 }
+tune incident_mgr { retries = 8 }

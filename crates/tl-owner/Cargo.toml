@@ -1,0 +1,29 @@
+[package]
+name = "tl-owner"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+tl-catalog.workspace = true
+tl-core.workspace = true
+tl-db.workspace = true
+tl-graph.workspace = true
+tl-pack.workspace = true
+tl-run.workspace = true
+tl-storage.workspace = true
+tl-work.workspace = true
+arrow-array.workspace = true
+arrow-ipc = "59"
+arrow-schema = { version = "59", features = ["serde"] }
+base64 = "0.22"
+blake3.workspace = true
+bytes = "1"
+futures = "0.3"
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "sync"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+rusqlite = { version = "0.44", features = ["bundled"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

@@ -1,0 +1,292 @@
+(* Tensorlane .tlane source grammar
+   Start at file and consume the entire UTF-8 input. See language.md for
+   typing and execution. Implementation paths below start at crates/tl-lang/src/.
+
+   Juxtaposition concatenates, | separates choices, ( ) groups,
+   [ ] means zero or one, { } means zero or more, and A - B excludes whole
+   matches of B from A. Quoted text is literal, with no EBNF escape processing.
+   ? ... ? denotes an external character class or scanner rule.
+
+   The grammar describes source forms for checked programs. Comments marked
+   [Parse] give additional parser conditions. [Check] marks restrictions
+   applied during compilation, including where the parser accepts a broader
+   expression for later validation. See "Parser-only forms" at the end for
+   the exact substitutions. A successful parse alone cannot establish that
+   names resolve, types agree or a graph can be executed. *)
+
+file           = { item } ;
+item           = import_stmt | type_decl | external_decl | fn_decl | tune_stmt | body_item ;
+body_item      = let_stmt | op_decl | actor_decl ;
+
+(* Tokens and trivia — syntax/lexer.rs
+   Within lexical productions concatenate characters without implicit gaps.
+   Between source tokens skip any number of trivia tokens. Newlines have no
+   special role in separating statements. Match identifiers and numbers
+   maximally. Recognize comments before / and match ... == != <= >= && ||
+   before their single-character prefixes. *)
+
+trivia         = space | line_comment | block_comment ;
+space          = ? one of U+0009, U+000A, U+000C, U+000D, U+0020 ? ;
+line_comment   = "//" { ? any character except CR or LF ? } ;
+block_comment  = "/*" ? shortest sequence ending just before the first closing */ ? "*/" ;
+
+letter         = ? ASCII A through Z or a through z ? ;
+digit          = "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" ;
+ident_char     = letter | digit | "_" ;
+IDENT          = ( letter | "_" ) { ident_char } ;
+NAME           = ( letter { ident_char } ) - reserved ;
+reserved       = primitive | "tensor" | "list" | "dict" | "Any"
+               | "from" | "import" | "as" | "pkg" | "type" | "key"
+               | "let" | "external" | "extend" | "temp" | "op" | "actor"
+               | "deterministic" | "fn" | "return" | "loop" | "until" | "stream"
+               | "broadcast" | "latest" | "sql" | "secret" | "tune"
+               | "true" | "false" | "none" ;
+(* Case matters. A quoted word in a source rule consumes one whole IDENT.
+   NAME is the restricted token used for declarations and initial references.
+   IDENT also admits reserved words and leading underscores. The contextual
+   words "pick", "omit", "store", "disk", "group", "cogroup", "all", "by" and
+   "and" are NAMEs. *)
+
+STRING         = '"' { string_char | escape } '"' ;
+string_char    = ? Unicode scalar other than U+0000..U+001F, U+0022 or U+005C ? ;
+escape         = backslash ( '"' | backslash | "/" | "b" | "f" | "n" | "r" | "t"
+                           | "u" hex hex hex hex ) ;
+backslash      = ? U+005C ? ;
+hex            = digit | ? ASCII A through F or a through f ? ;
+(* [Parse] Decode as a JSON string. Surrogate escapes must form valid pairs.
+   All string tests below use the decoded value, including suffixes, equality
+   and duplicate checks. *)
+
+INT            = digit { [ "_" ] digit } ;
+FLOAT          = INT "." INT [ exponent ] | INT exponent ;
+exponent       = ( "e" | "E" ) [ "+" | "-" ] INT ;
+DURATION       = ( INT | FLOAT ) ( "ms" | "s" | "m" | "h" ) ;
+SIZE           = ( INT | INT "." INT ) ( "KB" | "MB" | "GB" ) ;
+NUMBER         = INT | FLOAT | DURATION | SIZE ;
+(* [Parse] No ident_char may immediately follow a numeric token. A sign
+   outside an exponent is a separate token. In a value, a preceding unary
+   minus on a number is applied before range checking. Integers must fit i64,
+   as must sizes after scaling by 2^10, 2^20 or 2^30; a fractional size
+   rounds to the nearest byte. Floats and durations
+   converted to seconds must be finite f64. Count and dimension positions
+   instead take unsigned decimal INT tokens with the bounds below. *)
+
+(* Declarations — syntax/parser.rs and syntax.rs
+   [Parse] Each declared name occurs once in its scope. This includes local
+   import names, module aliases, parameters and every destructured binding.
+   [Check] Resolve unaliased module exports and all qualified references. *)
+
+import_stmt    = "import" ( module_path "as" NAME | single_module )
+               | "from" ( leaf_path | "pkg" STRING ) "import" import_list ;
+module_path    = STRING ;  (* [Parse] Ends in .tlane. *)
+single_module  = module_path ;  (* [Parse] Contains no *. *)
+leaf_path      = STRING ;  (* [Parse] Ends in .py or .rs. *)
+import_list    = imports | "(" imports [ "," ] ")" ;
+imports        = import_item { "," import_item } ;
+import_item    = NAME [ "as" NAME ] ;
+
+type_decl      = "type" NAME ( record_schema | "=" NAME "|" NAME { "|" NAME } ) ;
+external_decl  = "external" NAME ":" ( qualified_name | record_schema ) ;
+record_schema  = "{" field_decl { field_decl } "}" ;
+field_decl     = [ "key" ] NAME ":" type_expr [ "," ] ;
+type_expr      = ( element | "list" "[" element [ "?" ] "]" ) [ "?" ] ;
+element        = primitive | NAME | "tensor" [ "[" dtype "," dimension { "," dimension } "]" ] ;
+primitive      = "int" | "float" | "bool" | "str" | "bytes" | "timestamp" | "blob" ;
+dtype          = "bool" | "f16" | "f32" | "f64" | "i8" | "i16" | "i32" | "i64"
+               | "u8" | "u16" | "u32" | "u64" ;
+dimension      = INT ;     (* [Parse] 1 through 18446744073709551615. *)
+positive_int   = INT ;     (* [Parse] 1 through 4294967295. *)
+(* [Parse] Schema field names are distinct. A named element is unqualified.
+   [Check] At most one primary key per record. Resolve named types and reject
+   recursive records and nested stored lists. *)
+
+persist_prefix = "temp" | "store" | "disk" ;
+let_stmt       = [ persist_prefix ] "let" ( pattern | alternatives ) "=" expr ;
+pattern        = NAME [ ":" type_expr ] | "(" NAME "," NAME { "," NAME } [ "," ] ")" ;
+alternatives   = "(" typed_output "," typed_output { "," typed_output } [ "," ] ")" ;
+typed_output   = NAME ":" qualified_name ;
+op_decl        = "op" NAME "=" constructor ;
+actor_decl     = [ "deterministic" ] "actor" NAME "=" constructor ;
+constructor    = qualified_name "(" [ args [ "," ] ] ")" | "(" constructor ")" ;
+(* [Check] The parser reads an expr after an op or actor declaration's =.
+   It must resolve to a constructor call with plain configuration arguments. *)
+
+fn_decl        = "fn" NAME "(" [ names [ "," ] ] ")" "{"
+                   { body_item } "return" expr
+                 "}" ;
+names          = NAME { "," NAME } ;
+loop_expr      = "loop" ( loop_bound [ "until" expr ] | "until" expr )
+                 "{" { body_item } [ "return" expr ] "}" ;
+loop_bound     = "(" "max_iters" "=" positive_int [ "," ] ")" ;
+(* [Check] A loop's return lists body binding names. A let with a tuple
+   pattern binds the loop's explicit return by position and requires one name
+   per returned table. A loop without return cannot be unpacked. *)
+
+(* Expressions — syntax/expr.rs. Binary operators associate to the left.
+   Each successive rule down to postfix_expr binds more tightly. *)
+
+expr           = conjunction { "||" conjunction } ;
+conjunction    = equality_expr { "&&" equality_expr } ;
+equality_expr  = comparison { ( "==" | "!=" ) comparison } ;
+comparison     = sum { ( "<" | "<=" | ">" | ">=" ) sum } ;
+sum            = product { ( "+" | "-" ) product } ;
+product        = unary_expr { ( "*" | "/" ) unary_expr } ;
+unary_expr     = ( "!" | "-" ) unary_expr | postfix_expr ;
+postfix_expr   = primary { projection | extension }
+               | shared_spread [ extension { projection | extension } ] ;
+primary        = "(" ( expr - shared_spread ) ")" | list_lit | tuple_expr | record_lit
+               | literal | sql_lit | loop_expr | side_input | secret_expr | reference ;
+literal        = NUMBER | STRING | "true" | "false" | "none" ;
+list_lit       = "[" [ expr { "," expr } [ "," ] ] "]" ;
+tuple_expr     = "(" expr "," [ expr { "," expr } [ "," ] ] ")" ;
+record_lit     = "{" [ member { "," member } [ "," ] ] "}" ;
+member         = NAME ":" expr ;
+(* [Parse] Record member names are distinct. (x) groups, (x,) is a tuple.
+   Empty parentheses occur in calls and parameter lists only. *)
+
+(* Column selection and spread — syntax/expr.rs, source.rs and source/union.rs.
+   [Parse] Parentheses preserve a shared spread. Only a chain of projections
+   on a nonempty all-spread list admits marked fields. An extension ends
+   that chain. A later reference to the binding is an ordinary primary. *)
+
+projection     = "pick" pick_list | omission ;
+pick_list      = "{" pick_item { "," pick_item } [ "," ] "}" ;
+pick_item      = NAME [ "as" NAME ] ;
+omission       = "omit" field_list ;
+field_list     = "{" names [ "," ] "}" ;
+extension      = "extend" "{" col_def { col_def } "}" ;
+col_def        = [ persist_prefix ] pattern "=" expr ;
+
+shared_spread  = ( spread_lit | "(" shared_spread ")" ) { shared_pick | omission } ;
+spread_lit     = "[" writer { "," writer } [ "," ] "]" ;
+writer         = "..." writer_view ;
+writer_view    = ( wildcard_path | "(" writer_view ")" ) { projection } ;
+shared_pick    = "pick" "{" pick_field { "," pick_field } [ "," ] "}" ;
+pick_field     = NAME [ "?" ] [ "as" NAME ] ;
+(* [Parse] The words pick and omit act as operators before {. The contextual
+   words store and disk act as persistence prefixes before let or before a
+   column pattern in extend, and remain usable as ordinary variable or column
+   names elsewhere (including store = ... or disk = ... inside extend). Source
+   names within each projection are distinct, ignoring ?. Output names within
+   each pick are distinct (swaps such as a as b, b as a are allowed).
+   Self-renames (a as a or a? as a) and renames in omit are forbidden.
+   Consecutive extend blocks share one set of new column names. Column
+   definitions have no comma separator.
+   [Check] The parser accepts ... expr in a list. A table spread requires
+   every item to be a writer as above. Resolve every glob match separately.
+   Apply writer projections first, then shared projections from left to right.
+   Unmarked names must be visible on every affected writer at that step.
+   Each marked name needs a supplier at that step and becomes nullable.
+   A writer may supply none of the marked fields and still contributes rows.
+   Durable spreads exclude temporary fields. The output must have a column.
+   Ordinary projections outside a spread must retain at least one column
+   at every step. A later selection cannot recover a hidden field. *)
+
+(* References and calls — syntax/arguments.rs *)
+
+qualified_name = NAME { "." IDENT } ;
+wildcard_path  = NAME { "." ( IDENT | "*" ) } ;
+reference      = ( wildcard_path | call ) { version } ;
+call           = ( wildcard_path - file_reader ) "(" [ arg_list ] ")"
+               | file_reader "(" [ args [ "," ] ] ")" ;
+file_reader    = "jsonl" | "parquet" ;
+version        = "@" ( IDENT | STRING ) ;
+side_input     = ( "broadcast" | "latest" ) "(" qualified_name [ "," ] ")" ;
+secret_expr    = "secret" "(" STRING [ "," ] ")" ;
+(* [Parse] A following ( starts a call unless it begins the next positional
+   column pattern followed by =. A version belongs to the reference or call
+   before it. An invocation option follows ( or a comma inside the call. *)
+
+arg_list       = ( args [ call_tail ] | row_options ) [ "," ] ;
+args           = expr { "," expr } { "," keyword_arg }
+               | keyword_arg { "," keyword_arg } ;
+keyword_arg    = IDENT "=" expr ;
+call_tail      = "," row_options
+               | "group" "by" column { "," column } [ "," grouped_options ]
+               | ( "group" "all" | "cogroup" cogroup_spec ) [ "," common_options ] ;
+cogroup_spec   = "all" | "by" equality { "and" equality } ;
+column         = NAME "." IDENT { "." IDENT } ;
+equality       = column "==" column { "==" column } ;
+
+(* A call has at most one partition or batching option. It may precede,
+   follow or separate the key and order options. Only a fixed window
+   can accompany group by. Global scopes and cogroups allow neither. *)
+row_options    = grouped_options
+               | row_only [ "," common_options ] | common_options "," row_only
+               | key_option "," row_only "," order_option
+               | order_option "," row_only "," key_option ;
+row_only       = "@" "batch" "<=" positive_int | "@" "ranks" "=" positive_int ;
+grouped_options = common_options
+               | window [ "," common_options ] | common_options "," window
+               | key_option "," window "," order_option
+               | order_option "," window "," key_option ;
+window         = "@" "batch" "=" positive_int ;
+common_options = key_option [ "," order_option ] | order_option [ "," key_option ] ;
+key_option     = "@" "key" "=" emitted_key ;
+order_option   = "@" "order" "=" order_value ;
+emitted_key    = STRING | "[" STRING { "," STRING } [ "," ] "]" ;
+order_value    = STRING ;  (* [Parse] Decodes to "input" or "ready". *)
+(* [Parse] Keyword names are unique. Unprefixed key, order, batch and ranks
+   are ordinary keyword names. Emitted key strings are nonempty and pairwise
+   distinct. After group by, a comma followed by a qualified column continues
+   the key. A comma followed by @ starts the options.
+   [Check] Constructors and graph macros take plain arguments.
+   Each file input takes exactly one argument evaluating to a string.
+   Grouping, window, vector, rank, key and order compatibility depends on
+   the driving domains, leaf signature and result ports. *)
+
+(* SQL — syntax/lexer.rs, query/template.rs and query.rs *)
+
+sql_lit        = "sql" sql_template ;
+sql_template   = "`" { SQL_TEXT | splice } "`" ;
+SQL_TEXT       = ? nonempty SQL text up to the next active splice or closing backtick ? ;
+splice         = "${" splice_value "}" ;
+splice_value   = STRING | [ "-" ] NUMBER | IDENT { "." IDENT } ;
+(* The outer lexer scans a single backtick token. A backslash skips the
+   following character for delimiter detection. SQL quoting cannot protect
+   an unescaped backtick from the outer lexer. Preserve the enclosed text.
+   The GenericDialect tokenizer recognizes a splice only at a $ placeholder
+   immediately followed by {. Quoted SQL text and comments remain SQL_TEXT.
+   Inside a splice use pipeline trivia and tokens. A lone true, false or none
+   denotes a literal. Other identifier paths must resolve to bindings.
+   [Check] Require exactly one read-only SELECT, optionally with nonrecursive
+   CTEs. Reject set operations, UNNEST, LATERAL and standalone VALUES.
+   Resolve relations, scalar substitutions and the output schema as described
+   in language.md under SQL and historical references. *)
+
+(* Tuning — syntax/parser.rs, tune.rs and tune/rules.rs *)
+
+tune_stmt      = "tune" ( "*" | wildcard_path { "," wildcard_path } )
+                 "{" tune_field { tune_field } "}" ;
+tune_field     = tune_key "=" expr [ "," ] ;
+tune_key       = "batch" | "replicas" | "concurrency" | "retries" | "timeout"
+               | "profile" | "cpu" | "ram" | "disk" | "gpus" | "vram"
+               | "cost_per_1k_rows" | "persist" | "keep_checkpoints" ;
+(* [Check] The parser reads IDENT for tune_key. Resolve the targets and
+   require a supported key, constant value and compatible target.
+   batch, replicas, concurrency, retries and keep_checkpoints take positive
+   u32 values. memory takes positive u64 bytes. timeout takes positive
+   seconds and cost_per_1k_rows a nonnegative number. profile is a nonblank
+   string, and persist is "temp", "auto", "store" or "disk". *)
+
+(* Parser-only forms — syntax.rs::parse
+   To model the Rust source parser before compilation, replace these five
+   productions together. Keep the [Parse] conditions outside SQL.
+
+   constructor  = expr ;
+   tune_key     = IDENT ;
+   writer       = "..." expr ;
+   list_lit     = ( "[" [ [ "..." ] expr { "," [ "..." ] expr } [ "," ] ] "]" ) - spread_lit ;
+   sql_template = "`" { backslash ? any Unicode scalar ? | ? any scalar except backslash or backtick ? } "`" ;
+
+   The subtraction routes every nonempty all-spread list through shared_spread
+   even in this mode. A mixed list still cannot take a marked pick. For example,
+   [...load()] parses but fails the table writer check. Similarly, pick can be
+   an identifier in a tune block but fails the supported-key check. The SQL
+   scanner and validator check the template contents after the outer parse. *)
+
+(* Parser limits — syntax/expr.rs
+   At most 64 active binary-expression parses, 128 binary operators per
+   precedence-climbing invocation, 64 version suffixes per reference and
+   128 postfix steps per postfix parse. Adjacent extend blocks count as one
+   step. Parentheses, argument values and nested bodies re-enter the parser. *)

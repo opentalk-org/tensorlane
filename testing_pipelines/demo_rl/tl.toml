@@ -1,0 +1,68 @@
+[project]
+branch = "main"
+
+[run.demo]
+targets = [
+  "pipeline.tlane:report",
+  "pipeline.tlane:hard_prompts",
+  "pipeline.tlane:final_ckpt",
+  "pipeline.tlane:metrics",
+  "pipeline.tlane:rollouts",
+  "data.tlane:gold_eval",
+  "data.tlane:qc_summary",
+]
+
+[run.data_prep]
+targets = [
+  "data.tlane:raw_sources",
+  "data.tlane:audio_clips",
+  "data.tlane:curated_clips",
+  "data.tlane:high_snr_clips",
+  "data.tlane:qc_summary",
+]
+
+[run.sft]
+targets = [
+  "data.tlane:raw_sources",
+  "data.tlane:audio_clips",
+  "data.tlane:curated_clips",
+  "data.tlane:high_snr_clips",
+  "pipeline.tlane:sft_samples",
+  "pipeline.tlane:sft_batches",
+  "pipeline.tlane:sft_runs",
+  "pipeline.tlane:sft_metrics",
+  "pipeline.tlane:base_ckpts",
+]
+
+[run.rl_online]
+targets = [
+  "pipeline.tlane:base_ckpts",
+  "pipeline.tlane:hard_prompts",
+  "pipeline.tlane:rollouts",
+  "pipeline.tlane:rl_batches",
+  "pipeline.tlane:ckpts",
+  "pipeline.tlane:metrics",
+  "pipeline.tlane:final_ckpt",
+  "pipeline.tlane:report",
+  "data.tlane:eval_delta",
+]
+
+[run.eval_snapshot]
+branch = "eval-v1"
+targets = ["data.tlane:gold_eval", "data.tlane:eval_delta"]
+
+[app.inspector]
+entry = "apps/inspector/app.py"
+read = [
+  "data.tlane:gold_eval",
+  "data.tlane:high_snr_clips",
+  "pipeline.tlane:metrics",
+  "pipeline.tlane:rollouts",
+  "pipeline.tlane:hard_prompts",
+]
+actors = ["pipeline.tlane:reward_actor"]
+allowed_origins = ["http://127.0.0.1:8080"]
+
+[app.playground]
+entry = "apps/playground/app.py"
+read = ["pipeline.tlane:rollouts"]

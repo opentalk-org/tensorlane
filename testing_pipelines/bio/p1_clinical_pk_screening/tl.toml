@@ -1,0 +1,18 @@
+[project]
+branch = "main"
+
+[run.demo]
+targets = [
+  "pipeline.tlane:lab_draws",
+  "pipeline.tlane:arm_summary",
+]
+
+[run.p1_proto_initial]
+targets = [
+  "pipeline.tlane:lab_draws",
+]
+
+[run.p1_fixed_overwrite]
+targets = [
+  "pipeline.tlane:lab_draws.clearance_l_h",
+]
