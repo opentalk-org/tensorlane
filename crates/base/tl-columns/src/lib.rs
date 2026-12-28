@@ -21,7 +21,10 @@ pub use batches::{
 };
 
 // Blob descriptors inside columns, and which types may hold them.
-pub use descriptors::{Descriptors, blob_descriptor, blob_leaves, visible_blobs, walk_blobs};
+pub use descriptors::{
+    BlobHint, Descriptors, blob_descriptor, blob_leaves, read_blob_hint, visible_blobs, walk_blobs,
+    write_blob_hint,
+};
 pub use layout::{
     HoldBlob, common_field, common_layout, common_schema, concat_pages, describe_blobs, has_blob_descriptors,
     has_inline_blobs, has_promotable_values, mixes_blobs, rebind, rebind_type,

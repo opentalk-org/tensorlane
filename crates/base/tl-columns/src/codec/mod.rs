@@ -1,6 +1,5 @@
-use crate::descriptors::{Descriptors, logical};
-use arrow_array::{Array, ArrayRef, Float64Array, RecordBatch, cast::AsArray, types::Float64Type};
-use arrow_row::{RowConverter, SortField};
+//! One Arrow column as a self-described Lance file.
+use arrow_array::{Array, ArrayRef, RecordBatch, cast::AsArray, new_empty_array};
 use arrow_schema::{DataType as D, Field, Schema, TimeUnit};
 use bytes::Bytes;
 use lance_core::datatypes::Schema as LanceSchema;
@@ -8,24 +7,23 @@ use lance_encoding::{
     decoder::{DecoderPlugins, EncodedBatchLayout, FilterExpression, decode_batch},
     encoder::{EncodedBatch, EncodingOptions, encode_batch},
 };
-use lance_file::{
-    reader::EncodedBatchReaderExt,
-    versions::{v2_0, v2_1},
-};
-use std::sync::Arc;
-use tl_core::{Digest, Error, Hash, Result, invalid};
+use lance_file::{reader::EncodedBatchReaderExt, versions::v2_1};
+use std::{collections::HashMap, sync::Arc};
+use tl_core::{Error, Result, invalid};
 use tl_graph::TypeSpec;
-use tl_run::ArtifactId;
-
-#[cfg(test)]
-#[path = "../tests/records.rs"]
-mod records;
 
 pub(crate) mod check;
+mod dense;
+mod hash;
 // The record tests check type compatibility directly.
 #[cfg(test)]
 use check::compatible;
 pub(crate) use check::tensor_type;
+pub use hash::{column_id, hash_rows, mark_changes};
+
+#[cfg(test)]
+#[path = "../tests/records.rs"]
+mod records;
 
 fn failure(e: impl std::fmt::Display) -> Error {
     Error::Runtime(format!("column codec {e}"))
@@ -79,59 +77,58 @@ pub(crate) fn align(batch: &mut EncodedBatch) -> Result<()> {
 }
 
 pub async fn encode_column(array: ArrayRef) -> Result<Bytes> {
-    // Lance 2.0 stores struct children but cannot represent a null struct.
-    // Structural pages retain the definition levels of every enclosing value.
-    let mut ty = array.data_type();
-    while let D::List(item) = ty {
-        ty = item.data_type();
-    }
-    let structural = matches!(ty, D::Struct(_));
     // Lance decodes every nested child as nullable. Record the declared
     // flags so a stored tensor or list keeps its canonical, hashed type.
     let mut flags = String::new();
     nullability(array.data_type(), &mut flags);
-    let field = Field::new("v", array.data_type().clone(), true)
-        .with_metadata([(NULLABILITY.to_owned(), flags)].into());
+    // Lance moves the nulls of a tensor row out of the array, and then rejects
+    // null elements they were hiding in a non-null child. Relax only when needed.
+    let array = if flags.contains('0') {
+        let relaxed = restore(array.data_type(), &mut "1".repeat(flags.len()).chars())
+            .ok_or_else(|| failure("invalid nested type"))?;
+        retype(&array, &relaxed)?
+    } else {
+        array
+    };
+    let mut metadata = HashMap::from([(NULLABILITY.to_owned(), flags)]);
+    if dense::is_dense(&array) {
+        metadata.extend(dense::RAW.map(|(key, value)| (key.to_owned(), value.to_owned())));
+    }
+    let field = Field::new("v", array.data_type().clone(), true).with_metadata(metadata);
     let batch = RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![array]).map_err(failure)?;
     let schema = Arc::new(LanceSchema::try_from(batch.schema().as_ref()).map_err(failure)?);
-    let strategy =
-        if structural { v2_1::encoding_strategy(Default::default()) } else { v2_0::encoding_strategy() };
+    let strategy = v2_1::encoding_strategy(Default::default());
     let mut encoded = encode_batch(&batch, schema, strategy.as_ref(), &EncodingOptions::default())
         .await
         .map_err(failure)?;
-    if structural {
-        align(&mut encoded)?;
-        v2_1::encode_self_described_batch(&encoded)
-    } else {
-        v2_0::encode_self_described_batch(&encoded)
-    }
-    .map_err(failure)
+    align(&mut encoded)?;
+    v2_1::encode_self_described_batch(&encoded).map_err(failure)
 }
-async fn lance_batch(bytes: Bytes) -> Result<RecordBatch> {
-    let encoded = EncodedBatch::try_from_self_described_lance(bytes).map_err(failure)?;
-    decode_batch(
-        &encoded,
-        &FilterExpression::no_filter(),
-        Arc::<DecoderPlugins>::default(),
-        true,
-        if encoded.page_table.first().is_some_and(|c| c.is_structural()) {
-            EncodedBatchLayout::Structural
-        } else {
-            EncodedBatchLayout::Array
-        },
-        None,
-    )
-    .await
-    .map_err(failure)
+
+async fn lance_batch(encoded: &EncodedBatch) -> Result<RecordBatch> {
+    // Columns written before every column moved to v2.1 use the v2.0 layout.
+    let layout = if encoded.page_table.is_empty() || encoded.page_table.iter().any(|c| c.is_structural()) {
+        EncodedBatchLayout::Structural
+    } else {
+        EncodedBatchLayout::Array
+    };
+    let plugins = Arc::<DecoderPlugins>::default();
+    decode_batch(encoded, &FilterExpression::no_filter(), plugins, true, layout, None).await.map_err(failure)
 }
 
 pub async fn decode_column(bytes: Bytes) -> Result<ArrayRef> {
-    let batch = lance_batch(bytes).await?;
-    if batch.num_columns() != 1 {
-        return Err(invalid("expected one Lance column"));
-    }
-    let array = batch.column(0).clone();
-    let Some(flags) = batch.schema().field(0).metadata().get(NULLABILITY).cloned() else { return Ok(array) };
+    let encoded = EncodedBatch::try_from_self_described_lance(bytes).map_err(failure)?;
+    let schema = Schema::from(encoded.schema.as_ref());
+    let [field] = schema.fields().as_ref() else { return Err(invalid("expected one Lance column")) };
+    let array = if encoded.num_rows == 0 {
+        // Lance panics when asked for zero rows.
+        new_empty_array(field.data_type())
+    } else if let Some(array) = dense::decode(&encoded, field.data_type())? {
+        array
+    } else {
+        lance_batch(&encoded).await?.column(0).clone()
+    };
+    let Some(flags) = field.metadata().get(NULLABILITY) else { return Ok(array) };
     let mut flags = flags.chars();
     let declared =
         restore(array.data_type(), &mut flags).ok_or_else(|| invalid("invalid stored nullability"))?;
@@ -168,7 +165,14 @@ fn retype(array: &ArrayRef, ty: &D) -> Result<ArrayRef> {
             let list = array.as_fixed_size_list();
             let values = retype(list.values(), f.data_type())?;
             Arc::new(
-                FixedSizeListArray::try_new(f.clone(), *n, values, list.nulls().cloned()).map_err(failure)?,
+                FixedSizeListArray::try_new_with_length(
+                    f.clone(),
+                    *n,
+                    values,
+                    list.nulls().cloned(),
+                    list.len(),
+                )
+                .map_err(failure)?,
             )
         }
         D::Struct(fields) => {
@@ -215,83 +219,18 @@ fn restore(ty: &D, flags: &mut std::str::Chars<'_>) -> Option<D> {
     })
 }
 
-// Version the canonical typed row encoding separately from the Lance encoding.
-// Numeric zeros are normalized only when hashing grouping/primary keys.
-pub fn column_id(array: &ArrayRef) -> Result<ArtifactId> {
-    if let Some(descriptors) = Descriptors::from(array) {
-        return Ok(descriptors.column());
-    }
-    let normalized = logical(array);
-    let array = normalized.as_ref().unwrap_or(array);
-    let mut digest = Digest::new("column-arrow-row-59");
-    digest.add(format!("{:?}", array.data_type()).as_bytes());
-    let converter = RowConverter::new(vec![SortField::new(array.data_type().clone())]).map_err(failure)?;
-    let rows = converter.convert_columns(std::slice::from_ref(array)).map_err(failure)?;
-    for row in rows.iter() {
-        digest.add(row.as_ref())
-    }
-    Ok(ArtifactId(digest.finish()))
-}
-pub fn hash_rows(arrays: &[ArrayRef]) -> Result<Vec<Hash>> {
-    if arrays.is_empty() {
-        return Ok(vec![]);
-    }
-    let mut cols = Vec::new();
-    for a in arrays {
-        if a.null_count() > 0 {
-            return Err(invalid("null key"));
-        }
-        if a.data_type() != &D::Float64 {
-            cols.push(a.clone());
-            continue;
-        }
-        let vals = a.as_primitive::<Float64Type>().values();
-        if vals.iter().any(|v| !v.is_finite()) {
-            return Err(invalid("non-finite key"));
-        }
-        cols.push(Arc::new(Float64Array::from_iter_values(
-            vals.iter().map(|&v| if v == 0. { 0. } else { v }),
-        )));
-    }
-    let fields = cols.iter().map(|a| SortField::new(a.data_type().clone())).collect();
-    let converter = RowConverter::new(fields).map_err(failure)?;
-    let rows = converter.convert_columns(&cols).map_err(failure)?;
-    let mut key = String::new();
-    for c in cols {
-        // Stored timestamps have no zone and worker output names UTC. Both
-        // are the same instants, so they must be the same keys.
-        let ty = match c.data_type() {
-            D::Timestamp(unit, _) => D::Timestamp(*unit, None),
-            ty => ty.clone(),
-        };
-        key.push_str(&format!("{ty:?};"))
-    }
-    Ok(rows.iter().map(|r| tl_core::digest("key-arrow-row-59", [key.as_bytes(), r.as_ref()])).collect())
-}
-
-/// Compare logical values at the selected positions. Preserve float bits,
-/// compare nulls by validity and ignore replaceable blob location hints.
-pub fn mark_changes(old: &ArrayRef, new: &ArrayRef, positions: &[u64], changed: &mut [bool]) -> bool {
-    let descriptors = Descriptors::from(old).zip(Descriptors::from(new));
-    let data = |array: &ArrayRef| {
-        let normalized = if descriptors.is_none() { logical(array) } else { None };
-        normalized.as_ref().unwrap_or(array).to_data()
-    };
-    let left = data(old);
-    let right = data(new);
-    let mut any = false;
-    for (n, &pos) in positions.iter().enumerate() {
-        let i = pos as usize;
-        let differs = match descriptors {
-            Some((a, b)) => !a.same(i, b, n),
-            _ => left.slice(i, 1) != right.slice(n, 1),
-        };
-        changed[n] |= differs;
-        any |= differs;
-    }
-    any
-}
-
 #[cfg(test)]
 #[path = "../tests/tensors.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../tests/storage.rs"]
+mod storage;
+
+#[cfg(test)]
+#[path = "../tests/identity.rs"]
+mod identity;
+
+#[cfg(test)]
+#[path = "../tests/speed.rs"]
+mod speed;

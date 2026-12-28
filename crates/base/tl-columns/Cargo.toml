@@ -9,6 +9,7 @@ tl-core.workspace = true
 tl-graph.workspace = true
 tl-run.workspace = true
 arrow-array.workspace = true
+arrow-buffer = "59"
 blake3.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 lance-file = "15"
@@ -21,5 +22,4 @@ base64 = "0.22"
 bytes = "1"
 chrono = { version = "0.4", default-features = false }
 [dev-dependencies]
-arrow-buffer = "59"
 tokio = { version = "1", features = ["rt", "macros"] }

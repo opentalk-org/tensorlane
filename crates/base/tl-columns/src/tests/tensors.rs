@@ -69,7 +69,7 @@ fn null_lists_mask_dense_tensors_without_hiding_adjacent_errors() -> Result<()> 
 // elements, or a union of stored and live rows fails to concatenate.
 #[tokio::test]
 async fn stored_tensors_keep_the_canonical_layout() -> Result<()> {
-    use arrow_array::Float32Array;
+    use arrow_array::{Float32Array, Float64Array};
     for args in [vec!["f32".to_owned(), "4".to_owned()], vec![]] {
         let ty = tensor_type(&args)?;
         let array: ArrayRef = match &ty {

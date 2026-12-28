@@ -5,9 +5,20 @@ edition.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+blake3.workspace = true
 bytes.workspace = true
+crc32fast = "1"
 futures-core.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+rustix = { version = "1", features = ["fs"] }
+tempfile = "3"
 tl-core.workspace = true
 tl-objects.workspace = true
 tl-run.workspace = true
 tl-types.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+uuid = { version = "1", features = ["v7"] }
+
+[dev-dependencies]
+fastrand = "2"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

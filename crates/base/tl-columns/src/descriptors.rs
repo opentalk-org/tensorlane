@@ -1,8 +1,11 @@
 //! Blob locations are advisory. Logical values and reverse links must
 //! ignore those bytes, list padding and children of null lists.
-use arrow_array::{Array, ArrayRef, FixedSizeBinaryArray, ListArray, StructArray, cast::AsArray};
+use arrow_array::{
+    Array, ArrayRef, FixedSizeBinaryArray, FixedSizeListArray, LargeListArray, ListArray, StructArray,
+    cast::AsArray,
+};
 use std::sync::Arc;
-use tl_core::Digest;
+use tl_core::{Digest, Result, invalid};
 use tl_run::ArtifactId;
 
 pub fn blob_descriptor(value: &[u8]) -> [u8; 52] {
@@ -10,6 +13,56 @@ pub fn blob_descriptor(value: &[u8]) -> [u8; 52] {
     id[..32].copy_from_slice(blake3::hash(value).as_bytes());
     id[44..].copy_from_slice(&(value.len() as u64).to_le_bytes());
     id
+}
+
+/// Where a blob was last stored, kept in bytes `[32..44]` of its descriptor.
+/// `origin_idx` and `scope_idx` index the tables of the enclosing commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlobHint {
+    /// Not stored yet, all bytes zero.
+    Pending,
+    /// `pack_tag` holds the low 16 bits of the pack ID.
+    Packed { origin_idx: u16, scope_idx: u16, offset: u32, pack_tag: u16 },
+    /// `generation` names the object and fits in 48 bits.
+    Standalone { origin_idx: u16, scope_idx: u16, generation: u64 },
+}
+
+/// Read the location hint. Fails on bytes that `write_blob_hint` never
+/// produces, for which the caller has to look up the blob by its hash.
+pub fn read_blob_hint(descriptor: &[u8; 52]) -> Result<BlobHint> {
+    let index = |at: usize| u16::from_le_bytes([descriptor[at], descriptor[at + 1]]);
+    let (origin_idx, scope_idx) = (index(34), index(36));
+    let mut payload = [0; 8];
+    payload[..6].copy_from_slice(&descriptor[38..44]);
+    let payload = u64::from_le_bytes(payload);
+    match (descriptor[32], descriptor[33]) {
+        (0, 0) if (origin_idx, scope_idx, payload) == (0, 0, 0) => Ok(BlobHint::Pending),
+        (1, 0) => {
+            let (offset, pack_tag) = (payload as u32, (payload >> 32) as u16);
+            Ok(BlobHint::Packed { origin_idx, scope_idx, offset, pack_tag })
+        }
+        (2, 0) if payload != 0 => Ok(BlobHint::Standalone { origin_idx, scope_idx, generation: payload }),
+        _ => Err(invalid("unknown blob location hint")),
+    }
+}
+
+/// Replace the location hint and leave the blob's hash and length alone.
+pub fn write_blob_hint(descriptor: &mut [u8; 52], hint: BlobHint) -> Result<()> {
+    let (tag, origin_idx, scope_idx, payload) = match hint {
+        BlobHint::Pending => (0, 0, 0, 0),
+        BlobHint::Packed { origin_idx, scope_idx, offset, pack_tag } => {
+            (1, origin_idx, scope_idx, u64::from(pack_tag) << 32 | u64::from(offset))
+        }
+        BlobHint::Standalone { generation, .. } if generation == 0 || generation >> 48 != 0 => {
+            return Err(invalid("standalone blob generation must be 1..(1 << 48)"));
+        }
+        BlobHint::Standalone { origin_idx, scope_idx, generation } => (2, origin_idx, scope_idx, generation),
+    };
+    descriptor[32..34].copy_from_slice(&[tag, 0]);
+    descriptor[34..36].copy_from_slice(&u16::to_le_bytes(origin_idx));
+    descriptor[36..38].copy_from_slice(&u16::to_le_bytes(scope_idx));
+    descriptor[38..44].copy_from_slice(&payload.to_le_bytes()[..6]);
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -97,6 +150,22 @@ pub fn walk_blobs<'a>(
         let (field, offsets, _, nulls) = list.clone().into_parts();
         return Some(Arc::new(ListArray::new(field, offsets, next, nulls)));
     }
+    if let Some(list) = array.as_list_opt::<i64>() {
+        parents.push(array);
+        let next = walk_blobs(list.values(), parents, visit);
+        parents.pop();
+        let next = next?;
+        let (field, offsets, _, nulls) = list.clone().into_parts();
+        return Some(Arc::new(LargeListArray::new(field, offsets, next, nulls)));
+    }
+    if let Some(list) = array.as_fixed_size_list_opt() {
+        parents.push(array);
+        let next = walk_blobs(list.values(), parents, visit);
+        parents.pop();
+        let next = next?;
+        let (field, size, _, nulls) = list.clone().into_parts();
+        return Some(Arc::new(FixedSizeListArray::new(field, size, next, nulls)));
+    }
     let record = array.as_struct_opt()?;
     parents.push(array);
     let mut updated = None;
@@ -125,6 +194,12 @@ pub fn blob_leaves(array: &ArrayRef) -> Vec<(&FixedSizeBinaryArray, Indices<'_>)
             if let Some(list) = parent.as_list_opt::<i32>() {
                 let offsets = list.value_offsets();
                 rows = Box::new(rows.flat_map(move |i| offsets[i] as usize..offsets[i + 1] as usize));
+            } else if let Some(list) = parent.as_list_opt::<i64>() {
+                let offsets = list.value_offsets();
+                rows = Box::new(rows.flat_map(move |i| offsets[i] as usize..offsets[i + 1] as usize));
+            } else if let Some(list) = parent.as_fixed_size_list_opt() {
+                let width = list.value_length() as usize;
+                rows = Box::new(rows.flat_map(move |i| i * width..(i + 1) * width));
             }
         }
         if values.null_count() > 0 {
@@ -151,3 +226,7 @@ pub(crate) fn logical(array: &ArrayRef) -> Option<ArrayRef> {
         Some(bytes)
     })
 }
+
+#[cfg(test)]
+#[path = "tests/hints.rs"]
+mod tests;

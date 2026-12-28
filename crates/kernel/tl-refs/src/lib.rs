@@ -1,10 +1,17 @@
 //! Atomic CAS ref pointers and disposable KV acceleration (`ObjectRefs` default, optional 3-table `PostgresRefs`).
 #![forbid(unsafe_code)]
 
+mod cbor;
+mod object;
+mod postgres;
+
 use async_trait::async_trait;
 use bytes::Bytes;
 use tl_core::{Result, raw_hash};
 use tl_types::CasToken;
+
+pub use object::ObjectRefs;
+pub use postgres::{PostgresRefs, PostgresRefsConfig};
 
 /// Current state of one ref key, including its `CasToken` even on tombstones (`body: None`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -19,6 +26,8 @@ pub struct RefState {
 pub struct RefListEntry {
     pub key: String,
     pub state: RefState,
+    /// When the ref was last written, by the clock of the store or database that holds it.
+    pub modified_ms: u64,
 }
 
 /// Selectable refs backend (identical immutable payload layout under both).
@@ -26,13 +35,6 @@ pub struct RefListEntry {
 pub enum RefsBackend {
     Object,
     Postgres,
-}
-
-/// Connection pool settings for the optional 3-table `PostgresRefs` backend.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PostgresRefsConfig {
-    pub url: String,
-    pub max_conns: u32,
 }
 
 /// Atomic Compare-And-Swap ref store plus disposable KV cache probes.
@@ -43,6 +45,7 @@ pub trait Refs: Send + Sync {
     async fn cas(&self, key: &str, expected: Option<&CasToken>, value: Option<Bytes>) -> Result<bool>;
     /// Paginated listing over live refs (tombstones filtered by default).
     async fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<Vec<RefListEntry>>;
+    /// Probe the disposable acceleration cache. Any entry may be missing.
     async fn batch_get(&self, keys: &[&str]) -> Result<Vec<Option<Bytes>>>;
     async fn batch_put(&self, entries: &[(&str, Bytes)]) -> Result<()>;
 }

@@ -39,6 +39,13 @@ impl Objects for MemObjects {
         }))
     }
 
+    async fn get(&self, key: &str) -> Result<Option<(Bytes, CasToken)>> {
+        *self.gets.lock().unwrap() += 1;
+        let map = self.inner.lock().unwrap();
+        let token = |ver: &u64| CasToken { etag: format!("v{ver}"), provider_gen: Some(ver.to_string()) };
+        Ok(map.get(key).map(|(data, ver, _)| (data.clone(), token(ver))))
+    }
+
     async fn get_ranges(
         &self,
         key: &str,
@@ -162,7 +169,7 @@ impl Refs for MemRefs {
                 s.body.is_some() && k.starts_with(prefix) && after.is_none_or(|a| k.as_str() > a)
             })
             .take(limit)
-            .map(|(k, s)| RefListEntry { key: k.clone(), state: s.clone() })
+            .map(|(k, s)| RefListEntry { key: k.clone(), state: s.clone(), modified_ms: 0 })
             .collect())
     }
 

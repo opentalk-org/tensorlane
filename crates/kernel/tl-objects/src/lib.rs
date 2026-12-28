@@ -1,25 +1,69 @@
 //! Domain-agnostic immutable object I/O and multi-bucket routing (`LocalObjects`, `S3Objects`, `ObjectRouter`).
 #![forbid(unsafe_code)]
 
+mod keys;
+mod local;
+mod pieces;
+mod ranges;
+mod s3;
+
 use std::ops::Range;
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_core::Stream;
-use tl_core::{Error, Map, Result, raw_hash};
-use tl_run::StoreId;
+use futures_util::stream;
+use tl_core::{Error, Map, Result, raw_hash, runtime};
 use tl_types::{CasToken, OriginId};
+
+use self::pieces::Pieces;
+
+pub use aws_credential_types::Credentials;
+pub use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider};
+pub use keys::{check_key, check_prefix};
+pub use local::{LocalObjects, LocalObjectsConfig};
+pub use ranges::{RangePlan, coalesce_ranges};
+pub use s3::{Provider, S3Objects, S3ObjectsConfig};
 
 /// Stream of immutable byte chunks.
 pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>;
 
-/// Write payload: buffered bytes (`<= 32 MiB`) or streaming multipart (`> 32 MiB`).
+/// Write payload: buffered bytes or a stream of exactly `len` bytes. Cloud stores upload either as
+/// one PUT up to 32 MiB and as multipart above.
 pub enum Payload {
     Bytes(Bytes),
     Stream { len: u64, stream: ByteStream },
+}
+
+impl Payload {
+    pub(crate) fn len(&self) -> u64 {
+        match self {
+            Self::Bytes(data) => data.len() as u64,
+            Self::Stream { len, .. } => *len,
+        }
+    }
+
+    pub(crate) fn into_stream(self) -> ByteStream {
+        match self {
+            Self::Bytes(data) => Box::pin(stream::iter([Ok(data)])),
+            Self::Stream { stream, .. } => stream,
+        }
+    }
+
+    /// Buffer the whole payload, or fail if a stream does not have its declared length.
+    pub(crate) async fn into_bytes(self) -> Result<Bytes> {
+        match self {
+            Self::Bytes(data) => Ok(data),
+            Self::Stream { len, stream } => {
+                let mut pieces = Pieces::new(stream);
+                let data = pieces.take(usize::try_from(len).map_err(runtime)?).await?;
+                pieces.finish().await?;
+                Ok(data)
+            }
+        }
+    }
 }
 
 /// Object head metadata returned by `Objects::head`.
@@ -37,45 +81,39 @@ pub struct ObjectEntry {
     pub modified_ms: u64,
 }
 
-/// Local disk store configuration (`LocalObjects`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LocalObjectsConfig {
-    pub root: PathBuf,
-    pub lock_dir: PathBuf,
-    pub store_id: StoreId,
-}
-
-/// Cloud S3/R2/GCS HTTP/2 client configuration (`S3Objects`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct S3ObjectsConfig {
-    pub endpoint: String,
-    pub bucket: String,
-    pub prefix: String,
-    pub region: String,
-    pub max_streams: usize,
-}
-
 /// Immutable byte storage with conditional writes and server-clock reads.
+///
+/// Reads of a missing key fail with `NotFound`, reads whose `if_match` no longer holds with `PlanStale`.
+/// Pass `if_match` to read several ranges of a mutable object from one version.
 #[async_trait]
 pub trait Objects: Send + Sync {
     async fn head(&self, key: &str) -> Result<Option<ObjectMeta>>;
+    /// Read a small object together with its token in a single request.
+    async fn get(&self, key: &str) -> Result<Option<(Bytes, CasToken)>>;
     async fn get_ranges(
         &self,
         key: &str,
         ranges: &[Range<u64>],
         if_match: Option<&CasToken>,
     ) -> Result<Vec<Bytes>>;
+    /// Stream `range`, or the whole object. An empty range only checks the version.
     async fn get_stream(
         &self,
         key: &str,
         range: Option<Range<u64>>,
         if_match: Option<&CasToken>,
     ) -> Result<ByteStream>;
+    /// Unconditional write. Never mix with conditional writes on the same key.
     async fn put(&self, key: &str, data: Payload) -> Result<CasToken>;
+    /// Create `key`, or return `None` when it already exists. After a lost reply both conditional writes
+    /// can also return `None` for a write that took effect, so read the key again before deciding.
     async fn put_if_absent(&self, key: &str, data: Bytes) -> Result<Option<CasToken>>;
+    /// Replace the version `expected`, or return `None` when it is no longer current.
     async fn put_if_match(&self, key: &str, expected: &CasToken, data: Bytes) -> Result<Option<CasToken>>;
-    /// Delete up to 1,000 keys per call (S3/R2 batch delete with `Content-MD5`).
+    /// Delete any number of keys (cloud stores send 1,000 per request with `Content-MD5`). Returns how
+    /// many are now absent, which includes keys that never existed because S3 cannot tell them apart.
     async fn delete_batch(&self, keys: &[String]) -> Result<u64>;
+    /// Up to `limit` keys after `after` in byte order. Fewer than `limit` entries end the listing.
     async fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<Vec<ObjectEntry>>;
     /// Authoritative provider clock (HTTP `Date`) for clock-skew-safe fenced TTL GC.
     async fn server_time_ms(&self) -> Result<u64>;

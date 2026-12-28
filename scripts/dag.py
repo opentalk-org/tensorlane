@@ -22,8 +22,8 @@ allowed = {
     "tl-lang": {"tl-core", "tl-graph", "tl-source", "tl-syntax", "tl-leaf"},
     "tl-lsp": {"tl-core", "tl-graph", "tl-source", "tl-syntax", "tl-leaf", "tl-lang"},
     # kernel/
-    "tl-objects": {"tl-core", "tl-run", "tl-types"},
-    "tl-refs": {"tl-core", "tl-run", "tl-types", "tl-objects"},
+    "tl-objects": {"tl-core", "tl-types"},
+    "tl-refs": {"tl-core", "tl-types", "tl-objects"},
     "tl-storage": {"tl-core", "tl-run", "tl-types", "tl-objects"},
     # engine/
     "tl-tables": {"tl-core", "tl-run", "tl-graph", "tl-columns", "tl-types", "tl-objects", "tl-refs", "tl-storage"},

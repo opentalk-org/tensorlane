@@ -181,7 +181,7 @@ impl Tables for Harness {
         let ptr = self.tree_update(base.row_tree_root.as_ref(), &[]).await?;
         Ok(TableRoot { row_tree_root: Some(ptr), rows: base.rows + ops.len() as u64, ..base.clone() })
     }
-    fn project(&self, table: &TableRoot, columns: &[usize]) -> Result<TableRoot> {
+    async fn project(&self, table: &TableRoot, columns: &[usize]) -> Result<TableRoot> {
         let mut projected = table.clone();
         projected.col_tree_roots.retain(|idx, _| columns.contains(idx));
         Ok(projected)

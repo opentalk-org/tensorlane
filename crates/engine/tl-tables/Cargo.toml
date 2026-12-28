@@ -4,10 +4,19 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+arrow-arith = "59"
 arrow-array.workspace = true
+arrow-cast = "59"
+arrow-ord = "59"
+arrow-schema = "59"
+arrow-select = "59"
 async-trait.workspace = true
+blake3.workspace = true
 bytes.workspace = true
 futures-core.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+serde.workspace = true
+sqlparser = { version = "0.62", default-features = false, features = ["std"] }
 tl-columns.workspace = true
 tl-core.workspace = true
 tl-graph.workspace = true
@@ -16,3 +25,9 @@ tl-refs.workspace = true
 tl-run.workspace = true
 tl-storage.workspace = true
 tl-types.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+uuid = { version = "1", features = ["v7"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

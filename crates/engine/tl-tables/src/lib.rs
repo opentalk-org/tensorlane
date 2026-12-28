@@ -1,6 +1,22 @@
 //! Columnar CoW B+Tree tables, edits, overlays, value reuse, chosen-data sharing, and fenced TTL GC.
 #![forbid(unsafe_code)]
 
+mod blobs;
+mod blocks;
+mod cbor;
+mod commit;
+mod edit;
+mod filter;
+mod gc;
+mod manifest;
+mod reuse;
+mod scan;
+mod share;
+mod store;
+mod transfer;
+mod walk;
+mod write;
+
 use std::ops::Range;
 use std::pin::Pin;
 
@@ -15,6 +31,16 @@ use tl_types::{
     CasToken, Commit, Extent, GcMode, GcReport, OriginId, OverlaySlice, RawHash, ReadSet, ShareSpec,
     TableRoot, TargetKey,
 };
+
+pub use blobs::{BlobRefs, BlobValue};
+pub use cbor::{decode_cbor, encode_cbor};
+pub use commit::{CommitRef, HeadRef, table_version};
+pub use edit::overlay::Replacement;
+pub use gc::GitRef;
+pub use reuse::CacheRef;
+pub use share::ShareRef;
+pub use store::TableStore;
+pub use write::WriteContext;
 
 /// Stream of decoded Arrow record batches.
 pub type BatchStream = Pin<Box<dyn Stream<Item = Result<RecordBatch>> + Send>>;
@@ -113,7 +139,7 @@ pub trait Tables: Send + Sync {
     async fn edit_table(&self, base: &TableRoot, schema: &[Field], ops: &[EditOp]) -> Result<TableRoot>;
 
     /// Zero-copy column selection composing `col_tree_roots` and `blob_refs_roots`.
-    fn project(&self, table: &TableRoot, columns: &[usize]) -> Result<TableRoot>;
+    async fn project(&self, table: &TableRoot, columns: &[usize]) -> Result<TableRoot>;
     async fn apply_overlay(&self, req: OverlayRequest) -> Result<TableRoot>;
     /// Zero-copy `UNREFRESH` rollback restoring `refresh_base_root`.
     fn rollback_overlay(&self, table: &TableRoot) -> Result<TableRoot>;

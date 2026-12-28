@@ -1,10 +1,10 @@
 use serde::{Deserialize, Serialize};
 use tl_core::{Hash, Map};
-use tl_graph::{LineageId, NodeId, PortId, TargetPort};
+use tl_graph::{LineageId, NodeId, PortId, Schema, TargetPort};
 use tl_run::{CommitId, GitRun, RunId};
 
 use crate::exec::LoopCheckpoint;
-use crate::storage::{CasToken, Extent, OriginId, OriginStore, PagePtr};
+use crate::storage::{CasToken, Extent, OriginId, OriginStore, PagePtr, bytes, optional_bytes};
 
 /// Ordered map key identifying a logical `(node, port)` table target.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -44,7 +44,7 @@ pub struct TableHandle {
 pub enum VisibilityMask {
     #[default]
     Dense,
-    Bitmap(Vec<u8>),
+    Bitmap(#[serde(serialize_with = "bytes")] Vec<u8>),
     Sparse(Vec<u16>),
 }
 
@@ -57,6 +57,10 @@ pub struct OverlaySlice {
     pub len: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replacement: Option<Extent>,
+    /// Tags of the column chunks that `replacement` holds values for. A chunk keeps its tag when columns
+    /// are projected or moved, so a reader of other columns can leave the replacement alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub columns: Vec<u64>,
 }
 
 /// Bounded root pointers for one columnar CoW B+Tree table (inlined when `<= 4 KiB`).
@@ -71,9 +75,12 @@ pub struct TableRoot {
     pub blob_refs_roots: Map<usize, PagePtr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_tree_root: Option<PagePtr>,
+    /// Column that `key_tree_root` indexes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_column: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_base_root: Option<PagePtr>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, serialize_with = "optional_bytes", skip_serializing_if = "Option::is_none")]
     pub inline_manifest: Option<Vec<u8>>,
     pub rows: u64,
 }
@@ -104,6 +111,10 @@ pub struct InboxWatermark {
 pub struct Commit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<CommitId>,
+    /// The parent, if this commit is that same revision with its data repacked. Collection may then drop
+    /// what only the parent refers to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacted_from: Option<CommitId>,
     pub git: GitRun,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub origins: Map<OriginId, OriginStore>,
@@ -113,6 +124,9 @@ pub struct Commit {
     pub names: Map<String, TargetKey>,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub tables: Map<TargetKey, TableRoot>,
+    /// Declared columns of `tables`.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub schemas: Map<TargetKey, Schema>,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub keep_map: Map<NodeId, NodeId>,
     #[serde(default, skip_serializing_if = "Map::is_empty")]

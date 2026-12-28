@@ -5,8 +5,32 @@ edition.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+aws-credential-types = "1.3"
+aws-sigv4 = "1.5"
+base64 = "0.22"
 bytes.workspace = true
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+fastrand = "2"
 futures-core.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+httpdate = "1"
+md-5 = "0.10"
+percent-encoding = "2"
+quick-xml = { version = "0.39", features = ["serialize"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["http2", "rustls-tls-native-roots"] }
+rustix = { version = "1", features = ["fs"] }
+serde.workspace = true
 tl-core.workspace = true
-tl-run.workspace = true
 tl-types.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "rt", "sync", "time"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+hex = "0.4"
+hmac = "0.12"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+sha2 = "0.10"
+tempfile = "3"
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }

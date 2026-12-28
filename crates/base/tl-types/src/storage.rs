@@ -1,4 +1,16 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
+
+/// Store bytes as a byte string. An empty sequence would not show what its items are.
+pub(crate) fn bytes<S: Serializer>(value: &[u8], to: S) -> Result<S::Ok, S::Error> {
+    to.serialize_bytes(value)
+}
+
+pub(crate) fn optional_bytes<S: Serializer>(value: &Option<Vec<u8>>, to: S) -> Result<S::Ok, S::Error> {
+    match value {
+        Some(value) => bytes(value, to),
+        None => to.serialize_none(),
+    }
+}
 
 /// Unkeyed BLAKE3 digest matching 52-byte blob descriptor prefixes.
 pub type RawHash = [u8; 32];
@@ -22,13 +34,14 @@ pub struct CasToken {
 }
 
 /// Uniform CBOR envelope persisted in `refs/*`; `body: None` is a tombstone preserving `gen`.
+/// Fields are in RFC 8949 canonical key order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RefEnvelope<T> {
     #[serde(rename = "gen")]
     pub generation: u64,
-    pub updated_ms: u64,
     pub body: Option<T>,
+    pub updated_ms: u64,
 }
 
 /// Immutable byte range inside a local or remote object.

@@ -13,16 +13,17 @@ Minimize the overhead of its guarantees relative to optimized, hand-written Pyth
 
 ## Repository structure
 
-- `crates/` holds Rust and the native Python extension. `py/` holds the Python SDK, worker adapter and tests.
-- `ui/` contains the Workbench. `editors/` contains editor integrations and the language grammar.
+- `crates/` holds Rust crates in six downward layers (`base/`, `lang/`, `kernel/`, `engine/`, `worker/`, `app/`), including the standalone `crates/worker/tl-python` extension. See [docs/crates/README.md](docs/crates/README.md).
+- `old/` holds quarantined legacy crates excluded from `Cargo.toml` for read-only reference during the rewrite — never import from, compile, or edit `old/`.
+- `py/` holds the Python SDK, worker adapter and tests. `ui/` contains the Workbench. `editors/` contains editor integrations and the language grammar.
 - `pipelines/` holds real workloads. `benches/` holds performance benchmarks. `scripts/` contains verification and development tools.
 
 ## Code quality
 
-- Limit handwritten source files to 500 lines and directories to 20 direct files. Respect stricter limits such as the 400-line check in `scripts/size.py`.
+- Limit handwritten source files to 400 lines (enforced by `scripts/size.py`) and directories to 20 direct files.
 - Split by responsibility. Never split arbitrarily to satisfy limits.
-- Prefer the smallest correct implementation. Remove obsolete code, unused dependencies and unnecessary abstractions.
-- Avoid speculative generalization, premature frameworks, unnecessary traits, duplicate implementations, compatibility layers and legacy fallbacks.
+- Prefer the smallest correct implementation. Simplify code where possible — do not just append. When you encounter broken, tangled, or bad code in scope, rewrite it cleanly instead of patching around it.
+- Remove obsolete code, unused dependencies and unnecessary abstractions. Avoid speculative generalization, premature frameworks, unnecessary traits, duplicate implementations, compatibility layers and legacy fallbacks.
 - Use descriptive names, explicit types and straightforward control flow. Explain non-obvious decisions and invariants in comments.
 - Keep public APIs minimal and implementation details private. Prefer immutable data and pure functions where practical.
 - No production TODOs, placeholders, fake implementations or silent fallbacks. Handle errors explicitly and preserve actionable context.
@@ -87,7 +88,7 @@ Minimize the overhead of its guarantees relative to optimized, hand-written Pyth
 ## Verification
 
 - Add regression tests for every bug fix. Test behavior, edge cases, failures and invariants. Prefer real implementations over mocks.
-- Run relevant focused tests, formatting, linting and architecture checks. Run full verification before declaring a substantial change complete.
+- Run relevant focused tests, formatting, linting and architecture checks (`scripts/size.py`, `scripts/dag.py`, `scripts/docs_check.py`, `scripts/gate.sh`). Run full verification before declaring a substantial change complete.
 - Never disable, weaken or delete tests to obtain a passing result. Report failed, skipped, blocked and unverified checks explicitly.
 
 ## Working rules
