@@ -1,0 +1,29 @@
+[package]
+name = "tl-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+arrow-array.workspace = true
+async-trait.workspace = true
+futures-core.workspace = true
+tl-api.workspace = true
+tl-columns.workspace = true
+tl-core.workspace = true
+tl-graph.workspace = true
+tl-lang.workspace = true
+tl-leaf.workspace = true
+tl-mesh.workspace = true
+tl-objects.workspace = true
+tl-refs.workspace = true
+tl-repo.workspace = true
+tl-run.workspace = true
+tl-source.workspace = true
+tl-storage.workspace = true
+tl-syntax.workspace = true
+tl-tables.workspace = true
+tl-types.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }

@@ -1,0 +1,10 @@
+[package]
+name = "tl-types"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+tl-core.workspace = true
+tl-graph.workspace = true
+tl-run.workspace = true

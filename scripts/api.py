@@ -47,7 +47,7 @@ def export_errors(path: Path, source: bytes):
         elif node.type == "use_declaration":
             arg = node.child_by_field_name("argument")
             # The worker SDK shares its timestamp dependency with user operations.
-            if path == ROOT / "crates/rs-worker/src/lib.rs" and text(arg) == "chrono":
+            if path == ROOT / "crates/worker/rs-worker/src/lib.rs" and text(arg) == "chrono":
                 continue
             if "::" not in text(arg) or any(t.type in {"use_wildcard", "self"} for t, _ in exports(arg)):
                 yield f"{location} re-export individual items by name"
@@ -213,14 +213,7 @@ def read_crate(manifest: Path) -> tuple[str, Api]:
 # Paths describe boundaries. Signatures and link destinations always come from Rust.
 # Each hop identifies the owner even when several crates have a method with the same name.
 PATHS = [
-    ("Initialize", "cli.repository_tool repo.init", "Write missing starter files and effective ignore rules."),
-    ("Local host", "net.HostSocket::new server.serve_local storage.Local::open store.Store::open coord.Project::new",
-     "For a new catalog use Store::create. Recover before accepting connections."),
-    ("R2 payloads", "cli.payload_profile server.serve_local storage.R2::open store.Store::open coord.Project::new",
-     "Use a separate local catalog. Keep the bucket fixed when reopening."),
-    ("Authorize", "server.Registry::authorize", "Borrow the selected project and bind a trusted Caller."),
-    ("Preview", "cli.local_plan repo.GitRepository::proposal cli.Session::plan coord.Project::plan",
-     "One session request. Return api::PlanSummary after preparation."),
+    ("Initialize", "repo.init", "Write missing starter files and effective ignore rules."),
     ("Compile", "repo.GitRepository::at_preview lang.project_manifest repo.GitRepository::mount_preview lang.Frontend::compile",
      "Check pins and compile the immutable source with the schema validator."),
     ("Pipeline syntax", "syntax.lex syntax.parse syntax.format",
@@ -229,75 +222,6 @@ PATHS = [
      "Resolve a Python or Rust symbol and its reachable code against the snapshot."),
     ("Editor", "lsp.Editor::request lang.Frontend::check_with",
      "Use diagnostics and source maps for editor responses, including incomplete documents."),
-    ("SQL typing", "lang.SqlLogicalValidator::validate sql.validate_view",
-     "Only normalized SQL and input schemas reach the validator."),
-    ("Select", "plan.PlanRequest::bind plan.PlanRequest::base_nodes store.Catalog::base",
-     "Historical comparisons read the seed header before binding, then load selected nodes."),
-    ("Versioned inputs", "plan.PlanRequest::selected_versions plan.PlanRequest::bind_versions plan.PlanRequest::bind",
-     "Resolve selected ports in their own revisions before loading their canonical IDs."),
-    ("Prepare", "plan.PlanRequest::additional_nodes store.Catalog::load_selected plan.derive_keys store.Catalog::probe plan.finalize_plan",
-     "[Owner preparation](../crates/tl-coord/src/owner.rs) loads additional nodes only when necessary and issues one probe."),
-    ("Operation policy", "store.Store::set_operation_policies catalog.Pricing::policy plan.finalize_plan",
-     "Install site choices under an exclusive fence. Plan only against the matching executable and runtime."),
-    ("Rust selection", "job.RustSource::calls job.RustSource::key",
-     "Collect the assigned Rust symbols, including direct loop steps, and key each build."),
-    ("SQL", "cli.local_sql cli.Session::sql coord.Project::sql store.Store::read_branch sql.PreparedQuery::parse store.Store::query_access coord.authorize_query node.query_worker sql.InputSchema::with_extensions sql.DataFusion::query_prepared store.ArtifactReader::scan",
-     "Keep the snapshot protected while streaming Arrow results."),
-    ("Historical names", "plan.restore_versions plan.resolve_historical", "Recover archived producers before applying the stored KEEP map."),
-    ("Doctor", "cli.Invocation::execute coord.Project::doctor store.PayloadCheck::check_access",
-     "Inspect the selected catalog and Git tip. Only explicit diagnostics probe remote listing access."),
-    ("Health", "cli.Session::watch coord.Project::health", "Library subscription to the current project state."),
-    ("Local run", "cli.local_run cli.Session::run coord.Project::run repo.GitRepository::capture_assigned store.Store::admit_run",
-     "Check the expected plan hash before capture. The owner keeps the executable plan."),
-    ("Retry", "cli.Session::retry coord.Project::retry store.Store::failed_run repo.GitRepository::run",
-     "Reopen the failed ref and check the archived selection before linked admission."),
-    ("Full hit", "store.Store::publish_cached",
-     "Record admission and the verified publication together after Git capture."),
-    ("Observe", "cli.Session::observe coord.Project::observe store.Store::latest_run store.Store::run_outcome",
-     "Select the run once. Stream coalesced updates or reopen its terminal outcome."),
-    ("Cancel", "cli.Session::cancel_run coord.Project::cancel",
-     "Request cancellation before the owner starts publication."),
-    ("Log", "cli.Session::log coord.Project::log store.Store::history_page",
-     "Walk immutable parents from a single branch head in bounded pages."),
-    ("Assignment", "store.Store::grant_job node.launch exec.Driver::execute store.JobAccess::coverage exec.Task::complete store.Store::seal_job",
-     "The owner consumes the grant and checks coverage before accepting another unit or completing the stage."),
-    ("Live input", "plan.ExecutionPlan::stream_stage store.JobAccess::subscribe exec.Invocation::take_cursors exec.Cursors::pull store.JobGrant::bind_parents",
-     "Project a page on demand. Accept the provisional child after every producer is verified."),
-    ("Refresh selection", "store.AssignedStreams::selection_input store.AssignedStreams::select",
-     "Stream ordered predicate decisions over the pinned view. Bind selected positions across live blocks."),
-    ("State", "store.AssignedStreams::actor_state store.AssignedStreams::actor_states store.JobAccess::coverage",
-     "Restore the prior call's state and bind the next journal to output coverage."),
-    ("Actor service", "coord.Project::start_actor store.Store::grant_actor node.start_actor store.ActorJournal::resume store.ActorJournal::lookup store.ActorJournal::seal",
-     "Authorize the declaration, restore a sealed prefix and persist replies before delivery."),
-    ("Feedback", "store.AssignedStreams::loop_snapshot store.JobAccess::capture_positions exec.Iteration::prepare exec.Iteration::evaluate exec.LoopDriver::resume exec.LoopDriver::run store.AssignedStreams::seal_iteration",
-     "Resolve immutable captures once. Evaluate Python, Rust and SQL from a seed or a verified checkpoint. Seal all feedback exports together."),
-    ("Parent outputs", "store.AssignedStreams::persist_outputs store.JobAccess::coverage store.Store::seal_job",
-     "Persist all output legs, offsets and route order under one lease before owner acceptance."),
-    ("Literal and relational jobs", "exec.literal exec.relational sql.DataFusion::filtered",
-     "Materialize an immutable literal or consume ordered inputs for SQL and Union."),
-    ("Selected map", "store.Store::changes coord.WorkCursor::open coord.WorkCursor::accept store.AssignedStreams::input exec.execute plan.ExecutionPlan::complete_stage",
-     "Expand a protected range, project its input positions and propagate verified output changes."),
-    ("SDK edit", "cli.local_edit coord.Project::edit store.Editable::stage_edit repo.GitRepository::capture_edit store.Editable::publish_edit",
-     "Bind a declared editable table and conditionally publish the staged root."),
-    ("Assembly preview", "coord.Coordinator::new coord.Coordinator::plan", "Library fixtures supply a bound request and providers."),
-    ("Run", "coord.Coordinator::start_run coord.Scheduler::start",
-     "Start from a captured GitRun. A stale plan hash fails before admission."),
-    ("Node startup", "node.bind node.ComputeHost::bind job.WorkerEvents::heartbeat",
-     "Install feedback before advertising capacity."),
-    ("Dispatch", "coord.StartedRun::dispatch job.Dispatch::assign",
-     "Validate the lease and revision. Admission and completion are separate events."),
-    ("Worker", "node.execute_compute node.WorkerProfile::from_compute node.WorkerPool::acquire exec.Driver::execute",
-     "Validate before acquiring a session. The driver receives a borrowed Task."),
-    ("Execution contract", "exec.Machine::start exec.Machine::step",
-     "A borrowed Task and successive input events yield actions. A driver supplies I/O."),
-    ("Progress contract", "coord.ActiveJob::accept coord.RunJournal::record",
-     "Only validated events can enter the journal."),
-    ("Publication contract", "coord.Scheduler::transition store.PublicationStore::publish",
-     "A publish decision carries run results. The owner must build the manifest and fence the write."),
-    ("GC preview", "coord.Coordinator::collect store.Maintenance::inventory gc.manual_page",
-     "Preview ends with a logical plan."),
-    ("GC apply", "store.apply_gc store.Maintenance::exclusive store.Reclaimer::tombstone store.Reclaimer::delete",
-     "Fence on the inventory epoch. Only a committed tombstone permits deletion."),
 ]
 
 
@@ -326,7 +250,7 @@ def dependency_graph(crates: dict[str, Api]) -> list[str]:
 def crate_map(crates: dict[str, Api]) -> str:
     out = [
         "# Tensorlane library API", "",
-        "Compare the imports below with the [dependency rules](crates/README.md#target-imports). "
+        "Compare the imports below with the [dependency rules](crates/README.md#allowed-layer-edges). "
         "Run `uv run scripts/api.py` to refresh the graph or add `--full` to print the call paths and signatures.", "",
         "## Crate dependencies", "",
         "Arrows point to direct production dependencies, including optional imports.", "",
@@ -356,8 +280,8 @@ def render(crates: dict[str, Api], *, full: bool = False) -> str:
         path = " → ".join(hop(crates, step) for step in steps.split())
         out.append(f"| {title} | {path} | {note} |")
     out.extend(["", "## Crate dependencies", "",
-                "Each arrow points from a library to a direct workspace dependency. The map includes optional imports and excludes development dependencies. The [client](../crates/tl-cli/Cargo.toml) has no owner or node dependency. "
-                "The [Python worker](runtime.md#native-python-worker) loads `tl-python` at runtime, so it appears as a standalone node. "
+                "Each arrow points from a library to a direct workspace dependency. The map includes optional imports and excludes development dependencies. "
+                "The [Python worker](crates/README.md#tl-python) loads `tl-python` at runtime, so it appears as a standalone node. "
                 "Generated Rust leaves link `rs-worker`, whose only workspace import is the field conversion derive macro.", "",
                 *dependency_graph(crates)])
     out.extend(["", "| Library | Imports | Imported by |", "| --- | --- | --- |"])
@@ -391,8 +315,12 @@ if __name__ == "__main__":
             raise SystemExit("\n".join(errors))
         print(f"Verified explicit exports for {len(args.check_exports)} libraries")
         raise SystemExit(0)
-    crates = dict(read_crate(p) for p in sorted(ROOT.glob("crates/*/Cargo.toml"))
-                  if (p.parent / "src/lib.rs").exists())
+    workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
+    manifests = [ROOT / member / "Cargo.toml" for member in workspace["members"]]
+    py_manifest = ROOT / "crates/worker/tl-python/Cargo.toml"
+    if py_manifest.exists():
+        manifests.append(py_manifest)
+    crates = dict(sorted(read_crate(p) for p in manifests if (p.parent / "src/lib.rs").exists()))
     if args.full:
         print(render(crates, full=True), end="")
     else:

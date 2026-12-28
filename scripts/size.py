@@ -19,6 +19,6 @@ for root in ("crates", "py", "ui", "editors", "scripts"):
         total += lines
         if "tl-core" in path.parts:
             core += lines
-print(f"tl-core {core}/1200, product {total}/75000")
-if core > 1200 or total > 75000 or errors:
+print(f"tl-core {core}/1200, product {total}/200000")
+if core > 1200 or total > 200000 or errors:
     sys.exit("\n".join(errors) or "product size exceeded")

@@ -1,234 +1,127 @@
-# Storage and data flow
+# Tensorlane Storage and Data Plane
 
-Keep logical identity independent of physical layout. A change to one projected value should invalidate only the work that observed it. Moving a block between packs should invalidate nothing.
+Tensorlane separates **immutable payloads** (packs, blobs, manifest pages, commits) from **mutable pointers** (`refs/*`) and **live peer transfer** (in-process RAM, `memfd`/CUDA IPC, and P2P mTLS). Local disk and cloud object storage (R2/S3/GCS) share the exact same layout and code path.
 
-## One audio pipeline
+## Kernel Primitives
 
-```tlane
-from "audio.py" import decode, transcribe, normalize
-external clips: { key id: str, audio: blob, label: str }
-temp let pcm = decode(clips.audio)
-let transcripts = transcribe(pcm, @batch<=32)
-let clean = normalize(transcripts.text)
-```
+All storage operations build above three domain-agnostic primitives in `crates/kernel/`:
 
-PCM is large and cheap to reconstruct. Transcription is expensive. Stream the decoded audio (`temp`), retain transcripts for reuse (`auto` by default, or `store`/`disk` to force durable storage or pin in worker local disk cache) and let normalization start before the transcript upload finishes.
-
-```text
-client ── submit once ──► project owner ── transaction ──► durable metadata
-                            │      ▲
-      grants, input ranges  │      │ receipts, progress, completion
-                            ▼      │
-R2 / peer / NVMe ──► decode ──► transcribe ─────────► normalize
-                     bounded      │  live Arrow           │
-                     buffers      ▼                       ▼
-                             output writer           output writer
-                                  └── direct durable uploads ──► R2
-```
-
-| Run | Work |
-| --- | --- |
-| First execution | Read projected input once. Decode near the model, fill batches, stream text to normalization and upload required outputs concurrently. Coalesce compatible small writes. |
-| Same snapshot | Resolve the target from its completion record. No compute leases, model boot, PCM regeneration, object listing or per-row lookup. Publish a new commit referencing the existing result. |
-| Edit only `label` | Update that column. The audio projection and row membership stay unchanged. Reuse all computations. |
-| Replace one audio blob | Mark its row dirty. Decode and transcribe just that input. If a pure consumer has a valid hit on identical text and context, rebind provenance and reuse normalization. |
-| Duplicate audio under a new ID | On a confirmed value hit with compatible dependencies, bind a pure result to the new parent. Otherwise execute the new row. The original and duplicate retain distinct identities. |
-| Change normalization code | Read stored text directly. Leave the decoder and transcription model idle. |
-| Intermediate evicted | A retained, valid final result can still satisfy a final-only request. Rebuild text if requested, required by policy or needed by a changed consumer. |
-
-## Live data flow
-
-Keep four units distinct. An invocation defines meaning, a vector batch amortizes overhead, a logical block bounds invalidation, and a physical pack amortizes storage requests. They need different sizes.
-
-```text
-producer                  consumer                 writer / owner
-capture yield 11  ─────►  consume 11               buffer 11
-  wait for feedback  ◄──  yield 22                 upload can still be pending
-capture yield 12  ─────►  consume 12               buffer 12
-EOF + counts              yield 24, then EOF       verify extents and all ports
-                                                    publish one branch update
-```
-
-Returning a buffer releases credit. Successful delivery alone proves neither durable storage nor complete coverage. For cold-start `auto` stages with a live-attached consumer and valid `gc_pricing`, pilot sampling runs after live delivery and before Block 0 so cheap huge intermediates drop without writing to object storage (and hosted ephemeral blocks pipeline without per-block grant round trips), while small or expensive stages commit all blocks durably from Block 0. See [live streams](runtime.md#live-streams) and [cache and cost](runtime.md#cache-and-cost).
+1. **`tl-objects` (`Objects` + `ObjectRouter`)**
+   - `head`, `get_ranges` (coalesces gaps `<= 1 MiB`, span `<= 16 MiB`, `If-Match` version pinning), `get_stream`, `put` (`Bytes` or streaming multipart `> 32 MiB`), `put_if_absent`, `put_if_match(key, expected_token, bytes)`, `delete_batch` (`<= 1,000` keys/request with `Content-MD5`), `list`, `server_time_ms` (HTTP `Date`).
+   - `S3Objects`: HTTP/2, 32–64 concurrent streams/node, jittered exponential backoff retries, `UNSIGNED-PAYLOAD` on data `PUT`s, and opaque `CasToken { etag, provider_gen }` (supporting R2/S3 `If-Match` and GCS `x-goog-if-generation-match`).
+   - `LocalObjects`: lock-free payload staging + atomic `rename()`, zero directory `flock`, zero `xattr` (`cp -r`/`rclone` safe), fsync at commit boundary. Local `put_if_match` coordinates concurrent processes via a per-ref `flock` under `~/.cache/tensorlane/locks/<store_id>/<ref_hash>.lock` (outside `.tensorlane/`, cleaned up automatically by the OS on crash).
+   - `ObjectRouter`: `Map<u64, Arc<dyn Objects>>` keyed by `BLAKE3(origin_url)` for multi-bucket reads.
+2. **`tl-refs` (`Refs`)**
+   - `get(key) -> RefState { body: Option<Bytes>, gen: u64, token: Option<CasToken> }`, `cas(key, expected_token, Option<Bytes>)`, paginated `list(prefix, after, limit)`, `batch_get`, `batch_put`. Returning `token` even on tombstones (`body: None`) lets callers recreate a deleted ref atomically via `put_if_match`.
+   - **Uniform CBOR `RefEnvelope`:** Every ref stores `{ gen: u64, updated_ms: u64, body: Option<RefBody> }`. Deleting a ref writes `body: None` (tombstone preserving monotonic `gen` against delete/recreate races); `list()` filters tombstones by default.
+   - `ObjectRefs` (default, zero DB server): single atomic CAS on `refs/*` via `Objects::put_if_match` / `put_if_absent` (`gen` in payload updated under `CasToken`). Respects R2's 1 write/s per-key cap (`<= 1` commit/s per branch). Unit cache (`refs/cache/units`) is layered above `tl-refs` + `tl-storage` in `tl-tables`/`tl-engine` (CoW B+Tree + local NVMe/RAM cache validated via the branch `head()` conditional GET); updates to `refs/cache/units` are best-effort/asynchronous so they never contend with or block cross-branch commits (`0` payload R2 HTTP on warm hits; `0` metadata HTTP locally/single-peer, at most `1` conditional GET in multi-peer `ObjectRefs`).
+   - `PostgresRefs` (optional, zero coordinator): 3 tables (`refs(key PK, gen, updated_ms, body)`, `commits(hash PK, cbor)`, `kv_cache(key PK, val, updated_ms)`) over a pooled connection for `> 1` commit/s per branch and `0` R2 metadata HTTP. `PostgresRefs` mirrors `commits/<hash>.cbor` to `Objects` (and falls back to `Objects::get("commits/<hash>.cbor")` on miss after `--to postgres` cutover) so payloads never need rewriting.
+3. **`tl-storage` (`Storage`)**
+   - `read` / `read_stream` checks local NVMe slab -> optional injected `PeerFetcher` trait (implemented by `tl-mesh`) -> `ObjectRouter`.
+   - `pack(scope)` bundles 32–64 MiB `.pk` files under 128-bit UUIDv7 `pack_id`s (collision-free on unversioned R2), BLAKE3 hashed once, with an optional recovery trailer (never read on the hot path).
+   - **Generic CoW B+Tree** (`tree_get`, `tree_scan`, `tree_diff`, `tree_update`) over `<= 64 KiB` zero-copy binary pages in `.mpk` files (zero JSON). Internal `PagePtr` entries carry `{ origin_idx: u16, mpk_id: u128, offset: u32, len: u32, page_hash: u64 }` so `tree_diff` skips identical subtrees in O(1) and verifies page integrity on read.
+   - **Per-store NVMe Slab Cache** (`~/.cache/tensorlane/slab/<store_id>/slab_{0..3}.bin`): 4 ring files of 4 MiB append-only segments (4 KiB TOC footer, ~20 ms restart rebuild), 64-way sharded S3-FIFO index (`disk` pins on 1st read; `auto`/`store` admit on 2nd read; `temp` bypasses cache), and 4 B per 4 MiB segment atomic refcounts preventing wrap-around races during `pread`. A non-blocking `flock` under `~/.cache/tensorlane/slab/<store_id>/writer.lock` ensures a single writer per host (concurrent secondary local CLI processes open the slab read-only or bypass slab writes).
 
 ## Layout
 
-| Deployment | Authoritative catalog | Source and payloads | Acknowledged durability |
-| --- | --- | --- | --- |
-| Local | SQLite WAL with `synchronous=FULL` on durable disk | Retained Git revisions and local immutable files | Restart on the same durable disk |
-| Hosted testing | SQLite WAL with `synchronous=FULL` on a persistent volume | Retained Git on the volume, immutable payloads in R2 | Restart or replace the owner with the volume intact |
-| Hosted durable | Synchronously replicated PostgreSQL near the owner, with fenced failover | Replicated Git and immutable objects in R2 or the configured provider | Survive loss of one owner or database node |
-
-Scope all records by store UUID. A single fenced owner serializes publication and reclamation. Keep the metadata transaction short. Reserve the destination, release the transaction, transfer bytes, then verify and attach the immutable location in a new transaction.
+Identical in `.tensorlane/` locally and under `r2://bucket/<project>/` (in multi-project `tl-server` deployments, cluster-wide `refs/peers/*` and `refs/control/{ca,tokens,revocations}` live in the server's shared control prefix while per-project `refs/control/secrets` live in each project store):
 
 ```text
-Transactional metadata, scoped by store UUID
-  settings               format, durability, policy, prices
-  refs                   branch, tag, remote, failed run, pin, revision counter
-  commits                immutable commit headers and root IDs
-  pages                  shared graph, column, order, coverage and result pages
-  artifacts              artifact ID → physical extents, generation, integrity
-  runs                   admission, revision, accepted progress, checkpoints
-  protection             active readers, leases, pending uploads, skipped units
-  reclamation            eviction epoch, tombstones, pending deletions
-
-Immutable payloads and auxiliary files, scoped by store UUID
-  data/chunks/<id>.lance       source rows, expansions, materialized SQL
-  data/edges/<id>.lance        computed values, aligned columns, sparse deltas
-  data/maps/<id>.arrow         large masks, offsets, row selections, traces
-  data/state/<id>              reducer, actor and loop state
-  data/runs/<run>/<id>.parquet calls, errors, logs and large metrics
-  blobs/packs/<id>             immutable packs of medium payloads
-  blobs/objects/<id>           standalone payloads and large checkpoints
-  cache/index/<op>/<id>        disposable hash-range value-index shards
-  cache/builds/<abi>/<id>      rebuildable worker binaries
-  backups/<generation>/        verified export and recovery inventory
-
-Disposable node state
-  memory/                     Arrow buffers, model sessions, hot index pages
-  nvme/                       immutable object ranges, peer spools, compiled code
-  indexes/                    derived lookup tables, Bloom filters, footer cache
+<store_root>/
+├── store.toml                                    # Static init header (store_id, version, block_rows)
+├── refs/
+│   ├── config                                    # CAS-updated CBOR: gc_pricing, retention, protected branches
+│   ├── heads/<branch>                            # { head: commit_hash, protected: bool }
+│   ├── tags/<tag>                                # { commit: commit_hash }
+│   ├── pins/<pin_id>                             # User retention pins (`tl pin`)
+│   ├── runs/<run_id>                             # Active run: { owner_peer_id, owner_addr, run_epoch, heartbeat_ms, status, partial_commit, auto_drops, cancel_requested }
+│   ├── failed/<run_id>                           # Salvaged partial commit + auto_drops + _sys tables for `tl retry`
+│   ├── shares/<share_id>                         # Active chosen-data share root pointer
+│   ├── actors/<lifetime>                         # Epoch-fenced stateful actor tips
+│   ├── pending-blob/<blake3>                     # Direct-upload TTL pins (`BlobPut`)
+│   ├── cache/units                               # Best-effort CoW B+Tree root for ObjectRefs unit cache
+│   ├── git/<run_id>                              # { git_sha, pack_hashes[] } for replicated Git retention
+│   ├── peers/<peer_id>                           # Peer heartbeats & addresses (cluster control prefix in multi-project mode)
+│   └── control/{tokens,revocations,secrets,ca}   # KEK-wrapped AEAD envelopes (cached <= 1s in tl-server)
+├── commits/<commit_hash>.cbor                    # Content-addressed Commit DAG (parent: Option<Hash>)
+├── inbox/<branch_hash>/<peer_id>-<seq>.cbor      # Conflict-free fallback candidate commits (hashed branch avoids `/` collisions)
+├── git/packs/<pack_hash>.{pack,idx}              # Immutable Git run packs (reconstructed on demand by tl-repo)
+├── manifests/<uuid>.mpk                          # CoW B+Tree index pages (1–4 MiB; direct untrusted reads use `shared/<share_id>/`)
+├── packs/<scope>/<pack_id:032x>.pk               # Column chunks, medium blobs, value-reuse L0, _sys chunks (32–64 MiB)
+├── blobs/<scope>/<blake3>-<gen>.blob             # Standalone >4 MiB blobs (unique gen: u48)
+└── shared/<share_id>/                            # Self-contained read-only prefix store for `tl share`
+    ├── store.toml
+    ├── refs/heads/share
+    └── {commits,manifests,packs,blobs}/
 ```
 
-### Bounded metadata
+## Files and Reads
 
-At [50 billion rows](requirements.md#scale-verification), even an index can exceed RAM. These independent examples illustrate why scans, updates and inventory must be paged.
+- **Tables & blocks:** Split horizontally into 65,536-row blocks (capped at ~16 MiB uncompressed for wide rows) and vertically column by column. Each `(block, column)` chunk is encoded independently with **Lance v2.1** (raw uncompressed dense float tensors for `< 0.1 ms` zero-copy `Bytes` decode on 24 MiB) and hashed once with direct Arrow-buffer **BLAKE3** (`~4 GB/s` AVX2, `~8 GB/s` AVX-512/rayon), preserving `-0.0`, timezone, and null semantics. Parquet is used for external interchange only.
+- **Pack-by-access-scope:** Tables in the same access scope share `.pk` packs when small (zero small-file fragmentation) while large tables fill 32–64 MiB packs naturally. Different ACL scopes pack under distinct `<scope>` prefixes; direct prefix-scoped reads for external/untrusted consumers always mount `shared/<share_id>/` (which holds its own manifests, packs, and blobs).
+- **3-tier blobs (52-byte descriptor compatible with `py/` and `rs-worker`):**
+  - Exact little-endian layout: **`blake3[0..32]`** + **`tagged_hint[32..44]`** + **`length_u64_le[44..52]`**. Logical hashing/equality in `tl-columns` zeros `[32..44]`.
+  - `[32..44]` (12 bytes): `tag_flags: u8` (`bits 0..1`: `0 = unset/pending`, `1 = packed`, `2 = standalone`; `bits 2..7` reserved/0), `reserved: u8`, `origin_idx: u16`, `scope_idx: u16` (table-local advisory indices into `Commit`), `payload_u48: [u8; 6]` (LE).
+  - `<= 64 KiB`: inline inside the column chunk.
+  - `64 KiB–4 MiB`: packed in `.pk`. `payload_u48` stores an **advisory** hint (`u32` pack offset + `u16` low pack-ID tag); the column's `blob_refs` tree (`Extent { origin_idx, scope_id, location }`) is always authoritative on miss, compaction, `pull`/`push`, or pass-through.
+  - `> 4 MiB`: standalone `blobs/<scope>/<blake3>-<gen>.blob`. `payload_u48` stores the unique `gen: u48` (eliminating dedup-vs-GC deletion races), and `blob_refs` stores the authoritative `Extent { origin_idx, scope_id, location }`.
+  - **Opaque pass-through:** Workers forward 52-byte descriptors untouched without downloading, hashing, or re-uploading. On commit, `tl-tables` resolves and re-registers transitive `blob_refs` entries via the source `Commit`'s origin table without mutating Lance cell bytes.
+  - **Directory blobs:** Must match untouched `py/tensorlane/_upload.py` and `_blob.py`: uncompressed GNU tar (`GNU_FORMAT`, `ustar  `) whose first 512-byte entry is the root directory `.` (`type=DIRTYPE`, `mode=0o755`, `uid=0`, `gid=0`, `size=0`, `mtime=0`, `uname=""`, `gname=""`, `devmajor=0`, `devminor=0`), followed by children rooted at `./<name>` sorted by raw filename bytes (regular files normalized to `mode=0o644`, directories `0o755`, max 16,384 entries, max depth 64; symlinks, hardlinks, special files, and regular files mimicking the root tar header are rejected). `bytes > 64 KiB` transparently resolve to Arrow `BinaryArray` on SQL scans and remain by-reference on Workbench `inspect`.
+- **External files (`parquet`/`jsonl`):** Read directly via `Objects::head` + `If-Match` version-pinned range GETs; mid-run drift fails with `PlanStale`.
 
-| Quantity | Example at 50B rows | Where it belongs |
-| --- | ---: | --- |
-| Logical blocks of 100,000 rows | 500,000 | Shared ordered pages, addressed by root |
-| 20 columns with one 32-byte digest per block | 320 MB | Catalog pages, read by projection and changed path |
-| One completion bit per block per edge | 62,500 bytes | Paged bitmaps with aggregate counts |
-| Distinct 1 MiB clips in full 32 MiB packs | 1,562,500,000 objects | Partitioned inventory of physical generations |
+## Bounded Metadata
 
-- Open a commit through its header and selected roots. Descend only changed paths when the proofs permit it.
-- Budget decoded bytes for cursors, queues, pages and receipts. Check 64-bit counts, positions, offsets and sums for overflow.
-- Stage immutable pages incrementally. The publication transaction references roots and summaries, independent of the number of rows.
-- Partition inventory by stable identity and generation. Trace shared references across partitions with a disk-backed queue and visited set. Incomplete traversal must block deletion.
+Tables scale from 10 rows to 50B+ rows with O(1) memory per scan using shallow columnar CoW B+Trees (0 levels inlined in `Commit` when `<= 4 KiB`; 1–3 levels up to 50B+ rows):
 
-### Files and reads
+- **`row_tree`:** Maps `block_idx -> { start_row_id, rows, visibility, overlay, writer_lineage }` (~1,500–2,000 blocks/leaf when clean). Per-block overlay slice descriptors live exclusively inside paged `row_tree` leaves; `Commit` stores only O(tables) root pointers (`row_tree_root`, `col_tree_roots`, `refresh_base_root`) and `keep_map`.
+- **Per-column `col_tree`:** Maps `block_idx -> { origin_idx, pack_id, scope_id, offset, len, blake3, min/max, null_count }` (~750–900 blocks/leaf). Variable-length string/binary `min`/`max` stats truncate to `<= 64 B` with inclusive upper-bound rounding (and `None` for non-orderable tensors/lists/structs) so leaves stay `<= 64 KiB` while remaining sound for SQL pruning. Projecting 2 of 50 columns reads only 2 `col_tree`s + `row_tree`; editing 1 column updates only 1 `col_tree`.
+- **Per-column `blob_refs` tree & optional `key_tree`:** Each blob-bearing column carries a `blob_refs_root` mapping `(blake3, gen_or_0) -> Extent { origin_idx, scope_id, location }` (`gen = 0` for packed blobs, `gen: u48` for standalone blobs; `location` is either `(pack_id, offset, len)` or standalone key). This is authoritative for both packed and standalone blobs, enables O(1) sharing across `pick`/`omit`/`extend`/`Union`, and enables O(1) GC blob marking without decoding Lance columns or mutating descriptors. Optional `key_tree` indexes primary keys.
+- **Zero-copy views, deletes & overlays:** `pick`, `omit`, `extend`, and spreads compose `col_tree`s without copying data (per-block `writer_lineage` renders virtual `_source`). Deletes use raw 1-bit bitmaps (`>= 5%` live) or sorted `u16` lists (`< 5%`). Edits and `KEEP`/`REFRESH`/`UNREFRESH` attach flat slice descriptors over immutable chunks, widen `col_tree` min/max stats, and keep `refresh_base_root` intact for zero-copy rollback.
 
-- Use standalone Lance files for managed table values, sparse takes and computed columns. Tensorlane owns table versions. Use Arrow in memory and Arrow IPC for large maps. Keep Parquet for external scans, imported history, interchange and bulk telemetry. Compare Lance against indexed Parquet on identical workloads.
-- Start at 64–128 MiB uncompressed per bulk file. Size logical edit blocks, leases, checkpoints and frames independently. Flush short tails promptly. Co-pack columns only across compatible order, grants and retention. Keep hot columns separable from large cold values. Combine sparse updates with a range per edge. Avoid a file per key, call or emission.
-- Resolve `ArtifactId` to verified immutable ranges and a physical generation. Repacking swaps locations atomically while protecting old readers. Send lengths, footer locations, visible masks, pack directories and scoped grants with work. Coalesce only authorized ranges, select a whole-file read when cheaper and permitted, and scatter deduplicated takes back into request order.
-- Inline byte values through 64 KiB, pack through 4 MiB into objects up to 32 MiB and store larger values standalone. A descriptor can cross workers without fetching the payload. See [blob addressing and external version checks](runtime.md#blobs-and-external-data) and [direct uploads](runtime.md#uploads).
+## Cache Checks
 
-## Values and functions
+- **Stage-level checks:** Every `Table` handle carries `(lineage, domain, row_ids, col_hashes, shape)`. Planning computes deterministic `unit_key`s and checks them in one batched `Refs::batch_get` (`0` payload R2 HTTP on warm hits everywhere; `0` metadata HTTP locally, single-peer, or with `PostgresRefs`; at most `1` conditional GET on `refs/heads/<branch>` in multi-peer `ObjectRefs`).
+- **Full-hit commit rule:** Locally and under `PostgresRefs`, a full hit records a new lightweight commit revision with `0` R2 HTTP. Under `ObjectRefs` on R2, a warm full hit returns a fresh `run_id` referencing the unchanged `head` commit without issuing an R2 commit PUT (keeping `run.warm = 0` PUTs), unless a new pinned/audited revision is explicitly requested.
+- **Row-level incremental diffs:** Streaming `tree_diff` yields compact block/bitmap deltas in bounded memory.
+- **Partitioned value reuse:** Keyed by `(op_hash, answer_mark, input_hash)` across 256 hash buckets with 4 KiB fence pointers and LRU-capped in-RAM XOR/Ribbon filters. L0 row-pointer segments piggyback in `.pk` packs (0 extra PUTs) and compact asynchronously. Disabled for actors, secrets, and `@order="ready"`.
+- **Cache programs & persistence tiers:** `KEEP`/`UNKEEP`/`REFRESH`/`UNREFRESH`/`--try` store `keep_map` and refresh marks in `Commit`. Write-time `auto` persistence uses `refs/config` `gc_pricing`: with valid pricing and a live-attached consumer, cold start runs deferred-commit pilot sampling (two windows before Block 0); without valid pricing or a live consumer, it conservatively retains. Before discarding dropped bytes, `auto_drops` is written to `refs/runs/<run_id>` (copied to `refs/failed/<run_id>` on failure) and frozen in `Commit.auto_drops` across retries.
 
-A table is an ordered domain with independently versioned columns. A consumer depends on its selected fields, membership, side inputs and observable order. Physical location is separate from all of these.
+## Invocation Scopes and Output Completion
 
-```text
-lineage      = H(canonical_op, [(slot, upstream_lineage, port, ordinal)])
-input_root   = H([(slot, projected_values, membership, observable_order)])
-call_key     = H(lineage, scope_id, input_root, side_versions, state_in, trace)
-reuse_key    = H(executable_op, [(slot, typed_argument_value)], visible_context)
-scope_value_key = H(executable_op, scope, value_input_root, side_values, state_in)
-output_id    = (port_namespace, scope_id [, emission_key_or_ordinal])
-```
-
-`scope_value_key` omits upstream lineage. When a consumer's lineage changes but the values it consumes do not, it finds the earlier result and stops invalidation there. A scope identifies a singleton, parent row, typed key, window or rank. Distinguish a permanent row ID from position, physical offset and emission order. Duplicate values can share computation while keeping independent parents and provenance.
-
-Use versioned, domain-separated, length-framed BLAKE3 encodings. Specify type widths, null tags, timestamp units, tensor dtype and dimensions, record order and floating-point representations. The target key codec rejects non-finite floating group and emission keys and treats signed zeros as equal. Preserve the original bits in observable values. Routing, grouping, worker validation and storage must agree. Keep SQL comparison semantics in DataFusion.
-
-### Tracking a change
-
-Maintain persistent ordered trees for membership and individual columns. An edit copies changed paths. Record affected positions and keys while the old and new values are available. A no-op introduces no new work. Deleting a row preserves every surviving ID and the allocation high-water mark. An editable root's row ID is a keyed permutation of its allocation position, so a lookup decodes the position instead of searching. IDs reveal allocation order. Allocate positions from one counter per root across branches.
-
-A producer can rerun and return the same value. Compare effective output roots before invalidating consumers. Include order and multiplicity whenever observable. Rebuild conservative coverage if detailed masks are unavailable.
-
-## Cache checks
-
-| Check in order | Who does it | Work skipped |
-| --- | --- | --- |
-| Valid target certificate | Owner with a consistent metadata snapshot | Entire upstream graph for that demand |
-| Equal projected subtree roots | Planner with supplied summaries | All covered logical blocks |
-| Complete units and masks | Planner for block summaries, workers for row masks | Covered chunks, rows, parents or buckets |
-| Equal consumed values | Planner, catalog only | Scopes whose upstream identity changed but whose inputs did not |
-| Valid state prefix | Execution driver | Replay up to a restorable checkpoint |
-| Equal typed arguments | Worker, batched value index | Repeated computation across input identities |
-| Missing work | Worker | Execute only remaining inputs |
-
-A completion certificate binds the actual execution, projected inputs, logical scope, output roots and coverage. Keep the required proofs in the catalog so even a cold owner can establish a hit without consulting internal object storage. Validate current permissions and availability on every hit.
-
-For partial coverage, summarize complete ranges and page the exceptions. A bitmap with one bit per logical block costs 32 bytes per 256 blocks. Keep child offsets, routes and row masks out of the coordinator’s hot path.
-
-### Value reuse
-
-For eligible operations, the trusted writer hashes typed arguments in vectors. Probe in batches and verify candidate equality. Decide probe and fill separately by [cost](runtime.md#cache-and-cost). Write the first index level inside result objects and compact it into hash-range shards only while probes pay off. Check per-shard filters first, so absent keys cost no request. Include executable version and observable context. Rebuild IDs, key columns and provenance per destination. Recheck reused artifacts at the publication fence. A missing index costs time only. See [cost model](runtime.md#cache-and-cost).
-
-## Invocation scopes
-
-| Scope | What an edit can invalidate |
-| --- | --- |
-| Row or computed field | Changed projected positions. Gather ancestor values by permanent ID, preserving holes and duplicates. |
-| Global collection | The entire call, unless a verified transition can extend the previous state. |
-| Group or cogroup | Old and new keys. Drop a key only after its last member disappears from every domain. |
-| Logical window | The changed window, a short tail on append and later windows after position shifts. |
-| Rank | Every rank whose ordered membership changes. Include the assignment version. |
-| Shared value | All calls observing that version. Preserve each sampled occurrence on retry. |
-| Spread | Affected occurrences in writer order, including repeated sources. |
-| Stateful call | Transitions after the earliest affected state. Verify [replay](runtime.md#checkpoints-and-replay). |
-
-Assign positions after filters, masks and spreads. Apply ready order inside each scope. Preserve actual permutations, sampled side versions and interleaving when replay depends on them.
-
-### Group indexes
-
-Index only demanded key sets. Map each typed key to ordered ranges per domain. In a reconciliation, editing a payment amount affects one user. Moving a payment between users affects both. When a group disappears, remove its old results. Rebuild the whole reduction if membership or order cannot be proven.
-
-## Output completion
-
-```text
-branch → commit → graph page → edge
-                               ├─ function, slot bindings and scope versions
-                               ├─ coverage, provenance and checkpoints
-                               └─ port roots → logical blocks → column extents
-                                              ├─ base, selection and delta
-                                              ├─ aligned positions or child offsets
-                                              └─ transitive blob references
-```
-
-For three parents emitting 2, 0 and 3 children, the offsets are `[0,2,2,5]`. The middle parent needs an explicit completion bit. Otherwise an interrupted invocation could look identical to a successful empty result.
-
-Apply the [return shape](language.md#choose-the-output) to every port as one bundle. Tuple sequences require shared ordinals even when emitted keys differ. Independent lists need separate counts. A scalar union selects exactly one variant. For a sequence of unions, record the cross-port ordinal and tag before buffering to distinguish `A,B,A` from `A,A,B`.
-
-Enforce key uniqueness across every frame and accepted attempt in the scope. Spill the set if necessary. Resolve batch-local parent indices before assigning identities. A worker’s final counts must agree with the verified receipts on every required port.
+- Every invocation (`Once`, `Source`, `Map1To1`, `Expand1ToN`, `Reduce`, `ManyToMany`, `Sql`, `Union`, `Loop`) seals an atomic multi-port **`Completion`** recording `{ ports, scopes, completed, parent_offsets, union_routes, observations }`.
+- Partially completed `1->N` parents (`completed < scopes`) or missing tuple legs are never inserted into `refs/cache/units` / `kv_cache`; they salvage to `refs/failed/<run_id>` for `tl retry --only-errors`.
+- `Receipt`s carry `(stage, partition, attempt)` so `fold_receipts` deduplicates speculative retries, orders strictly by `partition`, and assigns `1->N` global `start_row_id`s at fold time.
 
 ## Publication
 
-1. Pin the source revision, seed, selected inputs and origin commits. Record the expected destination head and generation, including for an absent ref.
-2. Protect pending writes and verify grants, integrity, coverage and dependencies. Persist accepted progress before durable acknowledgement.
-3. Build immutable pages by copying changed paths. Keep active siblings, overlays, historical origins and transitive blob references. A full hit can share all result roots.
-4. Under one fence, recheck ownership, lease, policy, availability, generation and reclamation state. Commit the new roots, protections, ref update and terminal outcome atomically.
+1. Workers upload packs directly to `packs/<scope>/<pack_id>.pk` asynchronously while computing.
+2. Packs are included in a `Commit` only after their backing `PUT` finishes (except `temp` intermediates).
+3. **Run heartbeats, cancellation & stall detection:** `--detach` runs, multi-stage / `> 5s` runs, and any short run that triggers write-time `auto_drops` register `refs/runs/<run_id>` immediately and checkpoint at `<= 0.2 Hz` / per-stage (other short single-stage attached runs skip the `refs/runs/*` write). Live `status -w` / `wait` subscribe directly to `owner_addr` (zero store requests on refresh); `STALL DETECTED` fires after `60s` with no `PackReceipt` or stage progress on the owner stream. `tl cancel` sends a direct P2P cancel RPC to `owner_addr` (`< 2s`), falling back to setting `cancel_requested = true` in `refs/runs/<run_id>`. If `heartbeat_ms` goes stale past `30s`, any peer/GC salvages the run to `refs/failed/<run_id>` and releases its GC root. Before executing final `cas("refs/heads/<branch>")`, the owner verifies `now - last_heartbeat_ack_ms < max_uncheckpointed_upload_ttl` (otherwise aborting/re-verifying packs so a paused zombie owner can never publish already-swept packs).
+4. **Atomic branch publication & P2P batching:** Only on 100% completion does the per-run owner ensure Git pack durability (`git/packs/*` + `refs/git/<run_id>`), write `commits/<commit_hash>.cbor`, and advance `refs/heads/<branch>` via `cas(expected_token)` after verifying `read_set`. Under contention on a single branch (`CasConflict`), peers route commits to the branch's rendezvous-hashed P2P batcher (`H(branch)` over `refs/peers/*`) or fall back to `inbox/<branch_hash>/<peer_id>-<seq>.cbor` (holding candidate commit + `read_set` + `run_id`). The next branch writer (or a periodic drainer) folds `inbox/` entries, records `(peer_id, seq)` in `Commit.inbox_watermarks` (plus accepted `run_id`s) for idempotent retry safety, and salvages conflicting entries to `refs/failed/<run_id>`. `tl run` reports `succeeded` only once its own `run_id`/commit is accepted on `refs/heads/<branch>` (if `inbox_watermarks` advanced past its `seq` and `refs/failed/<run_id>` exists, it reports `failed`).
+5. **Unified storage & 13 SQL system tables:** Edits (`data_only` and coalesced batches), actor checkpoints/service logs, `WorkIndex`, `ChangeObserver` deltas, and per-run persisted `_sys/*` chunks (`jobs`, `calls`, `errors`, `logs`) all store in immutable `.pk` packs referenced directly by each run's `Commit` (or `refs/failed/<run_id>` / `refs/runs/<run_id>`), avoiding any single global `_sys` ref write bottleneck across branches. The remaining 9 SQL system tables (`refs`, `pins`, `ops`, `tables`, `edges`, `nodes`, `workers`, `versions`, `projects`) are virtual views fed by `tl-engine` into `tl-sql` over `Refs`, `Commit`, `refs/peers/*`, and server/scan config.
 
-Advance the generation on every branch move or deletion. Moving a branch away and back to the same commit must still invalidate a stale writer. A fast-forward moves a branch to a complete, available descendant of its expected head under the same fence and destination policy. It never copies payloads.
+## Transport and Workers
 
-Advance the branch only on complete success. Failure, partial completion or conflict preserves verified progress under a failed ref. Cancellation releases only the departing subscriber. If an acknowledgement is lost, resolve the original operation ID and revision to return the recorded outcome.
+- **3-level stage fusion & co-location:**
+  1. Contiguous cold `1->1`/filter/bounded-fanout `1->N` ops in one runtime fuse in-process (`<= 16 MiB` / `<= 4,096`-row micro-batches, inline reuse-filter probes, per-op retry/error hooks, 128 MiB RAM + bounded NVMe tee spool for `store` intermediates).
+  2. Cross-runtime ops on the same host use Linux sealed `memfd` and CUDA IPC.
+  3. Cross-node transfers and `Reduce`/`Cogroup` hash-shuffles stream Peer -> Peer over `PeerLink` (multiplexed TCP+mTLS on LAN, QUIC+mTLS on WAN; independent consumer cursors over bounded NVMe spool for multi-consumer fan-out).
+- **Read lookup order:** Local NVMe slab -> live P2P peer -> `ObjectRouter` (R2/disk).
+- **Zero-lease prefetching:** Workers prefetch 4–8 units ahead, enforce local CPU/GPU/RAM admission across concurrent per-run owners, and abort on 5s P2P owner heartbeat loss.
 
-## Recovery and migration
+## Sharing, Multi-Bucket and Reclamation
 
-**Owner loss.** Fence the former writer before attaching its volume or promoting a synchronous standby. Reopen SQLite with its WAL, check Git and reconcile pending uploads and deletions. If the catalog is lost, restore a verified backup. Never initialize an empty catalog over an existing store.
+- **Multi-bucket (`origin_idx -> origin_url`):** `Commit` maps compact `origin_idx: u16` to content-addressed `u64` origin IDs. `tl fetch` pins upstream commits for zero-copy lazy reads (cached once in cluster NVMe and shared P2P); `tl pull` mirrors missing immutable objects into `origin_idx == 0`; `tl push` transfers Git + missing files and executes one atomic `cas`.
+- **Chosen-data sharing (`shared/<share_id>/`):** `tl share` raw-copies chunks only when dense, unfiltered, un-overlayed, local, and blob-free; otherwise it materializes filtered/edited rows and copies+rewrites referenced blobs into `shared/<share_id>/`. Each share includes its own `store.toml` and `refs/heads/share` so consumers mount `shared/<share_id>/` directly as a self-contained read-only store root for `ObjectRouter`, while the producer tracks it via `refs/shares/<share_id>`.
+- **Fenced TTL GC (4 modes):**
+  - `manual`: sweep unreachable local (`origin_idx == 0`) objects older than `T_grace` (`T_grace > max_uncheckpointed_upload_ttl + max_gc_scan_duration`, using `server_time_ms()`).
+  - `auto`: `manual` + economic `gc_pricing` break-even eviction.
+  - `compact`: `manual` + repack fragmented `.pk`/`.mpk` files whose sole live references are mutable branch tips (emitting a metadata-only compaction commit via `cas` that updates `col_tree` and `blob_refs`, leaving 52-byte Lance descriptors untouched and old packs alive for `T_grace` so active readers never see `404`; packs pinned by immutable tags/pins/history are skipped).
+  - `full`: `auto` + `compact`.
+  - All modes preserve live roots (`heads`, `tags`, `pins`, active non-stale `runs`, `failed` within `keep_failed`, `shares`, `actors`, non-expired `pending-blob`, `refs/git/*` referenced by live commits/pins/watermarks, `cache/units`, `config`, `peers`, `control`), unfolded `inbox/` candidate commits (as GC mark roots until folded, then reaped past `T_grace`), and backup watermarks via 1,000-key `delete_batch`. Stale `pending-blob`, out-of-policy `failed` runs, expired ref tombstones (`body: None` past `T_grace`), and unreferenced `refs/git/*` (via `RunHistory::release`) are reaped under the GC epoch fence. For `refs/shares/<share_id>`, producer GC resolves `origin_idx == 0` inside the share commit against `shared/<share_id>/`; deleting `refs/shares/<share_id>` (`tl share revoke`) makes `shared/<share_id>/*` eligible for fenced TTL deletion.
 
-**Backup.** Protect Git revisions and payload generations under the same watermark as refs, permissions, encrypted control state and the recovery journal. Verify all generations before advertising the export. For independent recovery, copy the payloads to a separate failure domain and preserve access to the keys. See [backup commands](cli.md#backup-and-restore).
+## Recovery and Migration
 
-**Restore.** Issue a fresh authority identity, reject archived credentials and leases, and verify roots, permissions, Git and payload inventory. Reconcile interrupted deletions against live protections before resuming them. Report the verified recovery point.
-
-**Retirement.** Removing a project's data retires its store. Record the retirement and advance the owner fence in one transaction, so no owner term, lease or upload grant is issued for its UUID again, and abort pending multipart uploads. List and delete the store-UUID prefix in pages under a durable cursor. Once every grant signed before retirement has expired, list the whole prefix once more. Delete catalog rows last. Refuse while a backup export relies on the payloads, unless forced. Never touch other stores or exported backups outside the prefix. A local removal writes a durable `retired` marker first, and the next owner finishes an interrupted removal before opening the store.
-
-### Moving to PostgreSQL
-
-Drain work, pause writes and GC, and fence SQLite. Provision a private UTF-8 database with fsync, a trusted Unix socket and synchronous replication. Keep the same bucket and immutable payloads. Add this section to the server configuration.
-
-```toml
-[postgres]
-socket = "/run/postgresql"
-port = 5432
-database = "audio"
-user = "tensorlane"
-migrate = true
-```
-
-On interruption, retry against the same database with the same cutover identity. Keep SQLite fenced. Verify store UUID, catalog, protections, Git, wrapped keys and payload generations before admitting a new owner. Remove `migrate` after cutover and reissue roles. Reverting after a write requires reverse migration.
-
-Before enabling `durability = "durable"`, set `store` in `[postgres]` to the verified UUID. Keep `token_file`, `tls_cert`, `tls_key`, `recovery_archive` and the wrapping key outside the host volume. Refresh the archive reference after each verified export.
-
-On primary loss, fence the former primary and restore synchronous replication before restarting the owner. An advisory lock on the new primary cannot fence a disconnected old primary.
+- **Crash recovery:** Immutable packs and commits require no WAL replay or rollback—recovery reads `Refs::get("refs/heads/<branch>")` and opens `commits/<hash>.cbor`.
+- **Self-restorable buckets:** With `ObjectRefs`, a bucket holding `store.toml`, `refs/`, `commits/`, `manifests/`, `packs/`, `blobs/`, and `git/` is directly restorable on a fresh host. `.tlb` KEK-encrypted exports archive control state (secrets, tokens) alongside bucket watermarks.
+- **`ObjectRefs` / `PostgresRefs` optional cutover:** Both backends operate over the exact same immutable objects. `tl store migrate-refs --to postgres|object` performs a brief write-fenced cutover (no payload rewrites): (1) CAS-writes a `refs/_migrated_to` fence in the source backend so stale writers fail closed; (2) copies all live refs + monotonic `gen`s (and mirrors any Postgres-only commits to `commits/<hash>.cbor` when moving to `ObjectRefs`); (3) switches store/server config to the target backend and resumes.

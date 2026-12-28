@@ -2,7 +2,7 @@
 
 ## Walkthrough
 
-From the Tensorlane checkout on Linux, put the launcher on your path and prepare an isolated Python worker. Set the environment before starting the host.
+From the Tensorlane checkout on Linux, put the launcher on your path and prepare an isolated Python worker before running pipelines.
 
 ```sh
 cargo build --locked -p tl
@@ -24,7 +24,7 @@ tl fmt --check
 tl plan pipeline.tlane:samples
 ```
 
-Run the same graph twice. Expect `4, 8, 12` both times. On the second run, look for a fresh run ID and zero compute leases.
+Run the same graph twice. Expect `4, 8, 12` both times. On the second run, look for a fresh run ID and zero worker dispatches.
 
 ```sh
 cat > leaf.py <<'PYTHON'
@@ -53,7 +53,7 @@ Run `tl --help` to list commands and `tl <command> --help` for flags. Use `--jso
 
 - [Prepare a project](#repository-tools) with `init`, `check`, `fmt` and `lsp`.
 - [Run and inspect work](#planning-and-runs) with `plan`, `run`, `status`, `wait`, `cancel`, `retry`, `sql` and `ui`.
-- [Manage versions](#history-and-transfers) with `log`, `diff`, `branch`, `reset`, `pin`, `gc`, `fetch`, `pull` and `push`. [Remove a project's data](#local-host) with `store rm`.
+- [Manage versions](#history-and-transfers) with `log`, `diff`, `branch`, `reset`, `pin`, `gc`, `fetch`, `pull`, `push` and `share`. [Remove a project's data](#local-store) with `store rm`.
 - [Run an app](#apps) with `app`.
 - [Operate a service](#services) with `server`, `node`, `auth`, `secret` and `doctor`.
 
@@ -72,11 +72,11 @@ branch = "experiment"
 cache = "REFRESH pipeline.tlane:samples WHERE _pos = 1"
 ```
 
-Run `tl plan quick` or `tl run quick`. A command-line `--cache` replaces the preset’s [cache program](runtime.md#cache-programs).
+Run `tl plan quick` or `tl run quick`. A command-line `--cache` replaces the preset's [cache program](storage.md#cache-checks).
 
-Store precedence runs from `--store` through `TL_STORE`, local config and user config to `.tensorlane`. Branch precedence is `--branch`, `TL_BRANCH`, preset, local config, project config, user config, then `main`.
+Store precedence runs from `--store` through `TL_STORE`, local config and user config to `.tensorlane`. Branch precedence is `--branch`, `TL_BRANCH`, preset, local config, project config, user config, then `main`. Server and token precedence follow `--server` / `TL_SERVER` and `TL_AUTH_TOKEN` over saved login profiles.
 
-The user config is `~/.config/tl/config.toml`. Relative flag and environment paths start in the working directory. Config paths start at the project root, the nearest directory at or above the working directory that holds `tl.toml`. A checkout without `tl.toml` is one project at its Git root. Select a directory for local storage, including [R2 payloads](execution.md#use-r2-for-payloads), or a logged-in alias such as `cluster:audio` for hosted work.
+The user config is `~/.config/tl/config.toml`. Relative flag and environment paths start in the working directory. Config paths start at the project root, the nearest directory at or above the working directory that holds `tl.toml`. A checkout without `tl.toml` is one project at its Git root. Select a directory for local storage, including [R2 payloads](#r2-payloads), or a logged-in alias such as `cluster:audio` for hosted work.
 
 ### Dependencies
 
@@ -111,13 +111,13 @@ For local development, set `audio_prep = { path = "../audio_prep" }` under `[dep
 
 - Resolve the final branch, including presets. Apply `require_clean_git_refs` and mandatory server protections. Protected destinations require clean source, matching locks and clean provenance.
 - Hosted jobs cannot read laptop-local stores or `file://` inputs. Push or copy them first.
-- Dependencies need at least the destination’s durability. Hosted SQLite with R2 still has local durability. Review cross-region and cross-provider egress before admission.
+- Dependencies need at least the destination’s durability (local disk stores have local durability; cloud object stores with `ObjectRefs` or `PostgresRefs` provide durable remote storage). Review cross-region and cross-provider egress before admission.
 
 ## Planning and runs
 
 ### Local preview
 
-Use `tl plan pipeline.tlane` for terminal targets, `tl plan pipeline.tlane:samples` for one binding or `tl plan pipeline.tlane a b` for several. Inspect the seed, destination, pending work, [persistence](execution.md#which-outputs-survive-a-run), cost and `plan_hash`.
+Use `tl plan pipeline.tlane` for terminal targets, `tl plan pipeline.tlane:samples` for one binding or `tl plan pipeline.tlane a b` for several. Inspect the seed, destination, pending work, [persistence](language.md#persistence-temp-auto-store-and-disk), cost and `plan_hash`.
 
 Pass the same inputs and `--plan <hash>` to `tl run` to reject drift before dispatch. `--branch` selects where to publish. `--from` selects the starting snapshot. A divergent version of a selected editable input at the destination causes `PlanStale`.
 
@@ -125,7 +125,7 @@ An existing destination supplies the default seed and the parent on success. A n
 
 ### Try new code on a few rows
 
-`tl run pipeline.tlane:samples --try 50` runs the checkout’s code on the first 50 rows of each named table without touching the branch. It sends the [cache program](runtime.md#cache-programs) `KEEP pipeline.tlane:samples; REFRESH pipeline.tlane:samples WHERE _pos < 50`, seeded by the branch head, and publishes to `try/<branch>` or to the `try/` branch given with `--branch`. Any other branch is rejected, so a try never replaces a branch named for something else. KEEP maps the changed code onto the head’s results, so other rows keep them. A changed upstream operation still recomputes every row it feeds. A try first plans the same seed and program against the branch, then deletes the previous try branch and runs, so its parent is again the branch head. A rejected try leaves the previous try in place. Shapes that KEEP or a sliced REFRESH cannot select, such as reductions, SQL and loops, fail while planning. `--try` rejects presets, whole files, `--from`, `--cache` and `--plan`. Read the result with `tl sql 'SELECT * FROM "try/main"."pipeline.tlane:samples"'` or open `tl ui --branch try/main`. The Workbench **Try** action does the same and works only from the branch head.
+`tl run pipeline.tlane:samples --try 50` runs the checkout's code on the first 50 rows of each named table without touching the branch. It sends the [cache program](storage.md#cache-checks) `KEEP pipeline.tlane:samples; REFRESH pipeline.tlane:samples WHERE _pos < 50`, seeded by the branch head, and publishes to `try/<branch>` or to the `try/` branch given with `--branch`. Any other branch is rejected, so a try never replaces a branch named for something else. KEEP maps the changed code onto the head’s results, so other rows keep them. A changed upstream operation still recomputes every row it feeds. A try first plans the same seed and program against the branch, then deletes the previous try branch and runs, so its parent is again the branch head. A rejected try leaves the previous try in place. Shapes that KEEP or a sliced REFRESH cannot select, such as reductions, SQL and loops, fail while planning. `--try` rejects presets, whole files, `--from`, `--cache` and `--plan`. Read the result with `tl sql 'SELECT * FROM "try/main"."pipeline.tlane:samples"'` or open `tl ui --branch try/main`. The Workbench **Try** action does the same and works only from the branch head.
 
 ### Watch a run
 
@@ -158,7 +158,7 @@ See the [system tables](requirements.md#sql) for job and operation details. Work
 
 Use `tl log -n 5` for parent history and `tl diff main..experiment` for changed code, outputs and metrics. `tl reset <commit> --branch dev` moves to a retained ancestor. `tl branch main --fast-forward dev` moves `main` to the head of `dev` or to a given commit, only when the current head of `main` is its ancestor. On a [protected destination](#destination-checks) the new head needs a clean Git revision, as for a run. `tl branch -d dev` removes the name. All three leave Git unchanged.
 
-With a logged-in alias, [track a version, make an offline copy or publish to a destination](architecture.md#multi-store-dependencies).
+With a logged-in alias, [track a version, make an offline copy or publish to a destination](architecture.md#multi-store-and-sharing).
 
 ```sh
 tl fetch default:demo exp/hosted
@@ -166,31 +166,32 @@ tl sql 'SELECT value FROM "default:demo/exp/hosted"."flow.tlane:input" ORDER BY 
 tl pull default:demo exp/hosted --slice 'SELECT value FROM "flow.tlane:input" WHERE value < 0'
 tl pull default:demo exp/hosted
 tl push default:demo/exp/hosted --to default:demo --branch staging
+tl share pipeline.tlane:samples --ref main --where "public = true"
 ```
 
-A slice has its own commit ID. Use that ID as the SQL qualifier. After a full pull, the original qualifier works offline.
+A slice has its own commit ID. Use that ID as the SQL qualifier. After a full pull, the original qualifier works offline. `tl share` materializes a self-contained read-only view under `shared/<share_id>/` (rooted by `refs/shares/<share_id>`) and prints its share ID; revoke with `tl share revoke <share_id>`.
 
 To copy to a second store, use `tl push default:demo/exp/hosted --to other:archive --branch stage`. For two hosted projects on one server select the source with `--store`. Fetch the destination generation before advancing an existing import. A transfer alone cannot establish clean execution provenance.
 
-Protect valuable results with `tl pin pipeline.tlane:samples --ref main`. Inspect `tl pin ls --json` and choose a unique ID to unpin. Start with `tl gc --dry-run` before changing [retention](runtime.md#reclamation) or store-level `gc_pricing` via `tl gc --config set` (which drives both write-time `auto` persistence and GC break-even eviction, with optional per-worker or per-profile overrides under `gc_pricing.workers`). An explicit drop can invalidate a tip.
+Protect valuable results with `tl pin pipeline.tlane:samples --ref main`. Inspect `tl pin ls --json` and choose a unique ID to unpin. Start with `tl gc --dry-run` before changing [retention](storage.md#sharing-multi-bucket-and-reclamation) or store-level `gc_pricing` via `tl gc --config set` (which drives both write-time `auto` persistence and GC break-even eviction, with optional per-worker or per-profile overrides under `gc_pricing.workers`). An explicit drop can invalidate a tip.
 
 ### SDK
 
 Open a project or table with [`tl.open`](../py/tensorlane/__init__.py). Use `iter_sql` to stream large results. Edit only external tables. Read `_id` before updating a row and supply every declared field. For blobs supply bytes or a `pathlib.Path`. Hosted edits require an authorized owner, an unprotected branch and a trusted node.
 
-Actor methods return futures in submission order. Awaiting a reply with a timeout leaves the call active. See [actor recovery](runtime.md#actors-and-loops).
+Actor methods return futures in submission order. Awaiting a reply with a timeout leaves the call active. See [actors](language.md#reusable-subgraphs-ops-and-actors).
 
 ## Services
 
-### Local host
+### Local store
 
-The first store command can start a private host. It inherits worker and storage settings at startup. Finish active work and let the host exit before changing its environment. Treat the store directory as primary data. Removing it can destroy history even with remote payloads.
+Local `tl` commands run `tl-engine` directly in-process over lock-free `ObjectRefs` (zero directory locks or socket files inside `.tensorlane/`). If `tl ui` or `tl app` is running for that store, `tl` attaches to `~/.cache/tensorlane/owners/<store_id>.sock` to share live run events; otherwise it executes standalone (or spawns a detached child for `--detach`). For local disk stores, treat `.tensorlane/` as primary data; for R2/S3/GCS stores using `ObjectRefs`, the bucket itself is self-restorable.
 
-`tl store rm` deletes the project's Tensorlane data: catalog, refs, runs, commits, payloads, logs and value indexes. Git, sources and secrets stay. It first shows the bytes, runs, branches and commits, then asks for the project's folder name or takes `--yes <name>`. It asks an idle owner to stop and refuses while runs are active, naming them. It refuses while another project in the same parent directory pins this one, unless `--force`. The next command creates a new store.
+`tl store rm` deletes the project's local Tensorlane data: `store.toml`, refs, runs, commits, manifests, packs, blobs, logs and value indexes. Git, sources and secrets stay. It first shows the bytes, runs, branches and commits, then asks for the project's folder name or takes `--yes <name>`. It refuses while runs are active (naming them) or while another project in the same parent directory pins this one, unless `--force`. The next command creates a new store. Use `tl store migrate-refs --to postgres|object` to switch a store between `ObjectRefs` and `PostgresRefs` without rewriting payloads.
 
 ### Private development server
 
-Keep server state and the config outside the pipeline repository. This loopback `server.toml` selects SQLite and local durability.
+Keep server state and the config outside the pipeline repository. This loopback `server.toml` uses `ObjectRefs` on local disk (or an R2/S3/GCS bucket); add `[refs] backend = "postgres"` only when a single branch needs `> 1` commit/s.
 
 ```toml
 root = "./tl-state"
@@ -198,20 +199,30 @@ listen = "127.0.0.1:7750"
 
 [project.audio]
 org = "default"
-durability = "local"
+refs = "object"
 
 [worker.preview]
 labels = ["cpu"]
 ```
 
-Run `tl server --config server.toml` from that directory. Protect the bootstrap token. In another terminal, log in and join a worker. Loopback uses the pinned identity in the bootstrap file.
+Run `tl server --config server.toml` from that directory. Protect the bootstrap token. In another terminal, log in and join a peer worker node. Loopback uses the pinned identity in the bootstrap file.
 
 ```sh
 tl auth --name cluster login http://127.0.0.1:7750 --token-file tl-state/bootstrap.token
 tl auth --name cluster token create --role node | tl node --join-token-file -
 ```
 
-From the pipeline checkout, try `tl doctor --store cluster:audio` and `tl run pipeline.tlane --store cluster:audio --branch exp/preview`. Give [R2 credentials](execution.md#use-r2-for-payloads) only to the server.
+From the pipeline checkout, try `tl doctor --store cluster:audio` and `tl run pipeline.tlane --store cluster:audio --branch exp/preview`. For [R2 payloads](#r2-payloads), issue prefix-scoped auto-refreshing credentials to trusted VPC peers, or give bucket keys only to `tl-server` and enable its stateless edge proxy for untrusted multi-tenant pools.
+
+### R2 payloads
+
+Choose a dedicated bucket and a fresh [store](#configuration) (changing bucket settings does not migrate existing data). Supply credentials through a secret manager before startup to the local process, trusted VPC peers (via prefix-scoped auto-refreshing credentials), or `tl-server` (for untrusted multi-tenant pools):
+
+- Set `TL_R2_ACCOUNT_ID` and `TL_R2_BUCKET` to the account and existing bucket.
+- Scope credentials to the project prefix (`TL_R2_ACCESS_KEY_ID`, `TL_R2_SECRET_ACCESS_KEY`, and `TL_R2_SESSION_TOKEN` for temporary credentials). In untrusted multi-tenant deployments, give bucket keys only to `tl-server` and route peer I/O through its stateless edge proxy.
+- Keep credentials out of source, arguments, logs, and isolated leaf worker environments.
+
+With `ObjectRefs`, a bucket holding `store.toml`, `refs/`, `commits/`, `manifests/`, `packs/`, `blobs/`, and `git/` is directly self-restorable; see [recovery and migration](storage.md#recovery-and-migration). Before running `tl doctor`, check the selected store location (it may initialize an empty store), verify a write and repeat run with the [walkthrough](#walkthrough), and keep a verified backup before removing any store directory.
 
 ### Server and node
 
@@ -227,32 +238,26 @@ Pipe values into `tl secret set NAME`. A trailing newline is significant. Rotate
 
 Keep the wrapping key outside both checkout and store. Set `TL_KEK_FILE` to a private file containing exactly 32 random bytes or use `TL_KEK_KEYRING` with Linux Secret Service. Keep an independent recovery copy.
 
-Treat role tokens as credentials. A node token permits joining only. Logout removes a local alias. A table share grants read access to a fixed commit. Use `tl auth share <table> --revoke` to withdraw access. Revocation cannot recall authorized offline copies.
+Treat role tokens as credentials. A node token permits joining only. Logout removes a local alias. Create scoped table/branch tokens with `tl auth token create --allow read=file.tlane:table` and revoke them with `tl auth token revoke <name|id>`. For cross-bucket sharing, materialize a read-only prefix with `tl share`. Revocation cannot recall authorized offline copies.
 
 ### Backup and restore
 
-Follow the [recovery plan](storage.md#recovery-and-migration). Stop the owner. Keep the key and archive outside the state directory. Run `tl server --config server.toml` once with the relevant setting, then remove the backup section before normal startup.
+Follow [recovery and migration](storage.md#recovery-and-migration). Keep the wrapping key and archive outside the state directory. Run `tl server --config server.toml` once with the relevant setting, then remove the backup section before normal startup.
 
 | Task | Setting | Required check |
 | --- | --- | --- |
 | Export | `[backup]` with `export = "/mnt/backups/team.tlb"` | Use a fresh path. Record the verified watermark and retain the original bucket. |
 | Independent copy | `[backup.copy]` with `export` and a separate `bucket` | Verify all required generations in the second location. |
-| Restore | `[backup]` with `restore = "/mnt/backups/team.tlb"` | Fence the old owner. Use an absent private root with matching project, organization, keys and bucket. Verify the watermark and rotate credentials. |
+| Restore | `[backup]` with `restore = "/mnt/backups/team.tlb"` | Use an absent private root with matching project, organization, keys and bucket. Verify the watermark and rotate credentials. |
 | Expire | `[backup]` with `expire = "/mnt/backups/team.tlb"` | Keep the original file until expiry completes. Preserve a newer verified recovery point. |
 
-For SQLite restore use `durability = "local"` and omit `[postgres]` and `token_file`. After interrupted export keep the private staging file intact and retry the same export.
-
-### Fieldgraph import
-
-For source-only v5 history, stop readers, writers and GC. Preserve the catalog, Git and immutable files. Use a fresh private destination. Match the project, sequence, every head and tag in `[legacy]` before running `tl server --config import.toml`. See the [cutover fixture](../crates/tl/tests/host/legacy.rs).
-
-Keep source files mounted. The SQL aliases are in `legacy.json`. Decide on rollback **before the first normal open**, including SQL. Until then rerun with `rollback = true` in `[legacy]`. After opening, reverse migration is unavailable.
+After interrupted export keep the private staging file intact and retry the same export.
 
 ### Workbench
 
 Run `tl ui --port 0` and open the printed URL. Select a commit in History to inspect its graph, source, rows and lineage. Return to the branch head before starting work. Use `tl sql --format ndjson` for complete results beyond a preview.
 
-To switch between projects in one window, run `tl ui --scan ~/work --port 0`. The scan lists every folder with a `tl.toml` below the directory, skipping hidden, `target` and `node_modules` folders, within a fixed depth and count. Each project uses the store and branch a command in its folder would select, so `--store` and `TL_STORE` are rejected. Each store has exactly one owner. Opening a project attaches to the live owner of its store, as `tl` commands do, and shows runs started elsewhere live. Only when no owner is live does `tl ui` become the owner, keeping it until `tl ui` stops, and `tl` commands in that project then connect to it. When an attached owner exits, the next request attaches to its successor or becomes the owner. Listing never creates or changes a store. A hosted server lists only the projects the signed-in token may read. Open `/?projects`, or **All projects** in the project switcher, for an overview of every listed project with its last run, head age, storage and folder grouping. **Check** plans one project's checkout on demand. The search box there finds tables, columns and operations across projects, in the source of each project's head commit.
+To switch between projects in one window, run `tl ui --scan ~/work --port 0`. The scan lists every folder with a `tl.toml` below the directory, skipping hidden, `target` and `node_modules` folders, within a fixed depth and count. Each project uses the store and branch a command in its folder would select, so `--store` and `TL_STORE` are rejected. `tl ui` opens each local project's `tl-engine` handle lazily and listens on `~/.cache/tensorlane/owners/<store_id>.sock` so CLI commands and `tl app` instances attach and share live run events automatically (falling back to lock-free `ObjectRefs` when `tl ui` is stopped). Listing never creates or changes a store. A hosted server lists only the projects the signed-in token may read. Open `/?projects`, or **All projects** in the project switcher, for an overview of every listed project with its last run, head age, storage and folder grouping. **Check** plans one project's checkout on demand. The search box there finds tables, columns and operations across projects, in the source of each project's head commit.
 
 In a scan, Dependencies maps the projects and their [`[deps]`](#dependencies). Each edge shows its pinned revision and is marked behind when the lock is older than the head of an upstream checkout in the scan, or dev while `[deps.override]` replaces it. Click an edge to list the tables it imports, or a project to open it. Impact plans each consumer in the scan against the upstream's checkout, as an override that is never written to disk, and shows what each consumer would recompute. Lineage shows imported tables in an `@alias rev` box; Open jumps to the upstream's run of the pinned commit.
 
@@ -268,15 +273,15 @@ write = ["pipeline.tlane:votes"]
 ```
 
 ```sh
-tl app run rater --port 8080                  # open http://127.0.0.1:8081
-tl app run rater --port 8080 --host 0.0.0.0   # other machines can open port 8081 too
+tl app run rater --port 8080                  # open http://127.0.0.1:8080
+tl app run rater --port 8080 --host 0.0.0.0   # other machines can open port 8080 too
 ```
 
-The app listens on the port after `--port`. It reaches the project through a socket in the store, which only this account can open. `--host` sets where the app listens, `127.0.0.1` by default. With any other address, everyone who can reach it can open the app and use what it was granted, unless the app asks for a login.
+The app listens on the port after `--port`. Locally it reaches the project through `tl-engine` (or `~/.cache/tensorlane/owners/<store_id>.sock` when `tl ui` is active), which only this account can open. `--host` sets where the app listens, `127.0.0.1` by default. With any other address, everyone who can reach it can open the app and use what it was granted, unless the app asks for a login.
 
 `tl app run` starts `entry` with `HOST` and `PORT` to listen on, and `TL_URL`, `TL_TOKEN`, `TL_PROJECT` and `TL_BRANCH` to reach the project, which `tl.connect()` reads by itself. An app that ignores `HOST` is not affected by `--host`.
 
-An app shares the store's owner with `tl ui` and other `tl` commands, so they run side by side and start in any order. When the owner exits, the app connects to its successor or starts a private host, and keeps its address and token. The token stops working when the app stops.
+An app runs side by side with `tl ui` and other `tl` commands in any start order via lock-free `ObjectRefs` and the shared `~/.cache/tensorlane/owners/<store_id>.sock` event socket. The app's scoped token stops working when the app stops.
 
 ### See and control open tabs
 
@@ -302,7 +307,8 @@ tl ui show ops/audio.py:115-140
 | `page.html` | The page, with the client of `views/` pages as `tl`. It must be self-contained; `tl.describe(fn)` adds values to `tl ui state` |
 | `--sql "…"` | A new query tab, run on the shown commit |
 | `--changes BEFORE AFTER [file, table or operation]` | A comparison of two runs, commits or branches, `latest` or `local` |
-| `--errors`, `--logs`, `--history`, `--fleet`, `--storage`, `--projects` | That page |
+| `--app <name>` | A `[app.<name>]` declared in `tl.toml`, started if needed |
+| `--errors`, `--logs`, `--history`, `--fleet`, `--storage`, `--projects` | That page (`--fleet` opens the Workers view) |
 
 `--run <id>`, `latest` or `local` and `--branch` select what is shown. `--project` selects a project of a scan; without it the target file's or working directory's project is used, else the tab's. Shown lines are marked until the next click.
 

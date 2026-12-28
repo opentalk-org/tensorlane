@@ -7,52 +7,57 @@ import subprocess
 import sys
 
 allowed = {
-    "rs-worker": {"rs-worker-derive"},
-    "rs-worker-derive": set(),
-    "tl": {"tl-server", "tl-cli", "tl-node", "tl-app", "tl-gateway"},
+    # base/
     "tl-core": set(),
-    "tl-api": {"tl-run", "tl-core"},
-    "tl-python": set(),
-    "tl-graph": {"tl-core"},
     "tl-source": {"tl-core"},
     "tl-run": {"tl-core"},
-    "tl-work": {"tl-core", "tl-graph", "tl-run"},
-    "tl-job": {"tl-core", "tl-graph", "tl-run", "tl-work"},
-    "tl-catalog": {"tl-core", "tl-graph", "tl-run", "tl-work"},
+    "tl-graph": {"tl-core"},
+    "tl-api": {"tl-run", "tl-core"},
+    "tl-repo": {"tl-core", "tl-run", "tl-source"},
+    "tl-columns": {"tl-core", "tl-graph", "tl-run"},
+    "tl-types": {"tl-core", "tl-graph", "tl-run"},
+    # lang/
     "tl-syntax": {"tl-core", "tl-graph"},
     "tl-leaf": {"tl-core", "tl-graph", "tl-source"},
     "tl-lang": {"tl-core", "tl-graph", "tl-source", "tl-syntax", "tl-leaf"},
     "tl-lsp": {"tl-core", "tl-graph", "tl-source", "tl-syntax", "tl-leaf", "tl-lang"},
-    "tl-plan": {"tl-core", "tl-catalog", "tl-graph", "tl-run", "tl-work"},
-    "tl-repo": {"tl-core", "tl-run", "tl-source"},
-    "tl-storage": {"tl-core"},
-    "tl-net": {"tl-core"},
-    "tl-gc": {"tl-core", "tl-run"},
-    "tl-db": {"tl-core", "tl-run"},
-    "tl-columns": {"tl-core", "tl-graph", "tl-run"},
-    "tl-pack": {"tl-core", "tl-graph", "tl-run", "tl-work", "tl-storage", "tl-catalog", "tl-columns"},
-    "tl-stream": {"tl-core", "tl-graph", "tl-run", "tl-work", "tl-catalog", "tl-columns", "tl-pack"},
-    # The storage family, lowest first. Only these crates may depend on
-    # tl-owner, which can open a fenced transaction. Others use tl-store.
-    "tl-owner": {"tl-catalog", "tl-core", "tl-db", "tl-graph", "tl-pack", "tl-run", "tl-storage", "tl-work"},
-    "tl-table": {"tl-catalog", "tl-columns", "tl-core", "tl-db", "tl-graph", "tl-owner", "tl-pack", "tl-run", "tl-storage", "tl-stream", "tl-work"},
-    "tl-history": {"tl-catalog", "tl-columns", "tl-core", "tl-db", "tl-graph", "tl-owner", "tl-pack", "tl-run", "tl-storage", "tl-stream", "tl-table", "tl-work"},
-    "tl-assign": {"tl-catalog", "tl-columns", "tl-core", "tl-db", "tl-graph", "tl-history", "tl-owner", "tl-pack", "tl-run", "tl-storage", "tl-stream", "tl-table", "tl-work"},
-    "tl-collect": {"tl-catalog", "tl-core", "tl-db", "tl-graph", "tl-history", "tl-owner", "tl-pack", "tl-run", "tl-storage", "tl-table", "tl-work"},
-    "tl-store": {"tl-assign", "tl-catalog", "tl-collect", "tl-core", "tl-db", "tl-graph", "tl-history", "tl-owner", "tl-pack", "tl-run", "tl-storage", "tl-table", "tl-work"},
-    "tl-sql": {"tl-core", "tl-graph", "tl-work", "tl-api", "tl-run", "tl-syntax"},
-    "tl-exec": {"tl-core", "tl-graph", "tl-run", "tl-work"},
-    "tl-coord": {"tl-gc", "tl-lang", "tl-leaf", "tl-lsp", "tl-repo", "tl-core", "tl-store", "tl-pack", "tl-stream", "tl-api", "tl-sql", "tl-graph", "tl-run", "tl-work", "tl-job", "tl-catalog", "tl-plan"},
-    "tl-node": {"tl-pack", "tl-stream", "tl-columns", "tl-work", "tl-source", "tl-repo", "tl-core", "tl-run", "tl-graph", "tl-job", "tl-net", "tl-exec", "tl-sql"},
-    "tl-server": {"tl-store", "tl-pack", "tl-stream", "tl-columns", "tl-net", "tl-api", "tl-coord", "tl-core", "tl-run", "tl-job", "tl-storage", "tl-repo"},
-    "tl-app": {"tl-core", "tl-api"},
+    # kernel/
+    "tl-objects": {"tl-core", "tl-run", "tl-types"},
+    "tl-refs": {"tl-core", "tl-run", "tl-types", "tl-objects"},
+    "tl-storage": {"tl-core", "tl-run", "tl-types", "tl-objects"},
+    # engine/
+    "tl-tables": {"tl-core", "tl-run", "tl-graph", "tl-columns", "tl-types", "tl-objects", "tl-refs", "tl-storage"},
+    "tl-mesh": {"tl-core", "tl-run", "tl-types", "tl-objects", "tl-refs", "tl-storage"},
+    "tl-engine": {
+        "tl-core", "tl-source", "tl-run", "tl-graph", "tl-api", "tl-repo", "tl-columns", "tl-types",
+        "tl-syntax", "tl-leaf", "tl-lang",
+        "tl-objects", "tl-refs", "tl-storage",
+        "tl-tables", "tl-mesh",
+    },
+    # worker/
+    "tl-worker": {
+        "tl-core", "tl-run", "tl-graph", "tl-columns", "tl-types",
+        "tl-objects", "tl-refs", "tl-storage",
+        "tl-tables", "tl-mesh",
+    },
+    "rs-worker": {"rs-worker-derive"},
+    "rs-worker-derive": set(),
+    "tl-python": set(),
+    # app/
     "tl-client": {"tl-core", "tl-run", "tl-api"},
-    "tl-gateway": {"tl-core", "tl-api", "tl-run", "tl-net", "tl-coord", "tl-server", "tl-sql"},
-    "tl-cli": {"tl-net", "tl-core", "tl-run", "tl-source", "tl-api", "tl-lang", "tl-syntax", "tl-lsp", "tl-sql", "tl-repo"},
+    "tl-app": {"tl-core", "tl-api"},
 }
 frontend = {"tl-syntax", "tl-leaf", "tl-lang", "tl-lsp"}
-pure_crates = {"tl-api", "tl-core", "tl-graph", "tl-source", "tl-run", "tl-work", "tl-job",
-               "tl-catalog", "tl-plan", "tl-gc"}
+pure_crates = {"tl-api", "tl-core", "tl-graph", "tl-source", "tl-run", "tl-types"}
+engine_siblings = {"tl-tables", "tl-plan", "tl-sql", "tl-exec", "tl-mesh"}
+layer_deps = {
+    "base": {"base"},
+    "lang": {"base", "lang"},
+    "kernel": {"base", "kernel"},
+    "engine": {"base", "lang", "kernel", "engine"},
+    "worker": {"base", "kernel", "engine", "worker"},
+    "app": {"base", "lang", "engine", "worker", "app"},
+}
 
 
 def metadata(manifest):
@@ -67,18 +72,33 @@ if sys.argv[1:] == ["tl-python"]:
     packages = {}
 else:
     packages = metadata("Cargo.toml")
-packages.update(metadata("crates/tl-python/Cargo.toml"))
+packages.update(metadata("crates/worker/tl-python/Cargo.toml"))
 if packages.keys() != allowed.keys():
     raise SystemExit(f"Unexpected package set, difference {packages.keys() ^ allowed.keys()}")
 
-physical = ("data/edges/", "data/chunks/", "data/masks/", "blobs/packs/", "blobs/objects/", "gc/tombstones/")
-io = re.compile(r"std::(?:fs|net|process|time|env|thread|io)\b|\btokio::|\b(?:tl_storage|tl_net|tl_repo)::"
+physical = ("packs/", "manifests/", "blobs/", "commits/", "shared/", "inbox/")
+physical_owners = {"tl-objects", "tl-refs", "tl-storage", "tl-tables", "tl-mesh"}
+io = re.compile(r"std::(?:fs|net|process|time|env|thread|io)\b|\btokio::|\b(?:tl_objects|tl_refs|tl_storage|tl_mesh|tl_repo)::"
                 r"|\b(?:SystemTime|Instant)::now\(|\basync fn\b|\.objects\.")
+layers = {name: Path(pkg["manifest_path"]).parent.parent.name for name, pkg in packages.items()}
 for crate, package in packages.items():
     direct = {d["name"] for d in package["dependencies"] if d["kind"] != "dev"}
     internal = {d for d in direct if d in packages or d.startswith(("tl-", "rs-worker"))}
     if internal != allowed[crate]:
         raise SystemExit(f"{crate} has unexpected dependency changes {internal ^ allowed[crate]}")
+    layer = layers[crate]
+    for dep in internal:
+        dep_layer = layers.get(dep)
+        if dep_layer and dep_layer not in layer_deps[layer]:
+            raise SystemExit(f"{crate} ({layer}/) cannot import {dep} ({dep_layer}/)")
+    if crate in engine_siblings and (internal & (engine_siblings | {"tl-engine"})):
+        raise SystemExit(f"engine sibling {crate} cannot import other engine crates")
+    if crate == "tl-engine" and (internal & {"tl-lsp", "tl-worker"}):
+        raise SystemExit(f"{crate} cannot import tl-lsp or worker/")
+    if crate == "tl-worker" and (internal & {"tl-plan", "tl-engine"}):
+        raise SystemExit(f"{crate} forbids tl-plan and tl-engine")
+    if crate in {"tl-refs", "tl-storage"} and (internal & {"tl-refs", "tl-storage"}):
+        raise SystemExit(f"{crate} cannot import sibling kernel crate")
     if crate != "tl-python" and direct.intersection({"pyo3", "arrow-pyarrow"}):
         raise SystemExit(f"{crate} imports the Python runtime")
     if crate in frontend - {"tl-leaf"}:
@@ -99,11 +119,12 @@ for crate, package in packages.items():
         libraries.append(root)
     for path in root.rglob("*.rs"):
         source = path.read_text()
+        code = "\n".join(line for line in source.splitlines() if not line.lstrip().startswith("//"))
         pure = crate in pure_crates or crate in frontend or path.is_relative_to(root / "logic")
         if pure and (match := io.search(source)):
             violations.append(f"{path} contains {match.group()}")
         for word in physical:
-            if crate not in ("tl-storage", "tl-collect") and word in source:
+            if crate not in physical_owners and f'"{word}' in code:
                 violations.append(f"{path} contains {word}")
         if re.search(r"\b(?:todo|unimplemented)!\s*\(", source):
             violations.append(f"Unfinished production code in {path}")

@@ -32,20 +32,20 @@ Minimize the overhead of its guarantees relative to optimized, hand-written Pyth
 - Minimize architectural complexity. Respect crate boundaries and dependency direction.
 - Keep planning and scheduling decisions pure. Isolate I/O. Keep domain logic independent of storage and transport.
 - Use one implementation with identical execution semantics locally and remotely.
-- The coordinator handles control and metadata. Workers handle payloads.
-- Co-located control components communicate directly without internal RPC or serialization.
-- Scope permissions, isolate workers and enforce authorization at every trust boundary. Never expose secrets.
-- Use one storage model for all language features. Do not build language-specific storage implementations.
+- Keep `tl-server` thin and stateless (HTTPS, auth, Workbench UI, `tl app`, optional R2 edge proxy). Execute work via per-run ownership and direct peer-to-peer data transfer without a stateful central coordinator.
+- Co-located components communicate directly without internal RPC or serialization.
+- Scope permissions by prefix/share boundary, isolate workers and enforce authorization at every trust boundary. Never expose secrets.
+- Use one storage kernel (`tl-objects`, `tl-refs`, `tl-storage`) for all language features. Do not build language-specific storage engines.
 - Preserve existing language semantics. Never invent syntax without approval.
 
 ## Performance
 
 - Match or beat equivalent optimized Python scripts including R2 transfers. Preserve [Fieldgraph performance and request budgets](docs/requirements.md#performance).
-- Fully cached execution makes zero requests to R2 or other internal object storage. Keep cache checks extremely cheap.
+- Fully cached execution makes zero payload requests to R2 or other internal object storage (and zero metadata HTTP locally, single-peer, or with `PostgresRefs`; at most one conditional `refs/heads/*` GET in multi-peer `ObjectRefs`). Keep cache checks extremely cheap.
 - Avoid unnecessary intermediate uploads, downloads, allocations, copies, hashing, serialization and synchronization.
 - Keep runtime mechanics in Rust and Python overhead minimal. Prefer vectorized operations, contiguous data and zero-copy transfers.
-- Never make per-row coordinator calls or database writes. Batch metadata and coalesce payload reads. A row may require a separate request for its own remote object.
-- Design for up to 200 ms round-trip latency per remote link, including worker ↔ worker, worker ↔ coordinator, client ↔ coordinator and storage access.
+- Never make per-row control-plane RPCs or database writes. Batch metadata and coalesce payload reads. A row may require a separate request for its own remote object.
+- Design for up to 200 ms round-trip latency per remote link, including peer ↔ peer, peer ↔ run owner, client ↔ `tl-server` and storage access.
 - Count and minimize serial round trips to first output and durable completion.
 - Measure performance-sensitive changes. Never assume an optimization works.
 
@@ -79,10 +79,10 @@ Minimize the overhead of its guarantees relative to optimized, hand-written Pyth
 
 ## Storage and durability
 
-- Keep payloads and history immutable. Make commits and branch updates atomic, and publication and garbage collection crash-safe.
-- Support historical reads and cross-store dependencies.
-- Use SQLite locally and for hosted testing with R2. Support migration to PostgreSQL without rewriting payloads.
-- Durable hosting requires synchronously replicated PostgreSQL, survival of coordinator loss and recoverable catalog backups.
+- Keep payloads, manifests, and commit history immutable. Make ref updates atomic via CAS, and keep publication and fenced TTL garbage collection crash-safe.
+- Support historical reads, multi-bucket `origin` references, and materialized chosen-data shares (`shared/<share_id>/`).
+- Default to zero-database object-storage CAS (`ObjectRefs`) locally and on R2/S3/GCS; support optional 3-table `PostgresRefs` (zero coordinator) for high-QPS multi-writer branches without rewriting payloads.
+- See [docs/storage.md](docs/storage.md) and [NEXT.md](NEXT.md) for the target architecture and crate boundaries.
 
 ## Verification
 

@@ -265,9 +265,10 @@ tune_key       = "batch" | "replicas" | "concurrency" | "retries" | "timeout"
 (* [Check] The parser reads IDENT for tune_key. Resolve the targets and
    require a supported key, constant value and compatible target.
    batch, replicas, concurrency, retries and keep_checkpoints take positive
-   u32 values. memory takes positive u64 bytes. timeout takes positive
-   seconds and cost_per_1k_rows a nonnegative number. profile is a nonblank
-   string, and persist is "temp", "auto", "store" or "disk". *)
+   u32 values. ram and disk take positive u64 bytes; vram takes nonnegative
+   u64 bytes; cpu takes positive and gpus nonnegative numbers. timeout takes
+   positive seconds and cost_per_1k_rows a nonnegative number. profile is a
+   nonblank string, and persist is "temp", "auto", "store" or "disk". *)
 
 (* Parser-only forms — syntax.rs::parse
    To model the Rust source parser before compilation, replace these five

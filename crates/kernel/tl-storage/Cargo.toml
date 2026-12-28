@@ -1,0 +1,13 @@
+[package]
+name = "tl-storage"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+bytes.workspace = true
+futures-core.workspace = true
+tl-core.workspace = true
+tl-objects.workspace = true
+tl-run.workspace = true
+tl-types.workspace = true

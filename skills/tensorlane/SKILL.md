@@ -70,4 +70,4 @@ tl sql 'SELECT op, _id, message FROM errors LIMIT 20'
 - `--branch NAME` keeps an experiment apart: `tl run … --branch exp`, then `tl ui show --changes main exp`.
 - Do not run `tl reset`, `tl gc`, `tl store rm` or `tl push` unless the user asks.
 
-This is only enough to look around. To write or change `.tlane` code, use the pipeline skill in the Tensorlane repository (`skill/SKILL.md`) and `docs/lang.md`. Do not guess syntax.
+This is only enough to look around. To write or change `.tlane` code, use [references/pipelines.md](references/pipelines.md), [references/cli.md](references/cli.md), and `docs/language.md`. Do not guess syntax.

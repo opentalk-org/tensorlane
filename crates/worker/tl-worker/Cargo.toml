@@ -1,0 +1,22 @@
+[package]
+name = "tl-worker"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+arrow-array.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+tl-columns.workspace = true
+tl-core.workspace = true
+tl-graph.workspace = true
+tl-mesh.workspace = true
+tl-objects.workspace = true
+tl-refs.workspace = true
+tl-run.workspace = true
+tl-storage.workspace = true
+tl-tables.workspace = true
+tl-types.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }

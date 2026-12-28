@@ -28,7 +28,7 @@ target/debug/tl run coverage --locked --store ./pipelines/tts-benchmark/.tensorl
 
 Use `tl check --codegen` after editing record declarations and `tl check --update-lock` after changing dependencies. The repository owns [generated records](../../ops/_types.py) and [dependency pins](../../tl.lock).
 
-The [isolated runner](../../crates/tl/tests/host/tts.py) exercises the presets with an ineligible variant and separately checks English prompt selection. It does not load model weights. The quality graph uses `espeak` to phonemize references independently of voice eligibility. A worker searches only its own environment’s `bin` for this tool. Install a link there to a trusted executable in the runtime’s allowed paths. On a Nix installation with `espeak` on your shell path, use the following before starting a host.
+The [isolated runner](../../old/tl/tests/host/tts.py) exercises the presets with an ineligible variant and separately checks English prompt selection. It does not load model weights. The quality graph uses `espeak` to phonemize references independently of voice eligibility. A worker searches only its own environment’s `bin` for this tool. Install a link there to a trusted executable in the runtime’s allowed paths. On a Nix installation with `espeak` on your shell path, use the following before starting a host.
 
 ```bash
 ln -s "$(readlink -f "$(command -v espeak)")" "$worker/bin/espeak"

@@ -1,116 +1,100 @@
-# Tensorlane architecture
+# Tensorlane Architecture
 
-An edit to one column should cost as little as the work that actually depends on it. That requires separating the meaning of a computation from the version of its inputs, its execution and its physical storage.
+An edit to one column should cost no more than the work that depends on it. That requires separating the meaning of a computation from its input versions, execution placement, and physical storage.
 
-## Planning and reads
+## Layers and Boundaries
 
 ```text
-                  tl-coord::Project
-                  /               \
-         plan(Plan)              sql(branch, Query)
-             |                          |
-     open proposed Git tree      protect branch head
-             |                          |
-             +---- tl-lang::Frontend ---+
-                  Compilation
-                { graph, names }
-             |                          |
-  bind targets and cache rules   rebind archived names
-  read selected seed metadata    resolve stored ports
-             |                          |
-  tl-plan::derive_keys           tl-sql::DataFusion
-             |                          |
-  tl-store::Catalog::probe       lazy projected scans
-             |                          |
-  tl-plan::finalize_plan         protected Arrow stream
-             |                          |
-       ExecutionPlan                QueryResult
-             |
-   tl-api::PlanSummary
+Clients    CLI, Python/Rust/JS SDKs, Workbench UI, Editors (LSP)
+              │ HTTP / Unix / stdio (`tl-api`)
+App        tl (top-level composition binary wiring app/, worker/, engine/)
+           tl-server (thin stateless HTTPS, auth, UI, apps, optional R2 edge proxy) -> tl-engine, base/
+           tl-gateway (pgwire, Prometheus, OTLP) -> tl-engine, tl-sql, base/
+           tl-cli, tl-client, tl-app
+              │
+Worker     tl-worker, tl-python (standalone), rs-worker, rs-worker-derive
+              │ -> engine/{tl-tables, tl-sql, tl-exec, tl-mesh}, kernel/, base/
+Engine     tl-engine (single orchestration door: run, edit, sql, share, gc)
+              ├── engine/   tl-plan | tl-sql | tl-exec | tl-tables | tl-mesh
+              └── lang/     tl-syntax, tl-leaf, tl-lang  (tl-lsp stays outside tl-engine)
+              │
+Kernel     tl-objects (Local/S3/R2/GCS) | tl-refs (ObjectRefs / 3-table PostgresRefs) | tl-storage (Packs, Slab, CoW B+Tree)
+              │
+Base       tl-core, tl-source, tl-run, tl-graph, tl-api, tl-repo, tl-columns, tl-types
 ```
 
-| Stage | Decision | What must stay outside |
+Inside `engine/`, sibling crates never import each other; only `tl-engine` connects them, and `engine/` never imports `worker/`. See [crate boundaries](crates/README.md) and [NEXT.md](../NEXT.md).
+
+## Planning and Reads
+
+| Stage | Decision | What stays outside |
 | --- | --- | --- |
-| Compile | Which typed values and functions does the frozen source describe? | Store access, scheduling, credentials |
-| Plan | Which logical invocations are missing for the selected targets? | Payload reads, placement and side effects |
-| Execute | Where can each ready unit run, and which outputs are safe to publish? | Changes to the meaning of the graph |
+| Compile (`tl-lang`) | Which typed values and functions does the frozen Git source describe? | Store access, scheduling, credentials |
+| Plan (`tl-plan`) | Which logical invocations are missing for the selected targets? | Payload reads, placement, side effects |
+| Execute (`tl-mesh` + `tl-worker`) | Where does each ready unit run, and which outputs are durable to publish? | Changes to graph semantics |
 
-The planner derives keys, yields one batched metadata request and finishes from the supplied facts. This keeps policy pure while allowing the owner to coalesce I/O. A historical query instead binds the archived source and aliases to protected stored ports. See [preparation](runtime.md#preparation) and [historical reads](runtime.md#historical-reads).
+The planner derives deterministic `unit_key`s, issues one batched `Refs::batch_get` cache probe, and finishes purely from the returned facts. Historical reads (`@ref`, `FOR VERSION AS OF`) resolve archived `Commit.names` and `keep_map` directly from immutable `commits/<hash>.cbor`. See [cache checks](storage.md#cache-checks).
 
-## Process boundaries
-
-```text
-tl launcher
-   +-- init, check, fmt, lsp --> tl-cli --> repository and language tools
-   |
-   +-- plan, sql --> tl-cli::Session --> tl-net (Unix socket)
-                                             |
-                                      detached tl process
-                                             |
-                                  tl-server session and registry
-                                             | direct Rust call
-                                      tl-coord::Project
-                                             |
-                                 Git, catalog and query services
-```
-
-### Assembly
+## Deployment Topology
 
 ```text
-Local    [tl client] ── host.sock ── [private host: owner ⇄ embedded node]
-                                                   │              │
-                                                catalog       disk or R2
+Local    [tl single process: tl-server + tl-engine + local tl-worker]
+                                   │                    │
+                              .tensorlane/        memfd / CUDA IPC
 
-Hosted   [tl client] ── TLS ── [server: auth → owner] ── TLS ── [joined node]
-                                                │                    │
-                                           Git + catalog        peers + bucket
+Hosted   [CLI / SDK / UI] ── HTTPS ── [tl-server (stateless, N replicas)]
+                                              │
+                                       [P2P Peer Cluster (VPC)]
+                                        ├── Per-Run Owner (in-memory DAG queue + locality)
+                                        ├── Peer ⇄ Peer (TCP/QUIC mTLS + NVMe slab)
+                                        └── Async R2/S3/GCS (+ ObjectRefs or 3-table PostgresRefs)
 ```
 
-The client submits intent. On Linux, the local `host.sock` link transfers large SQL/Inspect Arrow batches, plan responses and `edit` uploads over sealed `memfd` shared memory mapped read-only (the same mechanism used between a node and its worker processes), with plain Unix socket fallback for small frames and non-Linux hosts. The server authenticates the connection and selects one owner per store. A multi-project `tl ui --scan` plays the server's part locally: it attaches to a store's live owner, as `tl` commands do, and becomes the owner, serving that store's `host.sock`, only when no owner is live. A local owner names its canonical checkout in the handshake, and a client refuses an owner of another checkout. The owner rechecks authority on resolved resources. Colocated components call each other directly. A remote deployment adds transport at process boundaries while sharing local execution semantics.
+- **Local execution & UI attach:** Local `tl` commands run `tl-engine` directly in-process over lock-free `ObjectRefs` (zero directory `flock` or socket files inside `.tensorlane/`). If `tl ui` or `tl app` is active, it listens on `~/.cache/tensorlane/owners/<store_id>.sock` so CLI commands share live run events and apps automatically; otherwise CLI runs execute standalone (or spawn a detached child for `--detach`).
+- **Thin stateless `tl-server`:** Handles public HTTPS, authentication/tokens, KEK-encrypted secrets, Workbench UI, `tl app`, and (for untrusted multi-tenant pools) a stateless R2 edge proxy. Holds zero database locks or coordinator state: N replicas discover VPC peers via `refs/peers/*` and load KEK-wrapped AEAD control state (`refs/control/{tokens,revocations,secrets,ca}`) with a `<= 1s` conditional-GET cache for `< 2s` edge-proxy revocation. During preflight, `tl-server` decrypts only the run's declared secrets and passes them over mTLS via `tl-engine` -> `tl-mesh` (never sending `TL_KEK_FILE` to workers).
+- **Per-run ownership (Ray-style):** Every cluster node runs the same peer binary inside the private VPC with no public ports. Whichever peer accepts a run acts as its per-run owner, holding the DAG ready queue, completion state, and `pack_id -> [peers]` locality map in memory while workers enforce local CPU/GPU/RAM admission.
+- **Same-host & cross-host transport:** Contiguous light `1->1`/filter ops fuse in-process in RAM; cross-runtime same-host ops use Linux sealed `memfd` or CUDA IPC; cross-node transfers and `Reduce`/`Cogroup` hash-shuffles stream directly Peer -> Peer over `PeerLink`.
 
-The coordinator owns admission, placement, subscriptions and the accepted event journal. Workers exchange values and upload directly. The coordinator needs identities, grants, receipts and progress, never a per-row callback.
-
-## Storage boundaries
+## Storage Boundaries
 
 ```text
-                  project owner
-                /       |      \
-       retained Git   catalog   grants and receipts
-                        |                |
-                refs → commits      node ⇄ node
-                         |            |      |
-                   shared roots       |      |
-                         └─ extents → disk or R2
+                  tl-engine / Per-Run Owner
+                /             |             \
+       retained Git       tl-refs         tl-storage
+                     (CAS refs/* +      (Packs, NVMe Slab,
+                      kv_cache)          CoW B+Tree manifests)
+                             |                   |
+                     commits/<hash>        ObjectRouter
+                             └─────────────► Local / R2 / S3 / GCS
 ```
 
-Git pins the source. The catalog binds versions to immutable data. A [commit](storage.md#publication) makes a complete result visible. Physical relocation can change where bytes live without changing the value a consumer observes.
+Git pins the source. `tl-refs` atomically advances branch/tag/run/share pointers via CAS. Immutable `.pk` packs, `.mpk` manifest pages, and `.blob` objects hold all payloads. See [storage design](storage.md).
 
-### Multi-store dependencies
+### Multi-Store and Sharing
 
-A store owns its refs and reclaims its own objects. A dependency can outlive a branch move in another store, so record the upstream store identity, commit, Git revision and immutable roots at resolution time. Never reinterpret an upstream name against the destination catalog.
+Every `Commit` maps compact `origin_idx: u16` to content-addressed `u64` origin IDs (`BLAKE3(origin_url)`).
 
-| Operation | What the consumer can rely on |
+| Operation | What the consumer gets |
 | --- | --- |
-| Fetch | A read-only pointer to a pinned upstream version. Lazy reads still require upstream authority and availability. |
-| Pull | A verified local copy of the selection. A SQL slice has a distinct identity. |
-| Push | A conditional destination update after the receiver verifies provenance and obtains every missing dependency. |
+| `fetch` | Read-only pinned reference to an upstream store commit. Lazy reads stream from the upstream bucket once, cache in cluster NVMe, and share P2P. |
+| `pull` | Verified mirror of missing immutable objects into `origin_idx == 0`. A `--slice` gets its own commit ID. |
+| `push` | Transfers Git + missing immutable objects, verifies BLAKE3 hashes, and executes one atomic `cas` on the destination ref. |
+| `share` | Materializes filtered/edited rows and copies+rewrites referenced blobs into `shared/<share_id>/` (rooted by `refs/shares/*`) with a read-only prefix token. |
 
-For a lasting dependency, secure retention at the origin or copy it to a store of sufficient durability. Check permissions at each origin and report cross-region and cross-provider egress during planning. A transfer must not grant access to other columns sharing the same pack.
-
-## Optimization firewall
+## Optimization Firewall
 
 | Change | Owner | Invariant |
 | --- | --- | --- |
-| Coalesce probes and overlap independent work | Coordinator | Same selected work, lease checks and publication fences |
-| Change vector width, concurrency or worker reuse | Node and execution driver | Same logical identities, results and per-parent recovery |
-| Change packing, indexes, caches or upload layout | Store and storage providers | Same `UnitKey`, `ArtifactId` and receipt semantics |
-| Change carrier, pooling or framing | Transport | Same authenticated operation, ordering and bounded credit |
+| Coalesce probes, fuse stages, overlap independent work | `tl-mesh` + `tl-engine` | Same selected work, `read_set` checks, and atomic publication |
+| Change vector width, micro-batch size, or worker reuse | `tl-worker` + `tl-exec` | Same logical identities, results, and per-parent recovery |
+| Change packing, B+Tree layout, slab cache, or codec | `tl-tables` + `kernel/` | Same `UnitKey`, `ArtifactId`, 52B descriptor layout, and receipt semantics |
+| Change `PeerLink` carrier (TCP/QUIC/`memfd`) or HTTP/2 pool | `tl-objects` + `tl-mesh` | Same authenticated operation, ordering, and bounded backpressure |
 
-Schedule independent stages as soon as their prerequisites are satisfied. If A feeds C and B feeds D, a blocked upload from A must leave B and D free to finish. A provisional value can feed a replayable consumer, but cannot establish a durable cache hit.
+Schedule independent stages as soon as their prerequisites are satisfied. A stalled upload for A must never block unrelated stage B. Provisional or partial outputs never enter the cache or advance a branch.
 
-## Operation calls
+## Operation Calls
 
-For `reconcile(orders.amount, payments.amount cogroup by orders.user_id == payments.uid)` the compiled graph contains these slots.
+For `reconcile(orders.amount, payments.amount cogroup by orders.user_id == payments.uid)` the compiled graph contains:
 
 | Slots | Meaning |
 | --- | --- |
@@ -118,8 +102,8 @@ For `reconcile(orders.amount, payments.amount cogroup by orders.user_id == payme
 | `group:0`, `group:1` | Independent source rows |
 | `group:0.by:0`, `group:1.by:0` | First key column in each domain |
 
-Partition membership and delivery are separate decisions. Two arguments in one domain share row alignment but have independent cursors. Two domains can have different lengths and an empty side. Bind each [logical invocation](storage.md#invocation-scopes) to the projections it actually consumes.
+Partition membership and delivery are separate decisions. Two arguments in one domain share row alignment with independent cursors. Two domains can have different lengths or an empty side. Bind each [logical invocation](storage.md#invocation-scopes-and-output-completion) to the projections it actually consumes.
 
-## Source handoff
+## Source Handoff
 
-A run captures the frozen selection under a unique Git ref, including on a full hit. Check the tree, locks, origins and expected plan hash before leasing work. See [Git integration](requirements.md#git-integration) and [crate boundaries](crates/README.md).
+Every run captures the frozen selection under a unique Git ref. Check the tree, `tl.lock`, origins, and expected `plan_hash` before dispatching work. See [Git integration](requirements.md#git-integration) and [crate boundaries](crates/README.md).

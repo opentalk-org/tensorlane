@@ -15,7 +15,7 @@ worker = ["pyarrow>=18", "tl-python==0.1.0"]
 dev = ["pytest>=8", "pyarrow>=18", "tl-python==0.1.0"]
 
 [tool.uv.sources]
-tl-python = { path = "../crates/tl-python" }
+tl-python = { path = "../crates/worker/tl-python" }
 
 [tool.uv.build-backend]
 module-root = ""

@@ -1,44 +1,33 @@
 [workspace]
 members = [
-    "crates/rs-worker",
-    "crates/rs-worker-derive",
-    "crates/tl",
-    "crates/tl-core",
-    "crates/tl-api",
-    "crates/tl-graph",
-    "crates/tl-source",
-    "crates/tl-run",
-    "crates/tl-work",
-    "crates/tl-job",
-    "crates/tl-catalog",
-    "crates/tl-syntax",
-    "crates/tl-leaf",
-    "crates/tl-lsp",
-    "crates/tl-lang",
-    "crates/tl-plan",
-    "crates/tl-repo",
-    "crates/tl-storage",
-    "crates/tl-net",
-    "crates/tl-gc",
-    "crates/tl-db",
-    "crates/tl-columns",
-    "crates/tl-pack",
-    "crates/tl-stream",
-    "crates/tl-owner",
-    "crates/tl-table",
-    "crates/tl-history",
-    "crates/tl-assign",
-    "crates/tl-collect",
-    "crates/tl-store",
-    "crates/tl-sql",
-    "crates/tl-exec",
-    "crates/tl-coord",
-    "crates/tl-node",
-    "crates/tl-server",
-    "crates/tl-app",
-    "crates/tl-gateway",
-    "crates/tl-cli",
-    "crates/tl-client",
+    "crates/base/tl-core",
+    "crates/base/tl-source",
+    "crates/base/tl-run",
+    "crates/base/tl-graph",
+    "crates/base/tl-api",
+    "crates/base/tl-repo",
+    "crates/base/tl-columns",
+    "crates/base/tl-types",
+    "crates/lang/tl-syntax",
+    "crates/lang/tl-leaf",
+    "crates/lang/tl-lang",
+    "crates/lang/tl-lsp",
+    "crates/kernel/tl-objects",
+    "crates/kernel/tl-refs",
+    "crates/kernel/tl-storage",
+    "crates/engine/tl-tables",
+    "crates/engine/tl-mesh",
+    "crates/engine/tl-engine",
+    "crates/worker/tl-worker",
+    "crates/worker/rs-worker",
+    "crates/worker/rs-worker-derive",
+    "crates/app/tl-client",
+    "crates/app/tl-app",
+]
+exclude = [
+    "old",
+    "crates/worker/tl-python",
+    "crates/app/tl-cli",
 ]
 resolver = "3"
 
@@ -47,45 +36,35 @@ version = "0.1.0"
 edition = "2024"
 
 [workspace.dependencies]
-tl-core = { path = "crates/tl-core" }
-tl-api = { path = "crates/tl-api" }
-tl-graph = { path = "crates/tl-graph" }
-tl-source = { path = "crates/tl-source" }
-tl-run = { path = "crates/tl-run" }
-tl-work = { path = "crates/tl-work" }
-tl-job = { path = "crates/tl-job" }
-tl-catalog = { path = "crates/tl-catalog" }
-tl-syntax = { path = "crates/tl-syntax" }
-tl-leaf = { path = "crates/tl-leaf" }
-tl-lsp = { path = "crates/tl-lsp" }
-tl-lang = { path = "crates/tl-lang" }
-tl-plan = { path = "crates/tl-plan" }
-tl-repo = { path = "crates/tl-repo" }
-tl-storage = { path = "crates/tl-storage" }
-tl-net = { path = "crates/tl-net" }
-tl-gc = { path = "crates/tl-gc" }
-tl-db = { path = "crates/tl-db" }
-tl-columns = { path = "crates/tl-columns" }
-tl-pack = { path = "crates/tl-pack" }
-tl-stream = { path = "crates/tl-stream" }
-tl-owner = { path = "crates/tl-owner" }
-tl-table = { path = "crates/tl-table" }
-tl-history = { path = "crates/tl-history" }
-tl-assign = { path = "crates/tl-assign" }
-tl-collect = { path = "crates/tl-collect" }
-tl-store = { path = "crates/tl-store" }
-tl-sql = { path = "crates/tl-sql" }
-tl-exec = { path = "crates/tl-exec" }
-tl-coord = { path = "crates/tl-coord" }
-tl-node = { path = "crates/tl-node" }
-tl-server = { path = "crates/tl-server" }
-tl-app = { path = "crates/tl-app" }
-tl-gateway = { path = "crates/tl-gateway" }
+tl-core = { path = "crates/base/tl-core" }
+tl-source = { path = "crates/base/tl-source" }
+tl-run = { path = "crates/base/tl-run" }
+tl-graph = { path = "crates/base/tl-graph" }
+tl-api = { path = "crates/base/tl-api" }
+tl-repo = { path = "crates/base/tl-repo" }
+tl-columns = { path = "crates/base/tl-columns" }
+tl-types = { path = "crates/base/tl-types" }
+tl-syntax = { path = "crates/lang/tl-syntax" }
+tl-leaf = { path = "crates/lang/tl-leaf" }
+tl-lang = { path = "crates/lang/tl-lang" }
+tl-lsp = { path = "crates/lang/tl-lsp" }
+tl-objects = { path = "crates/kernel/tl-objects" }
+tl-refs = { path = "crates/kernel/tl-refs" }
+tl-storage = { path = "crates/kernel/tl-storage" }
+tl-tables = { path = "crates/engine/tl-tables" }
+tl-mesh = { path = "crates/engine/tl-mesh" }
+tl-engine = { path = "crates/engine/tl-engine" }
+tl-worker = { path = "crates/worker/tl-worker" }
+tl-client = { path = "crates/app/tl-client" }
+tl-app = { path = "crates/app/tl-app" }
 arrow-array = "59"
+async-trait = "0.1"
+bytes = "1"
 futures-core = "0.3"
 blake3 = "1.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tokio = "1"
 toml = "0.9"
 
 [profile.dev]

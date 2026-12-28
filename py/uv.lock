@@ -141,7 +141,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "pyarrow", marker = "extra == 'worker'", specifier = ">=18" },
-    { name = "tl-python", marker = "extra == 'worker'", directory = "../crates/tl-python" },
+    { name = "tl-python", marker = "extra == 'worker'", directory = "../crates/worker/tl-python" },
 ]
 provides-extras = ["worker"]
 
@@ -149,13 +149,13 @@ provides-extras = ["worker"]
 dev = [
     { name = "pyarrow", specifier = ">=18" },
     { name = "pytest", specifier = ">=8" },
-    { name = "tl-python", directory = "../crates/tl-python" },
+    { name = "tl-python", directory = "../crates/worker/tl-python" },
 ]
 
 [[package]]
 name = "tl-python"
 version = "0.1.0"
-source = { directory = "../crates/tl-python" }
+source = { directory = "../crates/worker/tl-python" }
 dependencies = [
     { name = "pyarrow" },
 ]
