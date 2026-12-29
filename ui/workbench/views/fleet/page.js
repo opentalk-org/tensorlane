@@ -1,6 +1,6 @@
 // Fleet & Workers: the coordinator's scheduler capacity, every node with its
 // effective capacity and sampled usage, the run on the branch head and which
-// nodes hold its leases, and each node's lease history (the `workers` table).
+// nodes hold its leases, and each node's lease history on the branch (the `calls` table).
 // Samples come from `db().resources()` every 5 s while Live polling is on; while
 // a run is live each progress tick also carries a node sample (`run.live.nodes`).
 import { h, icon, mount, empty, failure } from '../../lib/h.js'
@@ -16,8 +16,10 @@ import { onlineServicesTable, serviceFact, telemetryFacts } from './services.js'
 
 const IDLE_MS = 5000
 /** Each node's finished runs. The jobs table also has those that no loaded branch history lists. */
-const LEASES = `SELECT w.id, w.leases, j.id AS run_id, j.status, j.branch, j.git_sha, j.run_message, j.commit_id AS "commit", j.started, j.finished
-  FROM workers w JOIN jobs j ON w.job = j.id ORDER BY j.started DESC LIMIT 2000`
+const LEASES = `SELECT c.worker AS id, count(DISTINCT c.id) AS leases, j.id AS run_id, j.status, j.git_sha, j.run_message,
+    first_value(v.commit_id ORDER BY v.created_at) AS "commit", date_part('epoch', j.started) AS started, date_part('epoch', j.finished) AS finished
+  FROM calls c JOIN jobs j ON c.job = j.id LEFT JOIN versions v ON v.job = j.id
+  GROUP BY c.worker, j.id, j.status, j.git_sha, j.run_message, j.started, j.finished ORDER BY started DESC LIMIT 2000`
 const clock = t => new Date(t).toLocaleTimeString([], { hour12: false })
 
 export function render(_tab, root) {
@@ -51,7 +53,7 @@ export function render(_tab, root) {
     }
   }
 
-  const sample = sc.latest(async ({ signal, active }) => {
+  const sample = sc.latest(async ({ active }) => {
     if (state.view !== 'fleet' || !state.data) return
     try {
       const [r, telRes, svcRes] = await Promise.allSettled([
@@ -78,18 +80,30 @@ export function render(_tab, root) {
     measure(r.nodes || {}, t)
     paint()
   }
-  // Lease history changes only with a new commit, so it loads per data change.
-  let leasesAt = null
-  const leases = sc.latest(async ({ signal, active }) => {
-    if (state.view !== 'fleet' || !state.data || leasesAt === state.data.head) return
-    leasesAt = state.data.head
+  // Lease history changes only with a new commit, so it loads once per branch and head. A branch
+  // without a version has no head, but perhaps failed runs.
+  let leasesAt, leasesOf
+  function leases() {
+    if (state.view !== 'fleet' || !state.data) return
+    const branch = state.branch, place = `${state.data.project ?? ''}\0${branch}`, at = `${place}\0${state.data.head ?? ''}`
+    if (leasesAt === at) return
+    if (leasesOf !== place) { history = historyError = null; paint() }
+    leasesAt = at
+    leasesOf = place
+    loadLeases(branch)
+  }
+  const loadLeases = sc.latest(async ({ signal, active }, branch) => {
     try {
-      const r = await sql(LEASES, { latest: true, signal })
+      const r = await sql(LEASES, { latest: true, branch, signal })
       if (!active()) return
-      history = r
+      history = { ...r, rows: r.rows.map(row => ({ ...row, branch })) }
       historyError = null
-    } catch (e) { if (isAbort(e)) return; historyError = e; leasesAt = null }
-    if (active()) paint()
+    } catch (e) {
+      if (isAbort(e) || !active()) return
+      historyError = e
+      leasesAt = undefined
+    }
+    paint()
   })
 
   function paint() {

@@ -59,7 +59,7 @@ allowed = {
     "tl-server": {"tl-core", "tl-run", "tl-api", "tl-graph", "tl-types", "tl-columns", "tl-engine"},
     "tl": {
         "tl-core", "tl-run", "tl-api", "tl-graph", "tl-types", "tl-source", "tl-repo",
-        "tl-leaf", "tl-lang",
+        "tl-leaf", "tl-lang", "tl-lsp",
         "tl-mesh", "tl-sql", "tl-engine",
         "tl-worker", "tl-cli", "tl-gateway", "tl-server",
     },

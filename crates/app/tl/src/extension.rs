@@ -41,7 +41,12 @@ impl HostOperations {
 
     async fn fingerprint(&self, caller: &Caller, branch: &str) -> Result<PlanFingerprint> {
         let engine = &self.project.engine;
-        let head = engine.log(caller, branch, 1).await?.into_iter().next();
+        let head = match engine.log(caller, branch, 1).await {
+            Ok(log) => log.into_iter().next(),
+            // Before its first version a branch has only the checkout.
+            Err(Error::NotFound(_)) => None,
+            Err(error) => return Err(error),
+        };
         if self.fixed().await? {
             let head = head.map(|head| head.commit);
             return Ok(PlanFingerprint { fixed: true, fingerprint: None, head, local: None });

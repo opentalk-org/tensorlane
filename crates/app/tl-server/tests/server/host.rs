@@ -70,7 +70,7 @@ impl ControlStore for Memory {
 }
 
 /// The same code for every request, and the branches that were asked for. Only in a tree that somebody sends does
-/// `quick` run something else.
+/// `quick` run something else, and only that of a version has an app with the name of the version.
 struct Code(Arc<Mutex<Frozen>>, Arc<Mutex<Vec<String>>>);
 
 #[async_trait]
@@ -87,6 +87,7 @@ impl Sources for Code {
             Source::Commit(commit) if *commit != GitRevision::parse(SHA)? => {
                 Err(Error::NotFound("the project has no such commit".into()))
             }
+            Source::Recorded(id) => Ok(Frozen { apps: vec![crate::project::app(id)], ..code }),
             _ => Ok(code),
         }
     }

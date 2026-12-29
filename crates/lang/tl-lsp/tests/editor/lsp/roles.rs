@@ -44,11 +44,93 @@ fn roles_follow_the_compilation_not_extensions() {
     // The operation names the code its hash reaches.
     let ops = files.iter().find(|f| f["path"] == "ops.py").unwrap();
     assert_eq!(ops["ops"].as_array().map(Vec::len), Some(1), "{ops}");
-    // Listed text files open read-only; data files and unlisted paths do not.
+    // Manifests open read-only; data, other listed files and unlisted paths do not.
     let mut source =
         |path: &str| editor.request(&mut compiler, &fs, "", "tensorlane/source", &json!({"path": path}));
     assert_eq!(source("tl.lock").unwrap(), "# pins\n");
-    assert_eq!(source("README.md").unwrap(), "# docs\n");
+    assert!(source("README.md").is_err(), "nobody knows what other files hold");
     assert!(source("data/rows.jsonl").is_err(), "data opens in the Data viewer");
-    assert!(source("missing.md").is_err());
+    assert!(source("missing.py").is_err());
+}
+
+/// A page and the Explorer still open while the code does not compile, whichever way the file is named.
+#[test]
+fn sources_are_listed_and_read_without_a_compilation() {
+    let mut fs = repo("let broken = \n");
+    fs.add("views/page.html", "<p>");
+    let read = |path: &str, params: serde_json::Value| {
+        let mut compiler = Frontend::new(|_: &str, _: &_| panic!("compiled"));
+        Editor::default().request(&mut compiler, &fs, path, "tensorlane/source", &params)
+    };
+    assert_eq!(read("views/page.html", json!({})).unwrap(), "<p>");
+    assert_eq!(read("", json!({"path": "views/page.html"})).unwrap(), "<p>");
+    assert_eq!(read("main.tlane", json!({"path": "views/page.html"})).unwrap(), "<p>");
+    assert_eq!(read("main.tlane", json!({})).unwrap(), "let broken = \n");
+    assert!(read("main.tlane", json!({"path": "../views/page.html"})).is_err());
+    for method in ["tensorlane/files", "tensorlane/source"] {
+        assert!(tl_lsp::plain(method), "{method}");
+    }
+    assert!(!tl_lsp::plain("tensorlane/graph"));
+}
+
+/// What a file is called decides whether it is read, whether the project compiles or not.
+#[test]
+fn only_code_views_and_manifests_are_read() {
+    let compiles = "let rows = jsonl(\"data.jsonl\")\n";
+    for (code, main) in [("whole", compiles), ("broken", "let rows = jsonl(\"data.jsonl\")\nlet broken = \n")]
+    {
+        let mut fs = repo(main);
+        let read = ["lib/a.pyi", "src/lib.rs", "views/page.html", "tl.toml", "tl.lock", "pyproject.toml"];
+        let locks = ["uv.lock", "Cargo.toml", "Cargo.lock", "@audio/Cargo.toml", "@audio/@dsp/tl.lock"];
+        let refused = [".env", "secrets.toml", "tl.local.toml", "other.lock", "credentials.json", "id_rsa"];
+        let nested = ["private/Cargo.toml", "private/tl.toml", "@audio/private/uv.lock"];
+        let data =
+            ["key.pem", "data.csv", "data.jsonl", "README.md", "views/a/b.html", "page.html", "my-tl.toml"];
+        for path in read.iter().chain(&locks).chain(&refused).chain(&nested).chain(&data) {
+            fs.add(path, "{\"x\": 1}\n");
+        }
+        let mut compiler = Frontend::new(fixtures::no_sql);
+        // An editor that compiled the project before answers the same.
+        for compile in [false, true] {
+            let mut editor = Editor::default();
+            let mut ask = |method: &str, path: &str| {
+                editor.request(&mut compiler, &fs, "", method, &json!({"path": path}))
+            };
+            if compile {
+                ask("tensorlane/fileRoles", "").unwrap();
+            }
+            for path in read.iter().chain(&locks) {
+                assert_eq!(ask("tensorlane/source", path).unwrap(), "{\"x\": 1}\n", "{code} {path}");
+            }
+            for path in refused.iter().chain(&nested).chain(&data) {
+                let error = ask("tensorlane/source", path).unwrap_err().to_string();
+                assert!(error.contains("expected a source"), "{code} {path}: {error}");
+            }
+        }
+    }
+}
+
+/// Data may be called like code or a lock, and what the project compiled to says that it is data.
+#[test]
+fn data_with_the_name_of_code_is_refused_once_compiled() {
+    let data = ["rows.py", "Cargo.lock", "private/Cargo.toml"];
+    let inputs = data.iter().enumerate().map(|(i, path)| format!("let rows{i}: Row = jsonl(\"{path}\")\n"));
+    let mut fs = repo(&format!("{SOURCE}type Row {{ x: int }}\n{}", inputs.collect::<String>()));
+    for (path, text) in tl_lang::generate(&fs).unwrap() {
+        fs.add(&path, text);
+    }
+    data.iter().for_each(|path| fs.add(path, ""));
+    let mut compiler = Frontend::new(fixtures::no_sql);
+    let mut editor = Editor::default();
+    let mut ask =
+        |method: &str, path: &str| editor.request(&mut compiler, &fs, "", method, &json!({"path": path}));
+    let roles = ask("tensorlane/fileRoles", "").unwrap();
+    assert_eq!(roles["compiled"], true, "{roles}");
+    for path in data {
+        let file = roles["files"].as_array().unwrap().iter().find(|file| file["path"] == path).unwrap();
+        assert_eq!(file["role"], "data", "{file}");
+        let error = ask("tensorlane/source", path).unwrap_err().to_string();
+        assert!(error.contains("expected a source"), "{path}: {error}");
+    }
+    assert!(ask("tensorlane/source", "ops.py").is_ok());
 }

@@ -1,6 +1,8 @@
 //! Queries and the schema of a branch.
 use futures::{StreamExt, stream};
-use tl_api::{Inspection, ProjectSchema, Query, Reply, SchemaActor, SchemaColumn, SchemaTable, Source};
+use tl_api::{
+    BranchHead, Inspection, ProjectSchema, Query, Reply, SchemaActor, SchemaColumn, SchemaTable, Source,
+};
 use tl_core::{Error, Map, Result};
 use tl_engine::BatchStream;
 use tl_graph::TypeSpec;
@@ -9,19 +11,37 @@ use tl_run::{Caller, CommitId, Scope};
 use super::{Task, unavailable};
 use crate::http::{Answer, record};
 
+/// Versions that are searched for one with a source.
+const VERSIONS: usize = 1000;
+
 impl Task {
-    /// The version behind a name that is no branch. A branch that nobody wrote to yet has none.
+    /// The version behind a name that is no branch, if there is one.
     async fn tagged(&self, caller: &Caller, name: &str) -> Result<Option<CommitId>> {
         let engine = &self.entry.project.engine;
-        if engine.branches(caller).await?.iter().any(|head| head.name == name) {
-            return Ok(None);
-        }
         // Whoever sees only some tables gets the last version that changed one of them, which has the same rows.
         match engine.log(caller, name, 1).await {
             Ok(entries) => Ok(entries.into_iter().next().map(|entry| entry.commit)),
             Err(Error::NotFound(_)) => Ok(None),
             Err(error) => Err(error),
         }
+    }
+
+    /// The code that made the rows of a branch that the caller sees. A run with replaced dependencies has no source
+    /// of its own, so that of the last version before it counts.
+    ///
+    /// The history that the caller sees may lack the newest versions, or whose runs made them. The schema has to
+    /// describe the branch as it is now, and it still shows only what the caller sees.
+    async fn made(&self, head: &BranchHead) -> Result<Source> {
+        let project = &self.entry.project;
+        let server = Caller::unlimited("schema", project.store.clone());
+        // Most often the head has a source, and then no other version is read.
+        for limit in [1, VERSIONS] {
+            let versions = project.engine.log(&server, &head.commit, limit).await?;
+            if let Some(version) = versions.into_iter().find(|version| !version.git_sha.is_empty()) {
+                return Ok(Source::Recorded(version.commit));
+            }
+        }
+        Err(Error::NotFound(format!("no recent version of {} has a source, run it first", head.name)))
     }
 
     pub(super) async fn sql(
@@ -75,20 +95,21 @@ impl Task {
         commit: Option<CommitId>,
     ) -> Result<Answer> {
         let project = &self.entry.project;
-        let commit = match commit {
-            Some(commit) => {
-                self.check_source(caller, &Source::Recorded(commit.clone())).await?;
-                Some(commit)
-            }
-            None => self.tagged(caller, &branch).await?,
-        };
         caller.scope.branch(&branch)?;
-        let source = commit.clone().map_or(Source::Current, Source::Recorded);
-        let no_previews = Map::new();
-        let (frozen, heads) = tokio::try_join!(
-            project.sources.freeze(&branch, &source, &no_previews),
-            project.engine.branches(caller)
-        )?;
+        let named = commit.clone().map_or(Source::Current, Source::Recorded);
+        let ((), heads) =
+            tokio::try_join!(self.check_source(caller, &named), project.engine.branches(caller))?;
+        let head = heads.iter().find(|head| head.name == branch);
+        let (commit, source) = match (commit, head) {
+            (Some(commit), _) => (Some(commit), named),
+            (None, Some(head)) => (None, self.made(head).await?),
+            // A branch that nobody wrote to yet has the current code.
+            (None, None) => {
+                let commit = self.tagged(caller, &branch).await?;
+                (commit.clone(), commit.map_or(Source::Current, Source::Recorded))
+            }
+        };
+        let frozen = project.sources.freeze(&branch, &source, &Map::new()).await?;
         let (scope, names) = (&caller.scope, &frozen.compilation.names);
         let shown =
             names.tables.iter().filter(|(name, _)| !names.unresolved.contains(*name) && scope.sees(name));

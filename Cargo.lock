@@ -5092,6 +5092,7 @@ dependencies = [
  "tl-graph",
  "tl-lang",
  "tl-leaf",
+ "tl-lsp",
  "tl-mesh",
  "tl-repo",
  "tl-run",

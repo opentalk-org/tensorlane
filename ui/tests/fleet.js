@@ -55,11 +55,11 @@ try {
     await route.fulfill({ body: `${JSON.stringify({ Resources })}\n${end}\n` })
   })
   await page.route('**/OnlineServices', route => route.fulfill({ body: `${JSON.stringify({ OnlineServices: services })}\n"Done"\n` }))
-  await page.route('**/Sql', route => /FROM workers/.test(route.request().postData())
-    ? answer(route, { Rows: [{ id: GPU, leases: 9, run_id: GONE, status: 'partial', branch: 'dev', git_sha: 'abc', run_message: '', commit: 'c', started: 1000, finished: 1075 }] }) : route.continue())
+  await page.route('**/Sql', route => /FROM calls/.test(route.request().postData())
+    ? answer(route, { Rows: [{ id: GPU, leases: 9, run_id: GONE, status: 'partial', git_sha: 'abc', run_message: '', commit: 'c', started: 1000, finished: 1075 }] }) : route.continue())
   await page.goto(JSON.parse(line.value).url)
   await page.locator('[data-view="fleet"]').click()
-  const local = page.locator('.fleet-node[data-node^="local-"]'), gpu = page.locator(`.fleet-node[data-node="${GPU}"]`)
+  const local = page.locator('.fleet-node[data-node="local"]'), gpu = page.locator(`.fleet-node[data-node="${GPU}"]`)
   await gpu.waitFor()
 
   // No services: a zero in the summary and no table.
@@ -79,7 +79,7 @@ try {
   const [title, status] = await good.evaluate(row => [row.querySelector('button'), row.querySelector('.dot')].map(e => e.getBoundingClientRect().toJSON()))
   assert.ok(title.right < status.left, 'a long title is cut before the next column')
   assert.match(await failed.innerText(), /failed\s+main/)
-  assert.equal(await value('Usage', 'Node ID').innerText(), await local.getAttribute('data-node'))
+  assert.equal(await local.locator('.fleet-name').getAttribute('title'), 'local')
   await failed.getByRole('button').click()
   await page.locator('[data-view="fleet"]').click()
   assert.match(await page.evaluate(async () => (await import('/workbench/lib/store.js')).state.commit), /^[0-9a-f]{64}$/, 'a failed run opens')
@@ -87,7 +87,7 @@ try {
 
   await gpu.click()
   assert.equal(await jobs.count(), 1)
-  assert.match(await jobs.innerText(), /Run deadbeef\s+partial\s+dev\s+abc\s[\s\S]*1m 15s\s+9$/)
+  assert.match(await jobs.innerText(), /Run deadbeef\s+partial\s+main\s+abc\s[\s\S]*1m 15s\s+9$/)
   assert.doesNotMatch(await readings('Usage').innerText(), /node id|payload|pending|queued|available|free|slots|vram/i, 'only what the row leaves out')
   assert.equal(await value('Usage', 'Future bytes').innerText(), '2 KiB')
   assert.equal(await value('Build cache', 'Scan').innerText(), 'partial')

@@ -21,7 +21,8 @@ mod roles;
 mod semantic;
 mod signature;
 
-pub use pages::plain;
+use pages::is_source;
+pub use pages::{TEXT_LIMIT, is_compiled, plain, subject};
 
 pub fn capabilities() -> Value {
     json!({
@@ -138,8 +139,6 @@ fn uri(params: &Value, path: &str, file: &str) -> String {
 
 /// A single immutable snapshot in an editor session. Discard on any
 /// document edit or external dependency change. No cache in batch compilers.
-const SOURCES: [&str; 4] = [".py", ".pyi", ".rs", ".tlane"];
-
 #[derive(Default)]
 pub struct Editor {
     checked: Option<tl_lang::Check>,
@@ -180,7 +179,13 @@ impl Editor {
         params: &Value,
     ) -> Result<Value> {
         vfs.ensure_current()?;
-        if plain(method, path) {
+        let path = subject(method, path, params);
+        if plain(method) {
+            // Data has any name, and a compilation knows which files are data.
+            let compiled = self.checked.as_ref().and_then(|check| check.compilation.as_ref());
+            if method == "tensorlane/source" && compiled.is_some_and(|c| roles::is_data(c, path)) {
+                return Err(pages::refused());
+            }
             return pages::answer(vfs, method, path, params);
         }
         // Highlighting and local repairs must also work during incomplete edits.
@@ -223,29 +228,6 @@ impl Editor {
         }
         if method == "tensorlane/graph" && compiled.is_none() {
             return graph::unavailable(vfs, path, &check.diagnostics, params);
-        }
-        // Project and mounted sources, read through the same Vfs the compiler
-        // uses (an editor's buffers, or an archived commit for the Workbench).
-        if method == "tensorlane/source" {
-            let file = repo_path(params["path"].as_str().unwrap_or_default())?;
-            // Sources, and the manifests, locks and other text files the
-            // Explorer lists; data files open in the Data viewer instead.
-            if !SOURCES.iter().any(|suffix| file.ends_with(suffix)) {
-                let listed = self.roles(vfs)?["files"]
-                    .as_array()
-                    .and_then(|files| files.iter().find(|f| f["path"] == file))
-                    .is_some_and(|f| f["role"] != "data");
-                if !listed || vfs.size(file)? > roles::TEXT_LIMIT {
-                    return Err(invalid("expected a source, manifest or lock file"));
-                }
-            }
-            return Ok(Value::String(vfs.text(file)?));
-        }
-        if method == "tensorlane/files" {
-            let mut files = vfs.paths();
-            files.retain(|f| SOURCES.iter().any(|suffix| f.ends_with(suffix)));
-            files.sort();
-            return Ok(json!(files));
         }
         if compiled.is_none()
             && self.hints.is_none()

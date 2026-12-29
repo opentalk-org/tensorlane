@@ -8,7 +8,8 @@
 //!   generated: an output of `tl check --codegen`
 //!   other:     nothing the results depend on (READMEs, scripts, notebooks)
 //! Source and lock entries name the operations whose hash reaches them.
-//! `tensorlane/source` serves every listed path but data (lsp.rs).
+//! `tensorlane/source` reads only some of these files, by their names (pages.rs),
+//! and never one that is data here.
 use serde_json::{Value, json};
 use tl_core::{Map, Result, Set};
 use tl_graph::{Compilation, DesiredGraph, InputSpec, NodeId, OpKind};
@@ -16,8 +17,6 @@ use tl_source::Vfs;
 
 /// Paths listed per answer; a larger snapshot reports `truncated`.
 const PATHS: usize = 20_000;
-/// The largest manifest, lock or other text file `tensorlane/source` serves.
-pub(super) const TEXT_LIMIT: u64 = 1 << 20;
 /// The store's own directory is never part of a snapshot's files.
 const PRIVATE: [&str; 2] = [".tensorlane/", ".git/"];
 
@@ -38,19 +37,11 @@ pub(super) fn roles(vfs: &dyn Vfs, compiled: Option<&Compilation>) -> Result<Val
     paths.retain(|p| !PRIVATE.iter().any(|dir| p.starts_with(dir)));
     let mut files = Vec::new();
     for path in paths.iter().take(PATHS) {
-        let name = path.rsplit('/').next().unwrap_or(path);
         let ops = reached.get(path.as_str());
-        let code = [".tlane", ".py", ".pyi", ".rs"].iter().any(|s| path.ends_with(s));
         let role = if generated.contains(path) {
             "generated"
-        } else if path.ends_with(".tlane") || (code && ops.is_some()) {
-            "source"
-        } else if ops.is_some() || matches!(name, "tl.toml" | "tl.lock") {
-            "lock"
-        } else if data.contains_key(path) {
-            "data"
         } else {
-            "other"
+            role(path, ops.is_some(), data.contains_key(path))
         };
         let mut file = json!({"path":path,"role":role});
         if let Some(ops) = ops.or_else(|| data.get(path.as_str()).filter(|_| role == "data")) {
@@ -63,6 +54,28 @@ pub(super) fn roles(vfs: &dyn Vfs, compiled: Option<&Compilation>) -> Result<Val
     }
     Ok(json!({"compiled":compiled.is_some(),"codegen_error":codegen_error,"files":files,
         "truncated":paths.len() > files.len()}))
+}
+
+/// The role of a file that is not generated: whether an operation's hash reaches it, and whether an input reads it.
+fn role(path: &str, reached: bool, read: bool) -> &'static str {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    if path.ends_with(".tlane") || (reached && crate::is_source(path)) {
+        "source"
+    } else if reached || matches!(name, "tl.toml" | "tl.lock") {
+        "lock"
+    } else if read {
+        "data"
+    } else {
+        "other"
+    }
+}
+
+/// Whether a file is data to a compilation, whatever its name.
+pub(super) fn is_data(compiled: &Compilation, path: &str) -> bool {
+    let (mut data, mut reached) = (Map::new(), Map::new());
+    readers(&compiled.graph, &mut data);
+    reaches(&compiled.graph, compiled, &mut reached);
+    role(path, reached.contains_key(path), data.contains_key(path)) == "data"
 }
 
 /// The repository files each input reads (as `tl_lang::data_files`), with the inputs reading them.

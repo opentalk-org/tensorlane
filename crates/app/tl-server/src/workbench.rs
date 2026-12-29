@@ -34,6 +34,10 @@ pub struct Assets {
     pub root: PathBuf,
     /// Answers below `/workbench/sdk/`.
     pub sdk: Option<PathBuf>,
+    /// Has the `/highlights.scm` of the editors.
+    pub grammar: Option<PathBuf>,
+    /// The first page lists the projects, even if there is only one.
+    pub lists: bool,
 }
 
 fn kind(name: &str) -> Option<&'static str> {
@@ -41,6 +45,7 @@ fn kind(name: &str) -> Option<&'static str> {
         "html" => "text/html; charset=utf-8",
         "js" | "mjs" => "text/javascript; charset=utf-8",
         "css" => "text/css; charset=utf-8",
+        "scm" => "text/plain; charset=utf-8",
         "json" | "map" => "application/json",
         "svg" => "image/svg+xml",
         "png" => "image/png",
@@ -103,8 +108,9 @@ impl Assets {
                 found => Ok(found),
             };
         }
-        match (path.strip_prefix("workbench/sdk/"), &self.sdk) {
-            (Some(rest), Some(sdk)) => open(sdk, rest),
+        match (path.strip_prefix("workbench/sdk/"), &self.sdk, &self.grammar) {
+            (Some(rest), Some(sdk), _) => open(sdk, rest),
+            (_, _, Some(grammar)) if path == "highlights.scm" => open(grammar, path),
             _ => open(&self.root, path),
         }
     }
@@ -160,6 +166,7 @@ impl Server {
         });
         if let (Some(_), Some(only), 1) = (&self.visitors, self.projects.values().next(), self.projects.len())
         {
+            mode["projects"] = self.assets.as_ref().is_some_and(|assets| assets.lists).into();
             mode["project"] = only.name().into();
             mode["branch"] = only.branch().into();
         }

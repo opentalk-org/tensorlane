@@ -15,7 +15,7 @@
 .sto-grid td.acts { position: relative; }
 .sto-grid td.acts .confirm { position: absolute; inset: 0 8px 1px auto; display: flex; align-items: center; padding-left: 12px; background: var(--bg-3); }
 .sto-total td { font-weight: 600; }
-.sto-row { cursor: pointer; }
+.sto-row:not(.whole) { cursor: pointer; }
 .sto-row:hover, .sto-version:hover { background: var(--bg-2); }
 .sto-row.open { background: var(--bg-1); }
 .sto-first svg.i { width: 14px; height: 14px; margin-right: 8px; vertical-align: -2px; color: var(--fg-2); }

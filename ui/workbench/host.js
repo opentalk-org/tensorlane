@@ -30,7 +30,10 @@ export function connect(base, token, project = null) {
   authBase = base
   authToken = token
   opened.clear()
-  granted = null
+  // Another project may have the same branches, and even the same commits.
+  programs.clear()
+  granted = localSource = runBranch = null
+  fixed = false
   wire = wireOf(project, token)
   reads = wireOf(project, token, bounded(fetcher))
 }
@@ -119,7 +122,7 @@ function programAt(data) {
 // row counts at the branch head (unpinned, like `tl sql`).
 function programOfSource(branch, source) {
   return cached(branch + '#' + JSON.stringify(source), () => program(
-    requests => editor(db(branch), requests, { at: source }), statement => sql(statement, { latest: true, branch })))
+    requests => editor(db(branch), requests, { at: source }), statement => sql(statement, { latest: true, branch }).catch(unborn({ rows: [] }))))
 }
 
 /** The program of another revision, from the same cache as the selected one. */
@@ -129,12 +132,15 @@ export const programOf = async commit => commit === LOCAL
 /** What the page may offer. It does not change while the page is open. */
 const permissions = () => granted ??= db().permissions().then(names => new Set(names)).catch(error => { granted = null; throw error })
 
+/** `fallback` for what a branch without a version does not have yet. */
+const unborn = fallback => error => { if (error instanceof NotFound) return fallback; throw error }
+
 /** The commit to show, or the head, with what the frame lists beside it. `evicted` is still on its way. */
 async function version(branch, picked) {
   const project = db(branch)
   const [[newest], [entry], branches, resources, run, may] = await Promise.all([
-    project.log({ limit: 1 }), picked ? project.log({ at: picked, limit: 1 }) : [], project.branches(), project.resources(),
-    project.runs.latest().then(latest => latest.info, error => { if (error instanceof NotFound) return null; throw error }), permissions()])
+    project.log({ limit: 1 }).catch(unborn([])), picked ? project.log({ at: picked, limit: 1 }) : [], project.branches(), project.resources(),
+    project.runs.latest().then(latest => latest.info, unborn(null)), permissions()])
   const shown = picked ? entry : newest, commit = shown?.commit ?? null
   const evicted = commit ? project.storage.evicted({ at: commit }).then(answer => answer.evicted) : null
   evicted?.catch(() => {})   // reported where it is awaited

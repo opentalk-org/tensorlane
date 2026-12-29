@@ -21,6 +21,7 @@ tl-gateway.workspace = true
 tl-graph.workspace = true
 tl-lang.workspace = true
 tl-leaf.workspace = true
+tl-lsp.workspace = true
 tl-mesh.workspace = true
 tl-repo.workspace = true
 tl-run.workspace = true

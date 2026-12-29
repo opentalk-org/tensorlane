@@ -92,12 +92,16 @@ async fn a_hosted_checkout_shows_only_what_is_committed() {
         assert!(said(&own, Operation::Changes(Box::new(ask()))).await.is_ok());
     }
 
-    // A branch has a fingerprint once it has a version.
+    // A checkout has a fingerprint before its branch has a version.
+    let print = |host| said(host, Operation::PlanFingerprint { branch: "main".into() });
+    let unborn = print(&own).await.unwrap();
+    assert!(unborn["PlanFingerprint"]["fingerprint"].is_string(), "{unborn}");
+    assert_eq!(unborn["PlanFingerprint"]["head"], Value::Null);
+    assert_eq!(print(&hosted).await.unwrap()["PlanFingerprint"]["fixed"], true);
     let current = sources(&project, true).freeze("main", &Source::Current, &Map::new()).await.unwrap();
     let source = EditSource::find(&current.compilation.names, "a.tlane:numbers").unwrap();
     let caller = Caller::unlimited("t", project.store.id.clone());
     Engine::edit(&project.engine, &caller, "main", &source, &[]).await.unwrap();
-    let print = |host| said(host, Operation::PlanFingerprint { branch: "main".into() });
     let (fixed, open) = (print(&hosted).await.unwrap(), print(&own).await.unwrap());
     assert_eq!(fixed["PlanFingerprint"]["fixed"], true);
     assert_eq!(fixed["PlanFingerprint"]["fingerprint"], Value::Null);
@@ -105,6 +109,20 @@ async fn a_hosted_checkout_shows_only_what_is_committed() {
         (&open["PlanFingerprint"]["fixed"], open["PlanFingerprint"]["fingerprint"].is_string()),
         (&json!(false), true)
     );
+}
+
+#[tokio::test]
+async fn a_large_manifest_or_lock_is_refused_before_it_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = checkout(dir.path()).await;
+    for name in ["tl.toml", "tl.lock"] {
+        let path = project.root.join(name);
+        std::fs::write(&path, vec![b'#'; tl_lsp::TEXT_LIMIT as usize + 1]).unwrap();
+        let ask = asked(Revision::Checkout, "tensorlane/files", "");
+        let refused = said(&host(&project, false), ask).await.unwrap_err();
+        assert!(refused.to_string().contains(&format!("{name} is larger than 8 MiB")), "{refused}");
+        std::fs::remove_file(path).unwrap();
+    }
 }
 
 #[tokio::test]

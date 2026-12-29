@@ -185,7 +185,7 @@ pub async fn serve(window: Window, json: bool) -> Result<()> {
         listed,
         admission: None,
         visitors: Some(visitors),
-        assets: Some(assets),
+        assets: Some(Assets { lists: scan.is_some(), ..assets }),
         url: None,
     })?;
     let mut doors = vec![Door::Tcp(listener, None)];
@@ -197,7 +197,6 @@ pub async fn serve(window: Window, json: bool) -> Result<()> {
         Some(view) => {
             url::form_urlencoded::Serializer::new("?".to_owned()).append_pair("view", &view).finish()
         }
-        None if scan.is_some() => "?projects".into(),
         None => String::new(),
     };
     let page = format!("{url}/{query}");

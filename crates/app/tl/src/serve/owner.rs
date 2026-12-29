@@ -1,5 +1,8 @@
 //! The background server of a local store, for SDKs and apps. It starts when somebody needs it, answers only this
 //! user on a Unix socket, and ends when nobody has used it for a while.
+#[cfg(test)]
+mod tests;
+
 use std::fs::{File, TryLockError};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -8,6 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use futures_util::future::BoxFuture;
+use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 use serde::{Deserialize, Serialize};
 use tl_api::{AppAccess, AppRequest, Reply};
 use tl_cli::{Endpoint, LocalProject};
@@ -98,6 +102,26 @@ impl Files {
     }
 }
 
+impl Record {
+    /// Whether the process with this ID is the one that wrote the record, and not another that got the ID later.
+    fn runs(&self) -> bool {
+        // Each background owner was started with a description of its project.
+        let Ok(variables) = std::fs::read(format!("/proc/{}/environ", self.pid)) else { return false };
+        let asked = variables.split(|byte| *byte == 0).find_map(|variable| {
+            serde_json::from_slice::<Asked>(variable.strip_prefix(ASKED.as_bytes())?.strip_prefix(b"=")?).ok()
+        });
+        asked.is_some_and(|asked| asked.root == self.root && asked.name == self.project)
+    }
+
+    /// Ask the owner to stop. Says whether it was still there.
+    fn terminate(&self) -> Result<bool> {
+        let pid = Pid::from_raw(self.pid).ok_or_else(|| runtime("invalid owner record"))?;
+        // What this refers to stays the same process, also when that ends between the check and the signal.
+        let Ok(process) = pidfd_open(pid, PidfdFlags::empty()) else { return Ok(false) };
+        Ok(self.runs() && pidfd_send_signal(process, Signal::TERM).is_ok())
+    }
+}
+
 fn build() -> Result<String> {
     let path = std::env::current_exe().map_err(runtime)?;
     let meta = path.metadata().map_err(runtime)?;
@@ -111,24 +135,24 @@ pub fn live(id: &StoreId) -> Result<bool> {
 
 /// Stop the background owner of a store, and keep others from becoming one.
 pub async fn evict(id: &StoreId) -> Result<Seat> {
-    stop(id).await?;
+    stop(id, None).await?;
     Seat::take(id)?.ok_or_else(|| runtime("somebody uses this store again, try that later"))
 }
 
-async fn stop(id: &StoreId) -> Result<()> {
-    let files = Files::of(id)?;
-    let deadline = Instant::now() + STOP;
-    let mut told = None;
+/// With `only`, others that came after that process stay: somebody else may have replaced it already.
+async fn stop(id: &StoreId, only: Option<i32>) -> Result<()> {
+    let (files, deadline, mut told) = (Files::of(id)?, Instant::now() + STOP, None);
     while files.lock()?.is_none() {
         if let Some(owner) = files.owner()?.filter(|owner| told != Some(owner.pid)) {
+            if only.is_some_and(|pid| pid != owner.pid) {
+                return Ok(());
+            }
             if owner.window {
                 return Err(invalid("tl ui serves this store, stop it first"));
             }
-            let pid =
-                rustix::process::Pid::from_raw(owner.pid).ok_or_else(|| runtime("invalid owner record"))?;
-            // It may have ended just now.
-            let _gone = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
-            told = Some(owner.pid);
+            if owner.terminate()? {
+                told = Some(owner.pid);
+            }
         }
         if Instant::now() > deadline {
             return Err(runtime("the background server of this store does not stop"));
@@ -148,6 +172,10 @@ async fn ensure(local: &LocalProject, id: &StoreId) -> Result<(Record, PathBuf)>
     let deadline = Instant::now() + START;
     let mut child = None;
     loop {
+        if Instant::now() > deadline {
+            let log = files.with("log");
+            return Err(runtime(format!("the background server does not start, see {}", log.display())));
+        }
         if let Some(owner) = files.owner()? {
             if owner.root != root {
                 let path = owner.root.display();
@@ -155,28 +183,28 @@ async fn ensure(local: &LocalProject, id: &StoreId) -> Result<(Record, PathBuf)>
             }
             let socket = files.with("sock");
             if owner.build != build && !owner.window {
-                stop(id).await?;
+                stop(id, Some(owner.pid)).await?;
                 child = None;
-            } else if tl_server::dial(&socket).is_ok() {
+                // Somebody else may have started the next one already.
+                continue;
+            }
+            if tl_server::dial(&socket).is_ok() {
                 return Ok((owner, socket));
             }
         }
         match &mut child {
+            // Another owner is still starting.
+            None if live(id)? => {}
             None => child = Some(spawn(local, &root, &files)?),
-            Some(running) => {
-                // Success means that another owner was faster.
-                if let Some(status) = running.try_wait().map_err(runtime)?.filter(|status| !status.success())
-                {
+            Some(running) => match running.try_wait().map_err(runtime)? {
+                None => {}
+                // Another owner was faster. If that one ends as well, the next one starts here.
+                Some(status) if status.success() => child = None,
+                Some(status) => {
                     let log = std::fs::read_to_string(files.with("log")).unwrap_or_default();
                     return Err(runtime(format!("the background server failed ({status}): {}", log.trim())));
                 }
-            }
-        }
-        if Instant::now() > deadline {
-            return Err(runtime(format!(
-                "the background server does not start, see {}",
-                files.with("log").display()
-            )));
+            },
         }
         sleep(POLL).await;
     }
@@ -353,46 +381,4 @@ async fn own(asked: &str) -> Result<()> {
     let ended = server.clone().serve(door, stop).await;
     project.executor.worker.stop().await;
     ended
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_seat_belongs_to_one_process_part() {
-        let id = StoreId(format!("test-{}", std::process::id()));
-        let files = Files::of(&id).unwrap();
-        let long = Files::of(&StoreId("s".repeat(200))).unwrap();
-        assert_eq!(long.place.as_os_str().len(), files.place.as_os_str().len(), "a socket has a short name");
-        let seat = Seat::take(&id).unwrap().unwrap();
-        assert!(Seat::take(&id).unwrap().is_none(), "the seat is taken");
-        assert!(files.owner().unwrap().is_none(), "it has not opened yet");
-        let record = |store: &StoreId| Record {
-            pid: 1,
-            store: store.clone(),
-            build: String::new(),
-            window: false,
-            root: PathBuf::new(),
-            project: "demo".into(),
-            token: "t".into(),
-        };
-        let say = |store| {
-            write_private(&files.with("json"), &serde_json::to_vec(&record(store)).unwrap()).unwrap();
-            files.owner()
-        };
-        assert_eq!(say(&id).unwrap().unwrap().project, "demo");
-        assert!(say(&StoreId("other".into())).err().unwrap().to_string().contains("another store"));
-        drop(seat);
-        assert!(Seat::take(&id).unwrap().is_some());
-        std::fs::remove_file(files.with("lock")).unwrap();
-    }
-
-    #[test]
-    fn an_app_gets_nothing_from_an_answer_with_an_error() {
-        let error = serde_json::to_vec(&Error::PermissionDenied("no".into())).unwrap();
-        assert_eq!(granted(403, &error), Err(Error::PermissionDenied("no".into())));
-        assert!(granted(502, b"{\"App\":{}}").unwrap_err().to_string().contains("502"));
-        assert!(granted(200, b"").is_err());
-    }
 }

@@ -14,6 +14,7 @@ async fn only_files_of_the_workbench_are_served() {
         ("ui/dist/index.html", "<p>hello"),
         ("ui/dist/part/app.js", "let app"),
         ("ui/dist/.env.js", "PRIVATE"),
+        ("ui/dist/part/python.scm", "(comment)"),
         ("ui/dist/notes.txt", "PRIVATE"),
         ("ui/private.js", "PRIVATE"),
         ("outside/private.js", "PRIVATE"),
@@ -24,8 +25,11 @@ async fn only_files_of_the_workbench_are_served() {
     symlink(dir.path().join("outside"), root.join("linked")).unwrap();
     symlink("part/app.js", root.join("inner.js")).unwrap();
     let host = Host::with(Options { assets: Some(ui), ..Options::default() }).await;
-    for (path, text, kind) in [("/", "<p>hello", "text/html"), ("/part/app.js", "let app", "text/javascript")]
-    {
+    for (path, text, kind) in [
+        ("/", "<p>hello", "text/html"),
+        ("/part/app.js", "let app", "text/javascript"),
+        ("/part/python.scm", "(comment)", "text/plain"),
+    ] {
         let (status, answer) = host.raw("GET", path, None).await;
         assert!(status == 200 && answer.ends_with(text) && answer.contains(kind), "{answer}");
         assert!(answer.contains("content-security-policy"));

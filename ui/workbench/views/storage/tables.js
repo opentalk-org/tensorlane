@@ -28,7 +28,10 @@ const acts = (...buttons) => h('td.acts', { onClick: e => e.stopPropagation() },
 export function tablesView(ctx) {
   const box = h('div')
   const { tables, stored, free } = ctx.answer
-  if (!tables.length) return h('div.sto-empty', 'Nothing stored yet')
+  if (!tables.length && !stored) return h('div.sto-empty', 'Nothing stored yet')
+  // Versions share their files, so an owner may know only what all of them take.
+  if (!tables.length) return grid(['Data', 'Size', 'Can be freed', '', '', '', '', ''],
+    h('tr.sto-row.whole', h('td.sto-first', 'All versions'), num(bytes(stored)), freeable(free?.bytes), num(''), num(''), h('td'), h('td'), h('td')))
   // Actor state, indexes and unused parts of files belong to no table.
   const other = ctx.answer.other_bytes > 0 && h('tr', h('td.sto-first.faint', 'Everything else'), num(bytes(ctx.answer.other_bytes)),
     freeable(0), num(''), num(''), h('td'), h('td'), h('td'))

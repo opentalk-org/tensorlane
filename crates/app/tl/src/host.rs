@@ -28,7 +28,8 @@ pub async fn project(local: &LocalProject) -> Result<Project> {
 
 /// What this machine offers now, as `Resources` describes a node.
 pub fn capacity() -> Result<NodeCapacity> {
-    let scratch = cache()?;
+    // The cache itself may be open to others. What programs write to lies in private directories below it.
+    let scratch = cache()?.join("scratch");
     private_dir(&scratch)?;
     let HostCapacity { budget, resident_bytes, cpu_time_us, throttled_us } =
         HostCapacity::sample(&scratch, gpus())?;

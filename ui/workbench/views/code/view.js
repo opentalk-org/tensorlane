@@ -19,33 +19,38 @@ import { callsIn, bodyColors, expansion, twisty, chainKey } from './expand.js'
 import { describes } from '../../lib/screen.js'
 import { describeCode } from './screen.js'
 
-// Manifests, locks and other text files the Explorer lists, per commit.
-const texts = new Map()
-function textOf(data, path) {
-  const key = data.commit + '\0' + path
-  if (!texts.has(key)) texts.set(key, ask([{ path: '', method: 'tensorlane/source', params: { path } }])
-    .then(([answer]) => answer.error ? null : { path, text: answer.result }, () => null))
-  return texts.get(key)
-}
-// Editor extras per commit and file; a commit's answers never change.
-const extras = new Map()
-function extrasOf(data, path) {
-  const key = data.commit + '\0' + path
-  if (!extras.has(key)) {
-    const doc = { textDocument: { uri: ROOT + path } }
-    const all = { ...doc, range: { start: { line: 0, character: 0 }, end: { line: 1 << 30, character: 0 } } }
-    const pending = path.endsWith('.tlane')
-      ? ask([
-        { path, method: 'textDocument/codeLens', params: doc },
-        { path, method: 'textDocument/inlayHint', params: all },
-        { path, method: 'textDocument/diagnostic', params: doc }])
-        .then(([lens, hints, diag]) => ({ lenses: lens.result || [], hints: hints.result || [], problems: diag.result?.items || [] }))
-      : Promise.resolve({ lenses: [], hints: [], problems: [] })
-    extras.set(key, pending.catch(e => { extras.delete(key); throw e }))
-    if (extras.size > 32) extras.delete(extras.keys().next().value)
+// What a file of a commit has never changes; the last few of each kind stay loaded.
+// Without a commit it is the checkout, which does. A failed load is tried again.
+function cached(cache, data, path, load) {
+  if (!data.commit) return load()
+  const key = `${data.project ?? ''}\0${data.commit}\0${path}`
+  if (!cache.has(key)) {
+    const pending = load()
+    cache.set(key, pending)
+    pending.catch(() => { if (cache.get(key) === pending) cache.delete(key) })
+    if (cache.size > 32) cache.delete(cache.keys().next().value)
   }
-  return extras.get(key)
+  return cache.get(key)
 }
+// Views, manifests and locks that the Explorer lists.
+const texts = new Map()
+const textOf = (data, path) => cached(texts, data, path, async () => {
+  const [answer] = await ask([{ path: '', method: 'tensorlane/source', params: { path } }])
+  if (answer.error) throw new Error(answer.error)
+  return { path, text: answer.result }
+}).catch(() => null)
+// Editor extras of pipeline files.
+const extras = new Map()
+const extrasOf = (data, path) => cached(extras, data, path, async () => {
+  if (!path.endsWith('.tlane')) return { lenses: [], hints: [], problems: [] }
+  const doc = { textDocument: { uri: ROOT + path } }
+  const all = { ...doc, range: { start: { line: 0, character: 0 }, end: { line: 1 << 30, character: 0 } } }
+  const [lens, hints, diag] = await ask([
+    { path, method: 'textDocument/codeLens', params: doc },
+    { path, method: 'textDocument/inlayHint', params: all },
+    { path, method: 'textDocument/diagnostic', params: doc }])
+  return { lenses: lens.result || [], hints: hints.result || [], problems: diag.result?.items || [] }
+})
 
 /** Shared highlight registries for diagnostics (see ::highlight in shell.css). */
 function registry(name) {
@@ -83,7 +88,7 @@ export function render(tab, root) {
     const file = data.files.find(f => f.path === path) ?? await textOf(data, path)
     if (painted !== data) return
     drawn = true
-    if (!file) return mount(code, empty('Not in this commit', path))
+    if (!file) return mount(code, empty('Not in this commit, or not a file that is shown here', path))
     const lines = file.text.split('\n')
     code.style.setProperty('--indent', indentWidth(file.text))
     const tlane = path.endsWith('.tlane')
