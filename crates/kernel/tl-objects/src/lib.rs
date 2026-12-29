@@ -1,11 +1,13 @@
 //! Domain-agnostic immutable object I/O and multi-bucket routing (`LocalObjects`, `S3Objects`, `ObjectRouter`).
 #![forbid(unsafe_code)]
 
+mod inputs;
 mod keys;
 mod local;
 mod pieces;
 mod ranges;
 mod s3;
+mod tally;
 
 use std::ops::Range;
 use std::pin::Pin;
@@ -22,10 +24,12 @@ use self::pieces::Pieces;
 
 pub use aws_credential_types::Credentials;
 pub use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider};
+pub use inputs::InputFiles;
 pub use keys::{check_key, check_prefix};
 pub use local::{LocalObjects, LocalObjectsConfig};
 pub use ranges::{RangePlan, coalesce_ranges};
 pub use s3::{Provider, S3Objects, S3ObjectsConfig};
+pub use tally::Tally;
 
 /// Stream of immutable byte chunks.
 pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>;

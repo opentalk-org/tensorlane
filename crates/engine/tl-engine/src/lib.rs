@@ -1,6 +1,25 @@
 //! Single orchestration door wiring `lang/`, `kernel/`, `tl-tables`, and `tl-mesh` for local CLI and stateless `tl-server`.
 #![forbid(unsafe_code)]
 
+mod access;
+mod actor;
+mod archive;
+mod data;
+mod engine;
+mod inbox;
+mod meter;
+mod migrate;
+mod peer;
+mod plan;
+mod publish;
+mod rows;
+mod run;
+mod seams;
+mod sql;
+mod state;
+mod stores;
+mod transfer;
+
 use std::path::PathBuf;
 
 use async_trait::async_trait;
@@ -11,9 +30,18 @@ use tl_refs::RefsBackend;
 use tl_run::{Caller, CommitId, GcPolicy, GitRun, RunId, StoreId};
 use tl_tables::{BatchStream, EditOp, ShareRequest};
 use tl_types::{
-    ActorCheckpoint, AutoDropRecord, CacheProgramRule, GcMode, GcReport, OriginId, ReadSet, RunStatus,
-    ShareSpec, TargetKey, UnitKey, WorkUnit,
+    ActorCheckpoint, AutoDropRecord, GcMode, GcReport, OriginId, ReadSet, RunStatus, ShareSpec, TargetKey,
+    UnitKey, WorkUnit,
 };
+
+pub use archive::GitArchive;
+pub use engine::{EngineBuilder, LocalEngine};
+pub use seams::{
+    ActorOutcome, ActorTurn, MigratableRefs, RefsOpener, RemoteOpener, RemoteStore, RunArchive, SourcePack,
+    UnitExecutor, UnitInput, UnitRequest,
+};
+pub use sql::RowLabels;
+pub use stores::{EngineStores, StoresConfig};
 
 /// Engine runtime configuration shared by local in-process runs and `tl-server`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,7 +57,6 @@ pub struct PlanOutcome {
     pub summary: PlanSummary,
     pub plan_hash: Hash,
     pub unit_keys: Vec<UnitKey>,
-    pub cache_rules: Vec<CacheProgramRule>,
     pub read_set: ReadSet,
 }
 
@@ -40,7 +67,8 @@ pub struct RunSubmission {
     pub branch: String,
     pub targets: Vec<TargetKey>,
     pub git: GitRun,
-    pub cache_rules: Vec<CacheProgramRule>,
+    /// One ordered `--cache` program, as in [`tl_api::Selection`]. Planning binds its names.
+    pub cache: Option<String>,
     pub expected_plan_hash: Option<Hash>,
     pub detach: bool,
     pub force_commit_on_hit: bool,
@@ -121,7 +149,7 @@ pub trait Engine: Send + Sync {
         compilation: &Compilation,
         branch: &str,
         targets: &[TargetKey],
-        cache_rules: &[CacheProgramRule],
+        cache: Option<&str>,
     ) -> Result<PlanOutcome>;
 
     async fn run(&self, sub: RunSubmission, compilation: &Compilation) -> Result<RunOutcome>;

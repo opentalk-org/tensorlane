@@ -34,6 +34,17 @@ fn unpack(dir: &Path, mut file: File) -> Result<()> {
     Ok(())
 }
 
+/// Write the index of a pack to `index`, so that readers find its objects without going through all of it.
+pub fn index_pack(pack: &Path, index: &Path) -> Result<()> {
+    let dir = pack.parent().ok_or_else(|| invalid("a pack needs a directory"))?;
+    let mut work = command(dir);
+    work.args(["index-pack", "--strict", "--threads=1", "-o"]).arg(index).arg(pack).stdout(Stdio::null());
+    if !work.status().map_err(runtime)?.success() {
+        return Err(invalid("invalid source pack"));
+    }
+    Ok(())
+}
+
 impl GitRepository {
     pub fn init_sources(dir: &Path) -> Result<()> {
         fs::create_dir_all(dir).map_err(runtime)?;

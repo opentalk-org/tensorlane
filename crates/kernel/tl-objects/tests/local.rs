@@ -9,7 +9,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use tl_core::{Error, runtime};
-use tl_objects::{ByteStream, LocalObjects, LocalObjectsConfig, Objects, Payload};
+use tl_objects::{ByteStream, InputFiles, LocalObjects, LocalObjectsConfig, Objects, Payload};
 
 fn open(dir: &Path) -> LocalObjects {
     let config = LocalObjectsConfig { root: dir.join("store"), lock_dir: dir.join("locks") };
@@ -321,4 +321,48 @@ async fn opening_sweeps_only_abandoned_writes() {
     old.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600)).unwrap();
     open(dir.path());
     assert!(staging.join("live").exists() && !staging.join("old").exists());
+}
+
+#[tokio::test]
+async fn inputs_come_from_the_places_that_somebody_allowed() {
+    let dir = tempfile::tempdir().unwrap();
+    for (path, text) in [("project/data/a", "one"), ("shared/b", "two"), ("secret", "three")] {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    std::os::unix::fs::symlink(dir.path().join("secret"), dir.path().join("project/link")).unwrap();
+    let place = |name: &str| Arc::new(LocalObjects::read_only(&dir.path().join(name)).unwrap());
+    let shared = place("shared");
+    let files = InputFiles::default().allow("", place("project")).allow("file:///shared/", shared.clone());
+    let read = async |uri: &str| {
+        let version = files.version(uri).await?;
+        Ok::<_, Error>(files.read(uri, &version).await?.try_collect::<Vec<_>>().await?.concat())
+    };
+    assert_eq!(read("data/a").await.unwrap(), b"one");
+    assert_eq!(read("file:///shared/b").await.unwrap(), b"two");
+    assert!(matches!(read("data/none").await, Err(Error::NotFound(_))));
+    for outside in ["file:///other/b", "s3://bucket/b", "/shared/b", "@dep/b"] {
+        assert!(matches!(read(outside).await, Err(Error::PermissionDenied(_))), "{outside}");
+    }
+    for escape in ["../secret", "link", "file:///shared/../secret"] {
+        assert!(read(escape).await.is_err(), "{escape}");
+    }
+
+    let version = files.version("data/a").await.unwrap();
+    fs::write(dir.path().join("project/data/a"), "new").unwrap();
+    assert!(matches!(files.read("data/a", &version).await, Err(Error::PlanStale)));
+    // Nothing is written next to the files of somebody else.
+    for refused in [
+        shared.put("c", Payload::Bytes(body("x"))).await.map(drop),
+        shared.put_if_absent("c", body("x")).await.map(drop),
+        shared.delete_batch(&["b".to_owned()]).await.map(drop),
+    ] {
+        assert!(matches!(refused, Err(Error::PermissionDenied(_))), "{refused:?}");
+    }
+    assert_eq!(files_in(&dir.path().join("shared")), ["b"]);
+}
+
+fn files_in(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect()
 }

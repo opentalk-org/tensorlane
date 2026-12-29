@@ -1,309 +1,211 @@
-//! Step 2 compile-and-run walkthrough verifying all 11 critical flows across
-//! `tl-types`, `tl-objects`, `tl-refs`, `tl-storage`, `tl-tables`, `tl-mesh`, and `tl-engine`.
+//! One project from its first run to the move of its refs: all 11 critical flows on the real engine, with real
+//! stores, a real worker and a real mesh between two nodes.
+#[allow(dead_code, reason = "the other test binary uses the rest")]
 mod support;
 
-use bytes::Bytes;
-use support::Harness;
-use tl_graph::{Compilation, DesiredGraph, LineageId, PersistMode, SourceMap};
-use tl_mesh::{Mesh, RunOwner};
-use tl_objects::{ObjectRouter, Payload};
-use tl_refs::{RefKeys, Refs, RefsBackend};
-use tl_run::{GcPolicy, GitRun};
-use tl_tables::{EditOp, ShareRequest, Tables};
-use tl_types::{
-    CacheProgramRule, GcMode, PackReceipt, ParentOffset, RunStatus, TargetKey, UnitKey, WorkUnit,
-};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
-use tl_engine::{ActorInvoke, Engine, RetryRequest, RunSubmission, TransferRequest};
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use tl_core::Error;
+use tl_engine::{ActorInvoke, Engine, RetryRequest};
+use tl_graph::Compilation;
+use tl_refs::{ObjectRefs, RefKeys, RefsBackend};
+use tl_run::{Eviction, GcPolicy};
+use tl_tables::{EditOp, ShareRequest, Tables, decode_cbor};
+use tl_types::{Commit, FailedRunRecord, GcMode, RunStatus};
 
-fn empty_compilation() -> Compilation {
-    Compilation { graph: DesiredGraph::default(), names: SourceMap::default() }
+use support::nodes::{Node, pair};
+use support::rig::{OPS, Rig, caller, compile, compile_with, objects, soon, target};
+use support::stores::{Backends, Stores, request};
+use support::worker::Calls;
+
+const SOURCE: &str = "external numbers: { key id: str, x: int }
+let a = double(numbers.x)
+let many = count_to(a.value)
+let all = total(many.value group all)
+let start = [5]
+let (current, state) = loop(max_iters = 6) until current.value >= 20 {
+  let state = [...start, ...next_val]
+  let current = total(state.value group all)
+  let next_val = slow(current.value)
+  return (current, state)
+}
+";
+const A: &str = "SELECT value FROM \"a.tlane:a\" ORDER BY value";
+const ALL: &str = "SELECT value FROM \"a.tlane:all\"";
+
+fn rows(values: impl IntoIterator<Item = (i64, i64)>) -> RecordBatch {
+    let (ids, xs): (Vec<_>, Vec<_>) = values.into_iter().map(|(id, x)| (format!("k{id}"), x)).unzip();
+    let ids: ArrayRef = Arc::new(StringArray::from(ids));
+    let xs: ArrayRef = Arc::new(Int64Array::from(xs));
+    RecordBatch::try_from_iter([("id", ids), ("x", xs)]).unwrap()
 }
 
-fn target(id: &str) -> TargetKey {
-    TargetKey { node: LineageId(id.into()), port: Some("value".into()) }
+async fn edit(rig: &Rig, source: &Compilation, op: EditOp) -> String {
+    rig.engine.edit(&caller(), "main", &target(source, "numbers"), &[op]).await.unwrap()
 }
 
-#[tokio::test]
+async fn commit(rig: &Rig, id: &str) -> Commit {
+    rig.engine.stores().tables().read_commit(0, id).await.unwrap().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn walkthrough_all_eleven_flows() {
-    let h = Harness::new(10_000);
-    let caller = Harness::caller();
-    let comp = empty_compilation();
-    let t = target("node-a");
+    let (Node { rig: a, .. }, b) = pair().await;
+    let source = compile(&a.engine, SOURCE);
 
-    // 1. run.cold: dispatches work, packs immutable `.pk`, advances `refs/heads/main`.
-    let cold = h
-        .run(
-            RunSubmission {
-                caller: caller.clone(),
-                branch: "main".into(),
-                targets: vec![t.clone()],
-                git: GitRun { run_id: "run-1".into(), ..GitRun::default() },
-                cache_rules: Vec::new(),
-                expected_plan_hash: None,
-                detach: false,
-                force_commit_on_hit: false,
-            },
-            &comp,
-        )
-        .await
-        .unwrap();
+    // 1. A cold run computes everything and moves the branch.
+    let cold = soon(a.run(&source)).await;
     assert_eq!(cold.status, RunStatus::Succeeded);
-    assert_eq!(cold.dispatched_units, 1);
-    assert_eq!(cold.payload_puts, 1);
-    let cold_commit = cold.commit.clone().unwrap();
+    assert!(cold.dispatched_units > 0 && cold.payload_puts > 0);
+    assert_eq!(a.head().await, cold.commit);
 
-    // 2. run.warm: 0 dispatches, 0 payload GETs, 0 payload PUTs, returns unchanged head commit.
-    let warm = h
-        .run(
-            RunSubmission {
-                caller: caller.clone(),
-                branch: "main".into(),
-                targets: vec![t.clone()],
-                git: GitRun { run_id: "run-2".into(), ..GitRun::default() },
-                cache_rules: Vec::new(),
-                expected_plan_hash: None,
-                detach: false,
-                force_commit_on_hit: false,
-            },
-            &comp,
-        )
-        .await
-        .unwrap();
-    assert_eq!(warm.dispatched_units, 0);
-    assert_eq!(warm.payload_gets, 0);
-    assert_eq!(warm.payload_puts, 0);
-    assert_eq!(warm.commit.as_deref(), Some(cold_commit.as_str()));
+    // 2. A warm run does nothing at all, on any node.
+    for node in [&a, &b.rig] {
+        let warm = soon(node.run(&source)).await;
+        assert_eq!((&warm.commit, warm.dispatched_units), (&cold.commit, 0));
+        assert_eq!((warm.payload_gets, warm.payload_puts), (0, 0));
+    }
 
-    // 3. edit: updates editable root and publishes new commit via CAS.
-    let edited_commit = h
-        .edit(&caller, "main", &t, &[EditOp::DeleteKeys { key_col: "id".into(), keys: vec!["k1".into()] }])
-        .await
-        .unwrap();
-    assert_ne!(edited_commit, cold_commit);
-    let after_edit = h.read_commit(0, &edited_commit).await.unwrap().unwrap();
-    assert_eq!(after_edit.tables[&t].rows, 2);
+    // 3. An edit moves the branch, and the next run repeats only the calls that it reached.
+    edit(&a, &source, EditOp::Append(rows([(1, 1), (2, 2), (3, 3)]))).await;
+    soon(a.run(&source)).await;
+    assert_eq!((a.ints(A).await, a.ints(ALL).await), (vec![2, 4, 6], vec![3 + 10 + 21]));
+    let seen = || [&a, &b.rig].map(|node| node.calls.take("double")).concat();
+    seen();
+    let edited = edit(&a, &source, EditOp::Upsert { key_col: "id".into(), batch: rows([(2, 5)]) }).await;
+    assert_eq!(a.head().await.as_ref(), Some(&edited));
+    soon(a.run(&source)).await;
+    assert_eq!(seen(), [5]);
+    assert_eq!(a.ints(A).await, [2, 6, 10]);
 
-    // 4. KEEP / REFRESH / UNREFRESH: records keep_map, applies overlay, rolls back zero-copy.
-    let refreshed = h
-        .run(
-            RunSubmission {
-                caller: caller.clone(),
-                branch: "main".into(),
-                targets: vec![t.clone()],
-                git: GitRun { run_id: "run-3".into(), ..GitRun::default() },
-                cache_rules: vec![
-                    CacheProgramRule::Keep {
-                        node: LineageId("node-a".into()),
-                        base: LineageId("node-old".into()),
-                        wildcard: false,
-                    },
-                    CacheProgramRule::Refresh { target: t.clone(), predicate: Some("_pos < 50".into()) },
-                ],
-                expected_plan_hash: None,
-                detach: false,
-                force_commit_on_hit: false,
-            },
-            &comp,
-        )
-        .await
-        .unwrap();
-    let refreshed_commit = h.read_commit(0, refreshed.commit.as_ref().unwrap()).await.unwrap().unwrap();
-    assert_eq!(
-        refreshed_commit.keep_map.get(&LineageId("node-a".into())),
-        Some(&LineageId("node-old".into()))
-    );
-    assert!(refreshed_commit.tables[&t].refresh_base_root.is_some());
+    // 4. KEEP takes the results of older code, REFRESH repeats some of them, and UNREFRESH takes that back.
+    let changed = compile_with(&a.engine, SOURCE, &OPS.replace("x * 2", "x + x"));
+    let kept = soon(a.submit(&changed, Some("KEEP a.tlane:a"))).await.unwrap();
+    assert_eq!((kept.status, kept.dispatched_units), (RunStatus::Succeeded, 0));
+    assert_eq!(commit(&a, kept.commit.as_ref().unwrap()).await.keep_map.len(), 1);
+    for node in [&a, &b.rig] {
+        node.calls.set("double", |x| Ok(vec![x * 3]));
+    }
+    soon(a.submit(&changed, Some("REFRESH a.tlane:a WHERE value = 10"))).await.unwrap();
+    assert_eq!((seen(), a.ints(A).await), (vec![5], vec![2, 6, 15]));
+    soon(a.submit(&changed, Some("UNREFRESH a.tlane:a"))).await.unwrap();
+    assert_eq!((seen(), a.ints(A).await), (vec![], vec![2, 6, 10]));
 
-    let unrefreshed = h
-        .run(
-            RunSubmission {
-                caller: caller.clone(),
-                branch: "main".into(),
-                targets: vec![t.clone()],
-                git: GitRun { run_id: "run-4".into(), ..GitRun::default() },
-                cache_rules: vec![CacheProgramRule::Unrefresh { target: t.clone(), predicate: None }],
-                expected_plan_hash: None,
-                detach: false,
-                force_commit_on_hit: false,
-            },
-            &comp,
-        )
-        .await
-        .unwrap();
-    let restored = h.read_commit(0, unrefreshed.commit.as_ref().unwrap()).await.unwrap().unwrap();
-    assert_eq!(restored.tables[&t].refresh_base_root, None);
-    assert_eq!(restored.tables[&t].row_tree_root, refreshed_commit.tables[&t].refresh_base_root);
+    // 5. A failure below complete work leaves the branch alone, and a retry repeats only what failed.
+    edit(&a, &source, EditOp::Append(rows([(4, 2)]))).await;
+    let head = a.head().await;
+    for node in [&a, &b.rig] {
+        node.calls.set("count_to", |_| Err(Error::Call("not today".into())));
+    }
+    let failed = soon(a.run(&changed)).await;
+    assert!(failed.commit.is_none() && failed.status != RunStatus::Succeeded, "{failed:?}");
+    assert_eq!(a.head().await, head);
+    let record = a.engine.stores().refs().get(&RefKeys::failed(&failed.run_id)).await.unwrap().body.unwrap();
+    let record: FailedRunRecord = decode_cbor(&record).unwrap();
+    assert_eq!(record.failed_nodes, [target(&source, "many").node]);
+    assert_eq!(seen(), [2]);
+    for node in [&a, &b.rig] {
+        node.calls.set("count_to", |x| Ok((1..=x).collect()));
+    }
+    let retry = RetryRequest {
+        caller: caller(),
+        branch: "main".into(),
+        run_id: failed.run_id,
+        only_errors: true,
+        filter: None,
+    };
+    let retried = soon(a.engine.retry(retry, &changed)).await.unwrap();
+    assert_eq!((retried.status, seen()), (RunStatus::Succeeded, vec![]));
+    assert_eq!(a.ints(ALL).await, [3 + 55 + 21 + 21]);
 
-    // 5. 1->N partial retry: incomplete parent never enters cache; salvaged to refs/failed/*, then retried.
-    h.mesh
-        .on_receipt(PackReceipt {
-            run_id: "run-5".into(),
-            stage: "expand".into(),
-            partition: 0,
-            attempt: 1,
-            pack_id: 10,
-            scope: "default".into(),
-            extents: Vec::new(),
-            rows: 2,
-            parent_offsets: vec![
-                ParentOffset { parent_row: 0, child_start: 0, child_len: 2, completed: true },
-                ParentOffset { parent_row: 1, child_start: 2, child_len: 0, completed: false },
-            ],
-            union_routes: Default::default(),
-            durable: true,
-        })
-        .await
-        .unwrap();
-    let partial = h.mesh.fold_receipts("run-5", "expand").await.unwrap();
-    assert!(!partial[0].is_complete(), "partial 1->N parent must never be cacheable");
-    assert!(
-        h.refs.cas(&RefKeys::failed("run-5"), None, Some(Bytes::from_static(b"partial-node"))).await.unwrap()
-    );
-    let retried = h
-        .retry(
-            RetryRequest {
-                caller: caller.clone(),
-                branch: "main".into(),
-                run_id: "run-5".into(),
-                only_errors: true,
-                filter: None,
-            },
-            &comp,
-        )
-        .await
-        .unwrap();
-    assert_eq!(retried.status, RunStatus::Succeeded);
+    // 6. A loop stopped by itself, and each round left a checkpoint.
+    let head = retried.commit.unwrap();
+    let known = commit(&a, &head).await;
+    let rounds = known.loop_checkpoints.values().next().unwrap();
+    assert_eq!(rounds.iter().map(|round| round.stopped).collect::<Vec<_>>(), [false, false, false, true]);
+    assert_eq!(a.ints("SELECT value FROM \"a.tlane:current\"").await, [20]);
 
-    // 6. loop: commit persists bounded loop_checkpoints for resume/retention.
-    let head_id = retried.commit.unwrap();
-    let cold_loaded = h.read_commit(0, &cold_commit).await.unwrap().unwrap();
-    assert!(cold_loaded.loop_checkpoints[&t.node][0].stopped);
+    // 7. An actor continues where it was, on whatever node, and each change of the node is a new epoch.
+    let call = |payload: &str| ActorInvoke {
+        actor: "counter".into(),
+        lifetime: "main/counter".into(),
+        method: "add".into(),
+        payload: payload.into(),
+    };
+    let first = a.engine.invoke_actor(&caller(), call("5")).await.unwrap();
+    let second = b.rig.engine.invoke_actor(&caller(), call("2")).await.unwrap();
+    assert_eq!((first.seq, first.checkpoint.epoch), (1, 1));
+    assert_eq!((second.seq, second.checkpoint.epoch, second.payload), (2, 2, b"7".to_vec()));
 
-    // 7. actor: epoch-fenced stateful checkpoint advances via Refs::cas.
-    let r1 = h
-        .invoke_actor(
-            &caller,
-            ActorInvoke {
-                actor: "actor-1".into(),
-                lifetime: "session-a".into(),
-                method: "step".into(),
-                payload: b"v1".to_vec(),
-            },
-        )
-        .await
-        .unwrap();
-    let r2 = h
-        .invoke_actor(
-            &caller,
-            ActorInvoke {
-                actor: "actor-1".into(),
-                lifetime: "session-a".into(),
-                method: "step".into(),
-                payload: b"v2".to_vec(),
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(r1.seq, 1);
-    assert_eq!(r2.seq, 2);
+    // 8. A share shows chosen rows until it is withdrawn.
+    let share = ShareRequest {
+        share_id: "partner".into(),
+        source_commit: head,
+        target: target(&source, "a"),
+        columns: vec!["value".into()],
+        filter_sql: Some("value > 5".into()),
+    };
+    assert_eq!(a.engine.share(&caller(), share).await.unwrap().share_id, "partner");
+    let shared =
+        async || a.keys().await.into_iter().filter(|key| key.starts_with("shared/")).collect::<Vec<_>>();
+    let files = shared().await;
+    assert!(!files.is_empty());
+    assert!(a.engine.revoke_share(&caller(), "partner").await.unwrap());
 
-    // 8. share + 10. gc: materialize shared/<id>/, revoke tombstones ref, fenced TTL GC deletes past grace.
-    let share = h
-        .share(
-            &caller,
-            ShareRequest {
-                share_id: "sh-1".into(),
-                source_commit: head_id.clone(),
-                target: t.clone(),
-                columns: vec!["value".into()],
-                filter_sql: Some("value > 0".into()),
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(share.share_id, "sh-1");
-    assert!(h.revoke_share(&caller, "sh-1").await.unwrap());
-    // Tombstone preserves monotonic generation and CasToken for atomic recreate.
-    let tombstone = h.refs.get(&RefKeys::share("sh-1")).await.unwrap();
-    assert!(tombstone.body.is_none() && tombstone.token.is_some() && tombstone.generation == 2);
+    // 9. Branches move between stores, and a fetched one is read where it is.
+    let partner = Rig::new();
+    let known = Stores([("store://up".to_owned(), partner.dir.path().to_owned())].into());
+    let refs = Arc::new(ObjectRefs::new(objects(a.dir.path())));
+    let here = Rig::over(a.dir.clone(), Calls::usual(), refs, |builder| builder.remotes(Arc::new(known)));
+    assert!(here.engine.push(&caller(), request(None)).await.unwrap().objects_copied > 0);
+    assert_eq!(partner.ints(A).await, [2, 6, 6, 10]);
+    edit(&partner, &source, EditOp::DeleteKeys { key_col: "id".into(), keys: vec!["k1".into()] }).await;
+    partner.run(&changed).await;
+    assert_eq!(here.engine.fetch(&caller(), request(None)).await.unwrap().objects_copied, 0);
+    let there = "SELECT value FROM \"remote:up/main\".\"a.tlane:a\" ORDER BY value";
+    assert_eq!(here.ints(there).await, [6, 6, 10]);
+    let pulled = here.engine.pull(&caller(), request(None)).await.unwrap();
+    assert!(pulled.objects_copied > 0);
+    assert_eq!(a.head().await, Some(pulled.commit));
+    assert_eq!(a.ints(A).await, [6, 6, 10]);
 
-    *h.local_objects.clock_ms.lock().unwrap() += 4_000_000;
-    let gc_report = Engine::gc(&h, &caller, GcMode::Full, false, &GcPolicy::default()).await.unwrap();
-    assert_eq!(gc_report.deleted_objects, 1);
-    assert_eq!(gc_report.compacted_packs, 1);
+    // 10. Collection takes what nobody needs once it is old enough, and nothing else.
+    let policy = GcPolicy { eviction: Eviction::Ttl { seconds: 0 }, ..GcPolicy::default() };
+    a.engine.gc(&caller(), GcMode::Full, false, &policy).await.unwrap();
+    assert_eq!(shared().await, files, "objects of the last hour may belong to somebody");
+    let old = SystemTime::now() - Duration::from_secs(2 * 86_400);
+    for key in a.keys().await.iter().filter(|key| !key.starts_with("refs/peers/")) {
+        let file = std::fs::File::options().write(true).open(a.dir.path().join("store").join(key)).unwrap();
+        file.set_modified(old).unwrap();
+    }
+    let report = a.engine.gc(&caller(), GcMode::Full, false, &policy).await.unwrap();
+    assert!(report.deleted_objects >= files.len() as u64, "{report:?}");
+    assert!(shared().await.is_empty());
+    assert_eq!(a.ints(A).await, [6, 6, 10]);
 
-    // 9. fetch / pull / push: multi-bucket ObjectRouter + zero-copy fetch + mirrored pull/push.
-    let remote_url = "r2://partner-bucket/project-x";
-    let fetched = h
-        .fetch(
-            &caller,
-            TransferRequest {
-                remote: "partner:x".into(),
-                remote_url: remote_url.into(),
-                branch: "main".into(),
-                slice_sql: None,
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(fetched.objects_copied, 0);
-    let remote_obj = h.router.lock().unwrap().get(ObjectRouter::origin_id(remote_url)).unwrap().clone();
-    remote_obj
-        .put("packs/default/remote.pk", Payload::Bytes(Bytes::from_static(b"partner-data")))
-        .await
-        .unwrap();
-    let pulled = h
-        .pull(
-            &caller,
-            TransferRequest {
-                remote: "partner:x".into(),
-                remote_url: remote_url.into(),
-                branch: "main".into(),
-                slice_sql: Some("SELECT * FROM t".into()),
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(pulled.objects_copied, 1);
-    let pushed = h
-        .push(
-            &caller,
-            TransferRequest {
-                remote: "partner:x".into(),
-                remote_url: remote_url.into(),
-                branch: "staging".into(),
-                slice_sql: None,
-            },
-        )
-        .await
-        .unwrap();
-    assert!(pushed.objects_copied >= 1);
+    // 11. Units of a lost node go to the others. Then the refs move, and the old ones take no more writes.
+    edit(&a, &source, EditOp::Append(rows((10..40_010).map(|id| (id, 0))))).await;
+    let mut stuck = b.rig.calls.hang("double");
+    let crash = async {
+        stuck.recv().await.unwrap();
+        b.rig.calls.release("double");
+        a.engine.handle_peer_crash("b").await.unwrap()
+    };
+    let (outcome, requeued) = soon(futures_util::future::join(a.run(&changed), crash)).await;
+    assert_eq!(outcome.status, RunStatus::Succeeded);
+    assert!(!requeued.is_empty() && requeued.iter().all(|unit| unit.attempt > 1), "{requeued:?}");
+    assert_eq!(a.ints("SELECT count(*) FROM \"a.tlane:a\"").await, [40_003]);
 
-    // 11. peer crash + speculative retry deduplication + refs migration fence.
-    h.mesh
-        .dispatch(
-            "peer-b",
-            WorkUnit {
-                run_id: "run-9".into(),
-                stage: "map".into(),
-                node: t.node.clone(),
-                partition: 0,
-                attempt: 1,
-                unit_key: UnitKey("u9".into()),
-                persist: PersistMode::Stored,
-                inputs: Vec::new(),
-                selected_parents: Some(vec![1]),
-                prefer_peers: vec!["peer-b".into()],
-            },
-        )
-        .await
-        .unwrap();
-    let requeued = h.handle_peer_crash("peer-b").await.unwrap();
-    assert_eq!(requeued.len(), 1);
-    assert_eq!(requeued[0].attempt, 2);
-    assert_eq!(requeued[0].selected_parents.as_deref(), Some(&[1][..]));
-
-    let migrated = h.migrate_refs(&caller, RefsBackend::Postgres).await.unwrap();
-    assert_eq!(migrated.to, RefsBackend::Postgres);
+    drop(b);
+    let other = tempfile::tempdir().unwrap();
+    let backends = Backends::between(objects(a.dir.path()), objects(other.path()));
+    let mover =
+        Rig::reopen(a.dir.clone(), Calls::default(), |builder| builder.refs_opener(Arc::new(backends)));
+    let moved = mover.engine.migrate_refs(&caller(), RefsBackend::Postgres).await.unwrap();
+    assert_eq!((moved.from, moved.to), (RefsBackend::Object, RefsBackend::Postgres));
+    assert!(moved.refs_copied > 0 && moved.commits_mirrored > 0);
+    let late = EditOp::Append(rows([(0, 0)]));
+    assert!(a.engine.edit(&caller(), "main", &target(&source, "numbers"), &[late]).await.is_err());
 }

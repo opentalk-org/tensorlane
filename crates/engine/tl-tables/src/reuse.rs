@@ -6,12 +6,10 @@ use serde::{Deserialize, Serialize};
 use tl_core::{Map, Result, digest, raw_hash, runtime};
 use tl_refs::{RefKeys, RefState};
 use tl_storage::{SlabTier, Storage, TreeEdit};
-use tl_types::{Extent, PagePtr, RawHash};
+use tl_types::{Extent, PagePtr, RawHash, decode_cbor, encode_cbor};
 use uuid::Uuid;
 
 use crate::blocks::pack_bytes;
-use crate::cbor::{decode_cbor, encode_cbor};
-use crate::filter::stats::as_bytes;
 use crate::manifest::entry::{decode, encode};
 use crate::manifest::put;
 use crate::store::TableStore;
@@ -19,6 +17,11 @@ use crate::{ReuseHit, ReuseQuery};
 
 /// Starts the keys of reuse segments. Unit keys are hexadecimal.
 const PREFIX: u8 = b'r';
+
+/// Whether an entry of the cache tree belongs to a reuse segment rather than to a unit.
+pub(crate) fn is_segment(key: &[u8]) -> bool {
+    key.first() == Some(&PREFIX)
+}
 const FENCE_ENTRIES: usize = 64;
 /// Keeps a filter within 4 KiB.
 const SEGMENT_ENTRIES: usize = 3_200;
@@ -60,6 +63,11 @@ struct Page {
     extents: Vec<Extent>,
     /// Key, extent number and row, sorted by key.
     entries: Vec<(RawHash, u32, u64)>,
+}
+
+/// Encode as a byte string even when empty.
+fn as_bytes<S: serde::Serializer>(value: &[u8], to: S) -> std::result::Result<S::Ok, S::Error> {
+    to.serialize_bytes(value)
 }
 
 fn entry_key(op_hash: &str, answer_mark: &str, input: &RawHash) -> Result<RawHash> {
@@ -116,6 +124,44 @@ impl Segment {
     }
 }
 
+/// A part of the reuse index. It can go into any pack of the scope, also into one with the values it lists.
+pub struct ReuseSegment {
+    key: Vec<u8>,
+    segment: Segment,
+    pub data: Bytes,
+    pub hash: RawHash,
+}
+
+impl ReuseSegment {
+    fn listed(self, object: Extent) -> Result<TreeEdit> {
+        put(self.key, &Segment { object, ..self.segment })
+    }
+}
+
+/// Index entries for results, which `TableStore::list_reuse` lists once everything is durable.
+pub fn reuse_segments(op_hash: &str, answer_mark: &str, hits: &[ReuseHit]) -> Result<Vec<ReuseSegment>> {
+    let mut entries = Map::new();
+    for ReuseHit { input_hash, extent, row_idx } in hits {
+        entries.insert(entry_key(op_hash, answer_mark, input_hash)?, (extent.clone(), *row_idx));
+    }
+    build_segments(entries)
+}
+
+fn build_segments(entries: Map<RawHash, (Extent, u64)>) -> Result<Vec<ReuseSegment>> {
+    let entries: Vec<_> = entries.into_iter().collect();
+    let id = Uuid::now_v7().as_u128();
+    let mut segments = Vec::new();
+    for bucket in entries.chunk_by(|(a, _), (b, _)| a[0] == b[0]) {
+        for (part, entries) in (0_u32..).zip(bucket.chunks(SEGMENT_ENTRIES)) {
+            let (segment, data) = Segment::build(entries)?;
+            let hash = raw_hash(&data);
+            let key = [&[PREFIX, entries[0].0[0]], &id.to_be_bytes()[..], &part.to_be_bytes()].concat();
+            segments.push(ReuseSegment { key, segment, data, hash });
+        }
+    }
+    Ok(segments)
+}
+
 impl TableStore {
     /// Remember where the results for these inputs are stored. The index is only an accelerator: `false`
     /// means that other writers kept changing it and the values will be computed again.
@@ -126,14 +172,21 @@ impl TableStore {
         answer_mark: &str,
         hits: &[ReuseHit],
     ) -> Result<bool> {
-        let mut entries = Map::new();
-        for ReuseHit { input_hash, extent, row_idx } in hits {
-            entries.insert(entry_key(op_hash, answer_mark, input_hash)?, (extent.clone(), *row_idx));
-        }
-        if entries.is_empty() {
+        let segments = reuse_segments(op_hash, answer_mark, hits)?;
+        let edits = self.write_segments(scope, segments).await?;
+        self.list(scope, edits).await
+    }
+
+    /// `record_reuse` for segments that the caller has put into packs of its own.
+    pub async fn list_reuse(&self, scope: &str, segments: Vec<(ReuseSegment, Extent)>) -> Result<bool> {
+        let edits = segments.into_iter().map(|(segment, object)| segment.listed(object));
+        self.list(scope, edits.collect::<Result<_>>()?).await
+    }
+
+    async fn list(&self, scope: &str, edits: Vec<TreeEdit>) -> Result<bool> {
+        if edits.is_empty() {
             return Ok(true);
         }
-        let edits = self.write_segments(scope, entries).await?;
         for _ in 0..CAS_ATTEMPTS {
             let (root, state) = self.cache_root().await?;
             let mut all = edits.clone();
@@ -155,27 +208,11 @@ impl TableStore {
         Ok((root.map(|cache| cache.root), state))
     }
 
-    /// Store sorted entries and return the tree edits that add their segments.
-    async fn write_segments(
-        &self,
-        scope: &str,
-        entries: Map<RawHash, (Extent, u64)>,
-    ) -> Result<Vec<TreeEdit>> {
-        let entries: Vec<_> = entries.into_iter().collect();
-        let id = Uuid::now_v7().as_u128();
-        let (mut segments, mut bodies) = (Vec::new(), Vec::new());
-        for bucket in entries.chunk_by(|(a, _), (b, _)| a[0] == b[0]) {
-            for (part, entries) in (0_u32..).zip(bucket.chunks(SEGMENT_ENTRIES)) {
-                let (segment, data) = Segment::build(entries)?;
-                let hash = raw_hash(&data);
-                bodies.push((data, hash));
-                let key = [&[PREFIX, entries[0].0[0]], &id.to_be_bytes()[..], &part.to_be_bytes()].concat();
-                segments.push((key, segment));
-            }
-        }
+    /// Store segments and return the tree edits that add them.
+    async fn write_segments(&self, scope: &str, segments: Vec<ReuseSegment>) -> Result<Vec<TreeEdit>> {
+        let bodies = segments.iter().map(|segment| (segment.data.clone(), segment.hash)).collect();
         let places = pack_bytes(self, scope, bodies).await?;
-        let edit = |((key, segment), (_, object))| put(key, &Segment { object, ..segment });
-        segments.into_iter().zip(places).map(edit).collect()
+        segments.into_iter().zip(places).map(|(segment, (_, object))| segment.listed(object)).collect()
     }
 
     /// Join the segments of the buckets in `edits` that have too many.
@@ -206,7 +243,7 @@ impl TableStore {
             return Ok(old);
         }
         // The merged segments are older than the ones being added.
-        let mut edits = self.write_segments(scope, merged).await?;
+        let mut edits = self.write_segments(scope, build_segments(merged)?).await?;
         for edit in &mut edits {
             edit.key[2..18].fill(0);
         }
@@ -234,7 +271,7 @@ impl TableStore {
         value: &[u8],
         tier: SlabTier,
     ) -> Result<Option<Vec<Extent>>> {
-        if key.first() != Some(&PREFIX) {
+        if !is_segment(key) {
             return Ok(None);
         }
         let segment: Segment = decode(value)?;

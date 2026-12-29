@@ -28,17 +28,20 @@ allowed = {
     # engine/
     "tl-tables": {"tl-core", "tl-run", "tl-graph", "tl-columns", "tl-types", "tl-objects", "tl-refs", "tl-storage"},
     "tl-mesh": {"tl-core", "tl-run", "tl-types", "tl-objects", "tl-refs", "tl-storage"},
+    "tl-plan": {"tl-core", "tl-graph", "tl-run", "tl-types"},
+    "tl-sql": {"tl-core", "tl-run", "tl-graph", "tl-api", "tl-syntax"},
+    "tl-exec": {"tl-core", "tl-graph", "tl-run", "tl-types"},
     "tl-engine": {
         "tl-core", "tl-source", "tl-run", "tl-graph", "tl-api", "tl-repo", "tl-columns", "tl-types",
-        "tl-syntax", "tl-leaf", "tl-lang",
+        "tl-lang",
         "tl-objects", "tl-refs", "tl-storage",
-        "tl-tables", "tl-mesh",
+        "tl-tables", "tl-plan", "tl-sql", "tl-exec", "tl-mesh",
     },
     # worker/
     "tl-worker": {
         "tl-core", "tl-run", "tl-graph", "tl-columns", "tl-types",
-        "tl-objects", "tl-refs", "tl-storage",
-        "tl-tables", "tl-mesh",
+        "tl-objects", "tl-storage",
+        "tl-tables", "tl-sql", "tl-exec", "tl-mesh",
     },
     "rs-worker": {"rs-worker-derive"},
     "rs-worker-derive": set(),
@@ -48,7 +51,7 @@ allowed = {
     "tl-app": {"tl-core", "tl-api"},
 }
 frontend = {"tl-syntax", "tl-leaf", "tl-lang", "tl-lsp"}
-pure_crates = {"tl-api", "tl-core", "tl-graph", "tl-source", "tl-run", "tl-types"}
+pure_crates = {"tl-api", "tl-core", "tl-graph", "tl-source", "tl-run", "tl-types", "tl-plan"}
 engine_siblings = {"tl-tables", "tl-plan", "tl-sql", "tl-exec", "tl-mesh"}
 layer_deps = {
     "base": {"base"},
@@ -76,7 +79,7 @@ packages.update(metadata("crates/worker/tl-python/Cargo.toml"))
 if packages.keys() != allowed.keys():
     raise SystemExit(f"Unexpected package set, difference {packages.keys() ^ allowed.keys()}")
 
-physical = ("packs/", "manifests/", "blobs/", "commits/", "shared/", "inbox/")
+physical = ("packs/", "manifests/", "blobs/", "commits/", "shared/", "inbox/", "git/packs/", "refs/")
 physical_owners = {"tl-objects", "tl-refs", "tl-storage", "tl-tables", "tl-mesh"}
 io = re.compile(r"std::(?:fs|net|process|time|env|thread|io)\b|\btokio::|\b(?:tl_objects|tl_refs|tl_storage|tl_mesh|tl_repo)::"
                 r"|\b(?:SystemTime|Instant)::now\(|\basync fn\b|\.objects\.")
@@ -124,7 +127,8 @@ for crate, package in packages.items():
         if pure and (match := io.search(source)):
             violations.append(f"{path} contains {match.group()}")
         for word in physical:
-            if crate not in physical_owners and f'"{word}' in code:
+            # Git has refs of its own.
+            if crate not in physical_owners and (crate, word) != ("tl-repo", "refs/") and f'"{word}' in code:
                 violations.append(f"{path} contains {word}")
         if re.search(r"\b(?:todo|unimplemented)!\s*\(", source):
             violations.append(f"Unfinished production code in {path}")

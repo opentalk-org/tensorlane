@@ -216,7 +216,13 @@ async fn versions_in_other_stores_compare_like_local_ones() {
     let edited = there.edit_table(&base, &schema, &ops).await.unwrap();
     let text = TableDiffSummary { changed_columns: vec![1], ..TableDiffSummary::default() };
     let same = TableDiffSummary::default();
-    let whole = TableDiffSummary { added_blocks: 1, changed_columns: vec![0, 1], ..same.clone() };
+    let whole = TableDiffSummary {
+        added_blocks: 1,
+        added_rows: 1,
+        removed_rows: 1,
+        changed_columns: vec![0, 1],
+        ..same.clone()
+    };
     for (left, right, expected) in [
         (upstream(&base), upstream(&base), &same),
         (upstream(&base), upstream(&edited), &whole),

@@ -6,12 +6,13 @@ use tl_core::{Error, Map, Result, Set, invalid, runtime};
 use tl_objects::ObjectEntry;
 use tl_refs::{RefKeys, RefListEntry};
 use tl_run::{CommitId, Eviction, RunId};
-use tl_types::{ActorCheckpoint, Commit, FailedRunRecord, InboxEntry, InboxWatermark, RunRecord, RunStatus};
+use tl_types::{
+    ActorCheckpoint, Commit, FailedRunRecord, InboxEntry, InboxWatermark, RunRecord, RunStatus, decode_cbor,
+    encode_cbor,
+};
 
 use super::{PAGE, Run, unknown_ref};
-use crate::cbor::{decode_cbor, encode_cbor};
-use crate::commit::{CommitRef, HeadRef};
-use crate::reuse::CacheRef;
+use crate::commit::{CommitRef, HeadRef, PinRef};
 use crate::share::{ShareRef, share_prefix};
 use crate::walk::{Reach, commit_id, commit_key, missing_commit};
 
@@ -61,7 +62,7 @@ impl Marks {
     }
 }
 
-fn decode<T: serde::de::DeserializeOwned>(entry: &RefListEntry) -> Result<T> {
+pub(super) fn decode<T: serde::de::DeserializeOwned>(entry: &RefListEntry) -> Result<T> {
     let body = entry.state.body.as_ref().ok_or_else(|| runtime(format!("{} is deleted", entry.key)))?;
     // Guessing what a damaged root meant could delete its data.
     decode_cbor(body).map_err(|e| e.context(&entry.key))
@@ -75,7 +76,7 @@ impl Run<'_> {
                 self.marks.stored.insert(id.to_owned(), entry.modified_ms);
             }
         }
-        let mut git = Vec::new();
+        let (mut git, mut cache) = (Vec::new(), None);
         for entry in self.refs().await? {
             let name = entry.key.strip_prefix("refs/").ok_or_else(|| unknown_ref(&entry.key))?;
             match name.split_once('/') {
@@ -92,7 +93,7 @@ impl Run<'_> {
                         self.history(id, commit, true).await?;
                     }
                 }
-                Some(("pins", _)) => drop(self.root(&decode::<CommitRef>(&entry)?.commit).await?),
+                Some(("pins", _)) => drop(self.root(&decode::<PinRef>(&entry)?.commit).await?),
                 Some(("runs", _)) => self.active_run(&entry).await?,
                 Some(("failed", _)) => self.failed_run(&entry).await?,
                 Some(("shares", id)) => self.share(id, &entry).await?,
@@ -106,15 +107,15 @@ impl Run<'_> {
                         self.marks.pending_blobs.insert(hash.to_owned());
                     }
                 }
-                Some(("cache", "units")) => {
-                    let cache: CacheRef = decode(&entry)?;
-                    self.store.with_origins(&[]).reach_cache(cache.root, &mut self.marks.pinned).await?;
-                }
+                Some(("cache", "units")) => cache = Some(entry),
                 Some(("git", _)) => git.push(entry),
                 _ => return Err(unknown_ref(&entry.key)),
             }
         }
         self.inbox().await?;
+        if let Some(cache) = cache {
+            self.cache(&cache).await?;
+        }
         self.git_runs(git).await
     }
 
@@ -229,7 +230,7 @@ impl Run<'_> {
     }
 
     /// A time in the policy, which never undercuts `keep_history` or the grace period.
-    fn keep_ms(&self, seconds: u64) -> u64 {
+    pub(super) fn keep_ms(&self, seconds: u64) -> u64 {
         seconds.max(self.policy.keep_history).saturating_mul(1000).max(self.grace_ms)
     }
 

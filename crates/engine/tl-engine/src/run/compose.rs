@@ -1,0 +1,206 @@
+//! The next commit of a branch: what it had, and what a run adds to it.
+use tl_core::{Map, Result, Set};
+use tl_graph::NodeId;
+use tl_tables::WriteRequest;
+use tl_types::{Commit, CommitMeta, NodeResult, NodeState, TargetKey};
+
+use super::Run;
+use crate::engine::{LocalEngine, now_ms};
+use crate::plan::{SCOPE, attach, key};
+use crate::sql::{VIEWS, View, views_table};
+
+/// A commit in memory, with the parts of it that are not stored yet.
+pub(crate) struct Composed {
+    pub commit: Commit,
+    pub meta: CommitMeta,
+    /// The views of the commit, if they are others than those of the head.
+    pub views: Option<Map<String, View>>,
+}
+
+/// Whether two commits show the same data and know the same about it. They always differ in who made them, and
+/// in what that run logged.
+pub(crate) fn same_data(a: &Commit, b: &Commit) -> bool {
+    let content = |commit: &Commit| {
+        let views = commit.sys_tables.get(VIEWS).map(|root| (VIEWS.to_owned(), root.clone()));
+        Commit {
+            parent: None,
+            compacted_from: None,
+            git: Default::default(),
+            created_ms: 0,
+            sys_tables: views.into_iter().collect(),
+            ..commit.clone()
+        }
+    };
+    content(a) == content(b)
+}
+
+/// What a commit says about a result that it does not keep: what was computed, but not where it is.
+fn unkept(node: &NodeState) -> NodeState {
+    let result = NodeResult { proof: node.result.proof.clone(), ..NodeResult::default() };
+    NodeState { result, original: None, reads: Map::new(), ..node.clone() }
+}
+
+impl LocalEngine {
+    /// Store what a commit refers to besides its tables, with one upload.
+    pub(crate) async fn describe(
+        &self,
+        commit: &mut Commit,
+        meta: CommitMeta,
+        views: Option<&Map<String, View>>,
+        logs: Vec<(&'static str, WriteRequest)>,
+    ) -> Result<()> {
+        let (mut names, mut tables): (Vec<_>, Vec<_>) = logs.into_iter().unzip();
+        if let Some(views) = views {
+            names.push(VIEWS);
+            tables.push(views_table(SCOPE, views)?);
+        }
+        let (roots, extent) = self.tables_of(commit).write_meta(SCOPE, meta, tables).await?;
+        commit.sys_tables.extend(names.into_iter().map(str::to_owned).zip(roots));
+        commit.meta_extent = Some(extent);
+        Ok(())
+    }
+}
+
+impl Run {
+    /// Results that this run adds, as far as they are kept.
+    pub(super) fn additions(&self) -> impl Iterator<Item = (&NodeId, &NodeState)> {
+        let fresh = self.fresh.iter().filter_map(|id| Some((id, self.results.get(id)?)));
+        fresh.filter(|(_, node)| node.is_stored())
+    }
+
+    pub(super) async fn compose(&self) -> Result<Composed> {
+        let (head, plan) = (&self.prepared.head, &self.prepared.plan);
+        let mut commit = Commit {
+            parent: head.id.clone(),
+            compacted_from: None,
+            git: self.request.git.clone(),
+            keep_map: plan.keep_map().clone(),
+            op_answers: plan.answers().clone(),
+            created_ms: now_ms(),
+            sys_tables: Map::new(),
+            ..head.commit.clone()
+        };
+        let mut meta = head.meta.clone();
+        for id in &self.fresh {
+            let Some(node) = self.results.get(id).filter(|node| node.gaps.is_none()) else { continue };
+            if !node.is_stored() {
+                meta.nodes.insert(id.clone(), unkept(node));
+                continue;
+            }
+            meta.nodes.insert(id.clone(), node.clone());
+            meta.computed.insert(id.clone());
+            for (port, root) in &node.result.tables {
+                let target = key(id, port);
+                let schema = plan.resolved().nodes.get(id).and_then(|node| node.tables.get(port));
+                commit
+                    .schemas
+                    .insert(target.clone(), schema.map(|table| table.schema.clone()).unwrap_or_default());
+                commit.tables.insert(target, root.clone());
+            }
+        }
+        for (id, root) in &self.prepared.given.sources {
+            let target = key(id, "");
+            if let Some(schema) = plan.graph().nodes.get(id).and_then(|node| node.outputs.get("")) {
+                commit.schemas.insert(target.clone(), schema.clone());
+                commit.tables.insert(target, root.clone());
+            }
+        }
+        let known = self.engine.stored_views(&head.commit).await?;
+        let views = self.name(&mut commit, &known);
+        self.retire(&mut commit, &meta.computed, &views);
+        self.forget(&commit, &mut meta);
+        let nodes = &meta.nodes;
+        for (id, node) in &plan.resolved().nodes {
+            if node.answers == Default::default() || !nodes.contains_key(id) {
+                commit.answers.remove(id);
+            } else {
+                commit.answers.insert(id.clone(), node.answers.clone());
+            }
+        }
+        commit.answers.retain(|id, _| nodes.contains_key(id));
+        commit.loop_checkpoints.retain(|id, _| nodes.contains_key(id) || plan.active().contains(id));
+        commit.loop_checkpoints.extend(self.checkpoints.clone());
+        let dropped = |drop: &tl_types::AutoDropRecord| {
+            !commit.tables.contains_key(&key(&drop.node, &drop.port)) && plan.active().contains(&drop.node)
+        };
+        let mut drops: Vec<_> = commit.auto_drops.iter().filter(|drop| dropped(drop)).cloned().collect();
+        for new in &self.presence.auto_drops {
+            drops.retain(|drop| (&drop.node, &drop.port) != (&new.node, &new.port));
+            drops.push(new.clone());
+        }
+        commit.auto_drops = drops;
+        if views == known {
+            let root = head.commit.sys_tables.get(VIEWS);
+            commit.sys_tables.extend(root.map(|root| (VIEWS.to_owned(), root.clone())));
+        }
+        let views = (views != known && !views.is_empty()).then_some(views);
+        Ok(Composed { commit, meta, views })
+    }
+
+    /// Leave out what the metadata says about tables that are gone, and about results that no source computes
+    /// any more.
+    fn forget(&self, commit: &Commit, meta: &mut CommitMeta) {
+        attach(commit, &mut meta.nodes);
+        let stored: Set<_> = commit.tables.keys().map(|target| &target.node).collect();
+        meta.computed.retain(|id| stored.contains(id));
+        let active = self.prepared.plan.active();
+        let named: Set<_> = self.prepared.names.tables.values().map(|table| &table.row.node).collect();
+        meta.nodes.retain(|id, node| {
+            node.is_stored() && stored.contains(id) || active.contains(id) || named.contains(id)
+        });
+    }
+
+    /// Bind the names of the source to tables of the commit. Returns the views that need a description.
+    fn name(&self, commit: &mut Commit, known: &Map<String, View>) -> Map<String, View> {
+        let mut views = Map::new();
+        let computed = |target: &TargetKey| self.prepared.head.meta.computed.contains(&target.node);
+        // A name that the source lost goes, unless it is all that leads to data that no code can compute.
+        let sources = &self.prepared.names.tables;
+        commit.names.retain(|name, target| {
+            sources.keys().any(|path| name == path || name.starts_with(&format!("{path}.")))
+                || !computed(target)
+        });
+        for (name, view) in known {
+            if commit.names.contains_key(name) {
+                views.insert(name.clone(), view.clone());
+            }
+        }
+        for (path, table) in sources.iter().filter(|(_, table)| !table.ephemeral) {
+            let Some(view) = View::of(&table.clone().stored()) else { continue };
+            if !view.sources().all(|target| commit.tables.contains_key(target)) {
+                // Queries can then tell why the table is not there.
+                if self.presence.auto_drops.iter().any(|drop| drop.node == view.row.node) {
+                    commit.names.insert(path.clone(), view.row);
+                }
+                continue;
+            }
+            commit.names.insert(path.clone(), view.row.clone());
+            for (field, target, _) in view.columns.iter().filter(|(_, target, _)| *target != view.row) {
+                commit.names.insert(format!("{path}.{}", field.name), target.clone());
+            }
+            let plain =
+                commit.schemas.get(&view.row).is_some_and(|schema| View::plain(&view.row, schema) == view);
+            if plain {
+                views.remove(path);
+            } else {
+                views.insert(path.clone(), view);
+            }
+        }
+        views
+    }
+
+    /// Drop results that no name, no target and no operation of the source leads to.
+    fn retire(&self, commit: &mut Commit, computed: &Set<NodeId>, views: &Map<String, View>) {
+        let mut used: Set<TargetKey> = commit.names.values().cloned().collect();
+        used.extend(views.values().flat_map(View::sources).cloned());
+        let active = self.prepared.plan.active();
+        let keep = |target: &TargetKey| {
+            used.contains(target)
+                || active.contains(&target.node)
+                || self.fresh.contains(&target.node)
+                || !computed.contains(&target.node)
+        };
+        commit.tables.retain(|target, _| keep(target));
+        commit.schemas.retain(|target, _| commit.tables.contains_key(target));
+    }
+}

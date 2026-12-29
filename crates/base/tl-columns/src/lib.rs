@@ -35,4 +35,4 @@ pub use identity::{RowId, dense_ids, dense_position, render_ids};
 
 // Rows from JSON and from literals in source.
 pub use json::{StoredFile, decode_json_batch, decode_json_records, inline_schema};
-pub use literal::{decode_literal, literal_pages};
+pub use literal::{decode_jsonl, decode_literal, literal_pages};

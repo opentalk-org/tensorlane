@@ -18,8 +18,7 @@ use sqlparser::parser::Parser;
 use sqlparser::tokenizer::Token;
 use tl_core::{Error, Result, Set, invalid};
 use tl_graph::{Field, TypeSpec};
-
-use self::stats::{Stat, Stats};
+use tl_types::{Stat, Stats};
 
 #[derive(Clone, Debug)]
 pub(crate) enum Predicate {
@@ -177,7 +176,7 @@ impl Predicate {
             Self::IsNull(column) => is_null(&array(*column)?),
             Self::Compare(column, test, value) => {
                 let array = array(*column)?;
-                let value = Scalar::new(value.array(array.data_type())?);
+                let value = Scalar::new(constant(value, array.data_type())?);
                 match test {
                     Test::Equal => cmp::eq(&array, &value),
                     Test::Less => cmp::lt(&array, &value),
@@ -189,15 +188,13 @@ impl Predicate {
     }
 }
 
-impl Stat {
-    fn array(&self, ty: &DataType) -> Result<ArrayRef> {
-        let array: ArrayRef = match self {
-            Self::Int(value) => Arc::new(Int64Array::from(vec![*value])),
-            Self::Float(value) => Arc::new(Float64Array::from(vec![*value])),
-            Self::Bytes(value) => Arc::new(BinaryArray::from(vec![value.as_slice()])),
-        };
-        cast(&array, ty).map_err(arrow)
-    }
+fn constant(value: &Stat, ty: &DataType) -> Result<ArrayRef> {
+    let array: ArrayRef = match value {
+        Stat::Int(value) => Arc::new(Int64Array::from(vec![*value])),
+        Stat::Float(value) => Arc::new(Float64Array::from(vec![*value])),
+        Stat::Bytes(value) => Arc::new(BinaryArray::from(vec![value.as_slice()])),
+    };
+    cast(&array, ty).map_err(arrow)
 }
 
 fn plain(ty: &TypeSpec) -> &TypeSpec {

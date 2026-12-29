@@ -6,11 +6,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt, stream};
-use tl_core::{Result, runtime};
+use tl_core::{Error, Result, runtime};
 use tl_objects::{ObjectEntry, Objects, check_prefix};
 use tl_types::{CasToken, RefEnvelope};
 
-use crate::{RefListEntry, RefState, Refs, cbor};
+use crate::{RefKeys, RefListEntry, RefState, Refs, cbor, commits};
 
 /// Ref reads in flight per listing, and the fewest keys it lists at once.
 const PARALLEL_READS: usize = 32;
@@ -20,15 +20,26 @@ const MAX_KNOWN: usize = 4096;
 const MAX_KV_BYTES: usize = 64 << 20;
 /// Approximate memory a cached entry takes besides one copy of its key and value.
 const KV_OVERHEAD: usize = 128;
+/// `updated_ms` of a ref that `fence` sealed. No clock shows this time.
+const SEALED: u64 = u64::MAX;
 
 /// Default ref store. `batch_get` and `batch_put` use a bounded in-memory cache of this process: the
 /// shared unit cache is a tree under `refs/cache/units` above this crate, and one object per unit would
 /// cost a request each. An entry may therefore vanish at any time.
 pub struct ObjectRefs {
     objects: Arc<dyn Objects>,
-    /// Generation behind the latest token seen per key. A token names one immutable envelope.
+    /// The latest version seen per key and its generation. A token names one immutable envelope.
     known: Mutex<HashMap<String, (CasToken, u64)>>,
     kv: Mutex<KvCache>,
+}
+
+/// Who writes a ref.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Writer {
+    /// Stops at the fence.
+    Regular,
+    /// The migration that put the fence up.
+    Migration,
 }
 
 /// First-in first-out cache bounded by the memory of its entries.
@@ -82,16 +93,33 @@ impl ObjectRefs {
         Self { objects, known: Mutex::default(), kv: Mutex::default() }
     }
 
-    /// Like `cas`, but writes `generation` itself, for example to copy a ref from another backend.
-    /// Returns `false` unless it exceeds the current one, so generations never regress.
-    pub async fn cas_generation(
+    /// `cas` for the migration that fills this backend while its fence stops everybody else. It writes
+    /// `generation` itself, and returns `false` unless that exceeds the current one, so generations never
+    /// regress.
+    pub async fn migrate_in(
         &self,
         key: &str,
         expected: Option<&CasToken>,
         value: Option<Bytes>,
         generation: u64,
     ) -> Result<bool> {
-        self.write(key, expected, value, Some(generation)).await
+        let written = self.write(key, expected, value, Some(generation), Writer::Migration).await?;
+        Ok(written.is_some())
+    }
+
+    /// Store a commit object. Fails if other bytes are there under `hash`.
+    pub async fn put_commit(&self, hash: &str, cbor: Bytes) -> Result<()> {
+        commits::put(&*self.objects, hash, cbor).await
+    }
+
+    pub async fn get_commit(&self, hash: &str) -> Result<Option<Bytes>> {
+        commits::get(&*self.objects, hash).await
+    }
+
+    /// Refs in key order, tombstones too, whose generations a migration has to keep.
+    pub async fn versions(&self, after: Option<&str>, limit: usize) -> Result<Vec<RefListEntry>> {
+        let page = self.objects.list("refs/", after, limit).await?;
+        stream::iter(page).map(|object| self.entry(object)).buffered(PARALLEL_READS).try_collect().await
     }
 
     async fn entry(&self, object: ObjectEntry) -> Result<RefListEntry> {
@@ -110,13 +138,79 @@ impl ObjectRefs {
 
     /// Generation of the version `expected`, or `None` if it is no longer current.
     async fn generation(&self, key: &str, expected: &CasToken) -> Result<Option<u64>> {
-        if let Some((token, generation)) = guard(&self.known).get(key)
-            && token == expected
-        {
-            return Ok(Some(*generation));
+        let known = |key| guard(&self.known).get(key).filter(|(token, _)| token == expected).map(|(_, g)| *g);
+        if let Some(generation) = known(key) {
+            return Ok(Some(generation));
         }
         let state = self.get(key).await?;
         Ok((state.token.as_ref() == Some(expected)).then_some(state.generation))
+    }
+
+    /// Stop all writers before the refs move to `target`. What a write confirmed is in place when this
+    /// returns, and later writes fail with `PlanStale`, except those of the fence itself. Can be repeated
+    /// after a failure. Deleting the fence opens the refs again.
+    ///
+    /// Every write looks for the fence first. One that looked before the fence went up may still be on its
+    /// way, so this also seals every ref, which voids the token that such a write expects. A write that
+    /// creates a ref expects none: it looks for the fence again afterwards and seals what it left behind.
+    pub async fn fence(&self, target: &str) -> Result<()> {
+        let fence = RefKeys::migrated_to();
+        let state = self.get(fence).await?;
+        match &state.body {
+            Some(body) if body == target.as_bytes() => {}
+            Some(_) => return Err(Error::PlanStale),
+            None => {
+                let body = Bytes::copy_from_slice(target.as_bytes());
+                let written = self.write(fence, state.token.as_ref(), Some(body), None, Writer::Regular);
+                if written.await?.is_none() {
+                    return Err(Error::PlanStale);
+                }
+            }
+        }
+        self.sweep().await?;
+        // A ref can appear behind the page that a sweep is reading, so another one has to find none.
+        while self.sweep().await? > 0 {}
+        Ok(())
+    }
+
+    /// Seal every ref. Returns how many were still open.
+    async fn sweep(&self) -> Result<u64> {
+        let (mut sealed, mut after) = (0, None::<String>);
+        loop {
+            let page = self.objects.list("refs/", after.as_deref(), MAX_PAGE).await?;
+            let last = page.len() < MAX_PAGE;
+            after = page.last().map(|entry| entry.key.clone());
+            let open = page.into_iter().filter(|entry| entry.key != RefKeys::migrated_to());
+            let seals = open.map(|entry| async move { self.seal(&entry.key).await });
+            let mut seals = stream::iter(seals.collect::<Vec<_>>()).buffer_unordered(PARALLEL_READS);
+            while let Some(changed) = seals.try_next().await? {
+                sealed += u64::from(changed);
+            }
+            if last {
+                return Ok(sealed);
+            }
+        }
+    }
+
+    /// Void all tokens of a ref, and return whether they were valid. Tombstones too: their tokens can bring
+    /// a ref back.
+    async fn seal(&self, key: &str) -> Result<bool> {
+        loop {
+            let Some((data, token)) = self.objects.get(key).await? else { return Ok(false) };
+            let envelope = cbor::decode(data).map_err(|e| e.context(key))?;
+            if envelope.updated_ms == SEALED {
+                return Ok(false);
+            }
+            let data = cbor::encode(&RefEnvelope { updated_ms: SEALED, ..envelope });
+            if self.objects.put_if_match(key, &token, data).await?.is_some() {
+                return Ok(true);
+            }
+        }
+    }
+
+    async fn check_fence(&self, key: &str) -> Result<()> {
+        let fence = RefKeys::migrated_to();
+        if key != fence && self.get(fence).await?.body.is_some() { Err(Error::PlanStale) } else { Ok(()) }
     }
 
     async fn write(
@@ -125,18 +219,24 @@ impl ObjectRefs {
         expected: Option<&CasToken>,
         body: Option<Bytes>,
         explicit: Option<u64>,
-    ) -> Result<bool> {
+        writer: Writer,
+    ) -> Result<Option<CasToken>> {
+        let fenced = async || match writer {
+            Writer::Regular => self.check_fence(key).await,
+            Writer::Migration => Ok(()),
+        };
+        fenced().await?;
         let current = match expected {
             Some(token) => match self.generation(key, token).await? {
                 Some(generation) => generation,
-                None => return Ok(false),
+                None => return Ok(None),
             },
             None => 0,
         };
         let next = current.checked_add(1).ok_or_else(|| runtime(format!("{key}: generation overflow")))?;
         let generation = explicit.unwrap_or(next);
         if generation < next {
-            return Ok(false);
+            return Ok(None);
         }
         // Informational: expiry decisions use the store's own modification time.
         let updated_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_err(runtime)?.as_millis() as u64;
@@ -145,10 +245,20 @@ impl ObjectRefs {
             Some(token) => self.objects.put_if_match(key, token, data).await?,
             None => self.objects.put_if_absent(key, data).await?,
         };
+        // A new ref has no seal to run into, so it may have missed a fence that went up meanwhile. And a
+        // conflict may be a seal.
+        if (written.is_none() || expected.is_none())
+            && let Err(error) = fenced().await
+        {
+            if written.is_some() {
+                self.seal(key).await?;
+            }
+            return Err(error);
+        }
         if let Some(token) = &written {
             self.remember(key, token, generation);
         }
-        Ok(written.is_some())
+        Ok(written)
     }
 }
 
@@ -161,8 +271,13 @@ impl Refs for ObjectRefs {
         Ok(RefState { body: envelope.body, generation: envelope.generation, token: Some(token) })
     }
 
-    async fn cas(&self, key: &str, expected: Option<&CasToken>, value: Option<Bytes>) -> Result<bool> {
-        self.write(key, expected, value, None).await
+    async fn swap(
+        &self,
+        key: &str,
+        expected: Option<&CasToken>,
+        value: Option<Bytes>,
+    ) -> Result<Option<CasToken>> {
+        self.write(key, expected, value, None, Writer::Regular).await
     }
 
     async fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<Vec<RefListEntry>> {

@@ -82,10 +82,14 @@ See [docs/storage.md](docs/storage.md#layout) for the full bucket tree, 52-byte 
 - **Per-run ownership (Ray-style):** The peer accepting a run becomes its per-run owner, holding the DAG queue, locality map (`pack_id -> [peers]`), and completion state in memory. Workers enforce local CPU/GPU/RAM admission so concurrent owners cannot oversubscribe a node.
 - **Checkpoints & commits:** Runs checkpoint at `<= 0.2 Hz` / per-stage to `refs/runs/<run_id>` (GC root + `--detach` status/cancel; skipped on short single-stage runs). `refs/heads/*` advances atomically via `commit_cas` (validating `read_set`) only on 100% completion; failed runs salvage to `refs/failed/<run_id>`.
 - **Zero-lease execution:** Workers prefetch 4–8 units ahead, abort on 5s owner heartbeat loss, and send `PackReceipt`s tagged `(stage, partition, attempt)` for deterministic `fold_receipts`. Firewalled peers fall back to `inbox/` with `inbox_watermarks` in `Commit` preventing double-fold.
-- **3-level stage fusion & co-location:**
+- **3-level stage fusion & orthogonal transport (`tl-mesh` + `tl-worker`):**
   1. Contiguous cold `1->1`/filter/bounded-fanout `1->N` ops in one runtime fuse in-process (`<= 16 MiB` / `<= 4,096`-row micro-batches, inline reuse-filter probes, per-op retry/error hooks, 128 MiB RAM + bounded NVMe tee spool for `store` intermediates).
   2. Cross-runtime same-host ops use Linux sealed `memfd` and CUDA IPC.
-  3. Cross-node streams and `Reduce`/`Cogroup` shuffles run Peer -> Peer over `PeerLink` (multiplexed TCP+mTLS on LAN, QUIC+mTLS on WAN; independent consumer cursors over bounded NVMe spool for fan-out).
+  3. Cross-node streams and `Reduce`/`Cogroup` shuffles run Peer -> Peer over `PeerLink` (multiplexed TCP+mTLS on LAN, QUIC+mTLS on WAN, `tl-server` relay fallback).
+  - **Avoiding `M shapes x N transports` duplication (3 orthogonal layers):**
+    - *One batch envelope (`PayloadRef`):* `Batch(RecordBatch)` (in-process zero-copy), `Bytes(Bytes)` (memfd/TCP/QUIC/Relay), `Cuda([u8; 64])` (CUDA IPC), or `Stored(Extent)` (~60 B pointer when a receiver is slow/offline — no separate "R2 fallback transport").
+    - *One `PartitionSpool` + pure `CreditWindow` (~80 LOC):* All shapes (`1->1`, `1->N`, diamond fan-out with K independent cursors, `Reduce` hash-partitioned `hash(key) % P`, `Cogroup` as K independent spools) share the same bounded ring/NVMe spool and byte-credit backpressure state machine.
+    - *Three physical carriers only:* In-process `mpsc` (`PayloadRef::Batch`), same-host Unix socket (`memfd` fd + CUDA handle), and multiplexed `(SendStream, RecvStream)` byte streams shared identically by `TcpMtls`, `QuicMtls`, and `Relay` (only the ~60-line connection opener differs).
 - **Security, sharing & GC:**
   - *Security:* Prefix-scoped auto-refreshing credentials + cluster mTLS in trusted VPCs; `tl-server` stateless edge proxy for untrusted multi-tenant R2 clusters.
   - *Sharing:* `tl share` materializes filtered/edited rows and copies+rewrites referenced blobs into `shared/<share_id>/`, rooted by `refs/shares/*`.

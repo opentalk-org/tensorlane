@@ -7,8 +7,9 @@ use tl_types::{BlobExtent, BlobLocation, Extent, PackId, RawHash, ReadSet, Table
 use super::{PAGE, Run};
 use crate::CommitOutcome;
 use crate::blocks::pack_bytes;
-use crate::manifest::entry::{ColBlock, RowBlock, decode, pack_key};
+use crate::manifest::entry::{ColBlock, RowBlock, decode, pack_key, parse_pack_key};
 use crate::manifest::{Edits, Index, Manifest, put};
+use crate::meta::Relocated;
 use crate::store::TableStore;
 use crate::walk::{missing_commit, tables};
 
@@ -76,11 +77,25 @@ impl Run<'_> {
     async fn republish(&mut self, branch: &str, id: &str, moves: &Moves) -> Result<()> {
         let mut commit = self.store.stored_commit(0, id).await?.ok_or_else(|| missing_commit(id))?;
         let store = self.store.scoped(0, &commit);
-        let mut changed = false;
+        let (mut changed, mut known) = (false, Relocated::default());
         for table in tables(&mut commit) {
-            let moved = store.relocate(table, moves).await?;
+            let moved = store.relocate_once(table, moves, &mut known).await?;
             changed |= moved != *table;
             *table = moved;
+        }
+        if let Some(extent) = commit.meta_extent.clone() {
+            let (mut meta, _) = store.read_meta(&extent, SlabTier::Bypass).await?;
+            changed |= moves.contains_key(&(extent.key.clone(), extent.offset));
+            for table in meta.tables_mut().collect::<Vec<_>>() {
+                let moved = store.relocate_once(table, moves, &mut known).await?;
+                changed |= moved != *table;
+                *table = moved;
+            }
+            if changed {
+                let (scope, _) = parse_pack_key(&extent.key)
+                    .ok_or_else(|| runtime(format!("unexpected pack name {}", extent.key)))?;
+                commit.meta_extent = Some(self.store.write_meta(scope, meta, Vec::new()).await?.1);
+            }
         }
         if !changed {
             return Ok(());
@@ -120,6 +135,21 @@ impl TableStore {
             moves.extend(extents.into_iter().zip(places).map(|(old, new)| ((old.key, old.offset), new)));
         }
         Ok(moves)
+    }
+
+    /// `relocate` that gives equal tables equal new versions.
+    async fn relocate_once(
+        &self,
+        table: &TableRoot,
+        moves: &Moves,
+        known: &mut Relocated,
+    ) -> Result<TableRoot> {
+        if let Some(moved) = known.get(table)? {
+            return Ok(moved);
+        }
+        let moved = self.relocate(table, moves).await?;
+        known.insert(table, &moved)?;
+        Ok(moved)
     }
 
     /// The table with moved chunks at their new places. Values, descriptors and row order stay the same.

@@ -5,25 +5,34 @@ edition.workspace = true
 
 [dependencies]
 arrow-array.workspace = true
+arrow-schema = "59"
 async-trait.workspace = true
-futures-core.workspace = true
+bytes.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+serde.workspace = true
+serde_json.workspace = true
+tempfile = "3"
 tl-api.workspace = true
 tl-columns.workspace = true
 tl-core.workspace = true
+tl-exec.workspace = true
 tl-graph.workspace = true
 tl-lang.workspace = true
-tl-leaf.workspace = true
 tl-mesh.workspace = true
 tl-objects.workspace = true
+tl-plan.workspace = true
 tl-refs.workspace = true
 tl-repo.workspace = true
 tl-run.workspace = true
 tl-source.workspace = true
+tl-sql.workspace = true
 tl-storage.workspace = true
-tl-syntax.workspace = true
 tl-tables.workspace = true
 tl-types.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+uuid = { version = "1", features = ["v7"] }
 
 [dev-dependencies]
-bytes.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+tl-worker.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }

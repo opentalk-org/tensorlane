@@ -7,14 +7,17 @@ use std::task::{Context, Poll};
 use async_trait::async_trait;
 use tl_core::{Map, Result, runtime};
 use tl_graph::{Field, PersistMode, Schema};
-use tl_objects::{ObjectRouter, Objects};
+use tl_objects::{InputFiles, ObjectRouter, Objects, Tally};
 use tl_refs::{RefState, Refs};
 use tl_run::{CommitId, GcPolicy};
 use tl_storage::KernelStorage;
-use tl_types::{CasToken, Commit, GcMode, GcReport, OriginId, ReadSet, ShareSpec, TableRoot, TargetKey};
+use tl_types::{
+    CasToken, Commit, CommitMeta, GcMode, GcReport, OriginId, RawHash, ReadSet, ShareSpec, TableRoot,
+    TargetKey,
+};
 use tokio::task::JoinHandle;
 
-use crate::commit::{CommitCache, HeadRef};
+use crate::commit::{CommitCache, HeadRef, Recent};
 use crate::write::WriteContext;
 use crate::{
     BatchStream, CommitOutcome, EditOp, OverlayRequest, ReuseHit, ReuseQuery, ScanRequest, ShareRequest,
@@ -27,6 +30,7 @@ pub struct TableStore {
     pub(crate) storage: KernelStorage,
     pub(crate) router: ObjectRouter,
     pub(crate) refs: Arc<dyn Refs>,
+    pub(crate) inputs: InputFiles,
     /// Meaning of `origin_idx` in table roots and manifest entries.
     pub(crate) origins: Arc<[OriginId]>,
     /// Declared columns of tables in commits that do not record them.
@@ -34,6 +38,8 @@ pub struct TableStore {
     /// Latest version seen of each branch head.
     pub(crate) heads: Arc<Mutex<HashMap<String, (CasToken, HeadRef)>>>,
     pub(crate) commits: Arc<Mutex<CommitCache>>,
+    /// Decoded `Commit::meta_extent`s by the hash of their content.
+    pub(crate) metas: Arc<Mutex<Recent<RawHash, CommitMeta>>>,
 }
 
 impl TableStore {
@@ -43,10 +49,12 @@ impl TableStore {
             storage,
             router,
             refs,
+            inputs: InputFiles::default(),
             origins: Arc::new([0]),
             schemas: Arc::default(),
             heads: Arc::default(),
             commits: Arc::default(),
+            metas: Arc::default(),
         }
     }
 
@@ -54,6 +62,11 @@ impl TableStore {
     pub fn with_origins(&self, origins: &[OriginId]) -> Self {
         let origins = if origins.is_empty() { &[0] } else { origins };
         Self { storage: self.storage.with_origins(origins), origins: origins.into(), ..self.clone() }
+    }
+
+    /// The same store with the files outside of it that runs read, whose versions a publication checks again.
+    pub fn with_inputs(&self, inputs: InputFiles) -> Self {
+        Self { inputs, ..self.clone() }
     }
 
     /// The same store with the declared columns of these tables. `materialize_share` finds columns by name
@@ -67,7 +80,13 @@ impl TableStore {
         &self.storage
     }
 
-    pub(crate) fn local(&self) -> &Arc<dyn Objects> {
+    /// Files outside the store that runs read.
+    pub fn inputs(&self) -> &InputFiles {
+        &self.inputs
+    }
+
+    /// Objects of the store that these tables belong to.
+    pub fn local(&self) -> &Arc<dyn Objects> {
         self.router.local()
     }
 }
@@ -159,5 +178,5 @@ impl<T> Drop for AbortOnDrop<T> {
 pub(crate) fn spawned<T: Send + 'static>(
     work: impl Future<Output = Result<T>> + Send + 'static,
 ) -> AbortOnDrop<T> {
-    AbortOnDrop(tokio::spawn(work))
+    AbortOnDrop(tokio::spawn(Tally::carry(work)))
 }

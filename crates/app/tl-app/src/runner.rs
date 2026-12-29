@@ -31,7 +31,9 @@ impl AppProcess {
         }
         // An app connects by this name, and Linux has room for no longer one.
         if spec.access.url.strip_prefix("unix:").is_some_and(|path| path.len() > 107) {
-            return Err(invalid("the store's path is too long for an app to connect to; use a shorter --store"));
+            return Err(invalid(
+                "the store's path is too long for an app to connect to; use a shorter --store",
+            ));
         }
         let mut cmd = if spec.entry.extension().is_some_and(|kind| kind == "py") {
             let mut python = Command::new("python3");
@@ -54,7 +56,12 @@ impl AppProcess {
         let (host, port) = (spec.host.to_string(), spec.port.to_string());
         cmd.envs([("HOST", &host), ("TL_APP_HOST", &host), ("PORT", &port), ("TL_APP_PORT", &port)]);
         let AppAccess { url, project, token } = &spec.access;
-        cmd.envs([("TL_URL", url), ("TL_TOKEN", token), ("TL_PROJECT", project), ("TL_BRANCH", &spec.branch)]);
+        cmd.envs([
+            ("TL_URL", url),
+            ("TL_TOKEN", token),
+            ("TL_PROJECT", project),
+            ("TL_BRANCH", &spec.branch),
+        ]);
         Ok(AppProcess { child: cmd.spawn().map_err(runtime)? })
     }
 
@@ -106,10 +113,18 @@ mod tests {
     async fn an_app_sees_its_own_token_and_no_other_secret() {
         let folder = std::env::temp_dir().join(format!("tl-app-{}", std::process::id()));
         fs::create_dir_all(&folder).unwrap();
-        let app = spec(&folder, "import os; open('env', 'w').write(repr(sorted(os.environ)) + str(dict(os.environ)))");
+        let app = spec(
+            &folder,
+            "import os; open('env', 'w').write(repr(sorted(os.environ)) + str(dict(os.environ)))",
+        );
         assert!(AppProcess::spawn(&app).unwrap().wait().await.unwrap().success());
         let seen = fs::read_to_string(folder.join("env")).unwrap();
-        for part in ["'TL_URL': 'unix:/s/api.sock'", "'TL_TOKEN': 'tl_secret'", "'TL_PROJECT': 'demo'", "'PORT': '8088'"] {
+        for part in [
+            "'TL_URL': 'unix:/s/api.sock'",
+            "'TL_TOKEN': 'tl_secret'",
+            "'TL_PROJECT': 'demo'",
+            "'PORT': '8088'",
+        ] {
             assert!(seen.contains(part), "{part}: {seen}");
         }
         // The account's own logins and secrets are found through its home.
@@ -121,7 +136,8 @@ mod tests {
         let status = AppProcess::spawn(&app).unwrap().shutdown(Duration::from_secs(20)).await.unwrap();
         assert!(status.signal() == Some(15) && begun.elapsed() < Duration::from_secs(10), "{status}");
 
-        for (url, token) in [("unix:/s/api.sock", ""), (&*format!("unix:/{}", "s".repeat(107)), "tl_secret")] {
+        for (url, token) in [("unix:/s/api.sock", ""), (&*format!("unix:/{}", "s".repeat(107)), "tl_secret")]
+        {
             let access = AppAccess { url: url.into(), project: "demo".into(), token: token.into() };
             assert!(AppProcess::spawn(&AppRunSpec { access, ..spec(&folder, "") }).is_err(), "{url} {token}");
         }

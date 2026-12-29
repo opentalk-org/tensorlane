@@ -17,6 +17,9 @@ members = [
     "crates/kernel/tl-storage",
     "crates/engine/tl-tables",
     "crates/engine/tl-mesh",
+    "crates/engine/tl-plan",
+    "crates/engine/tl-sql",
+    "crates/engine/tl-exec",
     "crates/engine/tl-engine",
     "crates/worker/tl-worker",
     "crates/worker/rs-worker",
@@ -53,6 +56,9 @@ tl-refs = { path = "crates/kernel/tl-refs" }
 tl-storage = { path = "crates/kernel/tl-storage" }
 tl-tables = { path = "crates/engine/tl-tables" }
 tl-mesh = { path = "crates/engine/tl-mesh" }
+tl-plan = { path = "crates/engine/tl-plan" }
+tl-sql = { path = "crates/engine/tl-sql" }
+tl-exec = { path = "crates/engine/tl-exec" }
 tl-engine = { path = "crates/engine/tl-engine" }
 tl-worker = { path = "crates/worker/tl-worker" }
 tl-client = { path = "crates/app/tl-client" }

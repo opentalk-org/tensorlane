@@ -5,18 +5,38 @@ edition.workspace = true
 
 [dependencies]
 arrow-array.workspace = true
+arrow-buffer = "59"
+arrow-ipc = "59"
+arrow-schema = "59"
+arrow-select = "59"
 async-trait.workspace = true
 bytes.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+ring = "0.17"
+rustix = { version = "1", features = ["fs", "net", "process"] }
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+tempfile = "3"
 tl-columns.workspace = true
 tl-core.workspace = true
+tl-exec.workspace = true
 tl-graph.workspace = true
 tl-mesh.workspace = true
 tl-objects.workspace = true
-tl-refs.workspace = true
 tl-run.workspace = true
+tl-sql.workspace = true
 tl-storage.workspace = true
 tl-tables.workspace = true
 tl-types.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+rs-worker = { path = "../rs-worker" }
+tl-refs.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[[test]]
+name = "process"
+path = "tests/process/main.rs"
+harness = false

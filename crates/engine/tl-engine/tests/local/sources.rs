@@ -1,0 +1,102 @@
+//! The sources of runs in a Git repository, and what the store keeps of them.
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+
+use tl_engine::{Engine, GitArchive, RunArchive, RunSubmission};
+use tl_refs::RefKeys;
+use tl_repo::{Capture, GitRepository, Repository, RunHistory};
+use tl_run::{GitRevision, GitRun};
+use tl_tables::{GitRef, decode_cbor, git_pack_keys};
+use tl_types::RunStatus;
+
+use crate::rig::{OPS, Rig, caller, objects, submission};
+use crate::stores::{Stores, request};
+use crate::worker::Calls;
+
+const SOURCE: &str = "from \"ops.py\" import double\nlet first = [1, 2, 3]\nlet a = double(first.value)\n";
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let who = ["-c", "user.name=Test", "-c", "user.email=test@example.invalid"];
+    let output = Command::new("git").current_dir(dir).args(who).args(args).output().unwrap();
+    assert!(output.status.success(), "{args:?} {}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+/// Commit these operations and capture a run of them, like a client that submits it.
+fn captured(dir: &Path, ops: &str, run: &str) -> (GitRun, tl_repo::GitVfs) {
+    let (work, bare) = (dir.join("work"), dir.join("sources"));
+    if !work.exists() {
+        std::fs::create_dir_all(&bare).unwrap();
+        git(&bare, &["init", "-q", "--bare", "-b", "main"]);
+        git(dir, &["init", "-q", "-b", "main", "work"]);
+    }
+    std::fs::write(work.join("a.tlane"), SOURCE).unwrap();
+    std::fs::write(work.join("ops.py"), ops).unwrap();
+    git(&work, &["add", "-A"]);
+    git(&work, &["commit", "-q", "--allow-empty", "-m", "change"]);
+    git(&work, &["push", "-q", "../sources", "main"]);
+    let base = GitRevision::parse(&git(&work, &["rev-parse", "HEAD"])).unwrap();
+    let mut repo = GitRepository::open(&bare).unwrap();
+    let vfs = repo.at_commit(&base, &Default::default()).unwrap();
+    let request = Capture { run: run.into(), message: "test".into(), deps_overridden: false };
+    let run = repo.capture(&vfs, request).unwrap();
+    (run, vfs)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_leaves_its_source_in_the_store() {
+    let archived = |builder: tl_engine::EngineBuilder, dir: &Path| {
+        builder.archive(Arc::new(GitArchive::new(dir.join("sources"))))
+    };
+    let dir = Arc::new(tempfile::tempdir().unwrap());
+    let here = Rig::reopen(dir.clone(), Calls::usual(), |builder| archived(builder, dir.path()));
+    let id = uuid::Uuid::now_v7().simple().to_string();
+    let (run, vfs) = captured(dir.path(), OPS, &id);
+    let source = here.engine.compile(&vfs).unwrap();
+    let outcome =
+        here.engine.run(RunSubmission { git: run.clone(), ..submission(None) }, &source).await.unwrap();
+    assert_eq!((outcome.status, &outcome.run_id), (RunStatus::Succeeded, &id));
+
+    // The pack can be read with nothing but the store.
+    let entry = here.engine.stores().refs().get(&RefKeys::git(&id)).await.unwrap().body.unwrap();
+    let entry: GitRef = decode_cbor(&entry).unwrap();
+    assert_eq!(entry.git_sha, run.git_sha);
+    let keys = git_pack_keys(&entry.pack_hashes[0]);
+    let empty = tempfile::tempdir().unwrap();
+    git(empty.path(), &["init", "-q", "--bare"]);
+    for (key, name) in keys.iter().zip(["pack-run.pack", "pack-run.idx"]) {
+        let (data, _) = objects(dir.path()).get(key).await.unwrap().unwrap();
+        std::fs::write(empty.path().join("objects/pack").join(name), data).unwrap();
+    }
+    assert_eq!(git(empty.path(), &["show", &format!("{}:a.tlane", run.git_sha)]), SOURCE.trim());
+
+    // A push takes the source along.
+    let up = Rig::new();
+    let known = Stores([("store://up".to_owned(), up.dir.path().to_owned())].into());
+    let here = Rig::reopen(dir.clone(), Calls::usual(), |builder| {
+        archived(builder, dir.path()).remotes(Arc::new(known))
+    });
+    here.engine.push(&caller(), request(None)).await.unwrap();
+    assert!(up.engine.stores().refs().get(&RefKeys::git(&id)).await.unwrap().body.is_some());
+    for key in &keys {
+        assert!(objects(up.dir.path()).head(key).await.unwrap().is_some(), "{key}");
+    }
+
+    // Another process knows the old code from the repository alone.
+    let next = uuid::Uuid::now_v7().simple().to_string();
+    let (run, vfs) = captured(dir.path(), &OPS.replace("x * 2", "x + x"), &next);
+    let source = here.engine.compile(&vfs).unwrap();
+    let keep = RunSubmission { git: run, ..submission(Some("KEEP a.tlane:a")) };
+    let kept = here.engine.run(keep, &source).await.unwrap();
+    assert_eq!((kept.status, kept.dispatched_units), (RunStatus::Succeeded, 0));
+
+    let archive = GitArchive::new(dir.path().join("sources"));
+    let sources = || GitRepository::open(&dir.path().join("sources")).unwrap();
+    assert!(sources().find_run(&id).unwrap().is_some());
+    // A run of another repository changes nothing.
+    for released in [&id, &id, &"f".repeat(32)] {
+        archive.release(released).await.unwrap();
+    }
+    assert!(sources().find_run(&id).unwrap().is_none() && sources().find_run(&next).unwrap().is_some());
+}

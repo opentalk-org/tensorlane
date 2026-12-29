@@ -1,5 +1,7 @@
+use std::sync::Arc;
+
 use tl_core::{Error, Hash};
-use tl_objects::{ObjectRouter, Objects, Payload};
+use tl_objects::{InputFiles, LocalObjects, LocalObjectsConfig, ObjectRouter, Objects, Payload};
 use tl_refs::{RefKeys, Refs};
 use tl_tables::{CommitOutcome, HeadRef, Tables, encode_cbor, table_version};
 use tl_types::{Commit, ReadSet};
@@ -96,8 +98,12 @@ async fn commits_continue_the_head_they_were_read_at() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn publishing_needs_the_external_objects_that_were_read() {
-    let Fixture { objects, store, .. } = &fixture(0);
+async fn publishing_needs_the_input_files_that_were_read() {
+    let Fixture { dir, store, .. } = &fixture(0);
+    let config =
+        LocalObjectsConfig { root: dir.path().join("inputs"), lock_dir: dir.path().join("input-locks") };
+    let objects: Arc<dyn Objects> = Arc::new(LocalObjects::open(config).unwrap());
+    let store = store.with_inputs(InputFiles::default().allow("", objects.clone()));
     let mut etags = tl_core::Map::new();
     for name in ["data/a", "data/b"] {
         etags.insert(name.to_owned(), objects.put(name, Payload::Bytes(noise(1, 10))).await.unwrap());
@@ -141,7 +147,9 @@ async fn a_node_reads_no_commit_that_it_knows() {
     let next = Commit { parent: head, ..first };
     let outcome = store.commit_cas("main", state.token.as_ref(), &read_set, &next).await.unwrap();
     assert!(matches!(outcome, CommitOutcome::Published(_)));
-    assert_eq!(objects.take(), Requests { puts: 2, ..Requests::default() });
+    // The only read is that of the fence, which every write of a ref has to pass.
+    let Requests { gets, bytes, puts } = objects.take();
+    assert_eq!((gets, bytes, puts), (1, 0, 2));
 
     let store = tables(dir, &ObjectRouter::new(objects.clone()), objects.clone(), 0);
     for gets in [1, 0] {

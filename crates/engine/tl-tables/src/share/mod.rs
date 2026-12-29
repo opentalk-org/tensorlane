@@ -7,26 +7,23 @@ use std::sync::Arc;
 use arrow_array::{Array, ArrayRef, RecordBatch};
 use arrow_select::filter::{filter, prep_null_mask_filter};
 use futures_core::Stream;
-use futures_util::{StreamExt, TryStreamExt, stream};
+use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use tl_columns::{has_blob_descriptors, visible_bytes};
 use tl_core::{Map, Result, invalid, runtime};
 use tl_graph::Schema;
-use tl_objects::{ObjectRouter, Payload};
+use tl_objects::ObjectRouter;
 use tl_refs::{ObjectRefs, RefKeys};
 use tl_run::{CommitId, StoreId};
 use tl_storage::{KernelStorage, SlabConfig, SlabTier, Storage, StorageConfig};
-use tl_types::{
-    BlobExtent, BlobKey, BlobLocation, Commit, ReadSet, ShareSpec, TableRoot, TargetKey, VisibilityMask,
-};
+use tl_types::{Commit, ReadSet, ShareSpec, TableRoot, TargetKey, VisibilityMask, decode_cbor, encode_cbor};
 use uuid::Uuid;
 
 use self::prefixed::Prefixed;
 use crate::blobs::BlobRefs;
-use crate::blocks::{Chunk, Uploads, pack_bytes, pack_chunks, split};
-use crate::cbor::{decode_cbor, encode_cbor};
+use crate::blocks::{Chunk, Uploads, pack_chunks, split};
 use crate::filter::Predicate;
-use crate::manifest::entry::{Header, blob_extent, hex};
+use crate::manifest::entry::Header;
 use crate::manifest::{Edits, Index, Manifest, put};
 use crate::scan::{Unit, grouped};
 use crate::store::TableStore;
@@ -40,7 +37,6 @@ const STORE_FILE: &str = "store.toml";
 /// Source bytes held at a time.
 const GROUP_BYTES: u64 = 64 << 20;
 const GROUP_BLOCKS: usize = 256;
-const BLOB_COPIES: usize = 4;
 
 /// The chosen part of a table.
 struct Choice<'a> {
@@ -266,9 +262,10 @@ impl Choice<'_> {
             let extents: Vec<_> =
                 chunks.iter().map(|c| c.extent(&self.source.origins)).collect::<Result<_>>()?;
             let bodies = self.source.storage.read_with_tier(&extents, SlabTier::Bypass).await?;
-            let chunks = chunks.into_iter().zip(bodies).map(|(entry, data)| {
-                ((), Chunk { data, hash: entry.blake3, col_id: entry.col_id, stats: entry.stats.clone() })
-            });
+            let chunks = chunks
+                .into_iter()
+                .zip(bodies)
+                .map(|(entry, data)| ((), Chunk { data, hash: entry.blake3, meta: entry.meta() }));
             let mut uploads = Uploads::default();
             let placed = pack_chunks(share, SCOPE, chunks.collect(), &mut uploads)?;
             let mut placed = placed.into_iter().map(|((), entry)| entry);
@@ -314,7 +311,7 @@ impl Choice<'_> {
                         self.source.lookup(&source, column, &BlobRefs::new(), batch.column(i)).await?;
                     let known = blobs.entry(i).or_default();
                     let new = found.into_iter().filter(|(key, _)| !known.contains_key(key)).collect();
-                    known.extend(self.copy_blobs(share, new).await?);
+                    known.extend(self.source.copy_blobs(share, SCOPE, new).await?);
                 }
             }
             let blocks = split(std::mem::take(&mut ready))?;
@@ -352,48 +349,9 @@ impl Choice<'_> {
             .map_err(runtime)
     }
 
-    async fn copy_blobs(&self, share: &TableStore, blobs: BlobRefs) -> Result<BlobRefs> {
-        let origins = &self.source.origins;
-        let packed = |blob: &BlobExtent| matches!(blob.location, BlobLocation::Packed { .. });
-        let (medium, large): (Vec<_>, Vec<_>) = blobs.into_iter().partition(|(_, blob)| packed(blob));
-        let mut copied = BlobRefs::new();
-        // Up to 4 MiB each, so a group stays below 64 MiB.
-        for group in medium.chunks(16) {
-            let extents: Vec<_> =
-                group.iter().map(|(key, blob)| blob_extent(key, blob, origins)).collect::<Result<_>>()?;
-            let bodies = self.source.storage.read_with_tier(&extents, SlabTier::Bypass).await?;
-            let bodies = bodies.into_iter().zip(group).map(|(data, (key, _))| (data, key.blake3)).collect();
-            for ((key, _), (pack_id, place)) in group.iter().zip(pack_bytes(share, SCOPE, bodies).await?) {
-                let location = BlobLocation::Packed { pack_id, offset: place.offset, len: place.len };
-                copied.insert(*key, stored(location));
-            }
-        }
-        let uploads: Vec<_> = large.into_iter().map(|(key, blob)| self.copy_blob(share, key, blob)).collect();
-        copied.extend(stream::iter(uploads).buffer_unordered(BLOB_COPIES).try_collect::<Vec<_>>().await?);
-        Ok(copied)
-    }
-
-    async fn copy_blob(
-        &self,
-        share: &TableStore,
-        key: BlobKey,
-        blob: BlobExtent,
-    ) -> Result<(BlobKey, BlobExtent)> {
-        let extent = blob_extent(&key, &blob, &self.source.origins)?;
-        let object = format!("blobs/{SCOPE}/{}-{}.blob", hex(&key.blake3), key.gen_or_0);
-        // The stream checks the content, and its error discards the upload.
-        let stream = self.source.storage.read_stream(&extent, None).await?;
-        share.local().put(&object, Payload::Stream { len: extent.len, stream }).await?;
-        Ok((key, stored(BlobLocation::Standalone { key: object, len: extent.len })))
-    }
-
     async fn finish(&self, share: &TableStore, header: Header, mut edits: Edits) -> Result<TableRoot> {
         edits.entry(Index::Rows).or_default().push(put(Vec::new(), &header)?);
         let rows = header.next_row_id;
         Manifest::open(&TableRoot::default())?.edit(share, edits).await?.seal(share, rows).await
     }
-}
-
-fn stored(location: BlobLocation) -> BlobExtent {
-    BlobExtent { origin_idx: 0, scope_id: SCOPE.into(), location }
 }

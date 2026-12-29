@@ -211,3 +211,23 @@ async fn projections_keep_the_key_index_with_its_column() {
         assert_eq!(pairs(store, &back).await.last(), Some(&(3, "new".into())));
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_keep_their_ids_when_others_go() {
+    let Fixture { store, .. } = &fixture(0);
+    let schema = keyed();
+    let context = |name: &str| tl_tables::WriteContext { writer_lineage: name.into(), ..Default::default() };
+    let base =
+        store.write_table_with(write(&schema, vec![rows(0..70_000, "a")]), &context("a")).await.unwrap();
+    let run = |end, row_id| tl_tables::RowRun { end, row_id };
+    let index = store.row_index(&base).await.unwrap();
+    assert_eq!((index.runs, index.writers), (vec![run(70_000, 0)], vec![(70_000, "a".to_owned())]));
+    let ops = [delete([0, 5, 6]), upsert(rows([70_001], "b"))];
+    let edited = store.edit_table_with(&base, &schema, &ops, &context("b")).await.unwrap();
+    let index = store.row_index(&edited).await.unwrap();
+    assert_eq!(index.runs, [run(4, 1), run(69_998, 7)]);
+    assert_eq!(index.writers, [(69_997, "a".to_owned()), (69_998, "b".to_owned())]);
+    let roots = |table| tl_tables::column_roots(table, 2).unwrap();
+    assert!(roots(&base).iter().zip(roots(&edited)).all(|(before, after)| *before != after));
+    assert_eq!(store.row_index(&TableRoot::default()).await.unwrap(), Default::default());
+}

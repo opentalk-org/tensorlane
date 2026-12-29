@@ -1,62 +1,68 @@
 //! Worker runtime: local CPU/GPU/RAM admission, 3-level stage fusion, prefetching, and subprocess execution.
 #![forbid(unsafe_code)]
 
+mod admission;
+mod background;
+mod capacity;
+mod exec;
+mod fusion;
+mod lease;
+mod metrics;
+mod process;
+mod queue;
+mod runs;
+mod stage;
+mod worker;
+
 use arrow_array::RecordBatch;
 use async_trait::async_trait;
 use tl_core::Result;
 use tl_graph::Runtime;
 use tl_types::{ActorCheckpoint, PackReceipt, PeerId, WorkUnit};
 
-/// Resource reservation enforced locally per worker process across concurrent per-run owners.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct AdmissionBudget {
-    pub cpu_millis: u32,
-    pub ram_bytes: u64,
-    pub gpu_millis: u32,
-    pub vram_bytes: u64,
-    pub disk_bytes: u64,
-}
-
-impl AdmissionBudget {
-    pub fn fits_within(&self, available: &Self) -> bool {
-        self.cpu_millis <= available.cpu_millis
-            && self.ram_bytes <= available.ram_bytes
-            && self.gpu_millis <= available.gpu_millis
-            && self.vram_bytes <= available.vram_bytes
-            && self.disk_bytes <= available.disk_bytes
-    }
-}
+pub use admission::{AdmissionBudget, AdmissionController, AdmissionGuard, PrefetchWindow};
+pub use capacity::{GpuCapacity, HostCapacity};
+pub use exec::{UnitReport, read_receipt};
+pub use fusion::FusedStage;
+pub use metrics::{
+    DEFAULT_METRIC_RING_CAPACITY, LoopMetricPoint, MetricCollector, UnitMetric, WorkerMetrics,
+};
+pub use process::{FrameMode, Launch, ProcessConfig, Secret, SubprocessOp};
+pub use runs::OwnerPulse;
+pub use stage::{
+    InputProvenance, InputSource, InputTable, Operator, RowIdentities, ShuffleOutput, StageResolver,
+    StageSpec,
+};
+pub use worker::LocalWorker;
 
 /// Worker peer execution limits and prefetch/fusion bounds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkerConfig {
     pub peer_id: PeerId,
     pub budget: AdmissionBudget,
+    /// Units that may prepare their inputs while others run.
     pub prefetch_window: usize,
+    /// Largest batch between two stages of a chain: at most 16 MiB and 4,096 rows. A single row that is
+    /// larger passes alone.
     pub fused_batch_max_bytes: usize,
     pub fused_batch_max_rows: usize,
+    /// Output of one stage that may wait for the store in RAM. More overflows to local disk.
     pub tee_ram_cap_bytes: usize,
     pub owner_heartbeat_timeout_ms: u64,
 }
 
-/// Contiguous cold `1->1`/filter/bounded `1->N` chain fused in-process in RAM.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FusedStage {
-    pub stages: Vec<WorkUnit>,
-    pub micro_batch_rows: usize,
-    pub micro_batch_bytes: usize,
-}
-
-/// Runtime telemetry counters exposed for Prometheus/OTLP and `tl status`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct WorkerMetrics {
-    pub active_units: u32,
-    pub completed_units: u64,
-    pub failed_units: u64,
-    pub fused_batches: u64,
-    pub bytes_in: u64,
-    pub bytes_out: u64,
-    pub tee_spilled_bytes: u64,
+impl WorkerConfig {
+    pub fn new(peer_id: impl Into<PeerId>, budget: AdmissionBudget) -> Self {
+        Self {
+            peer_id: peer_id.into(),
+            budget,
+            prefetch_window: 8,
+            fused_batch_max_bytes: fusion::MAX_BYTES,
+            fused_batch_max_rows: fusion::MAX_ROWS,
+            tee_ram_cap_bytes: 128 << 20,
+            owner_heartbeat_timeout_ms: 5000,
+        }
+    }
 }
 
 /// Isolated Python (`tl-python`) or Rust (`rs-worker`) leaf subprocess boundary.

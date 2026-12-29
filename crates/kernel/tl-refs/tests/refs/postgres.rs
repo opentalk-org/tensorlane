@@ -59,9 +59,9 @@ async fn postgres_refs() {
     check_list(&a).await;
     check_kv(&a).await;
     super::check_explicit_generations!(&a);
-    let huge = a.cas_generation("refs/huge", None, body("x"), 1 << 63).await;
+    let huge = a.migrate_in("refs/huge", None, body("x"), 1 << 63).await;
     assert!(matches!(huge, Err(Error::Definition(_))));
-    assert!(a.cas_generation("refs/huge", None, body("x"), i64::MAX as u64).await.unwrap());
+    assert!(a.migrate_in("refs/huge", None, body("x"), i64::MAX as u64).await.unwrap());
     let last = a.get("refs/huge").await.unwrap();
     assert!(a.cas("refs/huge", last.token.as_ref(), body("y")).await.is_err());
     let handles = [a, b, c, d].map(|refs| Arc::new(refs) as Arc<dyn Refs>);
@@ -131,7 +131,6 @@ async fn a_cutover_loses_no_postgres_write() {
         assert_eq!(refs.list("refs/heads/", None, 9).await.unwrap(), copied, "round {round}");
         let (new, old) = ("refs/heads/new", &copied[0]);
         assert_eq!(refs.cas(new, None, body("x")).await, Err(Error::PlanStale));
-        assert_eq!(refs.cas_generation(new, None, body("x"), 9).await, Err(Error::PlanStale));
         assert_eq!(refs.cas(&old.key, old.state.token.as_ref(), None).await, Err(Error::PlanStale));
         assert_eq!(refs.get(new).await.unwrap(), Default::default());
         // Moving back lifts the fence.

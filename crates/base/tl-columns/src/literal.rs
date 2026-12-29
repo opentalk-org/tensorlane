@@ -49,6 +49,11 @@ pub fn decode_literal(schema: &Schema, rows: &[Vec<String>]) -> Result<RecordBat
     crate::json::cells(Arc::new(ArrowSchema::new(columns(schema)?)), rows)
 }
 
+/// Rows of a JSONL file, one object per line. `offset` is the number of rows before them.
+pub fn decode_jsonl(schema: &Schema, lines: &[u8], offset: u64) -> Result<RecordBatch> {
+    crate::decode_json_records(Arc::new(ArrowSchema::new(columns(schema)?)), lines, offset)
+}
+
 #[cfg(test)]
 #[path = "tests/literal.rs"]
 mod tests;

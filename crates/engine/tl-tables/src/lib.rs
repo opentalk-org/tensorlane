@@ -1,14 +1,16 @@
 //! Columnar CoW B+Tree tables, edits, overlays, value reuse, chosen-data sharing, and fenced TTL GC.
 #![forbid(unsafe_code)]
 
+mod adopt;
 mod blobs;
 mod blocks;
-mod cbor;
+mod bundle;
 mod commit;
 mod edit;
 mod filter;
 mod gc;
 mod manifest;
+mod meta;
 mod reuse;
 mod scan;
 mod share;
@@ -32,14 +34,18 @@ use tl_types::{
     TableRoot, TargetKey,
 };
 
+pub use adopt::{AdoptRequest, StoredBlocks};
 pub use blobs::{BlobRefs, BlobValue};
-pub use cbor::{decode_cbor, encode_cbor};
-pub use commit::{CommitRef, HeadRef, table_version};
+pub use blocks::{Chunk, encode_chunk};
+pub use commit::{CommitRef, HeadRef, PinKind, PinRef, table_version, unchanged};
 pub use edit::overlay::Replacement;
-pub use gc::GitRef;
-pub use reuse::CacheRef;
+pub use gc::{GitRef, git_pack_keys};
+pub use manifest::entry::{is_metadata, pack_scope};
+pub use manifest::rows::{BlockRows, RowIndex, RowRun, column_roots};
+pub use reuse::{CacheRef, ReuseSegment, reuse_segments};
 pub use share::ShareRef;
 pub use store::TableStore;
+pub use tl_types::{decode_cbor, encode_cbor};
 pub use write::WriteContext;
 
 /// Stream of decoded Arrow record batches.
@@ -85,6 +91,9 @@ pub struct OverlayRequest {
 pub struct TableDiffSummary {
     pub added_blocks: u64,
     pub removed_blocks: u64,
+    /// Rows that only the second table shows, and those that only the first one does.
+    pub added_rows: u64,
+    pub removed_rows: u64,
     pub changed_columns: Vec<usize>,
 }
 

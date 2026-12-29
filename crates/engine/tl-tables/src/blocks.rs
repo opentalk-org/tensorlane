@@ -7,11 +7,12 @@ use futures_util::TryStreamExt;
 use futures_util::stream::FuturesOrdered;
 use tl_columns::{column_id, encode_column, take_joined, visible_bytes};
 use tl_core::{Result, raw_hash, runtime};
+use tl_objects::Tally;
 use tl_storage::{PackWriter, Storage};
-use tl_types::{Extent, PackId, RawHash};
+use tl_types::{ColumnMeta, Extent, PackId, RawHash};
 use tokio::task::JoinSet;
 
-use crate::filter::stats::{Stats, column_stats};
+use crate::filter::stats::column_stats;
 use crate::manifest::entry::ColBlock;
 use crate::store::{TableStore, spawned};
 
@@ -57,36 +58,36 @@ pub(crate) fn split(batches: Vec<RecordBatch>) -> Result<Vec<RecordBatch>> {
 }
 
 /// One encoded `(block, column)` that has no place yet.
-pub(crate) struct Chunk {
+#[derive(Clone, Debug)]
+pub struct Chunk {
     pub data: Bytes,
     pub hash: RawHash,
-    pub col_id: RawHash,
-    pub stats: Stats,
+    pub meta: ColumnMeta,
 }
 
-impl Chunk {
-    pub fn placed(&self, scope: &str, pack_id: PackId, extent: &Extent) -> ColBlock {
-        ColBlock {
-            origin_idx: 0,
-            pack_id,
-            scope_id: scope.to_owned(),
-            offset: extent.offset,
-            len: extent.len,
-            blake3: self.hash,
-            col_id: self.col_id,
-            // Pack IDs are unique and offsets are unique within a pack.
-            tag: (pack_id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(extent.offset),
-            stats: self.stats.clone(),
-        }
+/// The manifest entry of a chunk that is stored at `extent`.
+pub(crate) fn placed(scope: &str, pack_id: PackId, extent: &Extent, meta: &ColumnMeta) -> ColBlock {
+    ColBlock {
+        origin_idx: 0,
+        pack_id,
+        scope_id: scope.to_owned(),
+        offset: extent.offset,
+        len: extent.len,
+        blake3: extent.hash,
+        col_id: meta.col_id,
+        // Pack IDs are unique and offsets are unique within a pack.
+        tag: (pack_id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(extent.offset),
+        stats: meta.stats.clone(),
     }
 }
 
-pub(crate) async fn encode_chunk(array: ArrayRef) -> Result<Chunk> {
+/// Encode one column of a block, and describe it for the table that will list it.
+pub async fn encode_chunk(array: ArrayRef) -> Result<Chunk> {
     let (stats, id) = (column_stats(&array), column_id(&array)?);
     let col_id = *blake3::Hash::from_hex(id.0).map_err(runtime)?.as_bytes();
     let data = encode_column(array).await?;
     let hash = raw_hash(&data);
-    Ok(Chunk { data, hash, col_id, stats })
+    Ok(Chunk { data, hash, meta: ColumnMeta { col_id, stats } })
 }
 
 pub(crate) fn threads() -> usize {
@@ -101,7 +102,7 @@ pub(crate) struct Uploads(JoinSet<Result<()>>);
 impl Uploads {
     fn start(&mut self, packs: Vec<Box<dyn PackWriter>>) {
         for pack in packs {
-            self.0.spawn(async move { pack.finish().await.map(drop) });
+            self.0.spawn(Tally::carry(async move { pack.finish().await.map(drop) }));
         }
     }
 
@@ -178,7 +179,7 @@ pub(crate) fn pack_chunks<T>(
     let (places, packs) = plan(store, scope, bodies)?;
     uploads.start(packs);
     let place = |((label, chunk), (pack_id, extent)): ((T, Chunk), (PackId, Extent))| {
-        (label, chunk.placed(scope, pack_id, &extent))
+        (label, placed(scope, pack_id, &extent, &chunk.meta))
     };
     Ok(chunks.into_iter().zip(places).map(place).collect())
 }

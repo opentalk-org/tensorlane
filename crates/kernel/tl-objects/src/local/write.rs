@@ -85,8 +85,14 @@ fn unless_absent(result: io::Result<()>) -> io::Result<()> {
 }
 
 impl Disk {
+    fn staging(&self) -> io::Result<&Dir> {
+        self.staging
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "these files are read-only"))
+    }
+
     fn stage(&self) -> io::Result<Staged> {
-        let (dir, name) = (self.staging.clone(), Uuid::new_v4().to_string());
+        let (dir, name) = (self.staging()?.clone(), Uuid::new_v4().to_string());
         let file = open_at(&dir, &name, OFlags::RDWR | OFlags::CREATE | OFlags::EXCL)?;
         Ok(Staged { dir, name, file, placed: false })
     }
@@ -168,6 +174,7 @@ impl Disk {
     }
 
     fn lock(&self, key: &str) -> Result<KeyLock> {
+        self.staging().map_err(|e| io_error(key, e))?;
         let path = self.lock_dir.join(format!("{}.lock", hex(&raw_hash(key.as_bytes()))));
         let acquire = || loop {
             let file = OpenOptions::new().create(true).truncate(false).write(true).open(&path)?;
@@ -203,11 +210,12 @@ impl Disk {
 
     pub(super) fn sweep_staging(&self) -> io::Result<()> {
         let oldest = unix_ms(SystemTime::now()).saturating_sub(ABANDONED.as_millis() as u64);
-        for (name, kind) in names(&self.staging)? {
+        let staging = self.staging()?;
+        for (name, kind) in names(staging)? {
             if kind == FileType::RegularFile
-                && stat(&self.staging, &name)?.is_some_and(|meta| modified_ms(&meta) < oldest)
+                && stat(staging, &name)?.is_some_and(|meta| modified_ms(&meta) < oldest)
             {
-                unless_absent(unlinkat(&self.staging, &name, AtFlags::empty()).map_err(Into::into))?;
+                unless_absent(unlinkat(staging, &name, AtFlags::empty()).map_err(Into::into))?;
             }
         }
         Ok(())

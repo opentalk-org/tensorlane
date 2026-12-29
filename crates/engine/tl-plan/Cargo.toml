@@ -1,0 +1,17 @@
+[package]
+name = "tl-plan"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tl-core.workspace = true
+tl-graph.workspace = true
+tl-run.workspace = true
+tl-types.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[[bench]]
+name = "planning"
+harness = false

@@ -81,6 +81,7 @@ mod scratch;
 pub use scratch::Scratch;
 mod snapshot;
 mod source;
+pub use source::index_pack;
 mod transfer;
 mod tree;
 mod upstream;

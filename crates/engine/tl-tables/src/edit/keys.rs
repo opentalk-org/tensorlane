@@ -8,10 +8,9 @@ use futures_util::TryStreamExt;
 use tl_core::{Error, Result, invalid, raw_hash};
 use tl_graph::{Field, TypeSpec};
 use tl_storage::SlabTier;
-use tl_types::TableRoot;
+use tl_types::{Stat, TableRoot};
 
 use crate::filter::parse_text;
-use crate::filter::stats::Stat;
 use crate::manifest::entry::Place;
 use crate::manifest::visible::positions;
 use crate::store::TableStore;

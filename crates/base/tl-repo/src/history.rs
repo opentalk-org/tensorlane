@@ -177,10 +177,14 @@ impl GitRepository {
         Ok(file)
     }
 
+    /// The revision of a run, if this repository has it.
+    pub fn find_run(&self, run: &str) -> Result<Option<GitRevision>> {
+        direct(&self.root, &run_ref(&self.root, run)?)
+    }
+
     /// Resolve the run's retained revision and recorded provenance.
     pub fn run(&self, run: &str) -> Result<GitRun> {
-        let name = run_ref(&self.root, run)?;
-        let sha = direct(&self.root, &name)?.ok_or_else(|| invalid("missing Git run reference"))?;
+        let sha = self.find_run(run)?.ok_or_else(|| invalid("missing Git run reference"))?;
         metadata(&self.root, run, &sha)
     }
 

@@ -1,7 +1,9 @@
 //! Both ref backends through one set of assertions, on a real directory and, with `TL_TEST_PG_URL`,
 //! a real Postgres.
+mod fence;
 mod postgres;
 mod reads;
+mod store;
 
 use std::sync::Arc;
 
@@ -136,22 +138,22 @@ async fn object_refs() {
     check_races(handles.collect()).await;
 }
 
-/// `cas_generation` is not part of `Refs`, since only a migration needs it.
+/// `migrate_in` is not part of `Refs`, since only a migration needs it.
 macro_rules! check_explicit_generations {
     ($refs:expr) => {
         let (refs, key) = ($refs, RefKeys::head("copied"));
-        assert!(!refs.cas_generation(&key, None, body("a"), 0).await.unwrap());
-        assert!(refs.cas_generation(&key, None, body("a"), 7).await.unwrap());
-        assert!(!refs.cas_generation(&key, None, body("b"), 9).await.unwrap());
+        assert!(!refs.migrate_in(&key, None, body("a"), 0).await.unwrap());
+        assert!(refs.migrate_in(&key, None, body("a"), 7).await.unwrap());
+        assert!(!refs.migrate_in(&key, None, body("b"), 9).await.unwrap());
         let state = refs.get(&key).await.unwrap();
         assert_eq!((state.generation, state.body.clone()), (7, body("a")));
         for stale in [6, 7] {
-            assert!(!refs.cas_generation(&key, state.token.as_ref(), body("b"), stale).await.unwrap());
+            assert!(!refs.migrate_in(&key, state.token.as_ref(), body("b"), stale).await.unwrap());
         }
         assert!(refs.cas(&key, state.token.as_ref(), body("b")).await.unwrap());
         let state = refs.get(&key).await.unwrap();
         assert_eq!(state.generation, 8);
-        assert!(refs.cas_generation(&key, state.token.as_ref(), None, 20).await.unwrap());
+        assert!(refs.migrate_in(&key, state.token.as_ref(), None, 20).await.unwrap());
         let state = refs.get(&key).await.unwrap();
         assert_eq!((state.generation, state.body), (20, None));
     };
@@ -172,4 +174,19 @@ async fn a_corrupt_ref_is_an_error_not_an_absent_ref() {
     let refs = ObjectRefs::new(store);
     assert!(refs.get(RefKeys::config()).await.is_err());
     assert!(refs.list("refs/", None, 5).await.is_err());
+}
+
+#[test]
+fn inbox_keys_list_in_the_order_of_their_numbers() {
+    let keys: Vec<String> = [0, 2, 9, 10, 1_700_000_000_000, u64::MAX]
+        .iter()
+        .map(|seq| RefKeys::inbox_entry("a/b", "peer", *seq))
+        .collect();
+    assert!(keys.is_sorted() && keys.iter().all(|key| key.starts_with(&RefKeys::inbox("a/b"))), "{keys:?}");
+    assert_eq!(RefKeys::parse_inbox_entry("a/b", &keys[3]), Some(("peer".into(), 10)));
+    let dashed = RefKeys::inbox_entry("a/b", "peer-7", 3);
+    assert_eq!(RefKeys::parse_inbox_entry("a/b", &dashed), Some(("peer-7".into(), 3)));
+    for other in [RefKeys::inbox_entry("a", "peer", 3), RefKeys::inbox("a/b"), "refs/heads/a".into()] {
+        assert_eq!(RefKeys::parse_inbox_entry("a/b", &other), None, "{other}");
+    }
 }

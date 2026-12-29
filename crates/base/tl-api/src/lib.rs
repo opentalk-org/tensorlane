@@ -71,12 +71,14 @@ pub use plan::{FilePlan, PlanFiles, PlanNode, PlanOrigin, PlanStage, PlanSummary
 
 mod token;
 mod visitors;
-pub use visitors::Visitors;
 pub use token::{Access, Items, Limits, Permission, Secrets, Token, Tokens, changes};
+pub use visitors::Visitors;
 mod json;
 pub use json::Json;
 mod source;
-pub use source::{Program, ProgramChange, ProgramState, ChangedFile, ChangesRequest, EditorRequest, PlanFingerprint, Revision, ServiceChange, Source, Storage,
+pub use source::{
+    ChangedFile, ChangesRequest, EditorRequest, PlanFingerprint, Program, ProgramChange, ProgramState,
+    Revision, ServiceChange, Source, Storage,
 };
 
 mod build;
@@ -272,13 +274,15 @@ pub enum Operation {
 }
 
 mod runtime;
-pub use runtime::{Event, Health, Observe, Pull, Resources, Retry, Run, RunInfo, RunState, Status, Trial, WATCHES, watchable};
+pub use runtime::{
+    Event, Health, Observe, Pull, Resources, Retry, Run, RunInfo, RunState, Status, Trial, WATCHES, watchable,
+};
 mod boundary;
 pub use boundary::{
-    AppAccess, AppRequest, BlobPutRequest, BlobReceipt, BlobSignRequest,
-    BlobUploadGrant, CommitDelta, ContinuousOptions, ContinuousRun, GatewayConfig, LoopMetricPoint,
-    OnlineServiceConfig, OnlineServiceStats, ProjectSchema, SchemaActor, SchemaApp, SchemaColumn,
-    SchemaTable, ShadowLogConfig, SignedMedia, SubscribeRequest, TelemetryReport,
+    AppAccess, AppRequest, BlobPutRequest, BlobReceipt, BlobSignRequest, BlobUploadGrant, CommitDelta,
+    ContinuousOptions, ContinuousRun, GatewayConfig, LoopMetricPoint, OnlineServiceConfig,
+    OnlineServiceStats, ProjectSchema, SchemaActor, SchemaApp, SchemaColumn, SchemaTable, ShadowLogConfig,
+    SignedMedia, SubscribeRequest, TelemetryReport,
 };
 
 /// A successful read ends explicitly. Socket closure is always interruption.

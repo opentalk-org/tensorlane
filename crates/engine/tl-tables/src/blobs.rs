@@ -4,7 +4,8 @@ use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use tl_columns::{BlobHint, read_blob_hint, visible_blobs, write_blob_hint};
 use tl_core::{Error, Map, Result, Set, invalid, raw_hash, runtime};
-use tl_objects::check_key;
+use tl_objects::{Payload, check_key};
+use tl_storage::{SlabTier, Storage};
 use tl_types::{BlobExtent, BlobKey, BlobLocation, Extent, RawHash, TableRoot};
 use uuid::Uuid;
 
@@ -164,6 +165,46 @@ impl TableStore {
             blob.origin_idx = here as u16;
         }
         Ok(refs)
+    }
+
+    /// Entries for those descriptors in `array` that `column` refers to.
+    pub async fn find_blobs(&self, table: &TableRoot, column: usize, array: &ArrayRef) -> Result<BlobRefs> {
+        let manifest = &Manifest::open(table)?;
+        let wanted = visible_blobs(array).map(descriptor_key).collect::<Result<Set<_>>>()?;
+        let lookups =
+            wanted.into_iter().map(|key| async move { self.find_blob(manifest, column, &key).await });
+        let found = stream::iter(lookups.collect::<Vec<_>>()).buffer_unordered(64);
+        found.try_filter_map(|found| std::future::ready(Ok(found))).try_collect().await
+    }
+
+    /// Copy blobs to another store, and return their entries there.
+    pub async fn copy_blobs(&self, to: &TableStore, scope: &str, blobs: BlobRefs) -> Result<BlobRefs> {
+        let stored = |location| BlobExtent { origin_idx: 0, scope_id: scope.to_owned(), location };
+        let packed = |blob: &BlobExtent| matches!(blob.location, BlobLocation::Packed { .. });
+        let (medium, large): (Vec<_>, Vec<_>) = blobs.into_iter().partition(|(_, blob)| packed(blob));
+        let mut copied = BlobRefs::new();
+        // Up to 4 MiB each, so a group stays below 64 MiB.
+        for group in medium.chunks(16) {
+            let extents = group.iter().map(|(key, blob)| blob_extent(key, blob, &self.origins));
+            let extents: Vec<_> = extents.collect::<Result<_>>()?;
+            let bodies = self.storage().read_with_tier(&extents, SlabTier::Bypass).await?;
+            let bodies = bodies.into_iter().zip(group).map(|(data, (key, _))| (data, key.blake3)).collect();
+            for ((key, _), (pack_id, place)) in group.iter().zip(pack_bytes(to, scope, bodies).await?) {
+                let location = BlobLocation::Packed { pack_id, offset: place.offset, len: place.len };
+                copied.insert(*key, stored(location));
+            }
+        }
+        let uploads = large.into_iter().map(|(key, blob)| async move {
+            let extent = blob_extent(&key, &blob, &self.origins)?;
+            let object = format!("blobs/{scope}/{}-{}.blob", hex(&key.blake3), key.gen_or_0);
+            // The stream checks the content, and its error discards the upload.
+            let stream = self.storage().read_stream(&extent, None).await?;
+            to.local().put(&object, Payload::Stream { len: extent.len, stream }).await?;
+            Ok::<_, Error>((key, stored(BlobLocation::Standalone { key: object, len: extent.len })))
+        });
+        let uploads = stream::iter(uploads.collect::<Vec<_>>()).buffer_unordered(UPLOADS);
+        copied.extend(uploads.try_collect::<Vec<_>>().await?);
+        Ok(copied)
     }
 
     /// Resolve every descriptor in `array` from `given` or else from the table.

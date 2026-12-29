@@ -7,9 +7,9 @@ use tl_core::{Map, Result, runtime};
 use tl_storage::{SlabTier, TreePage};
 use tl_types::{
     BlobExtent, BlobLocation, Commit, Completion, Extent, OriginId, PackId, PagePtr, RawHash, TableRoot,
+    decode_cbor,
 };
 
-use crate::cbor::decode_cbor;
 use crate::manifest::entry::{ColBlock, RowBlock, blob_extent, decode, parse_blob_key};
 use crate::manifest::{Index, Manifest};
 use crate::store::TableStore;
@@ -81,11 +81,19 @@ impl TableStore {
         self.with_origins(&origins)
     }
 
-    /// Add a commit and its data.
+    /// Add a commit, its data, and what it knows about that.
     pub(crate) async fn reach_commit(&self, id: &str, commit: &Commit, reach: &mut Reach) -> Result<()> {
         reach.objects.insert(commit_key(id));
         let scoped = self.scoped(reach.home, commit);
-        let roots: Vec<_> = tables(&mut commit.clone()).map(|table| table.clone()).collect();
+        let mut roots: Vec<_> = tables(&mut commit.clone()).map(|table| table.clone()).collect();
+        if let Some(extent) = &commit.meta_extent {
+            // The data of another store may be gone or closed to us, and it is not ours to keep.
+            if scoped.place(extent).origin == reach.home {
+                let (mut meta, _) = scoped.read_meta(extent, SlabTier::Bypass).await?;
+                roots.extend(meta.tables_mut().map(|table| table.clone()));
+            }
+            reach.add(scoped.place(extent));
+        }
         scoped.reach_tables(&roots, reach).await
     }
 
@@ -118,12 +126,26 @@ impl TableStore {
         self.reach_pages(queue, reach).await
     }
 
-    /// Add the unit cache tree and everything its entries reuse.
-    pub(crate) async fn reach_cache(&self, root: PagePtr, reach: &mut Reach) -> Result<()> {
-        self.reach_pages(vec![(Tree::Cache, root)], reach).await
+    /// Add the unit cache tree and everything its entries reuse, but for those that are `gone`.
+    pub(crate) async fn reach_cache(
+        &self,
+        root: PagePtr,
+        gone: &HashSet<Bytes>,
+        reach: &mut Reach,
+    ) -> Result<()> {
+        self.walk_pages(vec![(Tree::Cache, root)], gone, reach).await
     }
 
-    async fn reach_pages(&self, mut queue: Vec<(Tree, PagePtr)>, reach: &mut Reach) -> Result<()> {
+    async fn reach_pages(&self, queue: Vec<(Tree, PagePtr)>, reach: &mut Reach) -> Result<()> {
+        self.walk_pages(queue, &HashSet::new(), reach).await
+    }
+
+    async fn walk_pages(
+        &self,
+        mut queue: Vec<(Tree, PagePtr)>,
+        gone: &HashSet<Bytes>,
+        reach: &mut Reach,
+    ) -> Result<()> {
         while !queue.is_empty() {
             let mut batch = queue.split_off(queue.len().saturating_sub(PAGES));
             let mut wanted = Vec::with_capacity(batch.len());
@@ -150,7 +172,10 @@ impl TableStore {
                             self.reach_entry(index, &key, &value, reach)?;
                         }
                     }
-                    (TreePage::Leaf(entries), Tree::Cache) => self.reach_units(entries, reach).await?,
+                    (TreePage::Leaf(entries), Tree::Cache) => {
+                        let kept = entries.into_iter().filter(|(key, _)| !gone.contains(key));
+                        self.reach_units(kept.collect(), reach).await?;
+                    }
                 }
             }
         }
@@ -163,11 +188,15 @@ impl TableStore {
                 extents.into_iter().for_each(|extent| reach.add(extent));
                 continue;
             }
-            let unit: Completion = decode_cbor(&value)?;
-            let tables: Vec<_> = unit.ports.into_iter().map(|port| port.table).collect();
-            Box::pin(self.reach_tables(&tables, reach)).await?;
+            self.reach_unit(decode_cbor(&value)?, reach).await?;
         }
         Ok(())
+    }
+
+    pub(crate) async fn reach_unit(&self, unit: Completion, reach: &mut Reach) -> Result<()> {
+        let tables = unit.ports.into_iter().map(|port| port.table);
+        let tables: Vec<_> = tables.chain(unit.counts.into_values()).chain(unit.routes).collect();
+        Box::pin(self.reach_tables(&tables, reach)).await
     }
 
     /// Whether an origin index means the walked store. A cached unit can name origins that only the commit

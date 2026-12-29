@@ -5,46 +5,9 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::{Float64Type, Int64Type, TimestampMicrosecondType};
 use arrow_array::{Array, ArrayRef};
 use arrow_schema::{DataType, TimeUnit};
-use serde::{Deserialize, Serialize};
+use tl_types::{Stat, Stats};
 
 const MAX_BYTES: usize = 64;
-
-/// Bound of an orderable column. Booleans and timestamps count as integers.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) enum Stat {
-    Int(i64),
-    Float(f64),
-    Bytes(#[serde(serialize_with = "as_bytes")] Vec<u8>),
-}
-
-/// Encode as a byte string even when empty.
-pub(crate) fn as_bytes<S: serde::Serializer>(value: &[u8], to: S) -> Result<S::Ok, S::Error> {
-    to.serialize_bytes(value)
-}
-
-impl Stat {
-    /// Order of values as filters see them, in which -0.0 is below 0.0. `None` for different types.
-    pub fn compare(&self, other: &Self) -> Option<Ordering> {
-        match (self, other) {
-            (Self::Int(a), Self::Int(b)) => Some(a.cmp(b)),
-            (Self::Float(a), Self::Float(b)) => Some(a.total_cmp(b)),
-            (Self::Bytes(a), Self::Bytes(b)) => Some(a.cmp(b)),
-            _ => None,
-        }
-    }
-}
-
-/// Range of the values that are not null. A missing bound says nothing about the values.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub(crate) struct Stats {
-    pub min: Option<Stat>,
-    pub max: Option<Stat>,
-    /// Number of nulls, or an upper bound of it if not `exact`.
-    pub nulls: u64,
-    /// Whether these describe one state of a chunk. Once it was overlaid they cover several, even after a
-    /// rollback, and can no longer prove that every value is null.
-    pub exact: bool,
-}
 
 fn range<T: Copy + PartialOrd>(mut values: impl Iterator<Item = T>) -> Option<(T, T)> {
     let first = values.next()?;

@@ -3,11 +3,9 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tl_core::{Result, invalid, runtime};
 use tl_types::{
-    BlobExtent, BlobKey, BlobLocation, Extent, OriginId, OverlaySlice, PackId, RawHash, VisibilityMask,
+    BlobExtent, BlobKey, BlobLocation, ColumnMeta, Extent, OriginId, OverlaySlice, PackId, RawHash, Stats,
+    VisibilityMask, decode_cbor_compact, encode_cbor_compact,
 };
-
-use crate::cbor::{decode_entry, encode_entry};
-use crate::filter::stats::Stats;
 
 /// Value of the row index at a block number.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +74,23 @@ pub(crate) fn pack_key(scope: &str, pack_id: PackId) -> String {
     format!("packs/{scope}/{pack_id:032x}.pk")
 }
 
+/// Scope and ID of the pack behind a key that `pack_key` made.
+pub(crate) fn parse_pack_key(key: &str) -> Option<(&str, PackId)> {
+    let (scope, name) = key.strip_prefix("packs/")?.split_once('/')?;
+    let id = PackId::from_str_radix(name.strip_suffix(".pk")?, 16).ok()?;
+    (pack_key(scope, id) == key).then_some((scope, id))
+}
+
+/// The scope of the pack that is stored under `key`. `None` for any other object.
+pub fn pack_scope(key: &str) -> Option<&str> {
+    parse_pack_key(key).map(|(scope, _)| scope)
+}
+
+/// Whether an object holds refs, commits or index pages rather than data.
+pub fn is_metadata(key: &str) -> bool {
+    key.starts_with("refs/") || [".mpk", ".cbor"].iter().any(|suffix| key.ends_with(suffix))
+}
+
 pub(crate) fn hex(hash: &RawHash) -> String {
     blake3::Hash::from_bytes(*hash).to_hex().to_string()
 }
@@ -86,6 +101,10 @@ pub(crate) fn origin(origins: &[OriginId], index: u16) -> Result<OriginId> {
 }
 
 impl ColBlock {
+    pub fn meta(&self) -> ColumnMeta {
+        ColumnMeta { col_id: self.col_id, stats: self.stats.clone() }
+    }
+
     pub fn extent(&self, origins: &[OriginId]) -> Result<Extent> {
         Ok(Extent {
             origin: origin(origins, self.origin_idx)?,
@@ -107,9 +126,9 @@ pub(crate) fn blob_extent(key: &BlobKey, blob: &BlobExtent, origins: &[OriginId]
 }
 
 pub(crate) fn encode(value: &impl Serialize) -> Result<Bytes> {
-    Ok(encode_entry(value)?.into())
+    Ok(encode_cbor_compact(value)?.into())
 }
 
 pub(crate) fn decode<T: serde::de::DeserializeOwned>(value: &[u8]) -> Result<T> {
-    decode_entry(value)
+    decode_cbor_compact(value)
 }

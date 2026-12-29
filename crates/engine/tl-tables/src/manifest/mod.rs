@@ -1,6 +1,7 @@
 //! The indexes of one table: maps inside the commit while they fit in 4 KiB, B+Trees after that.
 pub(crate) mod diff;
 pub(crate) mod entry;
+pub(crate) mod rows;
 pub(crate) mod visible;
 
 use std::ops::Range;
@@ -10,10 +11,9 @@ use futures_util::{StreamExt, TryStreamExt, future::try_join_all, stream};
 use serde::{Deserialize, Serialize};
 use tl_core::{Error, Map, Result, invalid, runtime};
 use tl_storage::{SlabTier, Storage, TreeEdit, TreeScans, TreeStream};
-use tl_types::{BlobExtent, PagePtr, TableRoot};
+use tl_types::{BlobExtent, PagePtr, TableRoot, decode_cbor_compact, encode_cbor_compact};
 
 use self::entry::{ColBlock, Header, RowBlock, decode, encode};
-use crate::cbor::{decode_entry, encode_entry};
 use crate::store::TableStore;
 
 const MAX_INLINE: usize = 4 << 10;
@@ -70,7 +70,7 @@ impl Manifest {
     /// A table without any manifest is empty.
     pub fn open(root: &TableRoot) -> Result<Self> {
         match &root.inline_manifest {
-            Some(data) => Ok(Self::Inline(decode_entry(data)?)),
+            Some(data) => Ok(Self::Inline(decode_cbor_compact(data)?)),
             None if root.row_tree_root.is_none() => Ok(Self::Inline(Map::new())),
             None if root.key_tree_root.is_some() != root.key_column.is_some() => {
                 Err(runtime("a table root has a key index without its column"))
@@ -219,7 +219,7 @@ impl Manifest {
     /// Root of the table with `rows` visible rows. Maps that fit stay inside the commit.
     pub async fn seal(self, store: &TableStore, rows: u64) -> Result<TableRoot> {
         if let Self::Inline(maps) = &self {
-            let data = encode_entry(maps)?;
+            let data = encode_cbor_compact(maps)?;
             if data.len() <= MAX_INLINE {
                 return Ok(TableRoot { inline_manifest: Some(data), rows, ..TableRoot::default() });
             }

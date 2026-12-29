@@ -9,6 +9,7 @@ use tl_storage::{Storage, TreeDiffItem, TreeDiffStream};
 use tl_types::{OverlaySlice, PagePtr, RawHash, TableRoot};
 
 use super::entry::{ColBlock, RowBlock, decode};
+use super::visible::positions;
 use super::{Index, Manifest, rebase, tree};
 use crate::TableDiffSummary;
 use crate::store::TableStore;
@@ -101,12 +102,29 @@ impl TableStore {
             if item.key.is_empty() {
                 continue;
             }
-            let (Some(left), Some(right)) = (&item.left, &item.right) else {
-                summary.added_blocks += u64::from(item.left.is_none());
-                summary.removed_blocks += u64::from(item.right.is_none());
-                continue;
+            let side = |data: &Option<Bytes>| data.as_ref().map(|data| decode::<RowBlock>(data)).transpose();
+            let (left, right) = (side(&item.left)?, side(&item.right)?);
+            let shown = |side: &Option<RowBlock>| match side {
+                Some(row) => positions(&row.visibility, row.rows)
+                    .map(|rows| rows.unwrap_or_else(|| (0..row.rows).collect())),
+                None => Ok(Vec::new()),
             };
-            let (left, right): (RowBlock, RowBlock) = (decode(left)?, decode(right)?);
+            if left.as_ref().map(|row| &row.visibility) != right.as_ref().map(|row| &row.visibility) {
+                let (left, right) = (shown(&left)?, shown(&right)?);
+                let only = |a: &[u64], b: &[u64]| {
+                    a.iter().filter(|row| b.binary_search(row).is_err()).count() as u64
+                };
+                summary.added_rows += only(&right, &left);
+                summary.removed_rows += only(&left, &right);
+            }
+            let (left, right) = match (left, right) {
+                (Some(left), Some(right)) => (left, right),
+                (left, right) => {
+                    summary.added_blocks += u64::from(left.is_none());
+                    summary.removed_blocks += u64::from(right.is_none());
+                    continue;
+                }
+            };
             if left.visibility != right.visibility || left.rows != right.rows {
                 // Rows left or came back, which every column shows.
                 changed.extend(&columns);

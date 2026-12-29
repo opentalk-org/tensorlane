@@ -178,3 +178,40 @@ async fn a_lost_run_is_salvaged_over_an_old_failure() {
     gc(store, GcMode::Manual).await;
     assert!(store.read_commit(0, &partial).await.unwrap().is_some());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unused_cached_results_expire_before_their_data_goes() {
+    let Fixture { objects, store, .. } = &fixture(0);
+    let refs = &ObjectRefs::new(objects.clone());
+    let (used, unused) = (table(store, "used").await, table(store, "unused").await);
+    publish(store, objects, "main", commit([(target("t"), used.clone())], "r")).await;
+    let edit = |name: &str, table: &TableRoot| {
+        let port = PortCompletion { port: "out".into(), rows: table.rows, table: table.clone() };
+        let unit = Completion { ports: vec![port], ..Completion::default() };
+        TreeEdit { key: name.into(), value: Some(encode_cbor(&unit).unwrap().into()) }
+    };
+    let edits = [edit("unused", &unused), edit("used", &used)];
+    let root = store.storage().tree_update(None, &edits).await.unwrap();
+    set(refs, RefKeys::cache_units(), Some(&CacheRef { root })).await;
+    let units = async || {
+        let body = refs.get(RefKeys::cache_units()).await.unwrap().body.unwrap();
+        let root = tl_tables::decode_cbor::<CacheRef>(&body).unwrap().root;
+        let names: [(_, &[u8]); 2] = [(root, b"unused"), (root, b"used")];
+        let found = store.storage().tree_get_batch(&names, Default::default()).await.unwrap().into_iter();
+        let expired = |unit: tl_core::Result<Completion>| unit.unwrap().expired_ms.is_some();
+        found.map(|unit| unit.map(|unit| expired(tl_tables::decode_cbor(&unit)))).collect::<Vec<_>>()
+    };
+    objects.wait(2 * HOUR);
+    gc(store, GcMode::Manual).await;
+    assert_eq!(units().await, [Some(false), Some(false)], "only a full collection evicts");
+    gc(store, GcMode::Full).await;
+    assert_eq!(units().await, [Some(true), Some(false)]);
+    gc(store, GcMode::Full).await;
+    assert_eq!(pairs(store, &unused).await.len(), 50, "a run may still publish what it found before");
+    objects.wait(2 * HOUR);
+    assert!(gc(store, GcMode::Full).await.deleted_objects > 0);
+    assert_eq!(units().await, [None, Some(false)]);
+    assert_eq!(pairs(store, &used).await.len(), 50);
+    let packs = objects.keys("packs/").await;
+    assert_eq!(packs.len(), 1, "{packs:?}");
+}

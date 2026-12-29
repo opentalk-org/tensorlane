@@ -12,7 +12,7 @@ use tl_core::{Error, Result, invalid, runtime};
 use tl_objects::{Objects, check_key, check_prefix};
 use tl_types::CasToken;
 
-use crate::{RefListEntry, RefState, Refs};
+use crate::{RefListEntry, RefState, Refs, commits};
 
 /// `COLLATE "C"` gives the primary key the byte order that `ObjectRefs` lists in.
 const TABLES: [&str; 3] = [
@@ -27,13 +27,14 @@ const SCHEMA_LOCK: &str = "SELECT pg_advisory_xact_lock(7809911821902049652)";
 const FENCE_ROW: &str = "INSERT INTO refs (key, gen, updated_ms, body) VALUES ('refs/_migrated_to', 0, 0, NULL) ON CONFLICT DO NOTHING";
 
 const GET: &str = "SELECT gen, body FROM refs WHERE key = $1 AND gen > 0";
-/// Both writes take `(key, body, next generation[, expected generation])` and return `(fenced, written)`.
+/// Both writes take `(key, body, next generation, whether the fence does not apply[, expected generation])` and
+/// return `(fenced, written)`.
 ///
 /// Reading the fence without a lock would let a write whose snapshot predates the cutover commit after
 /// the cutover has copied the refs. The shared lock orders the two: setting the fence waits for writes in
 /// progress, and a later write sees the row as the cutover left it. The fence itself stays writable.
 const CREATE: &str = "WITH fence AS MATERIALIZED (\
-        SELECT body IS NOT NULL AS up FROM refs WHERE key = 'refs/_migrated_to' AND key <> $1 FOR SHARE), \
+        SELECT body IS NOT NULL AND NOT $4 AS up FROM refs WHERE key = 'refs/_migrated_to' AND key <> $1 FOR SHARE), \
     written AS (INSERT INTO refs AS ref (key, gen, updated_ms, body) \
         SELECT $1, $3, (extract(epoch FROM clock_timestamp()) * 1000)::bigint, $2 \
         WHERE NOT EXISTS (SELECT FROM fence WHERE up) \
@@ -41,16 +42,18 @@ const CREATE: &str = "WITH fence AS MATERIALIZED (\
             body = EXCLUDED.body WHERE ref.gen = 0 RETURNING 1) \
     SELECT EXISTS (SELECT FROM fence WHERE up), EXISTS (SELECT FROM written)";
 const UPDATE: &str = "WITH fence AS MATERIALIZED (\
-        SELECT body IS NOT NULL AS up FROM refs WHERE key = 'refs/_migrated_to' AND key <> $1 FOR SHARE), \
+        SELECT body IS NOT NULL AND NOT $4 AS up FROM refs WHERE key = 'refs/_migrated_to' AND key <> $1 FOR SHARE), \
     written AS (UPDATE refs SET gen = $3, \
         updated_ms = (extract(epoch FROM clock_timestamp()) * 1000)::bigint, body = $2 \
-        WHERE key = $1 AND gen = $4 AND NOT EXISTS (SELECT FROM fence WHERE up) RETURNING 1) \
+        WHERE key = $1 AND gen = $5 AND NOT EXISTS (SELECT FROM fence WHERE up) RETURNING 1) \
     SELECT EXISTS (SELECT FROM fence WHERE up), EXISTS (SELECT FROM written)";
 /// Two statements, since a bound that may be null would keep the shared plan from using it.
 const LIST: &str = "SELECT key, gen, body, updated_ms FROM refs \
     WHERE key >= $1 AND key > $2 AND body IS NOT NULL ORDER BY key LIMIT $3";
 const LIST_BELOW: &str = "SELECT key, gen, body, updated_ms FROM refs \
     WHERE key >= $1 AND key > $2 AND key < $4 AND body IS NOT NULL ORDER BY key LIMIT $3";
+const VERSIONS: &str =
+    "SELECT key, gen, body, updated_ms FROM refs WHERE key > $1 AND gen > 0 ORDER BY key LIMIT $2";
 const KV_GET: &str = "SELECT key, val FROM kv_cache WHERE key = ANY($1)";
 const KV_PUT: &str = "INSERT INTO kv_cache (key, val, updated_ms) \
     SELECT key, val, (extract(epoch FROM clock_timestamp()) * 1000)::bigint \
@@ -112,19 +115,18 @@ fn state(generation: i64, body: Option<Vec<u8>>) -> Result<RefState> {
     })
 }
 
-fn commit_key(hash: &str) -> Result<String> {
-    if hash.is_empty() || !hash.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
-        return Err(invalid("commit hash must be lowercase hexadecimal"));
-    }
-    Ok(format!("commits/{hash}.cbor"))
+/// Key, generation, body and time of the last change.
+type Row = (String, i64, Option<Vec<u8>>, i64);
+
+fn entry((key, generation, body, updated_ms): Row) -> Result<RefListEntry> {
+    let modified_ms = u64::try_from(updated_ms).map_err(runtime)?;
+    Ok(RefListEntry { key, state: state(generation, body)?, modified_ms })
 }
 
-fn same_commit(hash: &str, stored: Option<&[u8]>, cbor: &[u8]) -> Result<()> {
-    match stored {
-        Some(stored) if stored == cbor => Ok(()),
-        Some(_) => Err(runtime(format!("commit {hash} is already stored with different content"))),
-        None => Err(runtime(format!("commit {hash} disappeared while it was written"))),
-    }
+/// A generation as Postgres stores it.
+fn column(key: &str, generation: u64) -> Result<i64> {
+    i64::try_from(generation)
+        .map_err(|_| invalid(format!("{key}: generation {generation} exceeds the Postgres range")))
 }
 
 impl PostgresRefs {
@@ -143,69 +145,71 @@ impl PostgresRefs {
         Ok(Self { pool, objects })
     }
 
-    /// Like `cas`, but writes `generation` itself, for example to copy a ref from another backend.
-    /// Returns `false` unless it exceeds the current one, so generations never regress.
-    pub async fn cas_generation(
+    /// `cas` for the migration that fills this backend while its fence stops everybody else. It writes
+    /// `generation` itself, and returns `false` unless that exceeds the current one, so generations never
+    /// regress.
+    pub async fn migrate_in(
         &self,
         key: &str,
         expected: Option<&CasToken>,
         value: Option<Bytes>,
         generation: u64,
     ) -> Result<bool> {
-        let generation = i64::try_from(generation)
-            .map_err(|_| invalid(format!("{key}: generation {generation} exceeds the Postgres range")))?;
-        self.write(key, expected, value, Some(generation)).await
+        let generation = column(key, generation)?;
+        Ok(self.write(key, expected, value, Some(generation), true).await?.is_some())
     }
 
-    /// Fails with `PlanStale` once a cutover has fenced this backend.
+    /// Fails with `PlanStale` once a cutover has fenced this backend, unless this is the `migration` itself.
     async fn write(
         &self,
         key: &str,
         expected: Option<&CasToken>,
         body: Option<Bytes>,
         explicit: Option<i64>,
-    ) -> Result<bool> {
+        migration: bool,
+    ) -> Result<Option<CasToken>> {
         check_key(key)?;
         let current = match expected {
             Some(token) => match token_generation(token) {
                 Some(generation) => generation,
-                None => return Ok(false),
+                None => return Ok(None),
             },
             None => 0,
         };
         let next = current.checked_add(1).ok_or_else(|| runtime(format!("{key}: generation overflow")))?;
         let generation = explicit.unwrap_or(next);
         if generation < next {
-            return Ok(false);
+            return Ok(None);
         }
         let statement = if expected.is_some() { UPDATE } else { CREATE };
         let query = sqlx::query_as::<_, (bool, bool)>(statement).bind(key).bind(body.as_deref());
-        let query = query.bind(generation);
+        let query = query.bind(generation).bind(migration);
         let query = if expected.is_some() { query.bind(current) } else { query };
         let (fenced, written) = query.fetch_one(&self.pool).await.map_err(runtime)?;
-        if fenced { Err(Error::PlanStale) } else { Ok(written) }
+        if fenced { Err(Error::PlanStale) } else { Ok(written.then(|| token(generation))) }
     }
 
     /// Store a content-addressed commit in both the table and `commits/<hash>.cbor`, so the bucket stays
     /// restorable without the database. The conditional object write also makes earlier local payloads
     /// durable before a ref can name this commit. Fails if either holds other bytes under `hash`.
     pub async fn put_commit(&self, hash: &str, cbor: Bytes) -> Result<()> {
-        let key = commit_key(hash)?;
+        commits::key(hash)?;
         let row = async {
             let insert = sqlx::query(COMMIT_PUT).bind(hash).bind(&cbor[..]).execute(&self.pool);
             if insert.await.map_err(runtime)?.rows_affected() == 1 {
                 return Ok(());
             }
-            same_commit(hash, self.commit_row(hash).await?.as_deref(), &cbor)
+            commits::same(hash, self.commit_row(hash).await?.as_deref(), &cbor)
         };
-        let object = async {
-            if self.objects.put_if_absent(&key, cbor.clone()).await?.is_some() {
-                return Ok(());
-            }
-            let stored = self.objects.get(&key).await?;
-            same_commit(hash, stored.as_ref().map(|(stored, _)| &stored[..]), &cbor)
-        };
+        let object = commits::put(&*self.objects, hash, cbor.clone());
         futures_util::future::try_join(row, object).await.map(drop)
+    }
+
+    /// Refs in key order, tombstones too, whose generations a migration has to keep.
+    pub async fn versions(&self, after: Option<&str>, limit: usize) -> Result<Vec<RefListEntry>> {
+        let query = sqlx::query_as::<_, Row>(VERSIONS).bind(after.unwrap_or_default());
+        let query = query.bind(i64::try_from(limit).unwrap_or(i64::MAX));
+        query.fetch_all(&self.pool).await.map_err(runtime)?.into_iter().map(entry).collect()
     }
 
     async fn commit_row(&self, hash: &str) -> Result<Option<Vec<u8>>> {
@@ -214,10 +218,10 @@ impl PostgresRefs {
 
     /// Read a commit, falling back to the object for history from before a cutover to Postgres.
     pub async fn get_commit(&self, hash: &str) -> Result<Option<Bytes>> {
-        let key = commit_key(hash)?;
+        commits::key(hash)?;
         match self.commit_row(hash).await? {
             Some(cbor) => Ok(Some(cbor.into())),
-            None => Ok(self.objects.get(&key).await?.map(|(cbor, _)| cbor)),
+            None => commits::get(&*self.objects, hash).await,
         }
     }
 }
@@ -233,8 +237,13 @@ impl Refs for PostgresRefs {
         }
     }
 
-    async fn cas(&self, key: &str, expected: Option<&CasToken>, value: Option<Bytes>) -> Result<bool> {
-        self.write(key, expected, value, None).await
+    async fn swap(
+        &self,
+        key: &str,
+        expected: Option<&CasToken>,
+        value: Option<Bytes>,
+    ) -> Result<Option<CasToken>> {
+        self.write(key, expected, value, None, false).await
     }
 
     async fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<Vec<RefListEntry>> {
@@ -244,17 +253,12 @@ impl Refs for PostgresRefs {
         }
         let upper = upper_bound(prefix);
         let statement = if upper.is_some() { LIST_BELOW } else { LIST };
-        let query = sqlx::query_as::<_, (String, i64, Option<Vec<u8>>, i64)>(statement)
+        let query = sqlx::query_as::<_, Row>(statement)
             .bind(prefix)
             .bind(after.unwrap_or_default())
             .bind(i64::try_from(limit).unwrap_or(i64::MAX));
         let query = if let Some(upper) = upper { query.bind(upper) } else { query };
-        let rows = query.fetch_all(&self.pool).await.map_err(runtime)?;
-        let entry = |(key, generation, body, updated_ms)| {
-            let modified_ms = u64::try_from(updated_ms).map_err(runtime)?;
-            Ok(RefListEntry { key, state: state(generation, body)?, modified_ms })
-        };
-        rows.into_iter().map(entry).collect()
+        query.fetch_all(&self.pool).await.map_err(runtime)?.into_iter().map(entry).collect()
     }
 
     async fn batch_get(&self, keys: &[&str]) -> Result<Vec<Option<Bytes>>> {
@@ -308,12 +312,6 @@ mod tests {
         }
         let foreign = CasToken { provider_gen: Some("42".into()), ..token(42) };
         assert_eq!(token_generation(&foreign), None);
-    }
-
-    #[test]
-    fn commits_are_named_by_lowercase_hash_only() {
-        assert_eq!(commit_key("0af").unwrap(), "commits/0af.cbor");
-        assert!(["0aF", "../x", ""].iter().all(|hash| commit_key(hash).is_err()));
     }
 
     #[test]

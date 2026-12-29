@@ -8,7 +8,7 @@ use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -41,7 +41,8 @@ pub struct LocalObjects(Arc<Disk>);
 
 struct Disk {
     root: Root,
-    staging: Dir,
+    /// `None` if the files belong to somebody else, and nothing may be written.
+    staging: Option<Dir>,
     lock_dir: PathBuf,
     unsynced: Mutex<Unsynced>,
     /// Held for a whole sync so that a second commit waits for payloads the first one is syncing.
@@ -60,9 +61,17 @@ impl LocalObjects {
         fs::create_dir_all(&lock_dir).map_err(|e| io_error("lock directory", e))?;
         let root = Root::open(&root).map_err(|e| io_error("store root", e))?;
         let staging = root.create_dir(STAGING).map_err(|e| io_error(STAGING, e))?;
+        let staging = Some(staging);
         let disk = Disk { root, staging, lock_dir, unsynced: Mutex::default(), syncing: Mutex::default() };
         disk.sweep_staging().map_err(|e| io_error(STAGING, e))?;
         Ok(Self(Arc::new(disk)))
+    }
+
+    /// Existing files that this handle can only read. Nothing is created next to them.
+    pub fn read_only(root: &Path) -> Result<Self> {
+        let root = Root::open(root).map_err(|e| io_error("input files", e))?;
+        let (lock_dir, unsynced, syncing) = (PathBuf::new(), Mutex::default(), Mutex::default());
+        Ok(Self(Arc::new(Disk { root, staging: None, lock_dir, unsynced, syncing })))
     }
 
     /// Make every completed `put` and delete of this handle durable. Conditional writes do this first, so a ref or

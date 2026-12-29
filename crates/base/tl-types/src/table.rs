@@ -1,10 +1,14 @@
 use serde::{Deserialize, Serialize};
 use tl_core::{Hash, Map};
-use tl_graph::{LineageId, NodeId, PortId, Schema, TargetPort};
+use tl_graph::{NodeId, PortId, Schema, TargetPort};
 use tl_run::{CommitId, GitRun, RunId};
 
+use crate::answers::Answers;
 use crate::exec::LoopCheckpoint;
 use crate::storage::{CasToken, Extent, OriginId, OriginStore, PagePtr, bytes, optional_bytes};
+
+/// Executable hash to the executable whose results it continues.
+pub type KeepMap = Map<Hash, Hash>;
 
 /// Ordered map key identifying a logical `(node, port)` table target.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -25,17 +29,6 @@ impl From<&TargetPort> for TargetKey {
     fn from(target: &TargetPort) -> Self {
         Self { node: target.node.clone(), port: target.port.clone() }
     }
-}
-
-/// Logical handle carried during planning and cache validation.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TableHandle {
-    pub lineage: LineageId,
-    pub domain: Hash,
-    pub row_ids: Hash,
-    pub col_hashes: Map<usize, Hash>,
-    pub rows: u64,
 }
 
 /// Per-block row visibility mask (`Bitmap` for `>= 5%` live, `Sparse` for `< 5%`).
@@ -90,6 +83,8 @@ pub struct TableRoot {
 #[serde(deny_unknown_fields)]
 pub struct AutoDropRecord {
     pub node: NodeId,
+    /// The dropped executable. A retry repeats the drop only for the same code.
+    pub op_hash: Hash,
     pub port: PortId,
     pub reason: String,
     pub estimated_bytes: u64,
@@ -128,7 +123,13 @@ pub struct Commit {
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub schemas: Map<TargetKey, Schema>,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
-    pub keep_map: Map<NodeId, NodeId>,
+    pub keep_map: KeepMap,
+    /// Whose answers the result of each node shows, where a REFRESH left marks.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub answers: Map<NodeId, Answers>,
+    /// The newest marks of each refreshed executable, for its calls without an earlier result here.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub op_answers: Map<Hash, Vec<Hash>>,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub loop_checkpoints: Map<NodeId, Vec<LoopCheckpoint>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -137,6 +138,9 @@ pub struct Commit {
     pub inbox_watermarks: Vec<InboxWatermark>,
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub sys_tables: Map<String, TableRoot>,
+    /// The `CommitMeta` of this commit. Origin 0 is the first entry of `origin_table`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta_extent: Option<Extent>,
     pub created_ms: u64,
 }
 

@@ -1,5 +1,6 @@
 //! Collection of unreachable objects of the local store. Ages come from the store's own clock, and nothing
 //! younger than the grace period is touched, so a run in progress never loses what it has uploaded.
+mod cache;
 mod compact;
 mod roots;
 
@@ -17,9 +18,15 @@ const PAGE: usize = 1000;
 /// Longest time a run may take between storing an object and recording it in a ref that collection reads.
 const MAX_UPLOAD_TTL_MS: u64 = 30 * 60 * 1000;
 /// Prefixes of immutable objects. Commits go first, so that none outlives its data.
-const SWEPT: [&str; 7] = ["commits/", "inbox/", "manifests/", "packs/", "blobs/", "git/packs/", "shared/"];
+const SWEPT: [&str; 7] = ["commits/", "inbox/", "manifests/", "packs/", "blobs/", GIT_PACKS, "shared/"];
+const GIT_PACKS: &str = "git/packs/";
 /// Refs whose names are never used again, so that nobody can write one while it is deleted.
 const UNIQUE_REFS: [&str; 4] = ["refs/runs/", "refs/failed/", "refs/pins/", "refs/git/"];
+
+/// Keys of the Git pack with this hash and of its index.
+pub fn git_pack_keys(hash: &str) -> [String; 2] {
+    ["pack", "idx"].map(|kind| format!("{GIT_PACKS}{hash}.{kind}"))
+}
 
 /// One collection.
 struct Run<'a> {
@@ -155,7 +162,7 @@ impl Marks {
         if let Some(name) = key.strip_prefix("blobs/").and_then(|key| key.rsplit('/').next()) {
             return name.split_once('-').is_some_and(|(hash, _)| self.pending_blobs.contains(hash));
         }
-        if let Some(name) = key.strip_prefix("git/packs/") {
+        if let Some(name) = key.strip_prefix(GIT_PACKS) {
             return name.rsplit_once('.').is_some_and(|(pack, _)| self.git_packs.contains(pack));
         }
         false
