@@ -9,10 +9,11 @@ use tl_types::{
 };
 
 use super::Run;
-use super::origins::answer;
+use super::follow::align::pick;
+use super::follow::origins::answer;
 use super::refresh::original;
 use super::stage::{Mode, StageTask};
-use super::units::{Assignment, Job, driver, sources, split};
+use super::units::{Assignment, Job, driver, follows, sources, split};
 use crate::plan::{Prepared, SCOPE, port};
 use crate::rows::read_bytes;
 use crate::seams::UnitInput;
@@ -36,6 +37,7 @@ impl Run {
             origins,
             persist,
             labels: None,
+            picked: None,
         };
         if let Some((root, schema, origins)) = self.prepared.given.pinned.get(&target.node) {
             return Some(input(root.clone(), schema.clone(), origins.clone(), PersistMode::Stored));
@@ -86,6 +88,8 @@ impl Run {
         let named = self.repeatable(index) && plan.unit_key(index)?.is_some();
         // Not the key itself, which differs between a run and its retry.
         let version = named.then(|| resolved.snapshot_hash.clone());
+        let earlier = self.request.retry.as_ref().and_then(|retry| retry.unkept.get(&id));
+        let earlier = earlier.filter(|(op_hash, _)| *op_hash == op.op_hash).map(|(_, unkept)| unkept.clone());
         Ok(StageTask {
             index,
             job,
@@ -96,8 +100,10 @@ impl Run {
             scope,
             journal,
             questions: self.questions(&op)?,
+            filters: self.filters(&op)?,
             before: self.before.clone(),
             version,
+            earlier,
             delivered: None,
             kept: Map::new(),
         })
@@ -129,8 +135,13 @@ impl Run {
             }
             _ => None,
         };
+        let declared = op.secret_names();
+        let secrets = self.secrets.iter().filter(|(name, _)| declared.contains(name.as_str()));
+        let secrets = secrets.map(|(name, grant)| (name.clone(), grant.clone())).collect();
+        let emitted = follows(&op).then(|| self.emitted(&op));
         Ok(Job {
             engine: self.engine.clone(),
+            secrets: Arc::new(secrets),
             run_id: self.id.clone(),
             stage: format!("{index}"),
             key,
@@ -143,8 +154,10 @@ impl Run {
                 work,
                 scope: if durable { SCOPE.to_owned() } else { self.staging.clone() },
                 inputs,
+                picks: Map::new(),
                 file_version,
                 actor_state: None,
+                emitted,
             },
             stop: self.stop.clone(),
         })
@@ -172,7 +185,7 @@ impl Run {
         work.mask = MaskSpec::None;
         let filter = std::mem::take(&mut work.row_filter);
         let earlier = self.results.get(&op.id);
-        if let Some((saved, omitted)) = self.saved(&op.id) {
+        if let Some((saved, omitted)) = self.saved(&op.id)? {
             if matches!(filter, RowFilter::Map(_)) {
                 work.row_filter = filter;
             }
@@ -191,10 +204,7 @@ impl Run {
                     earlier.filter(|node| node.result.proof.dependencies == *same && node.is_stored());
                 let Some(earlier) = earlier else { return Ok(Mode::Whole { original: None }) };
                 let whole = |action: &SliceAction| matches!(action, SliceAction::Whole { undo: false });
-                if plan.whole_call(index)
-                    || actions.last().is_some_and(whole)
-                    || driver(op).is_none() && !op.one_row_scope()
-                {
+                if plan.whole_call(index) || actions.last().is_some_and(whole) {
                     let original = original(&self.engine.stores().tables(), earlier)?;
                     return Ok(Mode::Whole { original: Some(Box::new(original)) });
                 }
@@ -205,11 +215,12 @@ impl Run {
 }
 
 impl StageTask {
-    /// Read what the units have to know besides their inputs: the state that an actor call continues, and where
-    /// rows come from.
+    /// Read what the units have to know besides their inputs: the state that an actor call continues, where
+    /// rows come from, and which of them belong together.
     pub(super) async fn prepare(&mut self) -> Result<()> {
         let questions = std::mem::take(&mut self.questions);
         answer(&self.job.engine, &self.before, questions, &mut self.job.assignment).await?;
+        pick(&mut self.job, &self.before, std::mem::take(&mut self.filters)).await?;
         if let Some(root) = &self.journal {
             let journal = read_bytes(&self.job.engine.stores().tables(), root).await?;
             self.job.assignment.actor_state = last_state(&journal);

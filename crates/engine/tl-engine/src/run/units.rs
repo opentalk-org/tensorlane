@@ -1,24 +1,27 @@
 //! One stage as units, and running them here.
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use tl_core::{Error, Hash, Map, Result, Set, digest, invalid, runtime};
 use tl_exec::UnitRef;
-use tl_graph::{InputOrder, InvocationScope, OpKind, OpNode, PersistMode};
+use tl_graph::{Arg, Delivery, InputOrder, InvocationScope, OpKind, OpNode, OutputDelivery, PersistMode};
 use tl_run::RunId;
 use tl_types::{
-    CasToken, PackReceipt, RowFilter, StageWork, TargetKey, UnitKey, WorkKind, WorkUnit, WorkVolume,
+    CasToken, Emitted, LogLine, PackReceipt, RowFilter, StageWork, TargetKey, UnitKey, WorkKind, WorkUnit,
+    WorkVolume,
 };
 use tokio::sync::watch;
 
+use super::follow::align::{side_by_side, within};
+use super::follow::moves::Span;
 use crate::engine::LocalEngine;
-use crate::seams::{UnitInput, UnitRequest};
+use crate::seams::{SecretGrants, UnitInput, UnitLogs, UnitRequest};
 
 /// Rows below which splitting costs more than it gains, and the most units of a stage.
-const UNIT_ROWS: u64 = 4096;
+pub(crate) const UNIT_ROWS: u64 = 4096;
 const MAX_UNITS: u64 = 1024;
 
 /// Everything about a stage but the numbers of its units. A peer gets it as one stored value.
@@ -28,8 +31,13 @@ pub(crate) struct Assignment {
     pub work: StageWork,
     pub scope: String,
     pub inputs: Map<TargetKey, UnitInput>,
+    /// Rows of inputs that belong to the driving rows, where those are only some of them.
+    pub picks: Map<TargetKey, Vec<Span>>,
     pub file_version: Option<CasToken>,
     pub actor_state: Option<Vec<u8>>,
+    /// What earlier runs left of the only call of the stage. See `follows`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emitted: Option<Emitted>,
     /// Driving rows of each unit. Without any, the only unit reads its inputs whole.
     pub splits: Vec<Range<u64>>,
 }
@@ -41,9 +49,11 @@ pub(crate) struct Job {
     pub stage: String,
     pub key: Hash,
     pub persist: PersistMode,
-    /// The only rows to compute, in order.
+    /// The only rows to compute, in order. See `choose`.
     pub selected: Option<Vec<u64>>,
     pub assignment: Assignment,
+    /// What the operation declares. It never becomes part of the assignment, which is stored.
+    pub secrets: Arc<SecretGrants>,
     pub stop: watch::Receiver<bool>,
 }
 
@@ -60,6 +70,30 @@ pub(crate) struct UnitRun {
     /// Seconds that it ran and that it waited for a slot, where this process measured them.
     pub worker_s: Option<f64>,
     pub wait_s: Option<f64>,
+    /// What the calls wrote.
+    pub logs: Vec<LogLine>,
+    /// What a call left that failed.
+    pub emitted: Option<Emitted>,
+}
+
+pub(crate) fn take(logs: &UnitLogs) -> Vec<LogLine> {
+    std::mem::take(&mut *logs.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// Whether an error is about more than the calls that it stopped. A refused call can be made by somebody else.
+pub(crate) fn fatal(error: &Error) -> bool {
+    !matches!(error, Error::Call(_) | Error::PermissionDenied(_))
+}
+
+/// Whether a stage is one call that takes or delivers rows one by one, so that a retry can be held to what the
+/// failed call did. Nothing is written down of secrets.
+pub(crate) fn follows(op: &OpNode) -> bool {
+    let OpKind::Compute { call, .. } = &op.kind else { return false };
+    let once = matches!(call.scope, InvocationScope::Once | InvocationScope::Global);
+    let takes = |arg: &Arg| matches!(arg, Arg::Input { delivery: Delivery::Iterator, .. });
+    once && op.actors.is_empty()
+        && op.secret_names().is_empty()
+        && (call.output == OutputDelivery::Iterator || call.args.values().any(takes))
 }
 
 /// The table whose rows are the calls of an operation, if each call has one.
@@ -72,13 +106,16 @@ pub(crate) fn driver(op: &OpNode) -> Option<TargetKey> {
     op.inputs.get(slot).map(|input| TargetKey::from(input.target()))
 }
 
-/// Cut the driving rows into units. Only maps can be cut, and only if nothing else reads the same table whole.
+/// Cut the driving rows into units. Only maps can be cut, and only if nothing else reads the same tables whole.
 pub(crate) fn split(op: &OpNode, work: &StageWork, rows: u64) -> Vec<Range<u64>> {
     let whole = || std::iter::once(0..rows).collect();
     let OpKind::Compute { call, .. } = &op.kind else { return Vec::new() };
-    let Some(target) = driver(op) else { return Vec::new() };
+    if driver(op).is_none() {
+        return Vec::new();
+    }
+    let cut = side_by_side(op);
     let side = |(slot, input): (&String, &tl_graph::InputRef)| {
-        op.side_slot(slot) && TargetKey::from(input.target()) == target
+        op.side_slot(slot) && cut.contains(&TargetKey::from(input.target()))
     };
     let together = !op.actors.is_empty() || call.order != InputOrder::Input;
     if together || !matches!(work.row_filter, RowFilter::All) || op.inputs.iter().any(side) {
@@ -95,12 +132,28 @@ impl Assignment {
     pub fn request(&self, unit: WorkUnit) -> Result<UnitRequest> {
         let rows = self.rows(unit.partition)?;
         let mut request = self.whole(unit);
+        for (target, spans) in &self.picks {
+            let input = request.inputs.get_mut(target).ok_or_else(|| invalid("a picked row has no table"))?;
+            let picked = within(spans, &rows.clone().unwrap_or(0..u64::MAX));
+            // An argument that all calls share still needs the whole table.
+            let shared = self.operation.inputs.iter().any(|(slot, input)| {
+                self.operation.side_slot(slot) && TargetKey::from(input.target()) == *target
+            });
+            if !shared {
+                let ends = picked.first().zip(picked.last());
+                input.rows = Some(ends.map_or(0..0, |(first, last)| first.start..last.end));
+            }
+            input.picked = Some(picked);
+        }
         if let Some(rows) = rows {
             let target = driver(&self.operation).ok_or_else(|| invalid("this stage has no driving rows"))?;
-            let input =
-                request.inputs.get_mut(&target).ok_or_else(|| invalid("the driving rows are missing"))?;
             let len = rows.end - rows.start;
-            input.rows = Some(rows);
+            let mut cut = side_by_side(&self.operation);
+            cut.insert(target);
+            for target in cut.iter().filter(|target| !self.picks.contains_key(*target)) {
+                let input = request.inputs.get_mut(target);
+                input.ok_or_else(|| invalid("the driving rows are missing"))?.rows = Some(rows.clone());
+            }
             let key = digest("unit-part", [self.work.canonical_op_hash.as_str(), &request.unit.unit_key.0]);
             request.work.work = WorkKind::Chunk { key, rows: len };
             request.work.volume = WorkVolume::Exact { chunks: 1, rows_upper_bound: len };
@@ -118,6 +171,9 @@ impl Assignment {
             inputs: self.inputs.clone(),
             file_version: self.file_version.clone(),
             actor_state: self.actor_state.clone(),
+            secrets: Arc::default(),
+            logs: UnitLogs::default(),
+            evidence: self.emitted.clone().map(|emitted| Arc::new(Mutex::new(emitted))),
         }
     }
 
@@ -131,18 +187,33 @@ impl Assignment {
 }
 
 impl Job {
+    /// Compute only `rows` of all `calls`. A query of several tables computes the others as well.
+    pub fn choose(&mut self, rows: Vec<u64>, calls: u64) {
+        let Assignment { operation, splits, .. } = &mut self.assignment;
+        let tables: Set<_> = operation
+            .inputs
+            .keys()
+            .map(|slot| slot.split_once('.').map_or(&**slot, |(table, _)| table))
+            .collect();
+        if splits.is_empty() && driver(operation).is_some() && tables.len() == 1 {
+            // Only a unit with driving rows can leave some of them out.
+            splits.push(0..calls);
+        }
+        self.selected = Some(rows);
+    }
+
     /// The units of this stage. One without selected rows is left out.
     pub fn units(&self) -> Vec<WorkUnit> {
         let count = self.assignment.splits.len().max(1);
         let units = (0..count).filter_map(|i| {
             let selected = match (&self.selected, self.assignment.splits.get(i)) {
                 (Some(rows), Some(split)) => {
-                    let own = |row: &&u64| split.contains(row);
-                    let own: Vec<_> = rows.iter().filter(own).copied().collect();
+                    let place = |end: u64| rows.partition_point(|row| *row < end);
+                    let own = &rows[place(split.start)..place(split.end)];
                     if own.is_empty() {
                         return None;
                     }
-                    Some(own)
+                    Some(own.to_vec())
                 }
                 _ => None,
             };
@@ -170,6 +241,16 @@ impl Job {
         digest("call-v1", [self.key.as_str(), part.key()])
     }
 
+    /// What runs a unit in this process, with the values that the operation declares.
+    pub fn request(&self, unit: WorkUnit) -> Result<UnitRequest> {
+        Ok(UnitRequest { secrets: self.secrets.clone(), ..self.assignment.request(unit)? })
+    }
+
+    /// The same for a unit that gets its driving rows from the stage before it.
+    pub fn streamed(&self, unit: WorkUnit) -> UnitRequest {
+        UnitRequest { secrets: self.secrets.clone(), ..self.assignment.whole(unit) }
+    }
+
     /// Run all units in this process. A unit that fails does not stop the others.
     pub async fn run_here(&self) -> Result<Vec<UnitRun>> {
         let services = self.engine.services();
@@ -180,9 +261,18 @@ impl Job {
     }
 
     async fn run_unit(&self, unit: WorkUnit) -> Result<UnitRun> {
-        let (partition, attempt, call_key) = (unit.partition, unit.attempt, self.call_key(&unit));
-        let rows = self.assignment.rows(partition)?;
-        let request = self.assignment.request(unit)?;
+        self.execute(self.assignment.rows(unit.partition)?, self.request(unit)?).await
+    }
+
+    /// Run a unit of a query that this stage has to know about.
+    pub async fn run_other(&self, assignment: &Assignment, unit: WorkUnit) -> Result<UnitRun> {
+        self.execute(assignment.rows(unit.partition)?, assignment.request(unit)?).await
+    }
+
+    async fn execute(&self, rows: Option<Range<u64>>, request: UnitRequest) -> Result<UnitRun> {
+        let WorkUnit { partition, attempt, .. } = request.unit;
+        let call_key = self.call_key(&request.unit);
+        let (logs, evidence) = (request.logs.clone(), request.evidence.clone());
         let (outcome, worker_s, wait_s) =
             self.in_slot(self.engine.services().executor.execute(request)).await?;
         Ok(UnitRun {
@@ -195,6 +285,8 @@ impl Job {
             earlier: Vec::new(),
             worker_s: Some(worker_s),
             wait_s: Some(wait_s),
+            logs: take(&logs),
+            emitted: evidence.map(|left| left.lock().unwrap_or_else(PoisonError::into_inner).clone()),
         })
     }
 

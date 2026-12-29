@@ -65,6 +65,11 @@ pub trait Refs: Send + Sync {
 pub struct RefKeys;
 
 impl RefKeys {
+    /// Where all refs are.
+    pub fn all() -> &'static str {
+        "refs/"
+    }
+
     pub fn config() -> &'static str {
         "refs/config"
     }

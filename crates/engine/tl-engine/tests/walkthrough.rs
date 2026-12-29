@@ -8,15 +8,15 @@ use std::time::{Duration, SystemTime};
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use tl_core::Error;
-use tl_engine::{ActorInvoke, Engine, RetryRequest};
+use tl_engine::{ActorInvoke, Engine, RetryRequest, ShareRequest};
 use tl_graph::Compilation;
 use tl_refs::{ObjectRefs, RefKeys, RefsBackend};
 use tl_run::{Eviction, GcPolicy};
-use tl_tables::{EditOp, ShareRequest, Tables, decode_cbor};
+use tl_tables::{EditOp, Tables, decode_cbor};
 use tl_types::{Commit, FailedRunRecord, GcMode, RunStatus};
 
 use support::nodes::{Node, pair};
-use support::rig::{OPS, Rig, caller, compile, compile_with, objects, soon, target};
+use support::rig::{OPS, Rig, caller, compile, compile_with, editable, objects, soon, target};
 use support::stores::{Backends, Stores, request};
 use support::worker::Calls;
 
@@ -43,7 +43,7 @@ fn rows(values: impl IntoIterator<Item = (i64, i64)>) -> RecordBatch {
 }
 
 async fn edit(rig: &Rig, source: &Compilation, op: EditOp) -> String {
-    rig.engine.edit(&caller(), "main", &target(source, "numbers"), &[op]).await.unwrap()
+    rig.engine.edit(&caller(), "main", &editable(source, "numbers"), &[op]).await.unwrap()
 }
 
 async fn commit(rig: &Rig, id: &str) -> Commit {
@@ -115,6 +115,8 @@ async fn walkthrough_all_eleven_flows() {
         run_id: failed.run_id,
         only_errors: true,
         filter: None,
+        new_run: None,
+        secrets: Default::default(),
     };
     let retried = soon(a.engine.retry(retry, &changed)).await.unwrap();
     assert_eq!((retried.status, seen()), (RunStatus::Succeeded, vec![]));
@@ -133,6 +135,8 @@ async fn walkthrough_all_eleven_flows() {
         lifetime: "main/counter".into(),
         method: "add".into(),
         payload: payload.into(),
+        secrets: Default::default(),
+        checkpoint_key: None,
     };
     let first = a.engine.invoke_actor(&caller(), call("5")).await.unwrap();
     let second = b.rig.engine.invoke_actor(&caller(), call("2")).await.unwrap();
@@ -142,8 +146,8 @@ async fn walkthrough_all_eleven_flows() {
     // 8. A share shows chosen rows until it is withdrawn.
     let share = ShareRequest {
         share_id: "partner".into(),
-        source_commit: head,
-        target: target(&source, "a"),
+        reference: head,
+        table: "a.tlane:a".into(),
         columns: vec!["value".into()],
         filter_sql: Some("value > 5".into()),
     };
@@ -207,5 +211,5 @@ async fn walkthrough_all_eleven_flows() {
     assert_eq!((moved.from, moved.to), (RefsBackend::Object, RefsBackend::Postgres));
     assert!(moved.refs_copied > 0 && moved.commits_mirrored > 0);
     let late = EditOp::Append(rows([(0, 0)]));
-    assert!(a.engine.edit(&caller(), "main", &target(&source, "numbers"), &[late]).await.is_err());
+    assert!(a.engine.edit(&caller(), "main", &editable(&source, "numbers"), &[late]).await.is_err());
 }

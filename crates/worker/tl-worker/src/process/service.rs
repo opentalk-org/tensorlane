@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
-use tl_core::{Error, Map, Result, invalid, runtime};
+use tl_core::{Error, Map, Result, runtime};
 use tl_graph::CallSpec;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -16,9 +16,7 @@ const RECORD: usize = 64 << 20;
 
 pub(super) struct Request<'a> {
     pub call: &'a CallSpec,
-    /// Calls before this one.
-    pub seq: u64,
-    /// State after those calls. None before the first one.
+    /// State after the calls before this one. None starts with a new instance.
     pub state: Option<&'a [u8]>,
     pub method: &'a str,
     /// JSON `[args, kwargs]`.
@@ -64,11 +62,10 @@ pub(super) async fn invoke(
 }
 
 async fn exchange(socket: &mut UnixStream, request: Request<'_>) -> Result<Response> {
-    let Request { call, seq, state, method, payload } = request;
+    let Request { call, state, method, payload } = request;
+    // A session has one call, so its number only says whether a state precedes it.
+    let seq = u64::from(state.is_some());
     let (args, kwargs): (Vec<&RawValue>, Map<String, &RawValue>) = parse(payload)?;
-    if state.is_some() != (seq > 0) {
-        return Err(invalid("an actor has a state exactly after its first call"));
-    }
     send_record(socket, &serde_json::to_vec(call).map_err(runtime)?).await?;
     socket.write_u64(seq).await.map_err(runtime)?;
     if let Some(state) = state {

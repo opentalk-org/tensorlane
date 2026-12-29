@@ -12,7 +12,7 @@ use tl_tables::decode_cbor;
 use tl_types::{PackReceipt, PeerId, RunRecord, RunStatus, WorkUnit};
 
 use crate::engine::{Cluster, LocalEngine};
-use crate::publish::{Candidate, Origin};
+use crate::publish::Candidate;
 use crate::run::serve;
 
 /// Runs whose owner is remembered.
@@ -27,6 +27,55 @@ struct PeerDoor {
     cluster: Cluster,
     /// Owner of each run that this node works for, and when the store said so.
     owners: Mutex<Map<RunId, (PeerId, Instant)>>,
+    working: Working,
+}
+
+/// A unit of another peer, until its owner knows what became of it.
+struct Unreported(LocalEngine);
+
+impl Unreported {
+    fn new(engine: &LocalEngine) -> Self {
+        engine.services().guests.send_modify(|open| *open += 1);
+        Self(engine.clone())
+    }
+}
+
+impl Drop for Unreported {
+    fn drop(&mut self) {
+        self.0.services().guests.send_modify(|open| *open -= 1);
+    }
+}
+
+/// Units that this node runs for others, by run.
+type Working = Arc<Mutex<Map<RunId, usize>>>;
+
+/// One such unit. The executor watches the owner of its run until the last one is gone.
+struct Guest {
+    engine: LocalEngine,
+    working: Working,
+    run_id: RunId,
+}
+
+impl Guest {
+    fn enter(engine: &LocalEngine, working: &Working, run_id: &str, owner: &str) -> Self {
+        // Under the lock, so that the end of an earlier unit cannot come in between.
+        let mut runs = working.lock().unwrap_or_else(PoisonError::into_inner);
+        *runs.entry(run_id.to_owned()).or_default() += 1;
+        engine.services().executor.own_run(run_id, owner);
+        Self { engine: engine.clone(), working: working.clone(), run_id: run_id.to_owned() }
+    }
+}
+
+impl Drop for Guest {
+    fn drop(&mut self) {
+        let mut runs = self.working.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(units) = runs.get_mut(&self.run_id) else { return };
+        *units -= 1;
+        if *units == 0 {
+            runs.remove(&self.run_id);
+            self.engine.services().executor.finish_run(&self.run_id);
+        }
+    }
 }
 
 impl LocalEngine {
@@ -34,7 +83,21 @@ impl LocalEngine {
     pub fn peer_service(&self) -> Result<Arc<dyn PeerService>> {
         let cluster = self.services().cluster.clone();
         let cluster = cluster.ok_or_else(|| invalid("this engine has no mesh"))?;
-        Ok(Arc::new(PeerDoor { engine: self.clone(), cluster, owners: Mutex::default() }))
+        Ok(Arc::new(PeerDoor {
+            engine: self.clone(),
+            cluster,
+            owners: Mutex::default(),
+            working: Working::default(),
+        }))
+    }
+}
+
+impl LocalEngine {
+    /// Wait until the owners of all units that other peers sent here know what became of them.
+    pub async fn reported(&self) {
+        // The sender lives as long as this engine.
+        let mut guests = self.services().guests.subscribe();
+        let _none = guests.wait_for(|open| *open == 0).await;
     }
 }
 
@@ -70,13 +133,14 @@ impl PeerDoor {
         Ok(())
     }
 
-    async fn run(engine: LocalEngine, cluster: Cluster, owner: PeerId, unit: WorkUnit) {
+    async fn run(guest: Guest, cluster: Cluster, owner: PeerId, unit: WorkUnit) {
         // A panic is an error of the unit like any other, and its owner has to hear about it.
         let work = tokio::spawn({
-            let unit = unit.clone();
+            let (engine, unit) = (guest.engine.clone(), unit.clone());
             async move { serve(&engine, unit).await }
         });
         let result = work.await.map_err(runtime).flatten();
+        drop(guest);
         // The owner gives the unit to somebody else once this peer fails or gets lost.
         for attempt in 1..=SEND_ATTEMPTS {
             let sent = match &result {
@@ -118,7 +182,7 @@ impl PeerDoor {
         let BatchCommitRequest { branch, commit, read_set, .. } = request;
         let candidate = Candidate { branch, commit, read_set, pulse: None };
         // Asked with the token of its own parent, a commit that fits is rebased onto the newest head.
-        match self.engine.advance(candidate, Origin::Run, None).await {
+        match self.engine.advance(candidate, None).await {
             Ok(id) => Ok(BatchCommitResult::Accepted(id)),
             Err(Error::PlanStale | Error::PermissionDenied(_)) => Ok(conflict),
             Err(error) => Err(error),
@@ -130,7 +194,13 @@ impl PeerDoor {
 impl PeerService for PeerDoor {
     async fn dispatch(&self, from: &str, unit: WorkUnit) -> Result<()> {
         self.check_owner(from, &unit.run_id).await?;
-        tokio::spawn(Self::run(self.engine.clone(), self.cluster.clone(), from.to_owned(), unit));
+        let guest = Guest::enter(&self.engine, &self.working, &unit.run_id, from);
+        let (open, work) =
+            (Unreported::new(&self.engine), Self::run(guest, self.cluster.clone(), from.to_owned(), unit));
+        tokio::spawn(async move {
+            work.await;
+            drop(open);
+        });
         Ok(())
     }
 

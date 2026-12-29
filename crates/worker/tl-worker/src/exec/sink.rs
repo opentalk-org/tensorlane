@@ -94,6 +94,7 @@ impl UnitSink {
                 parents = Parents::Counted;
                 filtered = op.outputs.get("").map(Vec::len);
             }
+            OpKind::Sql(spec) if spec.aligned => parents = Parents::Aligned,
             OpKind::Sql(_) | OpKind::Union | OpKind::Input(_) | OpKind::Loop { .. } => {}
         }
         Self {
@@ -211,7 +212,8 @@ impl UnitSink {
 
     /// Where the rows of each parent are on each port, or nothing if every parent has one row there.
     fn offsets(&self, covered: &Covered<'_>, gaps: &[(u32, String)]) -> Result<Vec<Vec<ParentOffset>>> {
-        let whole = gaps.is_empty() && covered.selected.is_none();
+        // Of a union, no port has a row of every parent.
+        let whole = gaps.is_empty() && covered.selected.is_none() && self.runs.is_none();
         if self.parents == Parents::None || self.parents == Parents::Aligned && whole {
             return Ok(Vec::new());
         }

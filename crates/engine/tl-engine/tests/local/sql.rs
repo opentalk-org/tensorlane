@@ -37,13 +37,45 @@ async fn queries_join_tables_and_versions() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_commit_id_reads_that_version_only() {
+    let rig = Rig::new();
+    let source = compile(&rig.engine, SOURCE);
+    rig.run(&source).await;
+    let old = rig.append(&target(&source, "numbers"), [1, 2]).await;
+    rig.append(&target(&source, "numbers"), [3]).await;
+    let rig = &rig;
+    let ask = |version: String| async move {
+        let statement = "SELECT count(*) FROM \"a.tlane:numbers\"".into();
+        let query = Query { statement, parameters: Default::default() };
+        rig.engine.sql(&caller(), &version, &query).await?.try_collect::<Vec<_>>().await
+    };
+    assert_eq!(crate::rig::ints(&ask("main".into()).await.unwrap()), [3]);
+    assert_eq!(crate::rig::ints(&ask(old).await.unwrap()), [2]);
+    let unknown = ask("0".repeat(64)).await;
+    assert!(matches!(unknown, Err(Error::VersionGone(_))), "{unknown:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_without_rows_has_columns() {
+    let rig = Rig::new();
+    let source = compile(&rig.engine, SOURCE);
+    rig.run(&source).await;
+    for empty in ["SELECT x FROM \"a.tlane:numbers\"", "SELECT id AS x FROM jobs WHERE id = 'none'"] {
+        let pages = rig.sql(empty).await;
+        assert_eq!((pages.len(), pages[0].num_rows()), (1, 0), "{empty}");
+        assert_eq!(pages[0].schema().field(0).name(), "x");
+    }
+    assert_eq!(rig.sql("SELECT 1").await.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn system_tables_describe_the_store() {
     let rig = Rig::new();
     let source = compile(&rig.engine, SOURCE);
     let first = rig.run(&source).await;
     rig.append(&target(&source, "numbers"), [1, 2]).await;
     let second = rig.run(&source).await;
-    let pin = rig.engine.pin(&caller(), "main", None).await.unwrap();
+    let pin = rig.engine.pin(&caller(), "main", None).await.unwrap().0;
 
     assert_eq!(
         rig.texts("SELECT id FROM jobs ORDER BY submitted").await,
@@ -116,7 +148,7 @@ async fn pins_name_versions_tables_and_columns() {
     for name in ["a.tlane:a", "a.tlane:wide.y", "a.tlane:numbers"] {
         rig.engine.pin(&caller(), "main", Some(name)).await.unwrap();
     }
-    let commit = rig.engine.pin(&caller(), first.commit.as_ref().unwrap(), None).await.unwrap();
+    let commit = rig.engine.pin(&caller(), first.commit.as_ref().unwrap(), None).await.unwrap().0;
     let kinds = "SELECT kind || ' ' || coalesce(label, '') || ' ' || (lineage_hash IS NOT NULL)
         || ' ' || (snapshot_hash IS NOT NULL) AS pin FROM pins ORDER BY pin";
     assert_eq!(
@@ -179,4 +211,23 @@ async fn a_branch_lists_its_own_failed_and_active_runs() {
     let pages = rig.engine.sql(&caller(), &head, &query).await.unwrap();
     assert_eq!(crate::rig::ints(&pages.try_collect::<Vec<_>>().await.unwrap()), [0]);
     rig.engine.cancel(&caller(), &active).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_query_of_an_old_commit_sees_it_and_always_tells_the_columns() {
+    let rig = Rig::new();
+    let source = compile(&rig.engine, SOURCE);
+    let empty = rig.run(&source).await.commit.unwrap();
+    let full = rig.append(&target(&source, "numbers"), [1, 2]).await;
+    let ask = async |reference: &str| {
+        let statement = "SELECT x FROM \"a.tlane:numbers\"".into();
+        let query = Query { statement, parameters: Default::default() };
+        let pages = rig.engine.sql(&caller(), reference, &query).await.unwrap();
+        pages.try_collect::<Vec<_>>().await.unwrap()
+    };
+    for (reference, rows) in [(&*empty, 0), (&*full, 2), ("main", 2)] {
+        let pages = ask(reference).await;
+        assert_eq!(pages[0].schema().field(0).name(), "x");
+        assert_eq!(pages.iter().map(|page| page.num_rows()).sum::<usize>(), rows, "{reference}");
+    }
 }

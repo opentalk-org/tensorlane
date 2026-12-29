@@ -41,6 +41,12 @@ pub enum VisibilityMask {
     Sparse(Vec<u16>),
 }
 
+impl VisibilityMask {
+    fn is_dense(&self) -> bool {
+        *self == Self::Dense
+    }
+}
+
 /// Flat slice descriptor for edits and `KEEP`/`REFRESH`/`UNREFRESH` overlays.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,6 +54,9 @@ pub struct OverlaySlice {
     pub base_block: u64,
     pub start_row: u64,
     pub len: u64,
+    /// Which of these `len` rows change. `replacement` holds only those.
+    #[serde(default, skip_serializing_if = "VisibilityMask::is_dense")]
+    pub rows: VisibilityMask,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replacement: Option<Extent>,
     /// Tags of the column chunks that `replacement` holds values for. A chunk keeps its tag when columns

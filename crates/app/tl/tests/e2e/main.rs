@@ -1,0 +1,21 @@
+//! The real `tl` binary as a person uses it: on a project of this machine, over HTTP, and with its workers.
+mod actor;
+mod desk;
+mod node;
+mod projects;
+mod runs;
+mod secrets;
+mod server;
+mod stores;
+mod transfers;
+mod window;
+#[allow(dead_code, reason = "the tests of the gateway use the rest")]
+#[path = "../../../tl-gateway/tests/gateway/support/wire.rs"]
+mod wire;
+
+/// Fail instead of waiting forever.
+async fn soon<T>(what: &str, work: impl Future<Output = T>) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(30), work)
+        .await
+        .unwrap_or_else(|_| panic!("{what} takes too long"))
+}

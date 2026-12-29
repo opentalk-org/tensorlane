@@ -38,7 +38,7 @@ pub enum FrameMode {
     Inline,
 }
 
-pub(super) enum Frame {
+pub(crate) enum Frame {
     Shared(SealedMemfd),
     Inline(Bytes),
 }
@@ -57,6 +57,13 @@ impl Frame {
             return Ok(Self::Inline(data.into()));
         }
         SealedMemfd::write(FRAME as u64, |out| write(out, batch)).map(Self::Shared)
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Shared(file) => usize::try_from(file.len()).unwrap_or(usize::MAX),
+            Self::Inline(data) => data.len(),
+        }
     }
 
     pub async fn send(&self, socket: &mut UnixStream) -> Result<()> {

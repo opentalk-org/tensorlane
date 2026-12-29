@@ -322,6 +322,11 @@ impl GcPolicy {
         self.orphan_grace_s.max(MIN_ORPHAN_GRACE_S)
     }
 
+    /// Seconds that a replaced version stays, whatever else the policy says.
+    pub fn history_s(&self) -> u64 {
+        self.keep_history.max(self.grace_s())
+    }
+
     pub fn validate(&self) -> Result<()> {
         if let Some(price) = &self.gc_pricing
             && (!price.valid()
@@ -346,14 +351,14 @@ impl GcPolicy {
     }
 }
 
+/// A stored result that the code of a branch no longer has.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GcCandidate {
     pub execution: String,
     pub port: String,
-    pub last_seen: u64,
     pub bytes: u64,
-    pub rebuild_usd: Option<f64>,
-    pub break_even_days: Option<f64>,
-    /// Outputs from this one on that can only be freed together, itself
-    /// included. They share one table and follow each other.
-    pub together: u32,
+    /// When the branch got a version without it, in milliseconds since the epoch.
+    pub replaced_ms: u64,
+    /// The history of the branch never expires.
+    pub protected: bool,
 }

@@ -6,6 +6,7 @@ mod background;
 mod capacity;
 mod exec;
 mod fusion;
+mod gate;
 mod lease;
 mod metrics;
 mod process;
@@ -18,7 +19,7 @@ use arrow_array::RecordBatch;
 use async_trait::async_trait;
 use tl_core::Result;
 use tl_graph::Runtime;
-use tl_types::{ActorCheckpoint, PackReceipt, PeerId, WorkUnit};
+use tl_types::{PackReceipt, PeerId, WorkUnit};
 
 pub use admission::{AdmissionBudget, AdmissionController, AdmissionGuard, PrefetchWindow};
 pub use capacity::{GpuCapacity, HostCapacity};
@@ -27,7 +28,7 @@ pub use fusion::FusedStage;
 pub use metrics::{
     DEFAULT_METRIC_RING_CAPACITY, LoopMetricPoint, MetricCollector, UnitMetric, WorkerMetrics,
 };
-pub use process::{FrameMode, Launch, ProcessConfig, Secret, SubprocessOp};
+pub use process::{FrameMode, Launch, ProcessConfig, Secret, SubprocessOp, UnitEvidence, UnitLogs};
 pub use runs::OwnerPulse;
 pub use stage::{
     InputProvenance, InputSource, InputTable, Operator, RowIdentities, ShuffleOutput, StageResolver,
@@ -70,9 +71,11 @@ impl WorkerConfig {
 pub trait OpProcess: Send + Sync {
     fn runtime(&self) -> Runtime;
     async fn invoke(&self, unit: &WorkUnit, input: RecordBatch) -> Result<RecordBatch>;
+    /// Call `method` of `actor`, which continues from `state`. Returns the next state and the reply.
     async fn invoke_actor(
         &self,
-        checkpoint: &ActorCheckpoint,
+        actor: &str,
+        state: Option<&[u8]>,
         method: &str,
         payload: &[u8],
     ) -> Result<(Vec<u8>, Vec<u8>)>;

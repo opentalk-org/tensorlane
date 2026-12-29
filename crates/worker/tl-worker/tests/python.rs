@@ -12,7 +12,7 @@ use tl_graph::{
     Arg, ComputeShape, Field, InputOrder, InvocationScope, OpKind, OpNode, PersistMode, Runtime, TypeSpec,
 };
 use tl_tables::{BlobRefs, BlobValue, WriteContext, WriteRequest};
-use tl_types::{ActorCheckpoint, Journal, WorkKind, WorkVolume};
+use tl_types::{Journal, WorkKind, WorkVolume};
 use tl_worker::{
     FrameMode, Launch, OpProcess, Operator, ProcessConfig, Secret, StageSpec, SubprocessOp, UnitReport,
     Worker,
@@ -58,6 +58,15 @@ def flaky(x):
     if x % 4 == 2 and seen[x] == 1:
         raise ValueError("not yet")
     return x + 1000 * seen[x]
+
+def again(xs):
+    total = sum(xs)
+    # Each attempt has a process of its own.
+    tried = Path(__file__).with_name("tried")
+    if not tried.exists():
+        tried.touch()
+        raise ValueError("not yet")
+    return total
 
 def first(xs):
     return next(iter(xs))
@@ -113,8 +122,10 @@ fn python_with(op: OpNode, dir: &TempDir, secrets: Map<String, Secret>) -> Subpr
         operation: Arc::new(op),
         secrets,
         memory_bytes: 512 << 20,
+        scratch_bytes: 4 << 30,
         timeout: Some(support::LIMIT),
         frames: FrameMode::Memfd,
+        logs: false,
     })
     .unwrap()
 }
@@ -174,31 +185,16 @@ async fn an_actor_stage_returns_its_states() {
 #[tokio::test]
 async fn methods_continue_from_a_stored_state() {
     let Some(dir) = source() else { return };
-    let fixture = fixture(config());
-    let storage = fixture.store.storage.clone();
-    let counter = python(operation("Counter"), &dir).with_storage(Arc::new(storage.clone()));
-    let mut checkpoint = ActorCheckpoint {
-        actor: "counter".into(),
-        lifetime: "test".into(),
-        epoch: 1,
-        seq: 0,
-        state_extent: Default::default(),
-        journal_extent: None,
-        updated_ms: 0,
-    };
-    let (state, reply) = soon(counter.invoke_actor(&checkpoint, "add", b"[[5], {}]")).await.unwrap();
+    let counter = python(operation("Counter"), &dir);
+    let call = |state, method, payload| counter.invoke_actor("counter", state, method, payload);
+    let (state, reply) = soon(call(None, "add", b"[[5], {}]")).await.unwrap();
     assert_eq!(reply, b"15");
     // The next call starts from the stored state, in another process.
-    let mut pack = tl_storage::Storage::pack(&storage, "main");
-    let hash = tl_core::raw_hash(&state);
-    checkpoint.state_extent = pack.push(state.into(), hash).unwrap();
-    pack.finish().await.unwrap();
-    checkpoint.seq = 1;
-    let (_, reply) = soon(counter.invoke_actor(&checkpoint, "add", br#"[[], {"x": 1}]"#)).await.unwrap();
+    let (_, reply) = soon(call(Some(&state), "add", br#"[[], {"x": 1}]"#)).await.unwrap();
     assert_eq!(reply, b"16");
-    let (_, reply) = soon(counter.invoke_actor(&checkpoint, "count", b"[[3], {}]")).await.unwrap();
+    let (_, reply) = soon(call(Some(&state), "count", b"[[3], {}]")).await.unwrap();
     assert_eq!(reply, b"[0,1,2]");
-    assert!(soon(counter.invoke_actor(&checkpoint, "missing", b"[[], {}]")).await.is_err());
+    assert!(soon(call(Some(&state), "missing", b"[[], {}]")).await.is_err());
 }
 
 /// Run `op` over the numbers `rows` of a table, with an actor in `state`.
@@ -237,7 +233,7 @@ async fn concurrent_rows_keep_their_results_when_others_are_retried() {
     assert_eq!(fixture.read(&report.receipt).await, expected);
 }
 
-/// `first` over groups of the numbers `0..8`, with `change` made to its stage.
+/// `op` over groups of the numbers `0..8`, with `change` made to its stage.
 async fn groups(
     fixture: &Fixture,
     op: OpNode,
@@ -246,14 +242,15 @@ async fn groups(
 ) -> tl_core::Result<UnitReport> {
     let root = write(&fixture.store, 0..8).await;
     let process = Arc::new(python(op.clone(), dir));
-    fixture.stages.add("first", move || {
+    let name = op.id.0.clone();
+    fixture.stages.add(&name, move || {
         let mut spec = StageSpec::new(Arc::new(op.clone()), work(&op, WorkKind::Bucketed, 8), "main");
         spec.inputs.insert(target("numbers"), table(&root, 0..8));
         spec.operator = Some(Operator::Process(process.clone()));
         change(&mut spec);
         spec
     });
-    soon(fixture.worker.run_unit(unit("run", "first", PersistMode::Stored))).await
+    soon(fixture.worker.run_unit(unit("run", &name, PersistMode::Stored))).await
 }
 
 #[tokio::test]
@@ -272,6 +269,21 @@ async fn groups_see_their_rows_in_the_order_of_delivery() {
     let short = |spec: &mut StageSpec| drop(spec.delivery.insert("group:0".into(), vec![0, 1]));
     let error = groups(&fixture, op, &dir, short).await.unwrap_err();
     assert!(error.to_string().contains("delivery order"), "{error}");
+}
+
+#[tokio::test]
+async fn a_call_that_read_its_iterator_is_repeated_with_the_same_rows() {
+    let Some(dir) = source() else { return };
+    let fixture = fixture(config());
+    let mut op = compute("again", "numbers", ComputeShape::Reduce, Runtime::Python);
+    let OpKind::Compute { call, .. } = &mut op.kind else { unreachable!() };
+    call.file = "ops.py".into();
+    let error = groups(&fixture, op.clone(), &dir, |_| ()).await.unwrap_err();
+    assert!(error.to_string().contains("not yet"), "{error}");
+    std::fs::remove_file(dir.path().join("tried")).unwrap();
+    op.hints.insert("retries".into(), "2".into());
+    let report = groups(&fixture, op, &dir, |_| ()).await.unwrap();
+    assert_eq!(fixture.read(&report.receipt).await, [28]);
 }
 
 #[tokio::test]

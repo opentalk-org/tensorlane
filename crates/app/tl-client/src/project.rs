@@ -3,6 +3,7 @@
 use crate::{
     Actor, Apps, Code, Files, Launch, Run, Runs, Sql, Table,
     error::{Error, Kind, Result},
+    runs::target as parsed,
     wire::{READ, Wire, once},
 };
 use serde_json::Value;
@@ -11,7 +12,8 @@ use tl_api::{
     Access, BranchChange, BranchHead, BranchSummary, Change, ChangedFile, ChangesRequest, Gc, Health,
     HistoryEntry, Inspection, Maintenance, OnlineServiceStats, Operation, Permission, PlanFiles,
     PlanFingerprint, ProjectSchema, Removal, RemovalPreview, Resources, Revision, Secrets as Ask,
-    ServiceChange, Storage as Used, TagChange, TagPage, TelemetryReport, Token, Tokens as Manage,
+    ServiceChange, SnapshotTables, Storage as Used, TagChange, TagPage, Target, TelemetryReport, Token,
+    Tokens as Manage,
 };
 use tl_run::CommitId;
 
@@ -83,11 +85,18 @@ impl Project {
 
     /// `show` then says what a run would do.
     pub fn plan(&self, target: &str) -> Launch {
-        Launch::new(self.clone(), target)
+        Launch::new(self.clone(), parsed(target))
     }
     /// `start` then returns a handle on the run.
     pub fn run(&self, target: &str) -> Launch {
-        Launch::new(self.clone(), target)
+        self.plan(target)
+    }
+    /// The same for a target that is no text, whose file may have any name.
+    pub fn plan_target(&self, target: Target) -> Launch {
+        Launch::new(self.clone(), Ok(target))
+    }
+    pub fn run_target(&self, target: Target) -> Launch {
+        self.plan_target(target)
     }
     pub async fn plan_files(&self, commit: Option<CommitId>) -> Result<PlanFiles> {
         self.wire.read(&Operation::PlanFiles { branch: self.at().await?, commit }, "PlanFiles").await
@@ -104,6 +113,11 @@ impl Project {
     pub async fn log(&self, at: Option<&str>, limit: u32) -> Result<Vec<HistoryEntry>> {
         let (branch, start) = self.place(at).await?;
         self.wire.many(&Operation::Log { branch, start, limit }, "History", READ).await
+    }
+    /// Names of the tables of a version, after one of them.
+    pub async fn snapshot_tables(&self, commit: &str, after: Option<String>) -> Result<SnapshotTables> {
+        let ask = Operation::SnapshotTables { branch: self.at().await?, commit: commit.into(), after };
+        self.wire.read(&ask, "SnapshotTables").await
     }
     pub async fn diff(&self, before: &str, after: &str) -> Result<Vec<Change>> {
         self.maintain(Maintenance::Diff { range: format!("{before}..{after}") }, true).await
@@ -131,19 +145,23 @@ impl Project {
             tl_api::RunState::Succeeded(commit) | tl_api::RunState::Partial(commit) => commit.clone(),
             _ => return Err(Error::new(Kind::Definition, "only a finished run can be tagged")),
         };
-        let change = TagChange::Create { run: run.id().clone() };
-        self.wire.change(&Operation::ChangeTag { name: name.into(), commit, change }).await
+        self.change_tag(name, &commit, TagChange::Create { run: run.id().clone() }).await
     }
     pub async fn untag(&self, name: &str) -> Result<()> {
-        let missing = || Error::new(Kind::NotFound, format!("no tag {name:?}"));
-        let tags = self.tags(None).await?;
-        let commit = tags
-            .entries
-            .into_iter()
-            .find(|tag| tag.name == name)
-            .map(|tag| tag.commit)
-            .ok_or_else(missing)?;
-        let change = TagChange::Remove { version: tags.version };
+        let mut after = None;
+        loop {
+            let TagPage { version, entries } = self.tags(after).await?;
+            let last = entries.last().map(|tag| tag.name.clone());
+            if let Some(tag) = entries.into_iter().find(|tag| tag.name == name) {
+                return self.change_tag(name, &tag.commit, TagChange::Remove { version }).await;
+            }
+            let last = last.ok_or_else(|| Error::new(Kind::NotFound, format!("no tag {name:?}")))?;
+            after = Some((version, last));
+        }
+    }
+    /// Change exactly the tag that a page of `tags` or a run told of.
+    pub async fn change_tag(&self, name: &str, commit: &str, change: TagChange) -> Result<()> {
+        let commit = commit.into();
         self.wire.change(&Operation::ChangeTag { name: name.into(), commit, change }).await
     }
     pub async fn pins(&self) -> Result<Vec<Change>> {

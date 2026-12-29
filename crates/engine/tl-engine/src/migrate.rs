@@ -48,6 +48,14 @@ fn filling(from: RefsBackend) -> String {
     format!("filling from {}", label(from))
 }
 
+/// Which backend has the refs of a store, from what the fence of its object storage says. That one still counts
+/// while the other is filled.
+pub(crate) fn home(fence: Option<&[u8]>) -> Option<RefsBackend> {
+    let Some(fence) = fence else { return Some(RefsBackend::Object) };
+    let postgres = RefsBackend::Postgres;
+    (fence == label(postgres).as_bytes() || fence == filling(postgres).as_bytes()).then_some(postgres)
+}
+
 async fn fence(refs: &dyn Refs) -> Result<RefState> {
     refs.get(RefKeys::migrated_to()).await
 }

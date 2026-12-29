@@ -1,7 +1,7 @@
 //! What the client does about its connection, against a server that answers by script.
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
-use tl_client::{Error, Kind, Project, connect};
+use tl_client::{Error, Kind, Project, Target, anonymous, connect, server};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
@@ -13,6 +13,7 @@ struct Asked {
     operation: String,
     token: String,
     key: Option<String>,
+    content: String,
     body: String,
 }
 type Seen = Arc<Mutex<Vec<Asked>>>;
@@ -35,6 +36,7 @@ async fn serve(stream: TcpStream, connection: usize, seen: Seen, script: Script)
             match name.to_lowercase().as_str() {
                 "content-length" => length = value.parse().expect("a length"),
                 "authorization" => asked.token = value.into(),
+                "content-type" => asked.content = value.into(),
                 "idempotency-key" => asked.key = Some(value.into()),
                 _ => {}
             }
@@ -55,9 +57,10 @@ async fn serve(stream: TcpStream, connection: usize, seen: Seen, script: Script)
     }
 }
 
-async fn project(script: Script) -> (Project, Seen) {
+/// The address without a project.
+async fn listen(script: Script) -> (String, Seen) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("a free port");
-    let address = format!("http://{}/demo", listener.local_addr().expect("bound"));
+    let address = format!("http://{}", listener.local_addr().expect("bound"));
     let seen = Seen::default();
     let asked = seen.clone();
     tokio::spawn(async move {
@@ -67,7 +70,12 @@ async fn project(script: Script) -> (Project, Seen) {
             connection += 1;
         }
     });
-    let db = connect(address).token("right").branch("dev").open().await.expect("no request yet");
+    (address, seen)
+}
+
+async fn project(script: Script) -> (Project, Seen) {
+    let (address, seen) = listen(script).await;
+    let db = connect(address + "/demo").token("right").branch("dev").open().await.expect("no request yet");
     (db, seen)
 }
 fn seen(seen: &Seen) -> Vec<Asked> {
@@ -156,4 +164,81 @@ async fn watching_goes_on_after_the_last_change_seen() {
         assert_eq!(changes.next().await.unwrap().unwrap().commit_id, commit);
     }
     assert!(seen(&asked)[1].body.contains("\"since\":\"c1\""));
+}
+
+#[tokio::test]
+async fn an_anonymous_window_gets_no_token_and_a_page_as_html() {
+    let (address, asked) = listen(|_, _| Some((200, vec![json!({ "tabs": [], "page": 1 })]))).await;
+    let window = anonymous(&address, None).unwrap();
+    window.screen().tabs().await.unwrap();
+    window.screen().window("page", "<p>hi</p>").await.unwrap();
+    server(&address, &["mine"], None).unwrap().screen().tabs().await.unwrap();
+    let asked = seen(&asked);
+    let tokens: Vec<_> = asked.iter().map(|asked| asked.token.as_str()).collect();
+    assert_eq!(tokens, ["", "", "Bearer mine"]);
+    assert_eq!((asked[0].content.as_str(), asked[0].body.as_str()), ("application/json", "{}"));
+    assert_eq!(
+        (asked[1].content.as_str(), asked[1].body.as_str()),
+        ("text/html; charset=utf-8", "<p>hi</p>")
+    );
+}
+
+#[tokio::test]
+async fn a_window_says_why_it_refused() {
+    let (address, _) = listen(|count, _| {
+        let status = [400, 401, 403, 404, 429, 500][count - 1];
+        Some((status, vec![json!({ "error": "refused" })]))
+    })
+    .await;
+    let window = anonymous(&address, None).unwrap();
+    for expected in [
+        Kind::Definition,
+        Kind::PermissionDenied,
+        Kind::PermissionDenied,
+        Kind::NotFound,
+        Kind::RateLimited,
+        Kind::Execution,
+    ] {
+        let error = window.screen().tabs().await.unwrap_err();
+        assert_eq!((error.kind, error.message.as_str()), (expected, "refused"));
+    }
+}
+
+#[tokio::test]
+async fn a_run_names_its_file_exactly_and_leaves_an_unknown_branch_to_the_server() {
+    let (address, asked) = listen(|_, _| Some((400, vec![refused("Planning")]))).await;
+    let db = connect(address + "/demo").token("right").open().await.unwrap();
+    let file = Target::File { path: "my flow.tlane".into(), names: vec!["a".into()] };
+    assert_eq!(kind(db.run_target(file.clone()).start().await).0, Kind::Planning);
+    assert_eq!(kind(db.on("dev").run_target(file).start().await).0, Kind::Planning);
+    assert_eq!(kind(db.run("a.tlane:x b.tlane:y").start().await).0, Kind::Definition);
+    let sent = seen(&asked);
+    let plan = |at: usize| serde_json::from_str::<Value>(&sent[at].body).unwrap()["plan"].clone();
+    assert_eq!(
+        (sent.len(), plan(0)["branch"].clone(), plan(1)["branch"].clone()),
+        (2, json!(null), json!("dev"))
+    );
+    assert_eq!(plan(0)["selection"]["target"]["File"]["path"], "my flow.tlane", "{}", sent[0].body);
+}
+
+#[tokio::test]
+async fn a_tag_on_a_later_page_is_removed_too() {
+    let (db, asked) = project(|_, asked| {
+        let page = |name: &str| {
+            let tag = json!({ "name": name, "commit": "c", "run_id": "r", "created_at": 0 });
+            json!({ "Tags": { "version": "v1", "entries": [tag] } })
+        };
+        let page = match (asked.operation.as_str(), asked.body.as_str()) {
+            ("ChangeTag", _) => return Some((200, vec![json!("Done")])),
+            (_, body) if body.contains("\"b\"") => json!({ "Tags": { "version": "v1", "entries": [] } }),
+            (_, body) if body.contains("\"a\"") => page("b"),
+            _ => page("a"),
+        };
+        Some((200, vec![page, json!("Done")]))
+    })
+    .await;
+    db.untag("b").await.unwrap();
+    let change: Value = serde_json::from_str(&seen(&asked)[2].body).unwrap();
+    assert_eq!((change["name"].as_str(), change["commit"].as_str()), (Some("b"), Some("c")));
+    assert_eq!(kind(db.untag("c").await), (Kind::NotFound, false));
 }

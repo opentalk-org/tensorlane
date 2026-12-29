@@ -18,6 +18,7 @@ use crate::admission::{AdmissionController, PrefetchWindow};
 use crate::background::Background;
 use crate::exec::{Blobs, Host, Limits, StageRun, UnitReport, plan};
 use crate::fusion::{FusedStage, MAX_BYTES, MAX_ROWS, MicroBatch, link};
+use crate::gate::{Gate, Place};
 use crate::lease::{Lease, Reserved};
 use crate::metrics::{MetricCollector, WorkerMetrics};
 use crate::queue::{Admitted, Planned};
@@ -27,6 +28,7 @@ use crate::{AdmissionBudget, Worker, WorkerConfig};
 
 /// The stages of one chain and what they hold, which stays reserved until the last of them is gone.
 struct Running {
+    _place: Option<Place>,
     /// Until the resources are there. Then it is a part of `reserved`.
     active: Option<ActiveUnit>,
     tasks: JoinSet<Result<(usize, UnitReport)>>,
@@ -46,6 +48,7 @@ pub struct LocalWorker {
     stages: Arc<dyn StageResolver>,
     pub(crate) admission: AdmissionController,
     pub(crate) window: PrefetchWindow,
+    gate: Gate,
     runs: Runs,
     watch: Mutex<Option<Watch>>,
 }
@@ -80,7 +83,7 @@ impl LocalWorker {
             limits: Limits::default(),
         };
         let (host, runs, watch) = (Arc::new(host), Runs::default(), Mutex::default());
-        Ok(Self { host, stages, admission, window, runs, watch })
+        Ok(Self { host, stages, admission, window, gate: Gate::default(), runs, watch })
     }
 
     /// Shuffle through `mesh`, and stop the runs whose owner it no longer hears. Needs a tokio runtime.
@@ -138,6 +141,29 @@ impl LocalWorker {
         self.runs.abort(run_id).await
     }
 
+    /// Run at most `chains` at once from now on. Those that run already go on.
+    pub fn scale(&self, chains: usize) {
+        self.gate.limit(chains);
+    }
+
+    /// Whether this worker takes work at all.
+    pub fn is_open(&self) -> bool {
+        self.gate.is_open()
+    }
+
+    /// Take no more work, turn away what waits, and return once all that runs is done.
+    pub async fn drain(&self) {
+        self.gate.close();
+        self.gate.emptied().await;
+    }
+
+    /// Take no more work and stop all of it.
+    pub async fn stop(&self) {
+        self.gate.close();
+        self.runs.abort_all().await;
+        self.gate.emptied().await;
+    }
+
     pub fn admission(&self) -> &AdmissionController {
         &self.admission
     }
@@ -174,7 +200,8 @@ impl LocalWorker {
         let active = self.runs.enter(&run_id);
         let metrics: Vec<_> = units.iter().map(|_| self.host.metrics.start_unit()).collect();
         let mut stop = active.stop.clone();
-        let mut running = Running { active: Some(active), tasks: JoinSet::new(), reserved: None };
+        let mut running =
+            Running { _place: None, active: Some(active), tasks: JoinSet::new(), reserved: None };
         let reports = tokio::select! {
             biased;
             () = stop.wait() => Err(Stop::error()),
@@ -224,6 +251,7 @@ impl LocalWorker {
         limit: MicroBatch,
         running: &mut Running,
     ) -> Result<Vec<UnitReport>> {
+        running._place = Some(self.gate.enter().await?);
         let planned = self.plan(units).await?;
         let Admitted { guard, mut warm, mut reading } = self.admit_chain(&planned).await?;
         let active = running.active.take().ok_or(Error::PlanStale)?;

@@ -89,6 +89,7 @@ pub(crate) async fn invoke_once(
         metrics: None,
         timeout,
         sample: None,
+        evidence: None,
     };
     let mut output = Collected::default();
     Invocation::bind(op, None, slots)?.invoke(&mut caller, &mut output).await?;

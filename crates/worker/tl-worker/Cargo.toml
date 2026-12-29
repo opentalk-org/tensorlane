@@ -12,8 +12,9 @@ arrow-select = "59"
 async-trait.workspace = true
 bytes.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+parquet = { version = "59", default-features = false, features = ["arrow", "crc", "flate2-zlib-rs", "lz4", "simdutf8", "snap", "zstd"] }
 ring = "0.17"
-rustix = { version = "1", features = ["fs", "net", "process"] }
+rustix = { version = "1", features = ["fs", "net", "pipe", "process"] }
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 tempfile = "3"

@@ -45,6 +45,23 @@ async fn a_map_stores_the_rows_of_its_range() {
 }
 
 #[tokio::test]
+async fn a_stage_reads_only_the_rows_picked_for_its_calls() {
+    let fixture = fixture(config());
+    let root = write(&fixture.store, 0..100).await;
+    fixture.stages.add("same", move || {
+        let mut spec = by_row(compute("same", "numbers", ComputeShape::Map1To1, Runtime::Rust), 4);
+        let mut numbers = table(&root, 30..50);
+        numbers.picked = Some(vec![31..32, 40..42, 49..50]);
+        spec.inputs.insert(target("numbers"), numbers);
+        spec.operator = Numbers::new(|x| Ok(vec![x])).operator();
+        spec
+    });
+    let all = unit("run", "same", PersistMode::Stored);
+    let receipt = soon(fixture.worker.execute_unit(all.clone())).await.unwrap();
+    assert_eq!(fixture.read(&receipt).await, [31, 40, 41, 49]);
+}
+
+#[tokio::test]
 async fn an_expansion_reports_its_parents_and_feeds_the_next_unit() {
     let fixture = fixture(config());
     let root = write(&fixture.store, 0..5).await;

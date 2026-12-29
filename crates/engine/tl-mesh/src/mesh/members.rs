@@ -62,6 +62,12 @@ impl Members {
         Ok(peers.into_values().filter(|info| info.heartbeat_ms >= oldest).collect())
     }
 
+    /// `live`, for whoever cannot wait until the next listing shows a new peer.
+    pub async fn now(&self) -> Result<Vec<PeerInfo>> {
+        *self.listed.lock().await = None;
+        self.live().await
+    }
+
     async fn list(&self) -> Result<Map<PeerId, PeerInfo>> {
         let (mut peers, mut after) = (Map::new(), None::<String>);
         loop {
@@ -215,5 +221,12 @@ mod tests {
         own.withdraw("a", 1).await.unwrap();
         other.beat(direct);
         assert_eq!(seen().await, None, "it left, although its heartbeat is fresh");
+
+        // The usual listing is as old as its interval allows, and whoever needs a new peer looks again.
+        let slow = Members::new(refs.clone(), Duration::from_secs(3600), 60_000);
+        assert!(slow.live().await.unwrap().is_empty());
+        members().announce(&announced).await.unwrap();
+        assert!(slow.live().await.unwrap().is_empty());
+        assert_eq!((slow.now().await.unwrap().len(), slow.live().await.unwrap().len()), (1, 1));
     }
 }

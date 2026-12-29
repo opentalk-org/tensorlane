@@ -108,7 +108,7 @@ impl Link {
     }
 
     pub(super) fn read() -> Result<Option<Self>> {
-        match std::fs::read(Self::path()?) {
+        match crate::files::read_private(&Self::path()?, 1 << 16) {
             Ok(text) => Ok(Some(serde_json::from_slice(&text).map_err(runtime)?)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(runtime(e)),
@@ -116,7 +116,7 @@ impl Link {
     }
 
     pub(super) fn write(&self) -> Result<()> {
-        super::hub::save(&Self::path()?, self)
+        crate::files::save(&Self::path()?, self)
     }
 
     pub(super) fn pick(&self) -> Pick {

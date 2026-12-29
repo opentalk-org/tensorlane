@@ -9,11 +9,12 @@ use tl_types::{Commit, Completion, FailedRunRecord, ReadSet, RunStatus};
 use super::Run;
 use super::compose::{Composed, same_data};
 use super::record::update_ref;
-use super::units::{cancelled, sources};
+use super::units::{cancelled, driver, sources};
 use crate::RunOutcome;
 use crate::engine::now_ms;
 use crate::plan::{SCOPE, key};
-use crate::publish::{Candidate, Origin};
+use crate::publish::Candidate;
+use crate::refs::once;
 use crate::rows::hex;
 use crate::sql::{JobRow, Time, known, status_name};
 use crate::state::completion;
@@ -36,9 +37,7 @@ impl Run {
                 self.fail(loss).await
             }
             Ok(()) => {
-                let partial = self.additions().next().is_some()
-                    || self.partial.values().any(|node| node.gaps.as_ref().is_some_and(|gaps| !gaps.whole));
-                let status = if partial { RunStatus::Partial } else { RunStatus::Failed };
+                let status = self.verdict();
                 self.fail(Loss { status, error: None }).await
             }
             Err(error) => {
@@ -51,6 +50,22 @@ impl Run {
         // of this machine removes what stays.
         let _left = engine.stores().discard(&staging).await;
         result
+    }
+
+    /// What to call a run with failed calls: `Partial` if others next to them succeeded, or a whole target.
+    fn verdict(&self) -> RunStatus {
+        let mut gaps = self.partial.iter().filter_map(|(id, node)| Some((id, node.gaps.as_ref()?)));
+        if gaps.clone().any(|(_, gaps)| gaps.fatal) {
+            return RunStatus::Failed;
+        }
+        let calls = |id| {
+            let target = driver(self.prepared.plan.graph().nodes.get(id)?)?;
+            Some(self.handle(&target)?.rows)
+        };
+        let some = gaps
+            .any(|(id, gaps)| !gaps.whole && calls(id).is_some_and(|calls| (gaps.rows.len() as u64) < calls));
+        let done = self.prepared.plan.targets().iter().any(|target| self.sealed(&target.node));
+        if some || done { RunStatus::Partial } else { RunStatus::Failed }
     }
 
     /// Why a run ends without a result of its own.
@@ -75,8 +90,11 @@ impl Run {
             && composed.views.is_none()
             && composed.meta == head.meta
             && same_data(&composed.commit, &head.commit);
-        let published = if unchanged && !self.request.force {
-            Ok(head.id.clone())
+        let kept = unchanged && !self.request.force;
+        let published = if kept {
+            // The run leaves no version of its own, so without a record nobody could tell how it ended.
+            let id = head.id.clone();
+            self.record(true, id.clone()).await.map(|()| id)
         } else {
             // Other branches may find the results already while this one gets its commit.
             let (entries, stores) = (self.completions(), self.engine.stores().clone());
@@ -86,6 +104,10 @@ impl Run {
         match published {
             Ok(id) => {
                 let outcome = self.outcome(RunStatus::Succeeded, id.clone(), None);
+                if !kept {
+                    // The version tells the same, just not as fast.
+                    let _found_again = self.record(false, id.clone()).await;
+                }
                 // The branch has the result. An entry that stays here only grows old.
                 let _left = self.presence.finish(RunStatus::Succeeded, id).await;
                 Ok(outcome)
@@ -97,6 +119,17 @@ impl Run {
         }
     }
 
+    /// Keep the answer of a run that may be asked for again, or that nobody waits for and that left no version.
+    async fn record(&self, unchanged: bool, commit: Option<CommitId>) -> Result<()> {
+        let request = self.request.caller.once.as_ref().map(|once| &once.request);
+        if request.is_none() && !(self.request.detach && unchanged) {
+            return Ok(());
+        }
+        let done = once::Done { commit, name: self.prepared.name(&self.request.targets) };
+        let about = (&request.cloned().unwrap_or_default(), self.request.branch.as_str());
+        once::finish(&**self.engine.stores().refs(), &once::run_key(&self.id), about, &done).await
+    }
+
     async fn publish(&mut self, composed: Composed) -> Result<CommitId> {
         self.archive().await?;
         let commit = self.store(composed, RunStatus::Succeeded).await?;
@@ -106,7 +139,7 @@ impl Run {
             read_set: self.read_set()?,
             pulse: Some(self.presence.pulse.clone()),
         };
-        self.engine.publish(candidate, Origin::Run, self.prepared.head.state.token.clone()).await
+        self.engine.publish(candidate, self.prepared.head.state.token.clone()).await
     }
 
     /// Every table of the branch that the run read. None of them may change before the results are published,

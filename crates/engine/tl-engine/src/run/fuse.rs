@@ -6,8 +6,9 @@ use tl_graph::{InputOrder, NodeId, OpKind, OpNode, PersistMode, is_actor_slot};
 use tl_types::{MaskSpec, PackReceipt, RowFilter, StageWork, UnitKey, WorkKind, WorkUnit, WorkVolume};
 
 use super::Run;
+use super::follow::align::side_by_side;
 use super::stage::{StageEnd, StageTask};
-use super::units::{Job, UnitRun, driver, sources};
+use super::units::{Job, UnitRun, driver, sources, take};
 
 /// Stages from the first to the last, each of which reads what the one before it returns.
 pub(crate) struct Chain {
@@ -70,6 +71,7 @@ impl Run {
             && stage.mask == MaskSpec::None
             && matches!(stage.row_filter, RowFilter::All)
             && self.patch(index).is_none()
+            && !self.pairs(op)
             && !self.request.retry.as_ref().is_some_and(|retry| retry.saved.contains_key(&op.id))
     }
 
@@ -86,7 +88,9 @@ impl Run {
         let next = readers.next().filter(|_| readers.next().is_none())?;
         let gated = plan.gate(&next.id).is_some_and(|gate| !self.sealed(gate));
         let known = |target: &tl_types::TargetKey| target.node == op.id || self.table(target).is_some();
-        if gated || !streams(next, &op.id) || !sources(next).iter().all(known) {
+        // Rows of another table cannot be cut like rows that nobody has counted yet.
+        let alone = side_by_side(next).iter().all(|target| target.node == op.id);
+        if gated || !alone || !streams(next, &op.id) || !sources(next).iter().all(known) {
             return None;
         }
         let stage = plan.stages().iter().position(|stage| stage.node_id == next.id)?;
@@ -166,7 +170,7 @@ impl Chain {
 
     async fn run_unit(&self, first: &Job, unit: WorkUnit) -> Result<Vec<UnitRun>> {
         let rows = first.assignment.rows(unit.partition)?;
-        let mut chain = vec![first.assignment.request(unit)?];
+        let mut chain = vec![first.request(unit)?];
         for (job, stage) in self.jobs.iter().zip(&self.stages).skip(1) {
             let before = &chain[chain.len() - 1].unit;
             let id = &job.assignment.operation.id;
@@ -177,9 +181,10 @@ impl Chain {
                 persist: job.persist,
                 ..before.clone()
             };
-            chain.push(job.assignment.whole(unit));
+            chain.push(job.streamed(unit));
         }
-        let units: Vec<_> = chain.iter().map(|request| request.unit.clone()).collect();
+        let units: Vec<_> =
+            chain.iter().map(|request| (request.unit.clone(), request.logs.clone())).collect();
         let executor = first.engine.services().executor.clone();
         let (receipts, worker_s, wait_s) = first.in_slot(executor.execute_fused(chain)).await?;
         let receipts = receipts?;
@@ -190,7 +195,7 @@ impl Chain {
             return Err(Error::Call(message.clone()));
         }
         let runs = self.jobs.iter().zip(units).zip(receipts).enumerate();
-        let runs = runs.map(|(place, ((job, unit), receipt))| UnitRun {
+        let runs = runs.map(|(place, ((job, (unit, logs)), receipt))| UnitRun {
             partition: unit.partition,
             attempt: unit.attempt,
             worker: first.engine.peer_id().to_owned(),
@@ -200,6 +205,8 @@ impl Chain {
             earlier: Vec::new(),
             worker_s: Some(worker_s),
             wait_s: Some(wait_s),
+            logs: take(&logs),
+            emitted: None,
         });
         Ok(runs.collect())
     }

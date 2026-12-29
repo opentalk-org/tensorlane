@@ -5,6 +5,7 @@ use tl_graph::PortId;
 use tl_types::RouteRun;
 
 use super::collect::Port;
+use super::counts::Counts;
 
 /// Ports, by their place, with the number of rows that each gets before the next one has its turn.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -51,7 +52,7 @@ impl Routes {
     /// Version of the order, together with the calls that the rows belong to.
     pub fn version(&self, ports: &Map<PortId, Port>) -> Hash {
         let counts = ports.iter().flat_map(|(port, table)| {
-            let counts = table.counts.iter().flatten().map(i64::to_string);
+            let counts = table.counts.iter().flat_map(Counts::values).map(|rows| rows.to_string());
             std::iter::once(port.clone()).chain(counts).chain([table.written.root.rows.to_string()])
         });
         digest("routes-v2", counts.chain(self.numbers().iter().map(i64::to_string)))

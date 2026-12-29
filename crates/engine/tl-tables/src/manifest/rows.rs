@@ -1,14 +1,16 @@
 //! Which rows a table shows and who wrote them, from its row index alone.
+use std::collections::HashMap;
 use std::ops::Range;
 
 use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
-use tl_core::{Hash, Result, digest};
-use tl_types::{RawHash, TableRoot};
+use tl_core::{Hash, Result, digest, raw_hash, runtime};
+use tl_types::{OverlaySlice, RawHash, TableRoot, encode_cbor_compact};
 
 use super::entry::{ColBlock, RowBlock, block_number, decode};
 use super::visible::positions;
 use super::{Index, Manifest, tree};
+use crate::layers::changed_rows;
 use crate::store::TableStore;
 use crate::table_version;
 
@@ -27,12 +29,75 @@ pub struct RowIndex {
     pub runs: Vec<RowRun>,
     /// The writer lineage of rows, with the position behind the last one.
     pub writers: Vec<(u64, String)>,
+    /// Positions of rows under overlays. Rows with the same ID and the same name here have equal values.
+    pub drawn: Vec<(Range<u64>, RawHash)>,
+}
+
+/// What the overlays of a block show in each of its rows, by the slices that a reader still sees there.
+fn drawings(block: &RowBlock) -> Result<Vec<Option<RawHash>>> {
+    // Rows share their list of slices, by its number. The first list is empty.
+    let mut lists: Vec<Vec<usize>> = vec![Vec::new()];
+    let mut list_of = vec![0; block.rows as usize];
+    for (i, slice) in block.overlays.iter().enumerate() {
+        let mut next = HashMap::new();
+        for row in changed_rows(slice)? {
+            let outside = || runtime("an overlay is longer than its block");
+            let list = list_of.get_mut(row as usize).ok_or_else(outside)?;
+            *list = *next.entry(*list).or_insert_with(|| {
+                let mut seen = Vec::new();
+                if slice.replacement.is_some() {
+                    let hidden =
+                        |old: &OverlaySlice| old.columns.iter().all(|tag| slice.columns.contains(tag));
+                    seen.extend(lists[*list].iter().filter(|&&old| !hidden(&block.overlays[old])));
+                    seen.push(i);
+                }
+                lists.push(seen);
+                lists.len() - 1
+            });
+        }
+    }
+    let name = |list: &Vec<usize>| {
+        let slice = |&i: &usize| {
+            let OverlaySlice { start_row, len, rows, replacement, columns, .. } = &block.overlays[i];
+            (start_row, len, rows, replacement.as_ref().map(|extent| extent.hash), columns)
+        };
+        let slices: Vec<_> = list.iter().map(slice).collect();
+        Ok((!list.is_empty()).then_some(raw_hash(&encode_cbor_compact(&slices)?)))
+    };
+    let names = lists.iter().map(name).collect::<Result<Vec<_>>>()?;
+    Ok(list_of.into_iter().map(|list| names[list]).collect())
 }
 
 impl RowIndex {
+    /// The name in `drawn` of the row at a position.
+    pub fn drawing(&self, position: u64) -> Option<&RawHash> {
+        let at = self.drawn.partition_point(|(rows, _)| rows.end <= position);
+        self.drawn.get(at).filter(|(rows, _)| rows.start <= position).map(|(_, name)| name)
+    }
+
+    fn draw(&mut self, start: u64, block: &RowBlock, live: Option<&[u64]>) -> Result<()> {
+        if block.overlays.is_empty() {
+            return Ok(());
+        }
+        let names = drawings(block)?;
+        let shown = match live {
+            Some(live) => live.iter().map(|&row| names[row as usize]).collect(),
+            None => names,
+        };
+        for (position, name) in (start..).zip(shown) {
+            let Some(name) = name else { continue };
+            match self.drawn.last_mut() {
+                Some((rows, last)) if rows.end == position && *last == name => rows.end += 1,
+                _ => self.drawn.push((position..position + 1, name)),
+            }
+        }
+        Ok(())
+    }
+
     fn add(&mut self, block: RowBlock) -> Result<()> {
         let start = self.runs.last().map_or(0, |run| run.end);
         let live = positions(&block.visibility, block.rows)?;
+        self.draw(start, &block, live.as_deref())?;
         let pieces = match &live {
             None => vec![(0, block.rows)],
             Some(live) => {

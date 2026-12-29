@@ -70,6 +70,25 @@ pub fn select_rows(
 }
 
 impl Plan {
+    /// Whether a stage has the code and the inputs that failed. One that waits for its inputs compares them when it
+    /// starts.
+    fn repeats(&self, stage: usize, failure: &FailedAssignment) -> bool {
+        let work = &self.stages[stage];
+        let id = &work.node_id;
+        let waits =
+            matches!(work.volume, WorkVolume::Dynamic { .. }) || self.execution.propagation.waits(stage);
+        self.graph.nodes[id].op_hash == failure.operation
+            && (waits || self.resolved.nodes[id].snapshot_hash == failure.dependencies)
+    }
+
+    /// An operation that failed with other code or other inputs than it has in this plan.
+    pub fn changed_since(&self, retry: &RetrySpec) -> Option<&NodeId> {
+        let ids = self.stages.iter().map(|stage| &stage.node_id).enumerate();
+        ids.filter_map(|(i, id)| Some((i, id, retry.failed.get(id)?)))
+            .find(|(i, _, failure)| !self.repeats(*i, failure))
+            .map(|(_, id, _)| id)
+    }
+
     /// Recover only the exact, immutable invocation set in a linked retry. A
     /// stage that waits for its inputs compares them when it starts.
     pub fn saved_rows<'a>(&self, retry: Option<&'a RetrySpec>) -> Result<Map<NodeId, &'a FailedAssignment>> {
@@ -80,11 +99,7 @@ impl Plan {
             if failure.saved.is_none() {
                 continue;
             }
-            let waits = matches!(stage.volume, WorkVolume::Dynamic { .. });
-            if failure.whole() && !self.whole_call(i)
-                || self.graph.nodes[id].op_hash != failure.operation
-                || !waits && self.resolved.nodes[id].snapshot_hash != failure.dependencies
-            {
+            if failure.whole() && !self.whole_call(i) || !self.repeats(i, failure) {
                 return Err(Error::PlanStale);
             }
             if !retry.skipped.contains(id) {

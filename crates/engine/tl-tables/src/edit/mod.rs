@@ -1,22 +1,24 @@
-//! Appends, upserts and deletes. Old chunks stay as they are: replaced rows are hidden and new ones added.
+//! Appends, upserts and deletes. Old chunks stay as they are: rows are hidden, drawn over or added.
 pub(crate) mod keys;
 pub(crate) mod overlay;
+mod upsert;
 
 use std::collections::HashSet;
 
 use arrow_array::RecordBatch;
 use bytes::Bytes;
 use futures_util::future::try_join;
-use tl_core::{Map, Result, invalid, runtime};
+use tl_core::{Map, Result, Set, invalid, runtime};
 use tl_graph::Field;
 use tl_storage::TreeEdit;
 use tl_types::TableRoot;
 
 use self::keys::{key_bytes, key_column, key_places, parse_key};
+use self::upsert::Drawn;
 use crate::EditOp;
 use crate::blocks::{Uploads, check_schema, split};
 use crate::manifest::entry::{Header, Place, RowBlock, block_key, decode};
-use crate::manifest::visible::{hide, live};
+use crate::manifest::visible::{hide, live, positions};
 use crate::manifest::{Edits, Index, Manifest, put};
 use crate::store::TableStore;
 use crate::write::{Append, WriteContext};
@@ -52,6 +54,11 @@ fn steps<'a>(schema: &[Field], ops: &'a [EditOp]) -> Result<Vec<Step<'a>>> {
     Ok(steps)
 }
 
+fn picked(batch: &RecordBatch, rows: &[u64]) -> Result<RecordBatch> {
+    let columns = batch.columns().iter().map(|a| tl_columns::take_rows(a, rows)).collect::<Result<_>>()?;
+    RecordBatch::try_new(batch.schema(), columns).map_err(runtime)
+}
+
 /// Keep the last row of every key.
 fn last_rows(batches: Vec<RecordBatch>, column: usize) -> Result<Vec<RecordBatch>> {
     let mut seen = HashSet::new();
@@ -69,9 +76,7 @@ fn last_rows(batches: Vec<RecordBatch>, column: usize) -> Result<Vec<RecordBatch
             continue;
         }
         last.reverse();
-        let columns =
-            batch.columns().iter().map(|a| tl_columns::take_rows(a, &last)).collect::<Result<_>>()?;
-        kept.push(RecordBatch::try_new(batch.schema(), columns).map_err(runtime)?);
+        kept.push(picked(&batch, &last)?);
     }
     kept.reverse();
     Ok(kept)
@@ -89,6 +94,10 @@ struct Editor<'a> {
     pending: Map<Index, Map<Vec<u8>, Option<Bytes>>>,
     /// Blocks added so far, unless an index finds their rows.
     added: Map<u64, RecordBatch>,
+    /// New values of rows that were there before, unless an index finds them.
+    drawn: Drawn,
+    /// Places of overlay chunks that this edit stores.
+    fresh: Set<(String, u64)>,
     header: Header,
     rows: u64,
     /// Column of the key index, if the table has one.
@@ -130,6 +139,8 @@ impl TableStore {
             manifest,
             pending: Map::new(),
             added: Map::new(),
+            drawn: Drawn::default(),
+            fresh: Set::new(),
             header,
             rows: base.rows,
             indexed: key.filter(|_| index.is_some() || new),
@@ -141,10 +152,10 @@ impl TableStore {
         }
         for step in steps {
             match step {
-                Step::Append(batches) => editor.append(batches, None).await?,
+                Step::Append(batches) => editor.append(batches).await?,
                 Step::Upsert(name, batches) => {
                     let column = editor.key(name)?;
-                    editor.append(last_rows(batches, column)?, Some(column)).await?;
+                    editor.upsert(last_rows(batches, column)?, column).await?;
                 }
                 Step::Delete(name, keys) => editor.delete(name, keys.into_iter().flatten()).await?,
             }
@@ -166,24 +177,16 @@ impl Editor<'_> {
         }
     }
 
-    /// Add rows. With `replace`, hide the rows that have the same value in that column.
-    async fn append(&mut self, batches: Vec<RecordBatch>, replace: Option<usize>) -> Result<()> {
+    async fn append(&mut self, batches: Vec<RecordBatch>) -> Result<()> {
         let blocks = split(batches)?;
         let added: u64 = blocks.iter().map(|block| block.num_rows() as u64).sum();
-        if let Some(column) = self.indexed.or(replace) {
+        if let Some(column) = self.indexed {
             let places = key_places(&blocks, column, self.header.next_block)?;
-            let gone = if self.indexed.is_some() {
-                let edits = places.iter().map(|(key, place)| put(key.clone(), place));
-                self.reindex(column, edits.collect::<Result<_>>()?).await?
-            } else {
-                self.find(column, places.into_keys().collect()).await?
-            };
-            if replace.is_none() && !gone.is_empty() {
+            let edits = places.into_iter().map(|(key, place)| put(key, &place));
+            if !self.reindex(column, edits.collect::<Result<_>>()?).await?.is_empty() {
                 return Err(invalid("duplicate primary key"));
             }
-            self.hide(gone).await?;
-        }
-        if self.indexed.is_none() {
+        } else {
             self.added.extend((self.header.next_block..).zip(blocks.iter().cloned()));
         }
         let mut edits = Edits::new();
@@ -203,7 +206,7 @@ impl Editor<'_> {
             let edits = keys.into_iter().map(|key| TreeEdit { key, value: None });
             self.reindex(column, edits.collect()).await?
         } else {
-            self.find(column, keys).await?
+            self.find(column, keys).await?.into_iter().map(|(_, place)| place).collect()
         };
         self.hide(gone).await
     }
@@ -245,19 +248,29 @@ impl Editor<'_> {
         gone
     }
 
-    /// Find rows by a column without an index. Some may be hidden already.
-    async fn find(&self, column: usize, keys: HashSet<Vec<u8>>) -> Result<Vec<Place>> {
-        let mut places = self.store.locate(self.base, column, &keys).await?;
-        let dropped = |block: u64| {
-            let rows = self.pending.get(&Index::Rows).and_then(|rows| rows.get(&block_key(block)));
-            rows.is_some_and(Option::is_none)
-        };
-        places.retain(|place| !dropped(place.block));
+    /// Find visible rows by a column without an index, in the order of the table and each with its key.
+    async fn find(&self, column: usize, keys: HashSet<Vec<u8>>) -> Result<Vec<(Vec<u8>, Place)>> {
+        let mut found = self.store.locate(self.base, column, &keys).await?;
         for (&block, batch) in &self.added {
             let rows = (0..).zip(key_bytes(batch.column(column))?).filter(|(_, key)| keys.contains(key));
-            places.extend(rows.map(|(row, _)| Place { block, row }));
+            found.extend(rows.map(|(row, key)| (key, Place { block, row })));
         }
-        Ok(places)
+        self.drawn.correct(column, &keys, &mut found)?;
+        let blocks: Set<u64> = found.iter().map(|(_, place)| place.block).collect();
+        let entries = blocks.iter().map(|&block| (Index::Rows, block_key(block))).collect();
+        let mut shown = Map::new();
+        for (block, entry) in blocks.into_iter().zip(self.get_all(entries).await?) {
+            if let Some(entry) = entry {
+                let row: RowBlock = decode(&entry)?;
+                shown.insert(block, positions(&row.visibility, row.rows)?);
+            }
+        }
+        let visible = |place: &Place| {
+            let rows = shown.get(&place.block);
+            rows.is_some_and(|rows| rows.as_ref().is_none_or(|r| r.binary_search(&place.row.into()).is_ok()))
+        };
+        found.retain(|(_, place)| visible(place));
+        Ok(found)
     }
 
     /// Mask rows, and drop the entries of blocks without any visible row.

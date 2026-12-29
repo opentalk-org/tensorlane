@@ -147,3 +147,31 @@ async fn a_late_report_does_not_stop_a_run_with_a_living_owner() {
     assert_eq!(worker.metrics().active_units, 1);
     assert_eq!(soon(worker.cancel_run("run")).await, 1);
 }
+
+#[tokio::test]
+async fn a_drained_worker_turns_away_what_waits_and_ends_what_runs() {
+    let fixture = fixture(config());
+    let mut starts = stages(&fixture).await;
+    let worker = fixture.worker.clone();
+    worker.scale(1);
+    let mut busy = start(&worker, &mut starts, &["busy"]).await;
+    let waits = |run: &'static str| {
+        let worker = worker.clone();
+        tokio::spawn(async move { worker.execute_unit(unit(run, "quick", PersistMode::Stored)).await })
+    };
+    let (cancelled, refused) = (waits("cancelled"), waits("refused"));
+    support::until("both wait at the gate", || worker.metrics().active_units == 3).await;
+    // A run is known before it has a place, so nothing of it is left behind.
+    assert_eq!(soon(worker.cancel_run("cancelled")).await, 1);
+    assert!(soon(cancelled).await.unwrap().is_err());
+
+    let drained = tokio::spawn({
+        let worker = worker.clone();
+        async move { worker.drain().await }
+    });
+    assert!(matches!(soon(refused).await.unwrap(), Err(tl_core::Error::RateLimited(_))));
+    assert!(!worker.is_open() && !drained.is_finished(), "the running unit may end");
+    soon(worker.stop()).await;
+    soon(drained).await.unwrap();
+    assert!(soon(busy.join_next()).await.unwrap().unwrap().is_err());
+}

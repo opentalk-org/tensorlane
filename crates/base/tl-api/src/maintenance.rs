@@ -31,6 +31,36 @@ pub struct Gc {
     pub brief: bool,
 }
 
+impl Change {
+    /// What a policy makes of a result that the code no longer has.
+    pub fn candidate(found: tl_run::GcCandidate, policy: &tl_run::GcPolicy, now_ms: u64) -> Self {
+        let replaced_at = found.replaced_ms / 1000;
+        let eligible_at = replaced_at.saturating_add(policy.history_s());
+        let expires = match policy.eviction {
+            tl_run::Eviction::Ttl { seconds } if !found.protected => {
+                Some(eligible_at.max(replaced_at.saturating_add(seconds)))
+            }
+            _ => None,
+        };
+        let selected = expires.is_some_and(|at| at < now_ms / 1000);
+        let reason = match expires {
+            _ if selected => "the code no longer has it, and its time is over",
+            Some(_) => "the code no longer has it, but its history is still kept",
+            None => "the code no longer has it, but this history never expires",
+        };
+        Self::Candidate {
+            execution: found.execution,
+            port: found.port,
+            bytes: found.bytes,
+            rebuild_usd: None,
+            break_even_days: None,
+            selected,
+            reason: reason.into(),
+            eligible_at,
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Change {
     Policy(tl_run::GcPolicy),

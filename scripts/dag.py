@@ -49,6 +49,20 @@ allowed = {
     # app/
     "tl-client": {"tl-core", "tl-run", "tl-api"},
     "tl-app": {"tl-core", "tl-api"},
+    "tl-cli": {
+        "tl-core", "tl-run", "tl-api", "tl-graph", "tl-types", "tl-columns", "tl-source", "tl-repo",
+        "tl-syntax", "tl-lang", "tl-lsp",
+        "tl-engine", "tl-sql",
+        "tl-client", "tl-app",
+    },
+    "tl-gateway": {"tl-core", "tl-run", "tl-api", "tl-sql", "tl-engine"},
+    "tl-server": {"tl-core", "tl-run", "tl-api", "tl-graph", "tl-types", "tl-columns", "tl-engine"},
+    "tl": {
+        "tl-core", "tl-run", "tl-api", "tl-graph", "tl-types", "tl-source", "tl-repo",
+        "tl-leaf", "tl-lang",
+        "tl-mesh", "tl-sql", "tl-engine",
+        "tl-worker", "tl-cli", "tl-gateway", "tl-server",
+    },
 }
 frontend = {"tl-syntax", "tl-leaf", "tl-lang", "tl-lsp"}
 pure_crates = {"tl-api", "tl-core", "tl-graph", "tl-source", "tl-run", "tl-types", "tl-plan"}
@@ -100,6 +114,16 @@ for crate, package in packages.items():
         raise SystemExit(f"{crate} cannot import tl-lsp or worker/")
     if crate == "tl-worker" and (internal & {"tl-plan", "tl-engine"}):
         raise SystemExit(f"{crate} forbids tl-plan and tl-engine")
+    if crate == "tl-gateway" and (
+        outside := {d for d in internal - {"tl-engine", "tl-sql"} if layers.get(d) != "base"}
+    ):
+        raise SystemExit(f"{crate} imports only tl-engine, tl-sql and base/, not {outside}")
+    if crate == "tl-cli" and (
+        beyond := {d for d in internal if layers.get(d) not in {"base", "lang", "engine"}} - {"tl-client", "tl-app"}
+    ):
+        raise SystemExit(f"tl-cli reaches stores through tl-engine or tl-client, not {beyond}")
+    if crate == "tl-server" and (beyond := {d for d in internal if d != "tl-engine" and layers[d] != "base"}):
+        raise SystemExit(f"tl-server is thin and imports only tl-engine and base/, not {beyond}")
     if crate in {"tl-refs", "tl-storage"} and (internal & {"tl-refs", "tl-storage"}):
         raise SystemExit(f"{crate} cannot import sibling kernel crate")
     if crate != "tl-python" and direct.intersection({"pyo3", "arrow-pyarrow"}):

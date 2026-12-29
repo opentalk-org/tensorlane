@@ -4,31 +4,46 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-tl-lsp.workspace = true
-tl-syntax.workspace = true
-clap = {version = "4.6", features = ["derive"]}
-tl-net.workspace = true
-tokio = { version = "1", features = ["macros", "net", "rt", "sync", "time"] }
-rustix = { version = "1", features = ["process", "fs"] }
 arrow-array.workspace = true
-arrow-ipc = "59"
-arrow-buffer = "59"
-arrow-json = "59"
-arrow-csv = "59"
 arrow-cast = { version = "59", features = ["prettyprint"] }
-url = "2"
-tl-repo.workspace = true
+arrow-csv = "59"
+arrow-ipc = "59"
+arrow-json = "59"
+async-trait.workspace = true
+clap = { version = "4.6", features = ["derive"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+rustix = { version = "1", features = ["fs", "process"] }
 serde.workspace = true
 serde_json.workspace = true
-toml.workspace = true
+tempfile = "3"
 tl-api.workspace = true
+tl-app.workspace = true
+tl-client.workspace = true
+tl-columns.workspace = true
 tl-core.workspace = true
+tl-engine.workspace = true
+tl-graph.workspace = true
+tl-lang.workspace = true
+tl-lsp.workspace = true
+tl-repo.workspace = true
 tl-run.workspace = true
 tl-source.workspace = true
-tl-lang.workspace = true
 tl-sql.workspace = true
-# Private per-session directory for the hosted actor socket, removed on drop.
-tempfile = "3"
+tl-syntax.workspace = true
+tl-types.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt-multi-thread", "signal", "time"] }
+toml.workspace = true
+url = "2"
+uuid = { version = "1", features = ["v4", "v7"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["test-util"] }
+bytes.workspace = true
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-native-roots"] }
+tl-objects.workspace = true
+tl-refs.workspace = true
+tl-server.workspace = true
+tl-storage.workspace = true
+tl-tables.workspace = true
+tl-worker.workspace = true
+tokio = { workspace = true, features = ["net", "sync"] }

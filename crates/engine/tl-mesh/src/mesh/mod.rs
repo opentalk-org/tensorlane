@@ -72,6 +72,7 @@ pub struct PeerMeshConfig {
 /// Cluster membership, streams between peers and commit batching. Dropping it stops serving.
 pub struct PeerMesh {
     node: Arc<Node>,
+    tls: Arc<Tls>,
     tasks: Mutex<JoinSet<()>>,
 }
 
@@ -98,6 +99,11 @@ struct Node {
 }
 
 impl PeerMesh {
+    /// The peers as the refs name them now, also those that joined a moment ago.
+    pub async fn peers_now(&self) -> Result<Vec<PeerInfo>> {
+        self.node.members.now().await
+    }
+
     /// Accept peers on `listener`. Their requests fail until `serve`.
     pub fn start(
         config: PeerMeshConfig,
@@ -136,9 +142,14 @@ impl PeerMesh {
         tasks.spawn(listen(tls.clone(), tcp, Some(quic), node.clone()));
         tasks.spawn(node.clone().announce_packs(refresh));
         if let Some(relay) = relay {
-            tasks.spawn(wait_at_relay(tls, relay, node.clone()));
+            tasks.spawn(wait_at_relay(tls.clone(), relay, node.clone()));
         }
-        Ok(Self { node, tasks: Mutex::new(tasks) })
+        Ok(Self { node, tls, tasks: Mutex::new(tasks) })
+    }
+
+    /// Use another certificate of this peer from now on, such as before the one so far expires.
+    pub fn renew(&self, identity: &PeerIdentity) -> Result<()> {
+        self.tls.renew(identity)
     }
 
     /// Start answering peers. `storage` serves the packs that `advertise_pack` names. It may read through

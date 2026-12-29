@@ -1,6 +1,7 @@
 //! What limited callers and protected branches refuse.
 use std::sync::Arc;
 
+use tl_api::{BranchChange, Query, TagChange};
 use tl_core::{Error, Result, Set};
 use tl_engine::{Engine, RetryRequest, RunSubmission};
 use tl_graph::Compilation;
@@ -149,9 +150,69 @@ async fn a_retry_obeys_the_protection_of_its_branch() {
         run_id: failed.run_id.clone(),
         only_errors: false,
         filter: None,
+        new_run: None,
+        secrets: Default::default(),
     };
     protect(&rig, "main").await;
     let head = rig.head().await;
     denied(rig.engine.retry(retry(), &source).await);
     assert_eq!(rig.head().await, head);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tag_opens_no_branch_and_no_name_leaves_its_place() {
+    let rig = Rig::new();
+    let (source, _) = sources(&rig);
+    let run = rig.run(&source).await;
+    let (main, everyone) = (run.commit.unwrap(), caller());
+    // A tag with a name that a limited caller may use as a branch.
+    let create = TagChange::Create { run: run.run_id };
+    rig.engine.change_tag(&everyone, "try", &main, &create).await.unwrap();
+    let by = limited(|scope| scope.branches = names(&["try", "try-*"]));
+    let query = |statement: &str| Query { statement: statement.into(), parameters: Default::default() };
+    let all = query("SELECT count(*) FROM \"a.tlane:a\"");
+    assert!(rig.engine.sql(&everyone, "try", &all).await.is_ok());
+    assert!(rig.engine.sql(&by, "try", &all).await.is_err());
+    let nested = query("SELECT count(*) FROM \"try\".\"a.tlane:a\"");
+    assert!(rig.engine.sql(&everyone, "main", &nested).await.is_ok());
+    assert!(rig.engine.sql(&by, "try-new", &nested).await.is_err());
+    assert!(rig.engine.log(&by, "try", 10).await.is_err());
+    assert!(rig.engine.branches(&by).await.unwrap().is_empty());
+    let reset = BranchChange::FastForward("try".into());
+    assert!(rig.engine.change_branch(&by, "try-new", &reset).await.is_err());
+
+    let head = rig.head().await;
+    for bad in ["../heads/main", "", "a\\b", ".x", "a:b", "x\n", main.as_str()] {
+        assert!(rig.engine.change_tag(&everyone, bad, &main, &create).await.is_err(), "{bad:?}");
+        let delete = BranchChange::Delete;
+        assert!(rig.engine.change_branch(&everyone, bad, &delete).await.is_err(), "{bad:?}");
+    }
+    for bad in ["../heads/main", "", "a/b", "a:b"] {
+        assert!(rig.engine.unpin(&everyone, bad).await.is_err(), "{bad:?}");
+        assert!(rig.engine.revoke_share(&everyone, bad).await.is_err(), "{bad:?}");
+        assert!(rig.engine.cancel(&everyone, bad).await.is_err(), "{bad:?}");
+    }
+    assert_eq!(rig.head().await, head);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_caller_learns_nothing_of_runs_about_other_tables() {
+    let rig = Rig::new();
+    let (source, a) = sources(&rig);
+    let b = target(&source, "b");
+    let message = |text: &str| GitRun { run_message: text.into(), ..GitRun::default() };
+    let first = rig.engine.run(by(caller(), vec![a], message("shown")), &source).await.unwrap();
+    let hidden = rig.engine.run(by(caller(), vec![b], message("hidden")), &source).await.unwrap();
+    let reader = limited(|scope| scope.tables = names(&["a.tlane:a"]));
+    let log = rig.engine.log(&reader, "main", 10).await.unwrap();
+    assert_eq!(log.iter().map(|entry| entry.run_message.as_str()).collect::<Vec<_>>(), ["shown"]);
+    assert_eq!((&log[0].run_id, log[0].targets.as_slice()), (&first.run_id, &["a.tlane:a".to_owned()][..]));
+    assert_eq!(rig.engine.log(&caller(), "main", 10).await.unwrap().len(), 2);
+    let info = |run| rig.engine.run_info(&reader, "main", run);
+    assert!(info(Some(&hidden.run_id)).await.unwrap().is_none());
+    assert_eq!(info(None).await.unwrap().unwrap().info.progress.run, first.run_id);
+    let changed = rig.engine.diff(&reader, first.commit.as_ref().unwrap(), "main").await.unwrap();
+    assert!(changed.is_empty(), "{changed:?}");
+    let heads = rig.engine.branch_heads(&reader, "main").await.unwrap();
+    assert_eq!((heads.len(), heads[0].head.run_message.as_str()), (1, ""));
 }

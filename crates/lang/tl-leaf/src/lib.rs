@@ -5,6 +5,8 @@ use tl_graph::{Runtime, TypeSpec};
 use tl_source::Vfs;
 use tl_source::mount as root;
 
+mod actors;
+pub use actors::{ActorMethod, ActorParam, actor_methods};
 mod annotation;
 pub use annotation::Annotation;
 mod paths;

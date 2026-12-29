@@ -21,6 +21,9 @@ pub(crate) struct Projected {
     scoped: bool,
     single_rank: bool,
     pub cursors: Cursors,
+    /// Iterators that the worker pulls. One that an attempt read to its end is no cursor any more, but the next
+    /// attempt reads it again.
+    open: Vec<SlotKey>,
 }
 
 impl Projected {
@@ -28,12 +31,14 @@ impl Projected {
     pub fn new(mut input: Invocation<'_>, scopes: u64) -> Result<Self> {
         let order = input.domain_order().map(serde_json::to_string).transpose().map_err(runtime)?;
         let single_rank = matches!(input.call().scope, InvocationScope::Ranks { .. }) && scopes == 1;
+        let cursors = input.take_cursors();
         Ok(Self {
             memberships: input.take_memberships(),
             order,
             scoped: input.scoped(),
             single_rank,
-            cursors: input.take_cursors(),
+            open: cursors.slots().cloned().collect(),
+            cursors,
             batches: input.into_batches(),
         })
     }
@@ -54,13 +59,14 @@ impl Projected {
             scoped: self.scoped,
             single_rank: false,
             cursors: Cursors::default(),
+            open: Vec::new(),
         }
     }
 
     /// Read every iterator to its end, for operators that take whole collections.
     pub async fn collect(&mut self, call: &CallSpec) -> Result<()> {
         let mut bytes = 0;
-        for arg in self.cursors.slots().cloned().collect::<Vec<_>>() {
+        for arg in std::mem::take(&mut self.open) {
             let (mut pages, mut more) = (Vec::new(), true);
             while more {
                 let (page, next) = self.cursors.pull(&arg).await?;
@@ -120,10 +126,9 @@ impl Projected {
         for (name, _) in flags.iter().chain(options).filter(|(_, enabled)| *enabled) {
             set(name, "1".into());
         }
-        let open: Vec<_> = self.cursors.slots().collect();
-        if !open.is_empty() {
-            set("tl.more", serde_json::to_string(&open).map_err(runtime)?);
-            lengths.extend(open.into_iter().map(|slot| (slot, 0)));
+        if !self.open.is_empty() {
+            set("tl.more", serde_json::to_string(&self.open).map_err(runtime)?);
+            lengths.extend(self.open.iter().map(|slot| (slot, 0)));
         }
         if !lengths.is_empty() {
             set("tl.lengths", serde_json::to_string(&lengths).map_err(runtime)?);

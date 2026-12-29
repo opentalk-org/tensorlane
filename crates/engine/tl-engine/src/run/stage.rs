@@ -1,19 +1,20 @@
 //! One stage from its inputs to a proven result.
 use std::sync::Arc;
 
-use tl_core::{Error, Hash, Map, Result, digest, invalid, runtime};
+use tl_core::{Error, Hash, Map, Result, digest, runtime};
 use tl_graph::{OpNode, PortId};
 use tl_plan::ResolvedNode;
 use tl_storage::Storage;
 use tl_tables::TableStore;
-use tl_types::{Gaps, Journal, NodeResult, NodeState, RowFilter, SliceAction, TableHandle, TableRoot};
+use tl_types::{Journal, NodeResult, NodeState, RowFilter, SliceAction, TableHandle, TableRoot, Unkept};
 
 use super::collect::{Collected, Port, collect, missing};
-use super::merge::{Sink, Source, merge, source, steps, uneven};
-use super::moves::{Span, extend, split};
-use super::origins::Question;
+use super::follow::align::Filters;
+use super::follow::moves::{Span, extend, split};
+use super::follow::origins::Question;
+use super::merge::{Sink, Source, follow, merge, source, steps, uneven};
 use super::refresh::{self, Before, COMPUTE, KEEP, RESTORE};
-use super::units::{Job, UnitRun};
+use super::units::{Job, UNIT_ROWS, UnitRun, fatal};
 use crate::plan::EPOCH;
 use crate::rows::{Written, bytes_table, integers_table};
 
@@ -45,10 +46,14 @@ pub(crate) struct StageTask {
     /// States of the actor that the stage continues.
     pub journal: Option<TableRoot>,
     pub questions: Vec<Question>,
+    /// Between the driving rows and those of other inputs.
+    pub filters: Filters,
     /// The branch before the run.
     pub before: Arc<Before>,
     /// What an equal result would have as well: the version of a table that nobody keeps.
     pub version: Option<Hash>,
+    /// The table that nobody keeps, as the failed run had it.
+    pub earlier: Option<Unkept>,
     /// Units that already ran, as the end of a chain.
     pub delivered: Option<Vec<UnitRun>>,
     /// Rows that the result shares with the one that it replaces.
@@ -94,7 +99,7 @@ impl StageTask {
         match mode {
             Mode::Whole { original } => {
                 let scope = self.scope.clone();
-                let collected = self.collect(runs, &scope).await?;
+                let collected = self.collect(runs, &scope, original.is_none()).await?;
                 self.state(collected, runs, original).await
             }
             Mode::Missing { saved, omitted } => self.complete(runs, &saved, omitted).await,
@@ -109,25 +114,29 @@ impl StageTask {
 
     /// Run the units of the selected calls and write their rows to a place that nobody keeps.
     async fn collect_some(&mut self, runs: &mut Vec<UnitRun>, calls: Vec<u64>) -> Result<Collected> {
-        self.job.selected = Some(calls);
+        let all = self.parent.as_ref().ok_or(Error::PlanStale)?.rows;
+        self.job.choose(calls, all);
         let staging = self.job.assignment.scope.clone();
-        self.collect(runs, &staging).await
+        self.collect(runs, &staging, false).await
     }
 
-    /// Run the units and write what they return.
-    async fn collect(&mut self, runs: &mut Vec<UnitRun>, scope: &str) -> Result<Collected> {
+    /// Run the units and write what they return. `alone` means that no earlier result has to outlive a failure.
+    async fn collect(&mut self, runs: &mut Vec<UnitRun>, scope: &str, alone: bool) -> Result<Collected> {
         let tables = self.job.engine.stores().tables();
         let op = self.op();
         let delivered = self.delivered.take();
-        *runs = match (delivered, &self.job.engine.services().cluster) {
-            (Some(runs), _) => runs,
-            (None, Some(cluster)) => self.job.run_on(cluster).await?,
-            (None, None) => self.job.run_here().await?,
+        *runs = match delivered {
+            Some(runs) => runs,
+            None => self.job.run().await?,
         };
         let calls = self.parent.as_ref().map(|parent| parent.rows);
-        // Without calls that can fail one by one there is nothing to save from a failed unit.
-        if (calls.is_none_or(|calls| calls == 0) || !op.actors.is_empty())
-            && let Some(error) = runs.iter().find_map(|run| run.outcome.as_ref().err())
+        let errors = || runs.iter().filter_map(|run| run.outcome.as_ref().err());
+        // Without calls that can fail one by one there is nothing to save from a failed unit. Neither is there
+        // if every unit failed, and a large table then has too many calls to name each.
+        let single = calls.is_none_or(|calls| calls == 0) || !op.actors.is_empty();
+        let nothing = alone && calls.is_some_and(|calls| calls > UNIT_ROWS) && errors().count() == runs.len();
+        if (single || nothing)
+            && let Some(error) = errors().find(|error| fatal(error)).or_else(|| errors().next())
         {
             return Err(error.clone());
         }
@@ -145,19 +154,24 @@ impl StageTask {
         let calls = self.parent.as_ref().ok_or(Error::PlanStale)?.rows;
         if matches!(self.job.assignment.work.row_filter, RowFilter::All) {
             let open = gaps.rows.iter().filter(|row| !omitted.contains_key(row));
-            self.job.selected = Some(open.copied().collect());
+            self.job.choose(open.copied().collect(), calls);
         }
         let earlier = source(&tables, &saved.result, calls).await?;
         let none = self.job.selected.as_ref().is_some_and(Vec::is_empty);
         let staging = self.job.assignment.scope.clone();
-        let newer = if none { None } else { Some(self.collect(runs, &staging).await?) };
+        let newer = if none { None } else { Some(self.collect(runs, &staging, false).await?) };
         let mut sources = vec![earlier];
         sources.extend(newer.map(Source::from));
-        let first = sources.last().and_then(|source| source.counts.values().next());
-        let made = |count: &i64| usize::from(sources.len() > 1 && *count >= 0);
-        let choice: Vec<_> = first.into_iter().flatten().map(made).collect();
-        let merged = merge(self.sink(&tables, &op, &self.scope), &sources, &steps(&choice)).await?;
-        let mut state = self.state(merged, runs, None).await?;
+        let mut steps = Vec::new();
+        match sources.get(1).and_then(|newer| newer.counts.values().next()) {
+            Some(newer) => {
+                newer.runs().for_each(|(calls, rows)| follow(&mut steps, usize::from(rows >= 0), calls))
+            }
+            None => follow(&mut steps, 0, 0..calls),
+        }
+        let merged = merge(self.sink(&tables, &op, &self.scope), &sources, &steps).await?;
+        // What an UNREFRESH brings back is still the result before the REFRESH that failed.
+        let mut state = self.state(merged, runs, saved.original.clone()).await?;
         if let Some(open) = &mut state.gaps {
             // A call that did not run again keeps its message.
             let known: Map<_, _> = gaps.rows.iter().zip(&gaps.messages).collect();
@@ -213,7 +227,7 @@ impl StageTask {
             let scope = self.scope.clone();
             // Nothing of the earlier result stays, so the units can write the new table themselves.
             self.job.assignment.scope.clone_from(&scope);
-            let collected = self.collect(runs, &scope).await?;
+            let collected = self.collect(runs, &scope, false).await?;
             return self.state(collected, runs, Some(Box::new(refresh::original(&tables, &base)?))).await;
         }
         if all(KEEP) {
@@ -223,12 +237,14 @@ impl StageTask {
         // The place of each source in the list. Nothing is read for a choice that no call made.
         let (mut sources, mut places) = (vec![current], [0; 3]);
         if !selected.is_empty() {
+            let made = selected.len() as u64;
             let newer = self.collect_some(runs, selected).await?;
-            if let Some(error) = lost(&newer, &choice, runs) {
-                return Err(error);
-            }
-            if refresh::can_overlay(&op, &choice)
-                && let Some(patch) = newer.ports.get("")
+            // A call that failed has no row to draw, so the table is written again with a gap for it. A query that
+            // could not leave out the others has rows that nobody asked for.
+            let complete = !missing(&newer.ports).iter().any(|row| choice[*row as usize] == COMPUTE);
+            if complete
+                && refresh::can_overlay(&op, &choice)
+                && let Some(patch) = newer.ports.get("").filter(|patch| patch.written.root.rows == made)
             {
                 return self.draw(base, patch, &choice).await;
             }
@@ -294,9 +310,7 @@ impl StageTask {
         original: Option<Box<NodeResult>>,
     ) -> Result<NodeState> {
         let (op, tables) = (self.op(), self.job.engine.stores().tables());
-        if !op.persist.durable() {
-            self.name_unkept(&mut collected.ports);
-        }
+        let unkept = (!op.persist.durable()).then(|| self.name_unkept(&mut collected.ports));
         let gaps = self.gaps(&missing(&collected.ports), runs);
         let proof = self.prove(&op, &collected, gaps.is_none(), original.is_some() && by_rows(&op))?;
         // Whatever else belongs to the result goes into one pack.
@@ -304,7 +318,7 @@ impl StageTask {
         for (port, table) in &collected.ports {
             if let Some(counts) = uneven(&op, table) {
                 names.push(port.clone());
-                extras.push(integers_table(&self.scope, counts)?);
+                extras.push(integers_table(&self.scope, &counts.values().collect::<Vec<_>>())?);
             }
         }
         let journal = runs.iter().find_map(|run| run.outcome.as_ref().ok()?.details.journal.as_ref());
@@ -337,35 +351,8 @@ impl StageTask {
             result,
             original,
             gaps,
+            unkept,
             ..NodeState::default()
-        })
-    }
-
-    fn gaps(&self, rows: &[u64], runs: &[UnitRun]) -> Option<Gaps> {
-        if rows.is_empty() {
-            return None;
-        }
-        let mut known = Map::<u64, String>::new();
-        for run in runs {
-            match &run.outcome {
-                Ok(receipt) => {
-                    let attempts = run.earlier.iter().rev().chain([receipt]);
-                    known.extend(attempts.flat_map(|receipt| receipt.details.failures.iter().cloned()));
-                }
-                Err(error) => {
-                    let lost =
-                        run.rows.clone().into_iter().flatten().filter(|row| rows.binary_search(row).is_ok());
-                    known.extend(lost.map(|row| (row, error.to_string())));
-                }
-            }
-        }
-        let messages: Vec<_> = rows.iter().map(|row| known.get(row).cloned().unwrap_or_default()).collect();
-        Some(Gaps {
-            rows: rows.to_vec(),
-            message: messages.iter().find(|message| !message.is_empty()).cloned().unwrap_or_default(),
-            messages,
-            dependencies: self.resolved.snapshot_hash.clone(),
-            whole: !self.op().persist.durable(),
         })
     }
 }
@@ -373,14 +360,4 @@ impl StageTask {
 /// Whether an UNREFRESH goes back call by call. Of other operations it brings back the whole result.
 fn by_rows(op: &OpNode) -> bool {
     op.actors.is_empty() && (op.one_row_scope() || op.stream_driver() == Some("row"))
-}
-
-/// The error of a selected call that has no new result. A refresh replaces all of its rows or none.
-fn lost(newer: &Collected, choice: &[usize], runs: &[UnitRun]) -> Option<Error> {
-    let open = missing(&newer.ports).into_iter().find(|row| choice[*row as usize] == COMPUTE)?;
-    let error = runs.iter().find_map(|run| match &run.outcome {
-        Ok(receipt) => receipt.details.failures.first().map(|(_, message)| Error::Call(message.clone())),
-        Err(error) => Some(error.clone()),
-    });
-    Some(error.unwrap_or_else(|| invalid(format!("row {open} was not computed"))))
 }

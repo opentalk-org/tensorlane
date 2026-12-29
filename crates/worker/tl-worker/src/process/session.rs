@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use tl_core::{Error, Result, runtime};
 use tl_exec::{CheckedOutput, Output};
+use tl_graph::{ComputeShape, OpKind};
 use tokio::net::UnixStream;
 
 use super::SubprocessOp;
@@ -13,7 +14,9 @@ use super::clock::{Broken, Clock};
 use super::frame::Frame;
 use super::journal::Journal;
 use super::pool::{Mode, Warm};
+use super::printer::UnitLogs;
 use super::project::Projected;
+use super::replay::Replay;
 use super::seal::{self, Cipher};
 use super::turn::{self, End, Turn, all_out_of_memory, is_out_of_memory};
 use crate::exec::Blobs;
@@ -24,15 +27,17 @@ pub(crate) struct Failure {
     pub error: Error,
     /// Rows that the worker named as failed. All others were delivered.
     pub gaps: Vec<(u32, String)>,
-    /// The call took and delivered nothing, so it can start over.
-    pub fresh: bool,
+    /// The call can start over: it took and delivered nothing, or its replay repeats what it did.
+    pub repeatable: bool,
     pub out_of_memory: bool,
+    /// Vectors ran side by side, so nobody knows which one failed. From now on they run one by one.
+    pub ambiguous: bool,
 }
 
 impl Failure {
     /// An error of the host or of the protocol, which a retry would only repeat.
     pub fn fatal(error: Error) -> Self {
-        Self { error, gaps: Vec::new(), fresh: false, out_of_memory: false }
+        Self { error, gaps: Vec::new(), repeatable: false, out_of_memory: false, ambiguous: false }
     }
 }
 
@@ -47,6 +52,8 @@ pub(crate) struct Supplies {
     pub lease: Option<Arc<Reserved>>,
     /// Present if the operation reads or writes blobs.
     pub blobs: Option<Arc<Blobs>>,
+    /// Gets what the processes write.
+    pub logs: UnitLogs,
 }
 
 pub(crate) struct Session<'a> {
@@ -54,16 +61,22 @@ pub(crate) struct Session<'a> {
     warm: Option<Warm>,
     lease: Option<Arc<Reserved>>,
     blobs: Option<Arc<Blobs>>,
+    logs: UnitLogs,
     journal: Option<Journal>,
     /// Encrypts the states of an actor that reads secrets.
     cipher: Option<Cipher>,
     supplied: Option<Vec<u8>>,
     /// State that a new process has to start from.
     state: Option<Vec<u8>>,
+    /// Run vectors one by one, because some failed that ran side by side.
+    serial: bool,
+    /// A call is under way. If nobody waited for its end, its process can still answer it.
+    busy: bool,
 }
 
 pub(crate) struct Call<'a> {
     pub input: &'a mut Projected,
+    pub replay: &'a mut Replay,
     /// Rows of one vector, which shrinks after memory ran out.
     pub width: Option<u32>,
     pub timeout: Option<Duration>,
@@ -73,7 +86,10 @@ pub(crate) struct Call<'a> {
 
 impl<'a> Session<'a> {
     pub fn new(op: &'a SubprocessOp, supplies: Supplies) -> Result<Self> {
-        let Supplies { state: supplied, warm, lease, blobs } = supplies;
+        let Supplies { state: supplied, warm, lease, blobs, logs } = supplies;
+        if let Some(printer) = warm.as_ref().and_then(|warm| warm.child.printer.as_ref()) {
+            printer.skip();
+        }
         let supplied = supplied.filter(|state| !state.is_empty());
         let actor = op.operation().actors.first();
         let cipher = actor.map(|actor| op.cipher(actor)).transpose()?.flatten();
@@ -82,22 +98,47 @@ impl<'a> Session<'a> {
             _ => None,
         };
         let journal = actor.map(|_| Journal::new(state.clone()));
-        Ok(Self { op, warm, lease, blobs, journal, cipher, supplied, state })
+        Ok(Self {
+            op,
+            warm,
+            lease,
+            blobs,
+            logs,
+            journal,
+            cipher,
+            supplied,
+            state,
+            serial: false,
+            busy: false,
+        })
     }
 
     /// One attempt. A process that failed is gone when this returns, and so is its memory.
     pub async fn attempt(
         &mut self,
-        call: Call<'_>,
+        mut call: Call<'_>,
         sink: &mut CheckedOutput<'_, impl Output>,
     ) -> std::result::Result<Option<u64>, Failure> {
+        self.settle().await;
         let mut begun = false;
-        let result = self.exchange(call, sink, &mut begun).await;
+        self.busy = true;
+        let result = self.exchange(&mut call, sink, &mut begun).await;
+        self.busy = false;
+        if call.replay.has_cursors()
+            && let Some(consumed) = sink.consumed()
+        {
+            *consumed = call.replay.consumed();
+        }
+        let again = !begun || call.replay.enabled();
         let failure = match result {
-            Ok(End::Done { compute_ns }) => return Ok(compute_ns),
+            Ok(End::Done { compute_ns }) => {
+                self.print();
+                return Ok(compute_ns);
+            }
             Ok(end) => {
+                self.print();
                 let untouched = sink.rows().values().all(|rows| *rows == 0);
-                self.ended(end, begun, untouched).await
+                self.ended(end, (begun, again), untouched).await
             }
             Err(Broken::Host(error)) => {
                 self.discard().await;
@@ -107,30 +148,33 @@ impl<'a> Session<'a> {
             Err(Broken::TimedOut) => {
                 self.discard().await;
                 let message = "the worker call timed out, and its external effects are unknown";
-                Failure {
-                    error: Error::Call(message.into()),
-                    gaps: Vec::new(),
-                    fresh: !begun && self.journal.is_none(),
-                    out_of_memory: false,
-                }
+                let repeatable = again && self.rewinds();
+                Failure { error: Error::Call(message.into()), repeatable, ..Failure::fatal(Error::PlanStale) }
             }
         };
-        Err(self.conceal(failure))
+        let concurrent = self.op.operation().hints.get("concurrency").is_some_and(|width| width != "1");
+        let several = call.width.is_some_and(|width| sink.scopes() > u64::from(width));
+        let ambiguous = concurrent && several && !self.serial && failure.gaps.is_empty() && again;
+        self.serial |= ambiguous;
+        Err(self.conceal(Failure { ambiguous, ..failure }))
     }
 
     async fn exchange(
         &mut self,
-        call: Call<'_>,
+        call: &mut Call<'_>,
         sink: &mut CheckedOutput<'_, impl Output>,
         begun: &mut bool,
     ) -> std::result::Result<End, Broken> {
         let (retained, ready) = (sink.missing().is_some(), sink.completion_order());
+        let consumed = call.replay.has_cursors() && sink.consumed().is_some();
+        let positions = consumed || call.replay.needs_positions();
+        call.replay.begin(positions);
         let options = [
             ("tl.sample", call.measured),
             ("tl.retain", retained),
             ("tl.ready", ready),
             ("tl.blobs", self.blobs.is_some()),
-            ("tl.replay", sink.consumed().is_some() && call.input.cursors.slots().len() > 0),
+            ("tl.replay", positions),
         ];
         let batch = call.input.batch(&options).map_err(Broken::Host)?;
         if let Some(blobs) = &self.blobs {
@@ -139,9 +183,7 @@ impl<'a> Session<'a> {
         let frames = self.op.config.frames;
         let encoded = tokio::task::spawn_blocking(move || Frame::encode(&batch, frames)).await;
         let input = encoded.map_err(runtime).flatten().map_err(Broken::Host)?;
-        // A failed vector is found as the first one without output. Vectors that ran beside it would run
-        // again, so one has to be delivered before the next one starts.
-        let mode = Mode { width: call.width, serial: call.width.is_some() && retained && !ready };
+        let mode = Mode { width: call.width, serial: self.serial && call.width.is_some() };
         if self.warm.as_ref().is_some_and(|warm| warm.mode != mode) {
             self.discard().await;
         }
@@ -181,6 +223,7 @@ impl<'a> Session<'a> {
             op: self.op.operation(),
             mode: frames,
             cursors: &mut call.input.cursors,
+            replay: &mut *call.replay,
             clock: &mut clock,
             reach: reach.map(|(blobs, mounts)| Reach { blobs, mounts, scratch, dir }),
             journal: self.journal.as_mut(),
@@ -194,12 +237,20 @@ impl<'a> Session<'a> {
         }
     }
 
-    async fn ended(&mut self, end: End, begun: bool, untouched: bool) -> Failure {
-        let failed = |message: String| Failure {
+    /// `again` tells whether another attempt can repeat what the call did.
+    async fn ended(&mut self, end: End, (begun, again): (bool, bool), untouched: bool) -> Failure {
+        // A worker keeps its process if a call that returns once raises. Any other error of it may be a broken
+        // contract. A call for each row can still keep the rows before it.
+        let shape = match &self.op.kind {
+            OpKind::Compute { shape, .. } => *shape,
+            _ => ComputeShape::Once,
+        };
+        let failed = |message: String, called: bool| Failure {
             out_of_memory: is_out_of_memory(&message),
-            error: Error::Call(message),
+            error: if called { Error::Call(message) } else { runtime(message) },
             gaps: Vec::new(),
-            fresh: !begun,
+            repeatable: again,
+            ambiguous: false,
         };
         match end {
             End::Gaps(gaps) => {
@@ -208,21 +259,23 @@ impl<'a> Session<'a> {
                     out_of_memory: untouched && all_out_of_memory(&gaps),
                     error: Error::Call(detail),
                     gaps,
-                    fresh: !begun,
+                    repeatable: !begun,
+                    ambiguous: false,
                 }
             }
             End::Raised { message, warm } => {
                 if !warm {
                     self.discard().await;
                 }
-                let failure = failed(message);
+                let called = warm || shape == ComputeShape::Expand1ToN || is_out_of_memory(&message);
+                let failure = failed(message, called);
                 // The actor may have changed before it failed, and nobody knows its state.
-                Failure { fresh: failure.fresh && self.journal.is_none(), ..failure }
+                Failure { repeatable: failure.repeatable && self.journal.is_none(), ..failure }
             }
             End::Aborted { state, message } => {
                 self.discard().await;
                 self.state = Some(state);
-                failed(message)
+                failed(message, true)
             }
             End::Done { .. } => Failure::fatal(Error::PlanStale),
         }
@@ -237,29 +290,55 @@ impl<'a> Session<'a> {
         self.discard().await;
         let out_of_memory = killed || is_out_of_memory(&error.to_string());
         let error = if killed { Error::Call("out of memory: the worker was killed".into()) } else { error };
-        Failure { error, gaps: Vec::new(), fresh: !begun && self.journal.is_none(), out_of_memory }
+        let repeatable = !begun && self.journal.is_none();
+        Failure { error, gaps: Vec::new(), repeatable, out_of_memory, ambiguous: false }
     }
 
-    /// An error of a call with secrets could quote them.
+    /// Whether a call can be repeated after its process is gone. An actor goes back to its last known state.
+    fn rewinds(&mut self) -> bool {
+        let Some(journal) = &self.journal else { return true };
+        self.state = Some(journal.current().unwrap_or_default().to_vec());
+        self.op.resumes(None)
+    }
+
     fn conceal(&self, mut failure: Failure) -> Failure {
+        let text = "worker call with secret failed";
+        failure.error = self.op.conceal(failure.error, text);
         if self.op.confidential {
-            let text = "a worker call with a secret failed";
-            failure.error = Error::Call(text.into());
             failure.gaps.iter_mut().for_each(|(_, detail)| *detail = text.into());
         }
         failure
     }
 
+    /// Never use the process of a call again that nobody saw the end of.
+    async fn settle(&mut self) {
+        if std::mem::take(&mut self.busy) {
+            self.discard().await;
+        }
+    }
+
     /// Kill the process and wait until it is gone.
     pub async fn discard(&mut self) {
         if let Some(warm) = self.warm.take() {
+            let printer = warm.child.printer.clone();
             warm.child.stop().await;
+            if let Some(printer) = printer {
+                printer.flush(&self.logs);
+            }
+        }
+    }
+
+    /// Keep what the process wrote so far.
+    fn print(&self) {
+        if let Some(printer) = self.warm.as_ref().and_then(|warm| warm.child.printer.as_ref()) {
+            printer.flush(&self.logs);
         }
     }
 
     /// The unit is complete. Keep the process for the next one, unless an actor lives in it. Returns the
     /// states of the actor.
     pub async fn close(&mut self) -> Result<Option<Vec<u8>>> {
+        self.settle().await;
         let Some(journal) = self.journal.take() else {
             if let Some(warm) = self.warm.take() {
                 self.op.keep(warm);

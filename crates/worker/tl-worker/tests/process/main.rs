@@ -31,8 +31,10 @@ fn process(op: OpNode, change: impl FnOnce(&mut ProcessConfig)) -> Arc<Subproces
         operation: Arc::new(op),
         secrets: Map::new(),
         memory_bytes: 512 * MIB,
+        scratch_bytes: 4 << 30,
         timeout: Some(support::LIMIT),
         frames: FrameMode::Memfd,
+        logs: false,
     };
     change(&mut config);
     Arc::new(SubprocessOp::new(config).unwrap())
@@ -228,11 +230,13 @@ fn main() {
             faults::a_process_without_memory_is_refused,
             faults::a_dead_warm_process_is_replaced_without_a_retry,
             faults::concurrent_rows_are_delivered_as_they_finish_and_retried_alone,
-            faults::vectors_of_a_sparse_call_run_one_after_the_other,
+            faults::vectors_run_side_by_side_until_one_fails_without_a_name,
+            faults::replicas_share_the_calls_and_keep_their_order,
             faults::idle_processes_count_and_make_room,
             ports::a_tuple_with_gaps_and_a_selection,
             ports::a_tuple_expansion_counts_each_port,
             ports::a_union_keeps_the_order_of_its_routes,
+            ports::replicas_of_a_union_tell_their_gaps_in_order,
             blobs::a_worker_reads_mounts_and_writes_blobs,
             blobs::foreign_blobs_are_refused,
             blobs::temporary_blobs_become_durable_with_the_stage_that_stores_them,

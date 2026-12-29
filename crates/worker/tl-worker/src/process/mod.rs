@@ -4,11 +4,14 @@ mod archive;
 mod blob;
 mod child;
 mod clock;
+mod evidence;
 mod frame;
 mod journal;
 mod output;
 mod pool;
+mod printer;
 mod project;
+mod replay;
 mod seal;
 mod secret;
 mod service;
@@ -23,23 +26,26 @@ use async_trait::async_trait;
 use tl_columns::has_blob_descriptors;
 use tl_core::{Error, Map, Result, invalid, runtime};
 use tl_graph::{CallSpec, OpKind, OpNode, Runtime};
-use tl_storage::Storage;
-use tl_types::{ActorCheckpoint, WorkUnit};
+use tl_types::WorkUnit;
 
 use self::child::{Child, Room};
 use self::pool::{Mode, Pool};
 use self::seal::Cipher;
+use self::secret::Redactor;
 use crate::OpProcess;
 use crate::admission::{AdmissionController, AdmissionGuard};
 use crate::lease::Lease;
 
 pub use self::child::Launch;
+pub use self::evidence::UnitEvidence;
 pub use self::frame::FrameMode;
+pub use self::printer::UnitLogs;
 pub use self::secret::Secret;
 
 pub(crate) use self::output::{deliver, record_gaps};
 pub(crate) use self::pool::Warm;
 pub(crate) use self::project::Projected;
+pub(crate) use self::replay::{RETAINED, Replay};
 pub(crate) use self::session::{Call, Failure, Session, Supplies};
 pub(crate) use self::turn::is_out_of_memory;
 
@@ -54,7 +60,11 @@ pub struct ProcessConfig {
     pub memory_bytes: u64,
     /// Limit of a call from outside a unit. Units take theirs from the operation.
     pub timeout: Option<Duration>,
+    /// Length of the files that one process may have in its scratch space.
+    pub scratch_bytes: u64,
     pub frames: FrameMode,
+    /// Whether units keep what the process writes to stdout and stderr. Secret values are left out.
+    pub logs: bool,
 }
 
 /// An operator that runs in worker processes. Concurrent units get one each, and an idle one stays warm.
@@ -63,8 +73,9 @@ pub struct SubprocessOp {
     /// The call with its secrets filled in.
     kind: OpKind,
     confidential: bool,
+    /// Present if units keep what the process writes.
+    redactor: Option<Arc<Redactor>>,
     idle: Arc<Pool>,
-    storage: Option<Arc<dyn Storage>>,
 }
 
 impl SubprocessOp {
@@ -79,13 +90,8 @@ impl SubprocessOp {
         let call: &mut CallSpec = call;
         let args = call.args.values_mut().chain(call.constructor.values_mut());
         let confidential = secret::inject(args, &config.secrets)?;
-        Ok(Self { config, kind, confidential, idle: Arc::default(), storage: None })
-    }
-
-    /// Read the states of actors from `storage`.
-    pub fn with_storage(mut self, storage: Arc<dyn Storage>) -> Self {
-        self.storage = Some(storage);
-        self
+        let redactor = config.logs.then(|| Arc::new(Redactor::new(config.secrets.values())));
+        Ok(Self { config, kind, confidential, redactor, idle: Arc::default() })
     }
 
     pub fn operation(&self) -> &OpNode {
@@ -105,6 +111,15 @@ impl SubprocessOp {
         state.is_some() || !op.actors.is_empty() && op.hints.contains_key("retries")
     }
 
+    /// An error of a call with secrets could quote them.
+    fn conceal(&self, error: Error, text: &str) -> Error {
+        match error {
+            error if !self.confidential => error,
+            Error::Call(_) => Error::Call(text.into()),
+            _ => runtime(text),
+        }
+    }
+
     /// Memory that a process may grow to.
     pub(crate) fn memory_bytes(&self) -> u64 {
         self.config.memory_bytes
@@ -117,7 +132,8 @@ impl SubprocessOp {
 
     /// Start a process. Everything after this waits for it, and counts against the time of a call.
     fn start(&self, mode: Mode, lease: Option<Lease>, mounts: bool) -> Result<Warm> {
-        let room = Room { memory_bytes: self.config.memory_bytes, lease, mounts };
+        let ProcessConfig { memory_bytes, scratch_bytes, .. } = self.config;
+        let room = Room { memory_bytes, scratch_bytes, lease, mounts, logs: self.redactor.clone() };
         Ok(Warm { mode, child: Child::start(&self.config.launch, "--session", room)? })
     }
 
@@ -154,16 +170,6 @@ impl SubprocessOp {
             self.idle.put(warm, guard);
         }
     }
-
-    async fn state(&self, checkpoint: &ActorCheckpoint) -> Result<Option<Vec<u8>>> {
-        if checkpoint.seq == 0 {
-            return Ok(None);
-        }
-        let storage =
-            self.storage.as_ref().ok_or_else(|| invalid("no storage to read an actor state from"))?;
-        let state = storage.read(std::slice::from_ref(&checkpoint.state_extent)).await?;
-        Ok(state.first().map(|state| state.to_vec()))
-    }
 }
 
 #[async_trait]
@@ -188,27 +194,27 @@ impl OpProcess for SubprocessOp {
         crate::exec::invoke_once(self, slots, self.config.timeout).await
     }
 
-    /// `payload` is JSON `[args, kwargs]`. Returns the next state and the JSON result, which is an array of
+    /// `payload` is JSON `[args, kwargs]`, and `state` is what the call before this one returned. Returns the next state and the JSON result, which is an array of
     /// the yielded values for a generator. The caller must store the state before it gives out the result.
     /// The state of an actor that reads secrets is encrypted, and only a grant of the same secrets opens it.
     async fn invoke_actor(
         &self,
-        checkpoint: &ActorCheckpoint,
+        actor: &str,
+        state: Option<&[u8]>,
         method: &str,
         payload: &[u8],
     ) -> Result<(Vec<u8>, Vec<u8>)> {
         if self.runtime() != Runtime::Python {
             return Err(invalid("only Python has actors"));
         }
-        let cipher = self.cipher(&checkpoint.actor)?;
-        let state = self.state(checkpoint).await?;
-        let state = state.map(|state| seal::open(cipher.as_ref(), &checkpoint.actor, &state)).transpose()?;
+        let cipher = self.cipher(actor)?;
+        let state = state.map(|state| seal::open(cipher.as_ref(), actor, state)).transpose()?;
         let CallSpec { file, symbol, constructor, .. } = self.call()?.clone();
         let call = CallSpec { file, symbol, constructor, ..CallSpec::default() };
-        let room = Room { memory_bytes: self.config.memory_bytes, lease: None, mounts: false };
+        let ProcessConfig { memory_bytes, scratch_bytes, .. } = self.config;
+        let room = Room { memory_bytes, scratch_bytes, lease: None, mounts: false, logs: None };
         let mut child = Child::start(&self.config.launch, "--service", room)?;
-        let request =
-            service::Request { call: &call, seq: checkpoint.seq, state: state.as_deref(), method, payload };
+        let request = service::Request { call: &call, state: state.as_deref(), method, payload };
         let Child { socket, outgrown, .. } = &mut child;
         let result = tokio::select! {
             biased;
@@ -216,14 +222,12 @@ impl OpProcess for SubprocessOp {
             error = outgrown => Err(error),
         };
         child.stop().await;
-        let response = result.map_err(|error| {
-            if self.confidential { Error::Call("an actor with a secret failed".into()) } else { error }
-        })?;
+        let response = result.map_err(|error| self.conceal(error, "actor call with secret failed"))?;
         let state = match &cipher {
             None => response.state,
             Some(cipher) => {
                 let mut sealed = Vec::with_capacity(response.state.len() + 64);
-                cipher.seal(&checkpoint.actor, &response.state, &mut sealed)?;
+                cipher.seal(actor, &response.state, &mut sealed)?;
                 sealed
             }
         };

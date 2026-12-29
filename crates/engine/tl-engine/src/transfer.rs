@@ -1,32 +1,27 @@
 //! `fetch`, `pull` and `push`: branches of other stores.
 use std::sync::Arc;
 
-use bytes::Bytes;
 use futures_util::TryStreamExt;
 use tempfile::TempDir;
 use tl_api::{Permission, Query};
 use tl_core::{Error, Result, Set, digest, invalid, raw_hash, runtime};
 use tl_graph::{LineageId, Schema};
 use tl_objects::{ObjectRouter, Tally};
-use tl_refs::{RefKeys, RefState, Refs};
+use tl_refs::{RefKeys, Refs};
 use tl_run::{Caller, CommitId, StoreId};
 use tl_sql::PreparedQuery;
 use tl_storage::{KernelStorage, SlabConfig, StorageConfig};
-use tl_tables::{
-    BlobRefs, CommitOutcome, GitRef, HeadRef, TableStore, Tables, decode_cbor, encode_cbor, git_pack_keys,
-};
+use tl_tables::{BlobRefs, CommitOutcome, GitRef, HeadRef, TableStore, Tables, decode_cbor, git_pack_keys};
 use tl_types::{Commit, OriginId, OriginStore, ReadSet, TableRoot, TargetKey};
 
 use crate::engine::{LocalEngine, now_ms};
 use crate::meter::Metered;
 use crate::plan::{Resolved, SCOPE, writable};
+use crate::refs::{Relation, Side, clean, move_head, relation};
 use crate::rows::TableWriter;
 use crate::run::{same_data, update_ref};
 use crate::sql::VIEWS;
 use crate::{TransferOutcome, TransferRequest, access};
-
-/// Commits of a history that are searched for a common one.
-const MAX_HISTORY: usize = 10_000;
 
 /// A store that this engine opened next to its own.
 struct Remote {
@@ -36,22 +31,6 @@ struct Remote {
     refs: Arc<dyn Refs>,
     /// Working space of its storage.
     _scratch: TempDir,
-}
-
-/// One side of a transfer.
-struct Side<'a> {
-    origin: OriginId,
-    tables: TableStore,
-    refs: &'a dyn Refs,
-    /// What messages call it.
-    name: &'a str,
-}
-
-/// How the head of the source relates to that of the destination.
-enum Relation {
-    Same,
-    Ahead,
-    Behind,
 }
 
 /// The ID of a store is the hash of its address, and never that of the local one.
@@ -335,60 +314,4 @@ async fn upstream(remote: &Remote, req: &TransferRequest) -> Result<(CommitId, C
     let commit = remote.tables.read_commit(0, &id).await?;
     let commit = commit.ok_or_else(|| Error::VersionGone(format!("commit {id} of {}", req.remote)))?;
     Ok((id, commit))
-}
-
-/// Whether `id` belongs to the history of `head`.
-async fn descends(side: &Side<'_>, head: &CommitId, id: &CommitId) -> Result<bool> {
-    let mut next = Some(head.clone());
-    for _ in 0..MAX_HISTORY {
-        let Some(current) = next else { return Ok(false) };
-        if current == *id {
-            return Ok(true);
-        }
-        next = side.tables.read_commit(0, &current).await?.and_then(|commit| commit.parent);
-    }
-    Err(invalid(format!("the histories have nothing in common within {MAX_HISTORY} commits")))
-}
-
-async fn relation(source: &Side<'_>, from: &CommitId, sink: &Side<'_>, to: &CommitId) -> Result<Relation> {
-    if from == to {
-        return Ok(Relation::Same);
-    }
-    if descends(source, from, to).await? {
-        return Ok(Relation::Ahead);
-    }
-    if descends(sink, to, from).await? {
-        return Ok(Relation::Behind);
-    }
-    Err(invalid(format!(
-        "the branch has diverged: {} and {} both have commits of their own",
-        source.name, sink.name
-    )))
-}
-
-/// Check every commit that a protected branch would get.
-async fn clean(
-    source: &Side<'_>,
-    from: &CommitId,
-    to: Option<&CommitId>,
-    branch: &str,
-    rules: &HeadRef,
-) -> Result<()> {
-    let mut next = Some(from.clone());
-    for _ in 0..MAX_HISTORY {
-        let Some(id) = next.filter(|id| Some(id) != to) else { return Ok(()) };
-        // Collection may have removed what came long before.
-        let Some(commit) = source.tables.read_commit(0, &id).await? else { return Ok(()) };
-        access::provenance(branch, rules, &commit.git)?;
-        next = commit.parent;
-    }
-    Err(invalid(format!("{branch} is more than {MAX_HISTORY} commits behind")))
-}
-
-/// Point a branch at a commit that is there already.
-async fn move_head(refs: &dyn Refs, branch: &str, state: &RefState, id: &CommitId) -> Result<bool> {
-    let known = state.body.as_ref().map(|body| decode_cbor::<HeadRef>(body)).transpose()?;
-    let head = HeadRef { head: Some(id.clone()), ..known.unwrap_or_default() };
-    let body = Bytes::from(encode_cbor(&head)?);
-    refs.cas(&RefKeys::head(branch), state.token.as_ref(), Some(body)).await
 }

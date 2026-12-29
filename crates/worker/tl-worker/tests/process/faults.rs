@@ -69,8 +69,10 @@ pub async fn a_process_without_memory_is_refused() {
         operation: std::sync::Arc::new(op("twice")),
         secrets: tl_core::Map::new(),
         memory_bytes: 0,
+        scratch_bytes: 0,
         timeout: None,
         frames: FrameMode::Memfd,
+        logs: false,
     };
     assert!(SubprocessOp::new(config).is_err());
 }
@@ -115,19 +117,40 @@ pub async fn concurrent_rows_are_delivered_as_they_finish_and_retried_alone() {
     }
 }
 
-pub async fn vectors_of_a_sparse_call_run_one_after_the_other() {
+pub async fn vectors_run_side_by_side_until_one_fails_without_a_name() {
+    for (mode, serial) in [("hints", 0), ("unnamed", 1)] {
+        let fixture = fixture(config());
+        let mut op = concurrent("twice");
+        op.hints.insert("batch".into(), "2".into());
+        let OpKind::Compute { call, .. } = &mut op.kind else { unreachable!() };
+        for arg in call.args.values_mut() {
+            if let Arg::Input { delivery, .. } = arg {
+                *delivery = Delivery::Batch;
+            }
+        }
+        let unit = peer_stage(&fixture, op, 6, mode).await;
+        let receipt = soon(fixture.worker.execute_unit(unit)).await.unwrap();
+        assert_eq!(fixture.read(&receipt).await, [serial; 6], "{mode}");
+    }
+}
+
+pub async fn replicas_share_the_calls_and_keep_their_order() {
     let fixture = fixture(config());
-    let mut op = concurrent("twice");
-    op.hints.insert("batch".into(), "2".into());
-    let OpKind::Compute { call, .. } = &mut op.kind else { unreachable!() };
-    for arg in call.args.values_mut() {
-        if let Arg::Input { delivery, .. } = arg {
-            *delivery = Delivery::Batch;
+    for name in ["pid", "twice"] {
+        let mut op = op(name);
+        op.hints.insert("replicas".into(), "2".into());
+        let process = process(op.clone(), |config| config.memory_bytes = 128 * MIB);
+        let unit = stage(&fixture, op, 6000, process).await;
+        let receipt = soon(fixture.worker.execute_unit(unit)).await.unwrap();
+        let values = fixture.read(&receipt).await;
+        if name == "twice" {
+            assert_eq!(values, (0..6000).map(|x| 2 * x).collect::<Vec<_>>());
+        } else {
+            let processes: std::collections::BTreeSet<_> = values.into_iter().collect();
+            assert_eq!(processes.len(), 2, "each replica is a process of its own");
         }
     }
-    let unit = peer_stage(&fixture, op, 6, "hints").await;
-    let receipt = soon(fixture.worker.execute_unit(unit)).await.unwrap();
-    assert_eq!(fixture.read(&receipt).await, [1; 6], "the worker was asked for one vector at a time");
+    assert_eq!(fixture.worker.metrics().call_errors, 0);
 }
 
 pub async fn idle_processes_count_and_make_room() {

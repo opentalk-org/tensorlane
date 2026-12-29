@@ -7,13 +7,13 @@ mod targets;
 use tl_core::{Error, Hash, Map, Result, Set};
 use tl_graph::{Compilation, NodeId, SourceMap};
 use tl_plan::{Plan, PlanRequest, Pricing, RetrySpec, derive_keys, finalize_plan};
-use tl_types::{AutoDropRecord, NodeState, TargetKey};
+use tl_types::{AutoDropRecord, NodeState, TargetKey, Unkept};
 
 use crate::PlanOutcome;
 use crate::access::Access;
 use crate::engine::LocalEngine;
 
-pub(crate) use head::{Head, Resolved, attach, key, port, writable};
+pub(crate) use head::{Head, REMOTE, Resolved, attach, is_commit_id, key, port, writable};
 pub(crate) use probe::{EPOCH, Given, SCOPE};
 pub(crate) use targets::{label, name};
 
@@ -40,6 +40,8 @@ pub(crate) struct Retry {
     pub accepted: Map<NodeId, NodeState>,
     /// Successful rows of those that it did not.
     pub saved: Map<NodeId, NodeState>,
+    /// Results of complete operations that nobody keeps, with the code that computed them.
+    pub unkept: Map<NodeId, (Hash, Unkept)>,
     /// Failed rows that the retry was not asked to repeat, and why they failed.
     pub omitted: Map<NodeId, Map<u64, String>>,
 }
@@ -63,11 +65,12 @@ impl LocalEngine {
             (true, Some(_)) => Some(self.earlier(&head).await?),
             _ => None,
         };
-        let bind = |compilation: Compilation, cache: Option<&str>| -> Result<(PlanRequest, Vec<String>)> {
-            let targets::Targets { paths, keys } = targets::select(&compilation.names, order.targets);
-            if !keys.is_empty() {
-                order.access.unnamed()?;
-            }
+        // The caller names nodes of the source. Binding a version gives those that read it another ID.
+        let targets::Targets { paths, keys } = targets::select(&order.compilation.names, order.targets);
+        if !keys.is_empty() {
+            order.access.unnamed()?;
+        }
+        let bind = |compilation: Compilation, cache: Option<&str>| -> Result<PlanRequest> {
             let mut request = if paths.is_empty() && cache.is_none() {
                 PlanRequest {
                     graph: compilation.graph,
@@ -81,17 +84,17 @@ impl LocalEngine {
             if let Some(key) = keys.iter().find(|key| !request.graph.nodes.contains_key(&key.node)) {
                 return Err(Error::Planning(format!("the source does not define the target {}", key.node)));
             }
-            request.targets.extend(keys);
-            Ok((request, paths))
+            request.targets.extend(keys.iter().cloned());
+            Ok(request)
         };
         let mut compilation = order.compilation.clone();
         if targets::has_versions(&compilation) {
             let names = compilation.names.clone();
             // Only the targets decide which versions to look up. The rest needs what those turn out to be.
-            compilation = self.bind_references(order.access, bind(compilation, None)?.0, names).await?;
+            compilation = self.bind_references(order.access, bind(compilation, None)?, names).await?;
         }
         let (graph, mut names) = (compilation.graph.clone(), compilation.names.clone());
-        let (mut request, paths) = bind(compilation, order.cache)?;
+        let mut request = bind(compilation, order.cache)?;
         request.expected_plan_hash = order.expected.cloned();
         request.retry = order.retry.map(|retry| retry.spec.clone());
         let (keys, spec) = derive_keys(&request, &snapshot)?;
@@ -111,13 +114,18 @@ impl LocalEngine {
     pub(crate) async fn earlier(&self, head: &Head) -> Result<std::sync::Arc<Compilation>> {
         let git = &head.commit.git;
         if let Some(known) = self.known_compilation(&git.run_id) {
-            return Ok(known);
+            return if targets::has_versions(&known) {
+                Ok(std::sync::Arc::new(self.restore_references((*known).clone()).await?))
+            } else {
+                Ok(known)
+            };
         }
         let archive = self.services().archive.as_ref();
         let archive = archive.ok_or_else(|| {
             Error::Planning("KEEP needs the source of the last run, and this engine keeps no archive".into())
         })?;
-        Ok(std::sync::Arc::new(archive.compile(git).await?))
+        let compilation = self.restore_references(archive.compile(git).await?).await?;
+        Ok(std::sync::Arc::new(compilation))
     }
 }
 

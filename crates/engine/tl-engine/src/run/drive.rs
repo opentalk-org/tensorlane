@@ -8,17 +8,21 @@ use tokio::task::JoinSet;
 use tokio::time::{MissedTickBehavior, interval};
 
 use super::Run;
+use super::follow::moves::Span;
 use super::fuse::{ChainEnd, End};
-use super::moves::Span;
 use super::stage::StageEnd;
-use super::units::{cancelled, sources, stopped};
+use super::units::{UnitRun, cancelled, driver, fatal, sources, stopped};
 use crate::sql::RowIds;
 
 impl Run {
-    /// Take over what planning brought back: results of a failed run, and those from before a REFRESH.
+    /// Take over what planning brought back: results of a failed run, and those from before a REFRESH. The plan finds
+    /// more of them while the inputs that it waited for become known.
     pub(super) fn adopt(&mut self) -> Result<()> {
         if let Some(retry) = &self.request.retry {
             for (id, node) in &retry.accepted {
+                if self.fresh.contains(id) {
+                    continue;
+                }
                 let known = self.prepared.plan.resolved().nodes.get(id);
                 if known.is_some_and(|known| known.state == NodePlanState::Cached) {
                     self.results.insert(id.clone(), node.clone());
@@ -30,6 +34,9 @@ impl Run {
             let resolved = self.prepared.plan.resolved().nodes.get(id);
             let resolved = resolved.filter(|resolved| resolved.state == NodePlanState::Cached);
             let (Some(original), Some(resolved)) = (&node.original, resolved) else { continue };
+            if self.fresh.contains(id) {
+                continue;
+            }
             // An UNREFRESH of an operation whose rows are not replaced one by one.
             if resolved.execution.as_ref() == Some(&original.proof.execution)
                 && node.result.proof.execution != original.proof.execution
@@ -229,7 +236,11 @@ impl Run {
             proof: node.result.proof.clone(),
             changes: Map::new(),
         };
+        let cached = self.prepared.plan.report().cached;
         self.prepared.plan.complete_stage(completion)?;
+        if self.prepared.plan.report().cached > cached {
+            self.adopt()?;
+        }
         self.note_moves(index, kept);
         let op = self.operation(index);
         (node.reads, node.origin) = (self.reads(op), self.origin(op));
@@ -243,17 +254,10 @@ impl Run {
         let op = self.operation(index).clone();
         let name = self.prepared.label(&op.id);
         self.dispatched += runs.len() as u64;
-        // Only failures name their rows.
-        let failed = runs.iter().filter_map(|run| run.outcome.as_ref().ok());
-        let failed = failed.into_iter().any(|receipt| !receipt.details.failures.is_empty());
-        let source = super::units::driver(&op).filter(|_| failed).and_then(|target| self.row_source(&target));
-        let ids = match source {
-            Some(source) => {
-                Some(RowIds::read(&self.engine.tables_of(&self.prepared.head.commit), &source).await?)
-            }
-            None => None,
-        };
-        self.log.stage(&self.id, &name, &op, &runs, ids.as_ref())?;
+        self.log.stage(&self.id, &name, &op, &runs);
+        if result.is_ok() {
+            self.note_filter(&op, &runs);
+        }
         match result {
             Ok(mut node) => match &node.gaps {
                 None => self.complete(index, node, kept).map_err(|error| error.context(&name))?,
@@ -261,24 +265,33 @@ impl Run {
                     let message = format!("{name}: {} rows failed: {}", gaps.rows.len(), gaps.message);
                     self.failed.insert(op.id.clone(), message);
                     node.origin = self.origin(&op);
+                    let source = driver(&op).and_then(|target| self.row_source(&target));
+                    let ids = match source {
+                        Some(source) => {
+                            let tables = self.engine.tables_of(&self.prepared.head.commit);
+                            Some(RowIds::read(&tables, &source).await?)
+                        }
+                        None => None,
+                    };
+                    self.log.gaps(&self.id, (&name, &op.id), gaps, &runs, ids.as_ref())?;
                     self.partial.insert(op.id, node);
                 }
             },
             // A file outside the store changed while the run read it. Nothing that depends on it could be published.
             Err(Error::PlanStale) if matches!(op.kind, OpKind::Input(_)) => return Err(Error::PlanStale),
             Err(error) => {
-                if runs.iter().all(|run| run.outcome.is_ok()) {
+                if !self.log.lost(&self.id, (&name, &op.id), &runs) {
                     self.log.failure(&self.id, &name, &error);
                 }
                 self.failed.insert(op.id.clone(), format!("{name}: {error}"));
-                self.partial.insert(op.id.clone(), self.whole_gap(&op, &error));
+                self.partial.insert(op.id.clone(), self.whole_gap(&op, &error, &runs));
             }
         }
         Ok(())
     }
 
     /// The note that an operation left nothing behind.
-    fn whole_gap(&self, op: &OpNode, error: &Error) -> NodeState {
+    fn whole_gap(&self, op: &OpNode, error: &Error, runs: &[UnitRun]) -> NodeState {
         let resolved = &self.prepared.plan.resolved().nodes[&op.id];
         NodeState {
             op_hash: op.op_hash.clone(),
@@ -287,6 +300,8 @@ impl Run {
                 message: error.to_string(),
                 dependencies: resolved.snapshot_hash.clone(),
                 whole: true,
+                fatal: fatal(error),
+                emitted: runs.iter().find_map(|run| run.emitted.clone()),
                 ..Gaps::default()
             }),
             ..NodeState::default()

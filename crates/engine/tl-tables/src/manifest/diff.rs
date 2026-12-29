@@ -6,7 +6,7 @@ use futures_util::future::try_join;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use tl_core::{Result, Set};
 use tl_storage::{Storage, TreeDiffItem, TreeDiffStream};
-use tl_types::{OverlaySlice, PagePtr, RawHash, TableRoot};
+use tl_types::{OverlaySlice, PagePtr, RawHash, TableRoot, VisibilityMask};
 
 use super::entry::{ColBlock, RowBlock, decode};
 use super::visible::positions;
@@ -76,11 +76,11 @@ impl Manifest {
 }
 
 /// What the overlays of a block draw over the chunk with this tag. Where a slice is stored does not matter.
-fn drawn(slices: &[OverlaySlice], tag: u64) -> Vec<(u64, u64, Option<RawHash>)> {
+fn drawn(slices: &[OverlaySlice], tag: u64) -> Vec<(u64, u64, &VisibilityMask, Option<RawHash>)> {
     let shapes = slices.iter().filter(|slice| slice.replacement.is_none() || slice.columns.contains(&tag));
     // Showing the base again means nothing before the first replacement.
     let shapes = shapes.skip_while(|slice| slice.replacement.is_none());
-    shapes.map(|s| (s.start_row, s.len, s.replacement.as_ref().map(|extent| extent.hash))).collect()
+    shapes.map(|s| (s.start_row, s.len, &s.rows, s.replacement.as_ref().map(|extent| extent.hash))).collect()
 }
 
 /// A block of both tables that has other overlays now.
@@ -125,6 +125,7 @@ impl TableStore {
                     continue;
                 }
             };
+            summary.redrawn_blocks += u64::from(left.overlays != right.overlays);
             if left.visibility != right.visibility || left.rows != right.rows {
                 // Rows left or came back, which every column shows.
                 changed.extend(&columns);

@@ -50,6 +50,32 @@ fn a_narrowed_token_does_only_what_it_names() -> Result<()> {
 }
 
 #[test]
+fn an_actor_opens_by_a_short_name_but_not_by_a_commit_of_another_branch() -> Result<()> {
+    let open = |source| {
+        Operation::OpenActor(Box::new(crate::OpenActor {
+            name: "counter".into(),
+            source,
+            branch: Some("exp/a".into()),
+            lifetime: "x".into(),
+            resume: None,
+            user_branch: None,
+            locked: false,
+        }))
+    };
+    let mut access = Access::default();
+    access.grant(Permission::Call, Some("a.tlane:counter".into()));
+    access.allows(&open(crate::Source::Current))?;
+    access.allows(&open(crate::Source::Recorded("c1".into())))?;
+    access.branches = Some(Set::from(["exp/*".into()]));
+    access.allows(&open(crate::Source::Current))?;
+    for refused in [access.clone(), Access::preset("viewer")?] {
+        let denied = refused.allows(&open(crate::Source::Recorded("c1".into())));
+        assert!(matches!(denied, Err(Error::PermissionDenied(_))), "{denied:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn unsafe_and_unusable_tokens_are_refused() {
     let with = |change: fn(&mut Access)| {
         let mut access = Access::preset("client").unwrap();

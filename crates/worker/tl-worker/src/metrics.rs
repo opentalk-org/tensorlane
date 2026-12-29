@@ -141,6 +141,12 @@ impl MetricCollector {
         ring.drain(..count).collect()
     }
 
+    /// Up to `max` of the newest points, which stay for the next one who asks.
+    pub fn recent_loop_points(&self, max: usize) -> Vec<LoopMetricPoint> {
+        let ring = self.ring();
+        ring.iter().skip(ring.len().saturating_sub(max)).cloned().collect()
+    }
+
     pub fn snapshot(&self) -> WorkerMetrics {
         let counters = &self.0.counters;
         let read = |counter: &AtomicU64| counter.load(Ordering::Relaxed);

@@ -97,6 +97,16 @@ impl TableStore {
         scoped.reach_tables(&roots, reach).await
     }
 
+    /// Stored size of a table in this store, with its overlays and blobs but without its indexes.
+    pub async fn stored_bytes(&self, root: &TableRoot) -> Result<u64> {
+        let home = self.origins[0];
+        let mut reach = Reach { home, chunks: Some(Map::new()), ..Reach::default() };
+        self.reach_tables(std::slice::from_ref(root), &mut reach).await?;
+        let chunks = reach.chunks.iter().flatten().flat_map(|(_, chunks)| chunks.values());
+        let blobs = reach.blobs.values().map(|blob| blob.len);
+        Ok(chunks.map(|(len, _)| len).sum::<u64>() + blobs.sum::<u64>())
+    }
+
     pub(crate) async fn reach_tables(&self, roots: &[TableRoot], reach: &mut Reach) -> Result<()> {
         let mut queue = Vec::new();
         for root in roots {

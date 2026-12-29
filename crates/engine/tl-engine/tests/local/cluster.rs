@@ -1,11 +1,18 @@
-//! Two nodes over one store. Units, receipts, commits and cancellations cross a real mesh on loopback.
-use tl_core::Error;
-use tl_engine::{Engine, RunSubmission};
-use tl_refs::RefKeys;
-use tl_types::{RunStatus, WorkUnit};
+//! Nodes over one store. Units, receipts, commits and cancellations cross a real mesh on loopback, and a server
+//! can leave the code of projects to its workers.
+use std::sync::{Arc, Mutex};
 
-use crate::nodes::pair;
+use async_trait::async_trait;
+use tl_core::{Error, Result};
+use tl_engine::{ActorOutcome, ActorTurn, Engine, RunSubmission, UnitExecutor, UnitRequest};
+use tl_graph::{OpKind, OpNode};
+use tl_mesh::Mesh;
+use tl_refs::RefKeys;
+use tl_types::{PackReceipt, PeerInfo, RunStatus, WorkUnit};
+
+use crate::nodes::{Node, node, pair, single};
 use crate::rig::{appears, caller, compile, soon, submission, target};
+use crate::worker::Worker;
 
 const SOURCE: &str = "external numbers: { x: int }\nlet a = slow(numbers.x)\nlet b = inc(a.value)\n";
 /// Enough rows for several units.
@@ -74,4 +81,103 @@ async fn any_node_can_cancel_a_run_and_only_its_owner_can_send_units() {
     assert!(b.rig.engine.cancel(&caller(), &run.run_id).await.unwrap());
     appears(&a.rig, &RefKeys::failed(&run.run_id)).await;
     assert_eq!(a.rig.ints("SELECT count(*) FROM \"a.tlane:b\"").await, [0]);
+}
+
+const MIXED: &str =
+    "external numbers: { x: int }\nlet a = slow(numbers.x)\nlet v = sql`SELECT x FROM ${numbers}`\n";
+
+/// A server that keeps the code of projects out.
+struct Secluded(Arc<Worker>);
+
+#[async_trait]
+impl UnitExecutor for Secluded {
+    async fn execute(&self, request: UnitRequest) -> Result<PackReceipt> {
+        assert!(self.accepts(&request.operation), "{} ran on the server", request.operation.id);
+        self.0.execute(request).await
+    }
+    fn accepts(&self, op: &OpNode) -> bool {
+        !matches!(op.kind, OpKind::Compute { .. })
+    }
+    async fn invoke_actor(&self, turn: ActorTurn) -> Result<ActorOutcome> {
+        self.0.invoke_actor(turn).await
+    }
+    async fn cancel_run(&self, run_id: &str) -> u64 {
+        self.0.cancel_run(run_id).await
+    }
+}
+
+/// Say what `node` offers, until `at` has heard it.
+async fn offer(node: &Node, cpu_millis: u32, at: &Node) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+    let info = PeerInfo { cpu_millis, heartbeat_ms: now.as_millis() as u64, ..node.info.clone() };
+    node.mesh.heartbeat(&info).await.unwrap();
+    let heard = |peer: &PeerInfo| peer.peer_id == info.peer_id && peer.cpu_millis == cpu_millis;
+    soon(async {
+        while !at.mesh.peers().await.unwrap().iter().any(heard) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_secluded_server_leaves_compute_to_workers_and_refuses_it_without_any() {
+    let dir = Arc::new(tempfile::tempdir().unwrap());
+    let authority = crate::nodes::Authority::new();
+    let server = node(&dir, &authority, "a", |worker| Arc::new(Secluded(worker))).await;
+    offer(&server, 0, &server).await;
+    let source = compile(&server.rig.engine, MIXED);
+    let view = RunSubmission { targets: vec![target(&source, "v")], ..submission(None) };
+    // SQL is no code of a project.
+    let ran = soon(server.rig.engine.run(view, &source)).await.unwrap();
+    assert_eq!(ran.status, RunStatus::Succeeded);
+    server.rig.append(&target(&source, "numbers"), 0..3).await;
+    let refused = soon(server.rig.run(&source)).await;
+    assert_eq!(refused.status, RunStatus::Partial, "the rows are kept, the calls are refused");
+
+    let worker = node(&dir, &authority, "b", |worker| worker).await;
+    offer(&worker, 8000, &server).await;
+    let compute = || soon(server.rig.run(&source));
+    assert_eq!(compute().await.status, RunStatus::Succeeded);
+    assert_eq!(server.rig.ints("SELECT value FROM \"a.tlane:a\"").await, [0, 1, 2]);
+    // One that drains is no worker any more.
+    offer(&worker, 0, &server).await;
+    server.rig.append(&target(&source, "numbers"), 3..4).await;
+    assert_eq!(compute().await.status, RunStatus::Partial);
+}
+
+static WATCHED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Tells whose runs it works for.
+struct Watchful(Arc<Worker>);
+
+#[async_trait]
+impl UnitExecutor for Watchful {
+    async fn execute(&self, request: UnitRequest) -> Result<PackReceipt> {
+        self.0.execute(request).await
+    }
+    fn own_run(&self, _: &str, owner: &str) {
+        WATCHED.lock().unwrap().push(format!("own {owner}"));
+    }
+    fn finish_run(&self, _: &str) {
+        WATCHED.lock().unwrap().push("finish".into());
+    }
+    async fn invoke_actor(&self, turn: ActorTurn) -> Result<ActorOutcome> {
+        self.0.invoke_actor(turn).await
+    }
+    async fn cancel_run(&self, run_id: &str) -> u64 {
+        self.0.cancel_run(run_id).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_knows_whose_units_it_runs_until_the_last_is_done() {
+    let node = single(|worker| Arc::new(Watchful(worker))).await;
+    let source = compile(&node.rig.engine, "external numbers: { x: int }\nlet a = slow(numbers.x)\n");
+    assert_eq!(soon(node.rig.run(&source)).await.status, RunStatus::Succeeded);
+    let seen = WATCHED.lock().unwrap().clone();
+    assert!(seen.contains(&"own a".to_owned()), "{seen:?}");
+    let count = |word: &str| seen.iter().filter(|said| said.starts_with(word)).count();
+    assert!(count("finish") >= 1 && count("finish") <= count("own"), "{seen:?}");
+    assert_eq!(seen.last().map(String::as_str), Some("finish"));
 }

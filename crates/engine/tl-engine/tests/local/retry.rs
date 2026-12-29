@@ -1,7 +1,7 @@
 //! Failed runs, what they leave, and retries that continue them.
 use std::sync::Arc;
 
-use tl_core::Map;
+use tl_core::{Error, Map};
 use tl_engine::{Engine, RetryRequest};
 use tl_plan::{CostHistory, Pricing};
 use tl_refs::RefKeys;
@@ -9,7 +9,7 @@ use tl_run::{CostPricing, CostSample};
 use tl_tables::{Tables, decode_cbor};
 use tl_types::{FailedRunRecord, RunStatus};
 
-use crate::rig::{Rig, caller, compile, target};
+use crate::rig::{Rig, caller, compile, soon, target};
 use crate::worker::has_python;
 
 const SOURCE: &str = "external numbers: { x: int }
@@ -25,6 +25,8 @@ fn retry(run_id: &str, only_errors: bool, filter: Option<&str>) -> RetryRequest 
         run_id: run_id.into(),
         only_errors,
         filter: filter.map(str::to_owned),
+        new_run: None,
+        secrets: Default::default(),
     }
 }
 
@@ -138,4 +140,138 @@ fn dropping(op_hash: &str) -> Pricing {
         history: Map::from([(op_hash.to_owned(), history)]),
         ..Pricing::default()
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_goes_on_where_a_repeated_temporary_result_changed_nothing() {
+    let rig = Rig::new();
+    let source = compile(
+        &rig.engine,
+        "let numbers = [1, 2, 3]
+temp let live = picky(numbers.value)
+let mid = double(live.value)
+let out = slow(mid.value)
+let last = total(live.value group all)
+",
+    );
+    for name in ["slow", "total"] {
+        rig.calls.set(name, |_| Err(Error::Call("not yet".into())));
+    }
+    let first = rig.run(&source).await;
+    assert_ne!(first.status, RunStatus::Succeeded);
+    for name in ["slow", "total"] {
+        rig.calls.set(name, |x| Ok(vec![x]));
+    }
+    rig.calls.take("double");
+    let second = soon(rig.engine.retry(retry(&first.run_id, false, None), &source)).await.unwrap();
+    assert_eq!(second.status, RunStatus::Succeeded);
+    assert_eq!(rig.calls.take("double"), [0; 0]);
+    assert_eq!(rig.ints("SELECT value FROM \"a.tlane:out\" ORDER BY _pos").await, [2, 4, 6]);
+    assert_eq!(rig.ints("SELECT value FROM \"a.tlane:last\"").await, [6]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_an_error_of_a_function_beside_other_results_leaves_a_partial_result() {
+    for (error, status) in [
+        (Error::Call("a bad value".into()), RunStatus::Partial),
+        (Error::Runtime("a broken contract".into()), RunStatus::Failed),
+    ] {
+        let rig = Rig::new();
+        let source = "let numbers = [1, 2, 3]\nlet a = double(numbers.value)\nlet sum = total(a.value group all)\nlet b = inc(a.value)\n";
+        let source = compile(&rig.engine, source);
+        rig.calls.set("total", move |_| Err(error.clone()));
+        let outcome = rig.run(&source).await;
+        assert_eq!(outcome.status, status);
+        assert!(outcome.commit.is_none() && outcome.failed_commit.is_some());
+        assert_eq!(rig.head().await, None);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refresh_that_fails_can_be_retried() {
+    if !has_python() {
+        return;
+    }
+    let rig = Rig::new();
+    let source = compile(&rig.engine, SOURCE);
+    rig.refuse("");
+    rig.run(&source).await;
+    rig.append(&target(&source, "numbers"), 1..=3).await;
+    let good = rig.run(&source).await;
+    rig.asked();
+    rig.refuse("2");
+    let first = rig.submit(&source, Some("REFRESH a.tlane:a WHERE value >= 2")).await.unwrap();
+    assert_eq!((first.status, rig.asked()), (RunStatus::Partial, vec![2, 3]));
+    assert_eq!(rig.head().await, good.commit);
+    rig.refuse("");
+    let second = rig.engine.retry(retry(&first.run_id, true, None), &source).await.unwrap();
+    assert_eq!((second.status, rig.asked()), (RunStatus::Succeeded, vec![2]));
+    assert_eq!(rig.ints("SELECT value FROM \"a.tlane:a\" ORDER BY _pos").await, [1, 2, 3]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_never_mixes_results_of_a_temporary_table_that_came_out_different() {
+    let rig = Rig::new();
+    let source = compile(
+        &rig.engine,
+        "let numbers = [1, 2, 3]
+temp let live = picky(numbers.value)
+let sum = total(live.value group all)
+let out = slow(live.value)
+",
+    );
+    rig.calls.set("slow", |_| Err(Error::Call("not yet".into())));
+    let first = rig.run(&source).await;
+    assert_eq!(first.status, RunStatus::Partial);
+    // The second attempt draws new rows and fails again. The third one draws the same rows as the second.
+    rig.calls.set("picky", |x| Ok(vec![x + 100]));
+    let second = soon(rig.engine.retry(retry(&first.run_id, false, None), &source)).await.unwrap();
+    assert_eq!(second.status, RunStatus::Partial);
+    rig.calls.set("slow", |x| Ok(vec![x]));
+    rig.calls.take("total");
+    let third = soon(rig.engine.retry(retry(&second.run_id, false, None), &source)).await.unwrap();
+    assert_eq!(third.status, RunStatus::Succeeded);
+    assert_eq!(rig.calls.take("total"), [0; 0]);
+    assert_eq!(rig.ints("SELECT value FROM \"a.tlane:out\" ORDER BY _pos").await, [101, 102, 103]);
+    assert_eq!(rig.ints("SELECT value FROM \"a.tlane:sum\"").await, [306]);
+    assert_eq!(rig.run(&source).await.dispatched_units, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_is_refused_once_its_inputs_changed() {
+    if !has_python() {
+        return;
+    }
+    let rig = Rig::new();
+    let (source, run) = failed(&rig).await;
+    rig.append(&target(&source, "numbers"), 6..=7).await;
+    rig.asked();
+    let refused = rig.engine.retry(retry(&run, true, None), &source).await.unwrap_err().to_string();
+    assert!(refused.contains("start a new run"), "{refused}");
+    assert_eq!(rig.asked(), [0; 0]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_filter_never_repeats_calls_that_it_left_out() {
+    if !has_python() {
+        return;
+    }
+    let rig = Rig::new();
+    let source =
+        "let numbers = [1, 2, 3]\ntemp let live = picky(numbers.value)\nlet a = strict(live.value)\n";
+    let source = compile(&rig.engine, source);
+    rig.refuse("2 3");
+    let first = rig.run(&source).await;
+    assert_eq!(first.status, RunStatus::Partial);
+    rig.asked();
+    // The temporary rows come out different, so nobody knows any more which calls the filter means.
+    rig.refuse("");
+    rig.calls.set("picky", |x| Ok(vec![x + 100]));
+    let filter = Some("message LIKE '%take 2%'");
+    let refused = soon(rig.engine.retry(retry(&first.run_id, true, filter), &source)).await;
+    let refused = refused.map(|outcome| outcome.status).unwrap_err().to_string();
+    assert!(refused.contains("retry without one"), "{refused}");
+    assert_eq!(rig.asked(), [0; 0]);
+    let whole = soon(rig.engine.retry(retry(&first.run_id, true, None), &source)).await.unwrap();
+    assert_eq!((whole.status, rig.asked()), (RunStatus::Succeeded, vec![101, 102, 103]));
 }

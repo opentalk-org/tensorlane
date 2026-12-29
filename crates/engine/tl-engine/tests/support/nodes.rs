@@ -45,6 +45,7 @@ impl Authority {
 pub struct Node {
     pub rig: Rig,
     pub mesh: Arc<PeerMesh>,
+    pub info: PeerInfo,
 }
 
 /// What runs the units of a node, given its real worker.
@@ -85,11 +86,12 @@ pub async fn node(dir: &Arc<TempDir>, authority: &Authority, peer: &str, wrap: W
         peer_id: peer.into(),
         addr,
         region: "eu".into(),
+        cpu_millis: 8000,
         heartbeat_ms: now.as_millis() as u64,
         ..PeerInfo::default()
     };
     mesh.heartbeat(&info).await.unwrap();
-    Node { rig: Rig { dir: dir.clone(), calls, engine }, mesh }
+    Node { rig: Rig { dir: dir.clone(), calls, engine }, mesh, info }
 }
 
 /// A node on its own, with its first heartbeat behind it.

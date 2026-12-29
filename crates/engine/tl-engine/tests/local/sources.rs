@@ -92,6 +92,12 @@ async fn a_run_leaves_its_source_in_the_store() {
     assert_eq!((kept.status, kept.dispatched_units), (RunStatus::Succeeded, 0));
 
     let archive = GitArchive::new(dir.path().join("sources"));
+    // A commit that somebody pushed is packed without a run of its own, but never in place of another source.
+    let pushed = git(&dir.path().join("work"), &["rev-parse", "HEAD"]);
+    let of = |run_id: &str| GitRun { run_id: run_id.into(), git_sha: pushed.clone(), ..GitRun::default() };
+    assert!(archive.pack(&of(&"e".repeat(32))).await.unwrap().is_some());
+    assert!(archive.pack(&of(&id)).await.is_err());
+    assert_eq!(archive.compile(&of("")).await.unwrap().graph.nodes.len(), source.graph.nodes.len());
     let sources = || GitRepository::open(&dir.path().join("sources")).unwrap();
     assert!(sources().find_run(&id).unwrap().is_some());
     // A run of another repository changes nothing.

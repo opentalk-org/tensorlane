@@ -5,12 +5,12 @@ mod edits;
 mod support;
 
 use audio::{clips, map, op, plan, proof, source};
-use edits::{ROWS, chain, edited, finish};
+use edits::{ROWS, chain, delta, edited, finish};
 use support::Base;
-use tl_core::{Result, digest};
+use tl_core::{Map, Result, digest};
 use tl_graph::{InputSpec, OpKind};
 use tl_plan::ProbeResult;
-use tl_plan::{CacheRule, Plan, PlanRequest};
+use tl_plan::{CacheRule, Plan, PlanRequest, StageCompletion};
 use tl_types::{MaskSpec, WorkKind, WorkVolume};
 
 fn dense(rows: u64, blocks: u64, domain: &str) -> Result<Plan> {
@@ -95,5 +95,17 @@ fn only_resolved_unmasked_domains_form_dense_assignments() -> Result<()> {
         assert!(!refreshed.reuse().contains_key(&ids[0]), "{predicate:?}");
         assigned(&refreshed, 0, ROWS)?;
     }
+    Ok(())
+}
+
+#[test]
+fn a_whole_refresh_behind_a_partial_change_covers_every_row() -> Result<()> {
+    let (mut req, source, ids) = chain();
+    let (base, facts) = edited(&req, &source, &ids, 1)?;
+    req.cache = vec![CacheRule::Refresh(ids[1].clone(), None)];
+    let mut p = plan(&req, &base, facts)?;
+    let changes = Map::from([(String::new(), delta(&ids[0].0, "fresh", 1))]);
+    p.complete_stage(StageCompletion { changes, ..finish(&p, 0, "fresh") })?;
+    assigned(&p, 1, ROWS)?;
     Ok(())
 }

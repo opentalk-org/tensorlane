@@ -99,8 +99,14 @@ mod tests {
     }
 
     fn mixed() -> Mixed {
-        let slice =
-            OverlaySlice { base_block: 1, start_row: 2, len: 3, replacement: None, columns: Vec::new() };
+        let slice = OverlaySlice {
+            base_block: 1,
+            start_row: 2,
+            len: 3,
+            rows: Default::default(),
+            replacement: None,
+            columns: Vec::new(),
+        };
         let extent = Extent { origin: 9, key: "k".into(), offset: 1, len: 2, hash: [7; 32] };
         Mixed {
             zebra: i64::MIN,

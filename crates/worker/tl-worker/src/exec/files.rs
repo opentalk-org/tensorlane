@@ -1,10 +1,17 @@
 //! Tables that are files outside the store.
+mod blobs;
+mod convert;
+mod fetch;
+mod parquet;
+mod size;
+
 use bytes::BytesMut;
 use futures_util::StreamExt;
 use tl_columns::decode_jsonl;
 use tl_core::{Error, Result, invalid, runtime};
 use tl_exec::{Emission, Output};
 use tl_graph::Schema;
+use tl_types::CasToken;
 
 use super::sink::UnitSink;
 use super::{Ran, StageRun};
@@ -15,14 +22,25 @@ const PAGE_BYTES: usize = 4 << 20;
 const LINE_BYTES: usize = 256 << 20;
 
 impl StageRun {
-    /// Read a file line by line, as the version that the run planned with.
+    /// Read a file as the version that the run planned with.
     pub(super) async fn file(&self, format: &str, uri: &str, sink: &mut UnitSink) -> Result<Ran> {
-        if format != "jsonl" {
-            return Err(Error::Planning(format!("this worker cannot read {format} files, such as {uri}")));
-        }
         let version = self.spec.file_version.as_ref();
         let version = version.ok_or_else(|| invalid(format!("the unit reads {uri} without its version")))?;
         let schema = self.spec.operation.outputs.get("").ok_or_else(|| invalid("a file is one table"))?;
+        match format {
+            "jsonl" => self.jsonl(uri, version, schema, sink).await?,
+            "parquet" => self.parquet(uri, version, schema, sink).await?,
+            _ => {
+                return Err(Error::Planning(format!(
+                    "this worker cannot read {format} files, such as {uri}"
+                )));
+            }
+        }
+        Ok(Ran { scopes: 1, failure: None, journal: None })
+    }
+
+    /// Read a file line by line.
+    async fn jsonl(&self, uri: &str, version: &CasToken, schema: &Schema, sink: &mut UnitSink) -> Result<()> {
         let mut pages = self.host.tables.inputs().read(uri, version).await?;
         let (mut lines, mut rows) = (BytesMut::new(), 0);
         while let Some(page) = pages.next().await {
@@ -41,7 +59,7 @@ impl StageRun {
         if !lines.is_empty() {
             emit(schema, lines, rows, uri, sink).await?;
         }
-        Ok(Ran { scopes: 1, failure: None, journal: None })
+        Ok(())
     }
 }
 

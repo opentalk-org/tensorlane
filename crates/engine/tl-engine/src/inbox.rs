@@ -6,7 +6,7 @@ use tl_tables::{CommitOutcome, decode_cbor, encode_cbor};
 use tl_types::{Commit, FailedRunRecord, InboxEntry, InboxWatermark, ReadSet};
 
 use crate::engine::{LocalEngine, now_ms};
-use crate::publish::{ATTEMPTS, Candidate, Origin};
+use crate::publish::{ATTEMPTS, Candidate};
 use crate::run::update_ref;
 
 const PAGE: usize = 1000;
@@ -66,7 +66,7 @@ impl LocalEngine {
             let rebased = match ours.filter(|_| !stale) {
                 Some(commit) => {
                     let (branch, read_set) = (entry.branch.clone(), entry.read_set.clone());
-                    self.rebase(Candidate { branch, commit, read_set, pulse: None }, Origin::Run, head).await
+                    self.rebase(Candidate { branch, commit, read_set, pulse: None }, head).await
                 }
                 None => Err(Error::PlanStale),
             };

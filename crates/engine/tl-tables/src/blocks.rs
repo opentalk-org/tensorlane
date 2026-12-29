@@ -190,13 +190,24 @@ pub(crate) async fn pack_bytes(
     scope: &str,
     bodies: Vec<(Bytes, RawHash)>,
 ) -> Result<Vec<(PackId, Extent)>> {
-    let (places, packs) = plan(store, scope, bodies)?;
     let mut uploads = Uploads::default();
+    let places = start_bytes(store, scope, bodies, &mut uploads).await?;
+    uploads.finish().await?;
+    Ok(places)
+}
+
+/// `pack_bytes` that leaves the last packs to `uploads`.
+pub(crate) async fn start_bytes(
+    store: &TableStore,
+    scope: &str,
+    bodies: Vec<(Bytes, RawHash)>,
+    uploads: &mut Uploads,
+) -> Result<Vec<(PackId, Extent)>> {
+    let (places, packs) = plan(store, scope, bodies)?;
     for pack in packs {
         uploads.drain(UPLOADS - 1).await?;
         uploads.start(vec![pack]);
     }
-    uploads.finish().await?;
     Ok(places)
 }
 

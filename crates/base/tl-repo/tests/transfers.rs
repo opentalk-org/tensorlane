@@ -223,3 +223,25 @@ fn assignments_retain_exact_transitive_locks_across_two_hops() -> tl_core::Resul
     assert_eq!(git(worker.path(), &["for-each-ref", "refs/tl/deps"]).lines().count(), 2);
     Ok(())
 }
+
+#[test]
+fn only_the_sources_that_were_staged_last_stay() {
+    let source = checkout();
+    let host = bare();
+    let service = GitRepository::open(host.path()).unwrap();
+    let mut names = Vec::new();
+    for text in ["one", "two", "three"] {
+        write(source.path(), "a", text);
+        let sha = commit(source.path());
+        let revision = tl_repo::Preview::Commit(GitRevision::parse(&sha).unwrap());
+        let pack = GitRepository::open(source.path()).unwrap().pack_source(&revision).unwrap();
+        service.stage_source(&revision, Some(pack)).unwrap();
+        names.push(format!("refs/tl/staged/{sha}"));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    service.prune_staged(2).unwrap();
+    let left = git(host.path(), &["for-each-ref", "--format=%(refname)", "refs/tl/staged"]);
+    let left: std::collections::BTreeSet<_> = left.lines().map(str::to_owned).collect();
+    assert_eq!(left, names[1..].iter().cloned().collect());
+    assert!(GitRepository::open(source.path()).unwrap().prune_staged(0).is_err());
+}

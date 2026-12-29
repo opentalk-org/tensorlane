@@ -52,6 +52,12 @@ impl View {
     }
 }
 
+/// Whether a name with a dot is that of a column, and not that of one result of a loop or a function.
+pub(crate) fn names_column(commit: &Commit, name: &str) -> bool {
+    let file = name.find(':').map_or(0, |end| end + 1);
+    name[file..].rfind('.').is_some_and(|dot| commit.names.contains_key(&name[..file + dot]))
+}
+
 impl LocalEngine {
     /// The views that a commit has to describe.
     pub(crate) async fn stored_views(&self, commit: &Commit) -> Result<Map<String, View>> {
@@ -64,12 +70,7 @@ impl LocalEngine {
     /// All named tables of a commit that can be read.
     pub(crate) async fn views(&self, commit: &Commit) -> Result<Map<String, View>> {
         let mut views = self.stored_views(commit).await?;
-        // A name with a dot is that of a column.
-        let tables = commit
-            .names
-            .iter()
-            .filter(|(name, _)| name.split_once(':').is_none_or(|(_, table)| !table.contains('.')));
-        for (name, target) in tables {
+        for (name, target) in commit.names.iter().filter(|(name, _)| !names_column(commit, name)) {
             if let Some(schema) = commit.schemas.get(target) {
                 views.entry(name.clone()).or_insert_with(|| View::plain(target, schema));
             }

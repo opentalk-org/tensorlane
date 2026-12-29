@@ -2,7 +2,7 @@
 mod dependencies;
 use crate::{
     GitRepository, GitVfs, Preview,
-    git::{command, direct, git, verify_objects, verify_type},
+    git::{command, direct, git, utf8, verify_objects, verify_type},
 };
 use std::{
     fs::{self, File},
@@ -34,15 +34,23 @@ fn unpack(dir: &Path, mut file: File) -> Result<()> {
     Ok(())
 }
 
-/// Write the index of a pack to `index`, so that readers find its objects without going through all of it.
-pub fn index_pack(pack: &Path, index: &Path) -> Result<()> {
-    let dir = pack.parent().ok_or_else(|| invalid("a pack needs a directory"))?;
-    let mut work = command(dir);
-    work.args(["index-pack", "--strict", "--threads=1", "-o"]).arg(index).arg(pack).stdout(Stdio::null());
+/// The bytes of a pack and of its index, with which readers find its objects without going through all of it.
+pub fn read_indexed(mut packed: File) -> Result<(Vec<u8>, Vec<u8>)> {
+    // Git names an index after its pack, so both need a place on disk.
+    let dir = tempfile::tempdir().map_err(runtime)?;
+    let (pack, index) = (dir.path().join("source.pack"), dir.path().join("source.idx"));
+    let copy = File::create(&pack).and_then(|mut copy| {
+        packed.rewind()?;
+        std::io::copy(&mut packed, &mut copy)
+    });
+    copy.map_err(runtime)?;
+    let mut work = command(dir.path());
+    work.args(["index-pack", "--strict", "--threads=1", "-o"]).arg(&index).arg(&pack).stdout(Stdio::null());
     if !work.status().map_err(runtime)?.success() {
         return Err(invalid("invalid source pack"));
     }
-    Ok(())
+    let read = |path| fs::read(path).map_err(runtime);
+    Ok((read(pack)?, read(index)?))
 }
 
 impl GitRepository {
@@ -138,6 +146,26 @@ impl GitRepository {
         verify_objects(&self.root, sha, true)?;
         self.checked_pins(source)?;
         Ok(None)
+    }
+}
+
+impl GitRepository {
+    /// Forget all but the `keep` sources that were staged last, and let Git delete what only they had.
+    pub fn prune_staged(&self, keep: usize) -> Result<()> {
+        if !self.bare() {
+            return Err(invalid("expected a bare repository"));
+        }
+        let listed =
+            git(&self.root, &["for-each-ref", "--format=%(refname) %(objectname)", "refs/tl/staged/"])?;
+        // A packed ref has no file, and is older than those that have one.
+        let time = |name: &str| fs::metadata(self.root.join(name)).and_then(|file| file.modified()).ok();
+        let entries = utf8(&listed)?.lines().filter_map(|line| line.split_once(' '));
+        let mut staged: Vec<_> = entries.map(|(name, sha)| (time(name), name, sha)).collect();
+        staged.sort_unstable_by(|a, b| b.cmp(a));
+        for (_, name, sha) in staged.into_iter().skip(keep) {
+            crate::git::update(&self.root, name, Some(&GitRevision::parse(sha)?), None)?;
+        }
+        git(&self.root, &["gc", "--auto", "--quiet"]).map(drop)
     }
 }
 

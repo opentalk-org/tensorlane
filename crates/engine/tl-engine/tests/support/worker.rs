@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use tl_core::{Error, Map, Result, invalid};
 use tl_engine::{ActorOutcome, ActorTurn, EngineStores, RowLabels, UnitExecutor, UnitRequest};
 use tl_graph::{OpKind, Runtime};
-use tl_types::{ActorCheckpoint, PackReceipt, WorkUnit};
+use tl_types::{PackReceipt, WorkUnit};
 use tl_worker::{
     AdmissionBudget, FrameMode, FusedStage, InputProvenance, InputSource, InputTable, Launch, LocalWorker,
     OpProcess, Operator, ProcessConfig, RowIdentities, StageResolver, StageSpec, SubprocessOp, UnitReport,
@@ -120,7 +120,7 @@ impl OpProcess for Function {
         Ok(batch)
     }
 
-    async fn invoke_actor(&self, _: &ActorCheckpoint, _: &str, _: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    async fn invoke_actor(&self, _: &str, _: Option<&[u8]>, _: &str, _: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
         Err(invalid("this function is no actor"))
     }
 }
@@ -165,6 +165,7 @@ impl StageResolver for Requests {
                 rows: labels.provenance.clone(),
                 identities: Arc::new(Labels(labels)),
             });
+            table.picked = input.picked;
             spec.inputs.insert(target, table);
         }
         spec.file_version = request.file_version;
@@ -177,8 +178,10 @@ impl StageResolver for Requests {
                     operation: request.operation.clone(),
                     secrets: Map::new(),
                     memory_bytes: 512 << 20,
+                    scratch_bytes: 4 << 30,
                     timeout: Some(Duration::from_secs(60)),
                     frames: FrameMode::Memfd,
+                    logs: false,
                 })?))
             } else {
                 let whole = call.scope != tl_graph::InvocationScope::Row;

@@ -92,6 +92,11 @@ impl Attempts {
         Ok(self)
     }
 
+    /// Whether these rows may be called again after the next attempt fails.
+    pub fn repeats(&self) -> bool {
+        self.remaining > 1
+    }
+
     /// Failed attempts of these rows so far, for `CheckedOutput::divide`.
     pub fn spent(&self) -> u32 {
         self.spent

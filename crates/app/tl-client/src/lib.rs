@@ -21,6 +21,7 @@ mod project;
 mod rows;
 mod runs;
 mod server;
+mod sharing;
 mod table;
 mod value;
 mod wire;
@@ -32,12 +33,13 @@ pub use error::{Error, Kind, Result};
 pub use project::{Branch, Project, Secrets, Service, Storage, Tokens};
 pub use rows::{Batches, Rows, Sql};
 pub use runs::{Launch, Run, Runs};
-pub use server::{Screen, Server, server};
+pub use server::{Screen, Server, anonymous, server};
+pub use sharing::{Migrated, Shared, Transfer, Transferred};
 pub use table::{After, Edited, Files, Page, Select, Table};
 pub use value::{Column, File, FileRef, Nested, Type};
 pub use wire::Events;
 
 pub use tl_api::{
     Access, Change, ChangedFile, EditAction, EditorRequest, Gc, Inspection, Json, Limits, Permission,
-    PlanSummary, Revision, RunInfo, RunState, Scalar,
+    PlanSummary, Revision, RunInfo, RunState, Scalar, TagChange, Target,
 };

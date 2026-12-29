@@ -369,3 +369,32 @@ async fn a_relay_tells_lost_peers_from_those_that_stop() {
     let lost = soon(near.1.any()).await;
     assert!(matches!(lost, Err(Broken::Lost(_))), "{lost:?}");
 }
+
+#[tokio::test]
+async fn a_new_certificate_replaces_one_that_expired() {
+    let authority = Authority::new();
+    let expired = |peer: &str| {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(vec![peer.into()]).unwrap();
+        params.not_after = rcgen::date_time_ymd(2020, 1, 1);
+        let certificate = params.signed_by(&key, &authority.issuer).unwrap().der().to_vec();
+        PeerIdentity { certificates: vec![certificate], key: key.serialize_der(), ..authority.identity(peer) }
+    };
+    let (a, b) = (Tls::new(expired("a")).unwrap(), Arc::new(Tls::new(expired("b")).unwrap()));
+    let accept = Arc::new(Accept::default());
+    let (addr, _listener) = start(b.clone(), accept.clone(), false).await;
+    assert!(dial_tcp(&a, "b", &addr.to_string()).await.is_err(), "the certificate of the server has expired");
+    b.renew(&authority.identity("b")).unwrap();
+    let refused = async {
+        let connection = dial_tcp(&a, "b", &addr.to_string()).await?;
+        let (_out, input) = connection.open().await?;
+        Reader::new(input).any().await
+    };
+    assert!(soon(refused).await.is_err(), "that of the client has as well");
+    a.renew(&authority.identity("a")).unwrap();
+    let connection = dial_tcp(&a, "b", &addr.to_string()).await.unwrap();
+    let _near = open(&connection, "b").await;
+    accept.next().await;
+    assert!(a.renew(&authority.identity("b")).is_err(), "it is of another peer");
+    assert!(a.renew(&Authority::new().identity("a")).is_err(), "it is of another cluster");
+}

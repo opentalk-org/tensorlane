@@ -1,6 +1,8 @@
 //! One call over its own socket: the input, then output frames and requests, then one terminal record.
+use std::sync::Arc;
+
 use tl_core::{Map, Result, runtime};
-use tl_exec::{CheckedOutput, Cursors, IteratorPositions, Output};
+use tl_exec::{CheckedOutput, Cursors, Output};
 use tl_graph::OpNode;
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
@@ -12,6 +14,7 @@ use super::frame::{
 };
 use super::journal::Journal;
 use super::output;
+use super::replay::Replay;
 
 /// How a call ended that kept to the protocol.
 pub(super) enum End {
@@ -36,6 +39,8 @@ pub(super) struct Turn<'a> {
     pub op: &'a OpNode,
     pub mode: FrameMode,
     pub cursors: &'a mut Cursors,
+    /// What earlier attempts of the call took and delivered.
+    pub replay: &'a mut Replay,
     /// Counts since before the worker started.
     pub clock: &'a mut Clock,
     /// Present if the input or output can hold blobs. The worker then asks for them and sends new ones.
@@ -43,7 +48,7 @@ pub(super) struct Turn<'a> {
     pub journal: Option<&'a mut Journal>,
     /// The worker answers a failed actor call with the state before it.
     pub aborts: bool,
-    /// Set once the call took input from a cursor or delivered output: it cannot start over then.
+    /// Set once the call took input from a cursor or delivered output: then only a replay repeats it.
     pub begun: &'a mut bool,
 }
 
@@ -54,15 +59,13 @@ impl Turn<'_> {
         socket: &mut UnixStream,
         sink: &mut CheckedOutput<'_, impl Output>,
     ) -> std::result::Result<End, Broken> {
-        let pulls = self.cursors.slots().len() > 0;
+        let pulls = self.replay.has_cursors();
         // The worker reads on while it can ask for more.
         let open = pulls || self.reach.is_some();
         if !open {
             close(self.clock, socket).await?;
         }
         let (mut turns, mut consumed) = (None, false);
-        let mut pulled: IteratorPositions =
-            self.cursors.slots().map(|slot| (slot.clone(), (0, false))).collect();
         loop {
             let end = match self.clock.worker(receive(socket)).await? {
                 Received::Batch(_) if turns.is_some() || consumed => {
@@ -74,24 +77,24 @@ impl Turn<'_> {
                         reach.blobs.check(&batch).await.map_err(Broken::Worker)?;
                     }
                     *self.begun = true;
-                    self.clock.host(output::deliver(batch, sink)).await?;
+                    let frames = output::split(batch).map_err(Broken::Worker)?;
+                    let frames = self.replay.fresh(frames, frame.len()).map_err(Broken::Worker)?;
+                    self.clock.host(output::deliver_all(frames, sink)).await?;
                     continue;
                 }
                 Received::Tag(b'I') if pulls => {
                     *self.begun = true;
-                    self.page(socket, &mut pulled).await?;
+                    self.page(socket).await?;
                     continue;
                 }
                 Received::Tag(b'J') if self.journal.is_some() && turns.is_none() => {
                     turns = Some(self.clock.worker(receive_record(socket, CONTROL)).await?);
                     continue;
                 }
-                Received::Tag(b'K') if !consumed && sink.consumed().is_some() => {
+                Received::Tag(b'K') if self.replay.expects_positions() => {
                     let record = self.clock.worker(receive_record(socket, CONTROL)).await?;
-                    let positions = output::positions(&record, &pulled).map_err(Broken::Worker)?;
-                    if let Some(consumed) = sink.consumed() {
-                        *consumed = Some(positions);
-                    }
+                    let positions = output::positions(&record, &self.replay.given());
+                    self.replay.report(positions.map_err(Broken::Worker)?);
                     consumed = true;
                     continue;
                 }
@@ -126,6 +129,7 @@ impl Turn<'_> {
         Ok(match tag {
             b'D' => {
                 let record = clock.worker(receive_record(socket, CONTROL)).await?;
+                self.replay.check().map_err(Broken::Worker)?;
                 let compute_ns = output::finish(&record, sink).map_err(Broken::Worker)?;
                 if let Some(journal) = &mut self.journal {
                     let turns = turns.ok_or_else(|| broken("the worker sent no actor state"))?;
@@ -147,21 +151,17 @@ impl Turn<'_> {
     }
 
     /// Answer a request for more rows of one argument.
-    async fn page(
-        &mut self,
-        socket: &mut UnixStream,
-        pulled: &mut IteratorPositions,
-    ) -> std::result::Result<(), Broken> {
+    async fn page(&mut self, socket: &mut UnixStream) -> std::result::Result<(), Broken> {
         let slot = self.clock.worker(receive_record(socket, CONTROL)).await?;
         let slot = text(slot).map_err(Broken::Worker)?;
+        if self.clock.worker(self.replay.resend(&slot, socket)).await? {
+            return Ok(());
+        }
         let (cursors, reach, mode) = (&mut *self.cursors, &self.reach, self.mode);
         let page = async {
             let (mut batch, more) = cursors.pull(&slot).await?;
             if let Some(reach) = reach {
                 reach.blobs.grant(&batch).await?;
-            }
-            if let Some((rows, ended)) = pulled.get_mut(&slot) {
-                (*rows, *ended) = (*rows + batch.num_rows() as u64, !more);
             }
             // Metadata of a stored page means nothing to the worker.
             let metadata = batch.schema_metadata_mut();
@@ -169,10 +169,15 @@ impl Turn<'_> {
             if more {
                 metadata.insert("tl.more".into(), serde_json::to_string(&[&slot]).map_err(runtime)?);
             }
-            Frame::encode(&batch, mode)
+            Ok((Frame::encode(&batch, mode)?, batch.num_rows() as u64, more))
         };
-        let frame = self.clock.host(page).await?;
-        self.clock.worker(frame.send(socket)).await
+        let (frame, rows, more) = self.clock.host(page).await?;
+        // The input gives each page once, so it is kept before anything can go wrong with the worker.
+        let frame = Arc::new(frame);
+        self.replay.store(&slot, &frame, mode, (rows, more)).map_err(Broken::Host)?;
+        self.clock.worker(frame.send(socket)).await?;
+        self.replay.sent(&slot, (rows, more));
+        Ok(())
     }
 }
 

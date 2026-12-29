@@ -1,0 +1,263 @@
+//! Who asks, and whether that is allowed. Nothing here reaches an engine, and nothing reaches an engine
+//! without passing here.
+use std::collections::VecDeque;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use hyper::HeaderMap;
+use tl_api::{About, Access, Operation, Permission};
+use tl_core::{Error, Map, Result};
+use tl_run::{Caller, Scope};
+use tokio::time::Instant;
+
+use crate::neighbours::Slot;
+use crate::registry::{Credential, now_s};
+use crate::server::Server;
+use crate::source::Project;
+
+/// Tokens whose requests are counted at once.
+const METERS: usize = 4096;
+
+/// Why nothing ran.
+#[derive(Debug)]
+pub(crate) enum Refusal {
+    /// No such token, or no such project for it. Both look the same from outside.
+    Unknown,
+    Failed(Error, Box<About>),
+}
+
+impl From<Error> for Refusal {
+    fn from(error: Error) -> Self {
+        Refusal::Failed(error, Box::default())
+    }
+}
+
+/// What a request wants to do.
+pub(crate) enum Ask<'a> {
+    Operation(&'a Operation),
+    /// Everything of these kinds, without limits to names or branches.
+    Whole(&'a [Permission]),
+}
+
+impl Ask<'_> {
+    pub fn check(&self, access: &Access) -> Result<()> {
+        match self {
+            Ask::Operation(operation) => access.allows(operation),
+            Ask::Whole(permissions) => {
+                permissions.iter().try_for_each(|permission| access.require(*permission, None))?;
+                if access.branches.is_some() {
+                    return Err(Error::PermissionDenied("this token allows some branches only".into()));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// A request whose sender is known and may enter the project. What it asks for is not checked yet.
+#[derive(Clone)]
+pub(crate) struct Entry {
+    pub project: Arc<Project>,
+    pub principal: String,
+    pub access: Arc<Access>,
+}
+
+impl Entry {
+    /// Check the request, and make the caller that the engine will check again.
+    pub fn allow(&self, ask: &Ask<'_>) -> Result<Caller> {
+        ask.check(&self.access)?;
+        Ok(self.caller(self.access.scope()))
+    }
+
+    pub fn caller(&self, scope: Scope) -> Caller {
+        Caller {
+            principal: self.principal.clone(),
+            store: self.project.store.clone(),
+            scope: scope.into(),
+            once: None,
+        }
+    }
+}
+
+pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers.get("authorization")?.to_str().ok()?.strip_prefix("Bearer ")
+}
+
+/// The site of the page that sent a request, when it is another one.
+pub(crate) fn foreign(headers: &HeaderMap) -> Option<&str> {
+    let origin = headers.get("origin")?.to_str().unwrap_or("null");
+    let host = headers.get("host").and_then(|host| host.to_str().ok());
+    // A proxy that ends HTTPS may rewrite the host, but no page can choose what its browser says of the site.
+    let same = origin.split_once("://").is_some_and(|(_, own)| Some(own) == host)
+        || headers.get("sec-fetch-site").is_some_and(|site| site == "same-origin");
+    (!same).then_some(origin)
+}
+
+/// Whether the browser reached this machine under an address of its own. A website can point its own name
+/// here, and its pages would then pass for ours.
+fn own_name(headers: &HeaderMap, named: &tl_core::Set<String>) -> bool {
+    let Some(host) = headers.get("host").and_then(|host| host.to_str().ok()) else { return false };
+    let digits = |port: &str| port.bytes().all(|byte| byte.is_ascii_digit());
+    let name = host.rsplit_once(':').filter(|(_, port)| digits(port)).map_or(host, |(name, _)| name);
+    let address = name.trim_start_matches('[').trim_end_matches(']');
+    address.parse::<IpAddr>().is_ok()
+        || name.eq_ignore_ascii_case("localhost")
+        || named.iter().any(|known| name.eq_ignore_ascii_case(known))
+}
+
+impl Server {
+    /// Who sent a request, or nothing for a stranger.
+    pub(crate) async fn identify(&self, headers: &HeaderMap) -> Result<Option<Credential>> {
+        let credential = match (headers.contains_key("authorization"), bearer(headers)) {
+            (true, Some(secret)) => self.registry.admit(secret).await?,
+            (true, None) => None,
+            // Without a token only pages of this machine itself may enter, where the operator allows that.
+            (false, _) => self.visitors.as_ref().and_then(|(access, hosts)| {
+                let admitted = own_name(headers, hosts) && foreign(headers).is_none();
+                admitted.then(|| Credential {
+                    principal: "visitor".into(),
+                    project: None,
+                    access: access.clone(),
+                    objects: None,
+                })
+            }),
+        };
+        let Some(credential) = credential else { return Ok(None) };
+        if let Some(origin) = foreign(headers)
+            && !credential.access.origins.contains(origin)
+        {
+            return Err(Error::PermissionDenied(format!("this token does not allow pages of {origin}")));
+        }
+        Ok(Some(credential))
+    }
+
+    /// Count a request of somebody who is known.
+    pub(crate) fn admit(&self, credential: &Credential) -> Result<()> {
+        self.meters.request(&credential.principal, credential.access.limits.requests_per_s)
+    }
+
+    /// The project of this name for a sender who has it, open or not.
+    pub(crate) async fn find(
+        &self,
+        project: &str,
+        headers: &HeaderMap,
+    ) -> std::result::Result<(Slot, Credential), Refusal> {
+        let credential = self.identify(headers).await?.ok_or(Refusal::Unknown)?;
+        let slot = self.projects.get(project).filter(|slot| credential.covers(slot.store()));
+        let slot = slot.ok_or(Refusal::Unknown)?.clone();
+        // A token for objects only is no caller of the API.
+        if credential.objects.is_some() {
+            return Err(Refusal::Unknown);
+        }
+        self.admit(&credential)?;
+        Ok((slot, credential))
+    }
+}
+
+/// How much each token used lately. Each replica counts by itself.
+#[derive(Default)]
+pub(crate) struct Meters(Mutex<Used>);
+
+#[derive(Default)]
+struct Used {
+    /// Requests of the current second.
+    requests: Map<String, (Instant, u64)>,
+    /// Bytes sent in the current minute.
+    uploads: Map<String, (u64, u64)>,
+    order: VecDeque<String>,
+}
+
+impl Meters {
+    pub fn request(&self, principal: &str, limit: Option<u64>) -> Result<()> {
+        let Some(limit) = limit else { return Ok(()) };
+        let mut used = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        used.admit(principal);
+        let (since, count) = used.requests.entry(principal.to_owned()).or_insert((now, 0));
+        let passed = now.duration_since(*since).as_millis();
+        if passed >= 1000 {
+            (*since, *count) = (now, 0);
+        } else if *count >= limit {
+            return Err(Error::RateLimited(1000 - u64::try_from(passed).unwrap_or(999)));
+        }
+        *count += 1;
+        Ok(())
+    }
+
+    /// Count an upload, or say when there is room for it. One upload always fits into an empty minute.
+    pub fn upload(&self, principal: &str, limit: Option<u64>, bytes: u64) -> Result<()> {
+        let Some(limit) = limit else { return Ok(()) };
+        let mut used = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = now_s();
+        used.admit(principal);
+        let (minute, sent) = used.uploads.entry(principal.to_owned()).or_insert((now / 60, 0));
+        if *minute != now / 60 {
+            (*minute, *sent) = (now / 60, 0);
+        }
+        if *sent > 0 && sent.saturating_add(bytes) > limit {
+            return Err(Error::RateLimited((60 - now % 60) * 1000));
+        }
+        *sent += bytes;
+        Ok(())
+    }
+}
+
+impl Used {
+    /// Make room for one more token by forgetting the one that came first.
+    fn admit(&mut self, principal: &str) {
+        if self.requests.contains_key(principal) || self.uploads.contains_key(principal) {
+            return;
+        }
+        if self.order.len() >= METERS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.requests.remove(&oldest);
+            self.uploads.remove(&oldest);
+        }
+        self.order.push_back(principal.to_owned());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
+        pairs.iter().map(|(name, value)| (name.parse().unwrap(), value.parse().unwrap())).collect()
+    }
+
+    #[test]
+    fn a_name_that_points_here_is_not_ours() {
+        let named = tl_core::Set::from(["tl.lan".to_owned()]);
+        for host in ["127.0.0.1:80", "[::1]:80", "localhost", "tl.lan:8080"] {
+            assert!(own_name(&headers(&[("host", host)]), &named), "{host}");
+        }
+        for host in ["evil.example", "localhost.evil.example:80", "tl.lan.evil"] {
+            assert!(!own_name(&headers(&[("host", host)]), &named), "{host}");
+        }
+        assert!(!own_name(&headers(&[]), &named));
+    }
+
+    #[test]
+    fn pages_of_other_sites_are_told_apart() {
+        let same = headers(&[("host", "a.com"), ("origin", "https://a.com")]);
+        assert_eq!(foreign(&same), None);
+        let other = headers(&[("host", "a.com"), ("origin", "https://b.com")]);
+        assert_eq!(foreign(&other), Some("https://b.com"));
+    }
+
+    #[test]
+    fn tokens_are_counted_apart_and_only_so_many_of_them() {
+        let meters = Meters::default();
+        meters.request("a", Some(1)).unwrap();
+        assert!(matches!(meters.request("a", Some(1)), Err(Error::RateLimited(1..=1000))));
+        meters.request("b", Some(1)).unwrap();
+        meters.upload("a", Some(10), 20).unwrap();
+        assert!(matches!(meters.upload("a", Some(10), 1), Err(Error::RateLimited(_))));
+        for i in 0..METERS * 2 {
+            meters.request(&i.to_string(), Some(1)).unwrap();
+        }
+        let used = meters.0.lock().unwrap();
+        assert_eq!((used.order.len(), used.requests.len(), used.uploads.len()), (METERS, METERS, 0));
+    }
+}

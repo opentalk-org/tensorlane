@@ -11,9 +11,10 @@ use tempfile::TempDir;
 use tl_api::Query;
 use tl_core::Result;
 use tl_engine::{
-    Engine, EngineBuilder, EngineConfig, EngineStores, LocalEngine, RunOutcome, RunSubmission, StoresConfig,
+    EditSource, Engine, EngineBuilder, EngineConfig, EngineStores, LocalEngine, RunOutcome, RunSubmission,
+    StoresConfig,
 };
-use tl_graph::Compilation;
+use tl_graph::{Compilation, Field, TypeSpec};
 use tl_objects::{InputFiles, LocalObjects, LocalObjectsConfig, Objects};
 use tl_refs::{ObjectRefs, Refs, RefsBackend};
 use tl_run::{Caller, GitRun, StoreId};
@@ -181,7 +182,10 @@ impl Rig {
     }
 
     pub async fn append(&self, target: &TargetKey, values: impl IntoIterator<Item = i64>) -> String {
-        self.engine.edit(&caller(), "main", target, &[EditOp::Append(numbers(values))]).await.unwrap()
+        self.engine
+            .edit(&caller(), "main", &integers(target), &[EditOp::Append(numbers(values))])
+            .await
+            .unwrap()
     }
 }
 
@@ -212,6 +216,7 @@ pub fn submission(cache: Option<&str>) -> RunSubmission {
         expected_plan_hash: None,
         detach: false,
         force_commit_on_hit: false,
+        secrets: Default::default(),
     }
 }
 
@@ -238,6 +243,16 @@ pub fn compile_with(engine: &LocalEngine, source: &str, ops: &str) -> Compilatio
 
 pub fn target(source: &Compilation, table: &str) -> TargetKey {
     TargetKey::from(source.names.tables[&format!("a.tlane:{table}")].row.target())
+}
+
+/// The source `numbers`, if its only column is `x`.
+pub fn integers(target: &TargetKey) -> EditSource {
+    let schema = vec![Field::new("x", TypeSpec::Int)];
+    EditSource { name: "a.tlane:numbers".into(), target: target.clone(), schema }
+}
+
+pub fn editable(source: &Compilation, table: &str) -> EditSource {
+    EditSource::find(&source.names, &format!("a.tlane:{table}")).unwrap()
 }
 
 /// Fail instead of hanging.

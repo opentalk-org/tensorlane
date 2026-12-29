@@ -9,6 +9,7 @@ mod commit;
 mod edit;
 mod filter;
 mod gc;
+mod layers;
 mod manifest;
 mod meta;
 mod reuse;
@@ -74,8 +75,15 @@ pub struct WriteRequest {
 #[derive(Clone, Debug)]
 pub enum EditOp {
     Append(RecordBatch),
-    Upsert { key_col: String, batch: RecordBatch },
-    DeleteKeys { key_col: String, keys: Vec<String> },
+    /// Rows with a known key change where they are. The others are added.
+    Upsert {
+        key_col: String,
+        batch: RecordBatch,
+    },
+    DeleteKeys {
+        key_col: String,
+        keys: Vec<String>,
+    },
 }
 
 /// Overlay application descriptor for edits and `KEEP`/`REFRESH`/`UNREFRESH`.
@@ -94,6 +102,8 @@ pub struct TableDiffSummary {
     /// Rows that only the second table shows, and those that only the first one does.
     pub added_rows: u64,
     pub removed_rows: u64,
+    /// Blocks of both tables that have other overlays.
+    pub redrawn_blocks: u64,
     pub changed_columns: Vec<usize>,
 }
 

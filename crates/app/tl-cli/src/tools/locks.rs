@@ -1,8 +1,9 @@
 use tl_core::{Map, Result, invalid, runtime};
 use tl_lang::{Lock, Manifest, Pin};
 use tl_repo::{Dependency, Resolver, WorkingTree};
-use tl_run::GitRevision;
 use tl_source::{InMemoryVfs, Vfs};
+
+use crate::source::pins;
 
 fn manifest(tree: &WorkingTree) -> Result<Manifest> {
     if tree.contains("tl.toml") {
@@ -10,17 +11,6 @@ fn manifest(tree: &WorkingTree) -> Result<Manifest> {
     } else {
         Ok(Manifest::default())
     }
-}
-
-fn direct(view: &dyn Vfs, locked: bool) -> Result<Map<String, Dependency>> {
-    let (_, pins) = tl_lang::project_pins(view, locked)?;
-    pins.deps
-        .into_iter()
-        .map(|(alias, pin)| {
-            let revision = GitRevision::parse(&pin.sha)?;
-            Ok((alias, Dependency { git: pin.git, revision, path: pin.path }))
-        })
-        .collect()
 }
 
 pub(super) fn mount(tree: &mut WorkingTree, locked: bool) -> Result<()> {
@@ -31,7 +21,7 @@ pub(super) fn mount(tree: &mut WorkingTree, locked: bool) -> Result<()> {
         if prefix.is_empty() && skip {
             return Ok(Map::new());
         }
-        direct(view, locked)
+        pins(view, locked)
     })
 }
 
@@ -50,11 +40,7 @@ pub(super) fn files(tree: &WorkingTree, files: &tl_core::Set<String>) -> Result<
 /// A root ID unique to this allocation: never derived from the declaration
 /// alone, so a deleted and redeclared root starts empty.
 fn fresh_root(name: &str) -> tl_core::Hash {
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    tl_core::digest(
-        "root-id-v1",
-        [name.as_bytes(), &nanos.as_nanos().to_le_bytes(), &std::process::id().to_le_bytes()],
-    )
+    tl_core::digest("root-id-v1", [name.as_bytes(), uuid::Uuid::new_v4().as_bytes()])
 }
 
 pub(super) fn update(tree: &WorkingTree) -> Result<()> {
@@ -95,7 +81,7 @@ pub(super) fn update(tree: &WorkingTree) -> Result<()> {
             Dependency { git: dep.git.clone(), revision: sha, path: dep.path.clone() },
         );
     }
-    tree.pin_children(&pins, direct)?;
+    tree.pin_children(&pins, crate::source::pins)?;
     changes.insert("tl.lock".into(), toml::to_string(&lock).map_err(runtime)?);
     let mut staged = InMemoryVfs::default();
     for (path, text) in &changes {

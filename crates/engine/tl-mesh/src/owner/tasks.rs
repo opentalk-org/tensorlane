@@ -18,6 +18,14 @@ const TICK: Duration = Duration::from_millis(100);
 /// Workers that cannot be told to stop within this time stop by themselves, as their owner falls silent.
 const HALT: Duration = Duration::from_millis(1800);
 
+/// How long to leave a peer alone that takes no work now. That is no failure of the unit.
+fn refused(error: &Error) -> Option<Duration> {
+    match error {
+        Error::RateLimited(ms) => Some(Duration::from_millis(*ms)),
+        _ => None,
+    }
+}
+
 impl State {
     fn room(&self, prefetch: usize) -> Room {
         let load = |peer: &PeerId| {
@@ -25,7 +33,9 @@ impl State {
             runs.map(|units| units.len()).sum::<usize>()
         };
         let usable = |peer: &&PeerId| !self.avoid.contains_key(*peer);
-        let peers = self.peers.keys().filter(usable);
+        // One without a processor takes no work, for example because it is about to leave.
+        let working = self.peers.iter().filter(|(_, info)| info.cpu_millis > 0);
+        let peers = working.map(|(peer, _)| peer).filter(usable);
         Room::new(peers.map(|peer| (peer.clone(), prefetch.saturating_sub(load(peer)))))
     }
 
@@ -100,10 +110,7 @@ impl Inner {
             }
             return;
         };
-        let wait = match &error {
-            Error::RateLimited(ms) => Some(Duration::from_millis(*ms)),
-            _ => None,
-        };
+        let wait = refused(&error);
         {
             let mut state = self.state();
             let heartbeat = state.peers.get(&peer).map_or(0, |info| info.heartbeat_ms);
@@ -142,8 +149,12 @@ impl Inner {
 
     pub(super) async fn unit_failed(&self, from: &str, unit: WorkUnit, error: Error) -> Result<()> {
         let run_id = unit.run_id.clone();
+        let wait = refused(&error);
+        if let Some(wait) = wait {
+            self.state().avoid.insert(from.to_owned(), Avoid::Until(Instant::now() + wait));
+        }
         self.run(&run_id, |run| {
-            if run.take_back(from, unit, false) {
+            if run.take_back(from, unit, wait.is_some()) {
                 run.last_error = Some(error.context(&format!("peer {from:?}")));
             }
         })?;

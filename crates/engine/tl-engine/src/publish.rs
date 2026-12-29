@@ -24,14 +24,6 @@ pub(crate) struct Candidate {
     pub pulse: Option<Pulse>,
 }
 
-/// Who made a candidate.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Origin {
-    Run,
-    /// It changed sources only. What it says about results is what its parent said.
-    Edit,
-}
-
 /// What `ours` changed since `base`, applied to `theirs`. `ours` wins where both changed something.
 fn merge<K: Ord + Clone, V: Clone + PartialEq>(
     base: &Map<K, V>,
@@ -64,14 +56,9 @@ pub(crate) fn same_stores(a: &[OriginId], b: &[OriginId]) -> bool {
 impl LocalEngine {
     /// Publish a candidate that was made from `token`. Others may have moved the branch meanwhile. As long as
     /// they did not touch what the candidate read, both changes are kept.
-    pub(crate) async fn publish(
-        &self,
-        candidate: Candidate,
-        origin: Origin,
-        token: Option<CasToken>,
-    ) -> Result<CommitId> {
+    pub(crate) async fn publish(&self, candidate: Candidate, token: Option<CasToken>) -> Result<CommitId> {
         let Some(cluster) = &self.services().cluster else {
-            return self.advance(candidate, origin, token).await;
+            return self.advance(candidate, token).await;
         };
         let first = self.swap(&candidate, token.as_ref()).await?;
         if let CommitOutcome::Published(id) = first {
@@ -79,11 +66,7 @@ impl LocalEngine {
             let _later = self.fold(&candidate.branch).await;
             return Ok(id);
         }
-        // Only a contended branch is worth a round trip to the peer that orders its writers. That peer checks
-        // that the sender owns the run, and an edit has none.
-        if origin == Origin::Edit {
-            return self.advance(candidate, origin, None).await;
-        }
+        // Only a contended branch is worth a round trip to the peer that orders its writers.
         let Candidate { branch, commit, read_set, pulse } = candidate;
         let run_id = commit.git.run_id.clone();
         if let Some(pulse) = &pulse {
@@ -128,7 +111,6 @@ impl LocalEngine {
     pub(crate) async fn advance(
         &self,
         mut candidate: Candidate,
-        origin: Origin,
         mut token: Option<CasToken>,
     ) -> Result<CommitId> {
         for _ in 0..ATTEMPTS {
@@ -137,7 +119,7 @@ impl LocalEngine {
                 CommitOutcome::Conflict { .. } => {
                     let head = self.head(&candidate.branch).await?;
                     token.clone_from(&head.state.token);
-                    candidate = self.rebase(candidate, origin, head).await?;
+                    candidate = self.rebase(candidate, head).await?;
                 }
             }
         }
@@ -146,14 +128,12 @@ impl LocalEngine {
 
     /// Let a candidate continue `head` instead of its parent. Fails with `PlanStale` if that changed anything
     /// that the candidate was made from.
-    pub(crate) async fn rebase(&self, candidate: Candidate, origin: Origin, head: Head) -> Result<Candidate> {
+    pub(crate) async fn rebase(&self, candidate: Candidate, head: Head) -> Result<Candidate> {
         let Candidate { branch, commit: ours, mut read_set, pulse } = candidate;
         if !unchanged(&read_set, &ours, &head.commit)? {
             return Err(Error::PlanStale);
         }
-        if origin == Origin::Run {
-            access::provenance(&branch, &head.rules()?, &ours.git)?;
-        }
+        access::provenance(&branch, &head.rules()?, &ours.git)?;
         read_set.expected_head.clone_from(&head.id);
         if ours.parent == head.id {
             return Ok(Candidate { branch, commit: ours, read_set, pulse });
@@ -193,17 +173,7 @@ impl LocalEngine {
             commit.sys_tables.extend(side.sys_tables.get(VIEWS).map(|root| (VIEWS.to_owned(), root.clone())));
         }
         let views = (written.is_none() && !views.is_empty()).then_some(&views);
-        let meta = match origin {
-            Origin::Run => self.join(&commit, &base, &ours, &known).await?,
-            Origin::Edit => {
-                if read_set.inputs.keys().any(|target| known.computed.contains(&target.node)) {
-                    return Err(Error::PlanStale);
-                }
-                // The commit keeps the ID of the run whose results it has.
-                commit.git.clone_from(&theirs.git);
-                known.clone()
-            }
-        };
+        let meta = self.join(&commit, &base, &ours, &known).await?;
         if meta == known && views.is_none() {
             commit.meta_extent = theirs.meta_extent;
         } else {

@@ -1,0 +1,37 @@
+[package]
+name = "tl-gateway"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+arrow-array.workspace = true
+arrow-cast = "59"
+arrow-schema = "59"
+async-trait.workspace = true
+bytes.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-native-roots"] }
+serde.workspace = true
+serde_json.workspace = true
+tl-api.workspace = true
+tl-core.workspace = true
+tl-engine.workspace = true
+tl-run.workspace = true
+tl-sql.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+
+# Only the tests open a real store below the engine.
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+tempfile = "3"
+tl-objects.workspace = true
+tl-refs.workspace = true
+tl-source.workspace = true
+tl-storage.workspace = true
+tl-tables.workspace = true
+tl-types.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }

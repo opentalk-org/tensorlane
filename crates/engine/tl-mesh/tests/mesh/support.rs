@@ -164,8 +164,8 @@ impl Cluster {
         let mesh = PeerMesh::start(config, listener, self.refs.clone(), self.objects.clone()).unwrap();
         let mesh = Arc::new(mesh);
         let service = Arc::new(Service::default());
-        let info =
-            PeerInfo { peer_id: peer.into(), addr, region: options.region.into(), ..PeerInfo::default() };
+        let (peer_id, region) = (peer.into(), options.region.into());
+        let info = PeerInfo { peer_id, addr, region, cpu_millis: 1000, ..PeerInfo::default() };
         Node { mesh, service, info }
     }
 

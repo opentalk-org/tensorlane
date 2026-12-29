@@ -13,7 +13,7 @@ use tl_types::{
     WorkUnit, WorkVolume,
 };
 
-use crate::process::SubprocessOp;
+use crate::process::{SubprocessOp, UnitEvidence, UnitLogs};
 use crate::{AdmissionBudget, OpProcess};
 
 /// Looks up the stages of the runs that this worker serves.
@@ -65,12 +65,15 @@ pub struct InputTable {
     pub provenance: Option<InputProvenance>,
     /// Places of the blobs in rows that come from `Extents` or a `Shuffle`. A table knows its own.
     pub blobs: Arc<Map<BlobKey, Extent>>,
+    /// Table rows that belong to the driving rows, in order, if those are not the rows of this table. Arguments
+    /// that all calls share still get the others too.
+    pub picked: Option<Vec<Range<u64>>>,
 }
 
 impl InputTable {
     /// A table without blobs or provenance.
     pub fn new(schema: Schema, source: InputSource) -> Self {
-        Self { schema, source, provenance: None, blobs: Arc::default() }
+        Self { schema, source, provenance: None, blobs: Arc::default(), picked: None }
     }
 
     /// Table row of the first row that this input delivers, if its rows have a fixed place.
@@ -91,11 +94,11 @@ pub struct ShuffleOutput {
     pub keys: Vec<usize>,
 }
 
-/// The slot whose rows are the parents of the output. A filter that reads system columns has them too, although
-/// it cannot follow another stage.
+/// The slot whose rows are the parents of the output. Filters and projections that read system columns have them
+/// too, although they cannot follow another stage.
 pub(crate) fn parents(op: &OpNode) -> Option<&'static str> {
     op.stream_driver().or(match &op.kind {
-        OpKind::Sql(spec) if spec.filtered() => Some("$in0"),
+        OpKind::Sql(spec) if spec.filtered() || spec.aligned => Some("$in0"),
         _ => None,
     })
 }
@@ -108,7 +111,7 @@ pub struct StageSpec {
     pub scope: String,
     /// Tables that the operation reads. In a chain, the output of the previous stage is left out.
     pub inputs: Map<TargetKey, InputTable>,
-    /// Reserved while the stage runs, and never exceeded by what this process keeps for it. A stage that names
+    /// Reserved while the stage runs, by each of its worker processes, and never exceeded by what this process keeps for it. A stage that names
     /// no RAM gets a small default. The disk holds output that waits for the store, arguments that wait for
     /// each other, spilled queries and blobs. Without any, output and queries stay in RAM, and for the others a
     /// part of the node's disk is reserved.
@@ -127,6 +130,10 @@ pub struct StageSpec {
     pub shuffle: Option<ShuffleOutput>,
     /// The earlier result of a grouped stage, of which unchanged groups are kept.
     pub earlier: Option<Earlier>,
+    /// Gets what the worker processes of the stage write to stdout and stderr.
+    pub logs: UnitLogs,
+    /// What earlier runs left of the only call of the unit, which has to repeat it. Gets its own if it fails.
+    pub evidence: Option<UnitEvidence>,
     /// Output of the previous stage in a chain.
     pub(crate) upstream_schema: Option<Schema>,
 }
@@ -147,6 +154,8 @@ impl StageSpec {
             delivery: Map::new(),
             shuffle: None,
             earlier: None,
+            logs: UnitLogs::default(),
+            evidence: None,
             upstream_schema: None,
         }
     }

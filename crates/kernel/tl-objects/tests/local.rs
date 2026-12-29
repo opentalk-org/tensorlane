@@ -350,8 +350,13 @@ async fn inputs_come_from_the_places_that_somebody_allowed() {
     }
 
     let version = files.version("data/a").await.unwrap();
+    assert_eq!(files.size("data/a", &version).await.unwrap(), 3);
+    assert_eq!(files.read_ranges("data/a", &version, &[1..3, 0..1]).await.unwrap(), ["ne", "o"]);
     fs::write(dir.path().join("project/data/a"), "new").unwrap();
     assert!(matches!(files.read("data/a", &version).await, Err(Error::PlanStale)));
+    assert!(matches!(files.size("data/a", &version).await, Err(Error::PlanStale)));
+    let part = files.read_ranges("data/a", &version, std::slice::from_ref(&(0..1))).await;
+    assert!(matches!(part, Err(Error::PlanStale)));
     // Nothing is written next to the files of somebody else.
     for refused in [
         shared.put("c", Payload::Bytes(body("x"))).await.map(drop),

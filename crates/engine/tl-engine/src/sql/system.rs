@@ -16,7 +16,7 @@ use super::{Relation, Snapshot, View};
 use crate::engine::LocalEngine;
 use crate::plan::{Head, label};
 
-pub(super) fn decode<T: serde::de::DeserializeOwned>(entry: &RefListEntry) -> Result<T> {
+pub(crate) fn decode<T: serde::de::DeserializeOwned>(entry: &RefListEntry) -> Result<T> {
     let body = entry.state.body.as_deref().ok_or_else(|| runtime("a listed ref is gone"))?;
     decode_cbor(body).map_err(|error| error.context(&entry.key))
 }
@@ -131,7 +131,7 @@ impl LocalEngine {
         Relation::Live(Arc::new(move |columns| {
             let rows = listings.iter().map(|(prefix, row)| {
                 let row = *row;
-                engine.listed(prefix).map(move |entry| row(&entry?))
+                engine.listed(*prefix).map(move |entry| row(&entry?))
             });
             let rows = futures_util::stream::iter(rows.collect::<Vec<_>>()).flatten();
             let pages = rows.try_chunks(PAGE).map(|rows| R::batch(&rows.map_err(|failed| failed.1)?));
@@ -234,7 +234,8 @@ fn op_rows(name: &str, op: &OpNode, source: Option<&OpSource>, commit: &Commit) 
 
 fn table_row(at: &Snapshot, (name, view): (&String, &View)) -> Result<TableRow> {
     let TargetKey { node, port } = &view.row;
-    let root = &at.commit.tables[&view.row];
+    let gone = || runtime(format!("{name} has no rows in this version"));
+    let root = at.commit.tables.get(&view.row).ok_or_else(gone)?;
     let columns: Vec<_> = view.columns.iter().map(|(field, ..)| &field.name).collect();
     Ok(TableRow {
         name: name.clone(),

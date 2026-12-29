@@ -59,12 +59,18 @@ pub fn serve(mode: &str) -> Result<()> {
             }
             "ready" => ready(&mut socket, &input)?,
             // Whether the host asked for one vector at a time.
-            "hints" => {
+            "hints" | "unnamed" => {
                 let serial = i64::from(hello["hints"].get("concurrency").is_none());
+                if mode == "unnamed" && serial == 0 {
+                    // One vector of several failed, and the answer does not tell which.
+                    fail(&mut socket, "one of them failed")?;
+                    continue;
+                }
                 output(&mut socket, column(std::iter::repeat_n(serial, input.num_rows())), &[])?;
                 done(&mut socket, input.num_rows(), &[("", input.num_rows())])?;
             }
             "blobs" => blobs(&mut socket, &input)?,
+            "either" => either(&mut socket, &input)?,
             "tiny" => {
                 let written = request(&mut socket, b'W', b"tiny")?;
                 output(&mut socket, descriptors("blob", written)?, &[])?;
@@ -108,6 +114,26 @@ fn ready(socket: &mut UnixStream, input: &RecordBatch) -> Result<()> {
     }
     socket.write_all(b"H")?;
     send(socket, br#"[[2,"not yet"]]"#)
+}
+
+/// Even numbers go to port A and odd ones to port B. Fails for 2.
+fn either(socket: &mut UnixStream, input: &RecordBatch) -> Result<()> {
+    let numbers = input.column_by_name("pos:0").ok_or_else(|| Error::other("no argument"))?;
+    let (mut rows, mut failed) = (Map::from([("A", 0), ("B", 0)]), None);
+    for (row, x) in numbers.as_primitive::<Int64Type>().values().iter().enumerate() {
+        if *x == 2 {
+            failed = Some(row);
+            continue;
+        }
+        let port = if x % 2 == 0 { "A" } else { "B" };
+        *rows.entry(port).or_default() += 1;
+        output(socket, column([*x]), &[("tl.port", port.into()), ("tl.parent", row.to_string())])?;
+    }
+    let Some(row) = failed else {
+        return done(socket, input.num_rows(), &rows.into_iter().collect::<Vec<_>>());
+    };
+    socket.write_all(b"H")?;
+    send(socket, format!("[[{row},\"not two\"]]").as_bytes())
 }
 
 /// Use every request about blobs once.

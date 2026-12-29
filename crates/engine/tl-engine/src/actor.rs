@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tl_api::Permission;
-use tl_core::{Error, Map, Result, invalid, raw_hash, runtime};
+use tl_core::{Error, Hash, Map, Result, invalid, raw_hash, runtime};
 use tl_refs::RefKeys;
 use tl_run::Caller;
 use tl_storage::Storage;
@@ -16,7 +16,7 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::access;
 use crate::engine::{LocalEngine, now_ms};
-use crate::seams::ActorTurn;
+use crate::seams::{ActorTurn, CheckpointKey};
 use crate::{ActorInvoke, ActorReply};
 
 const SCOPE: &str = "actors";
@@ -36,12 +36,16 @@ struct Lifetime {
     journal: Journal,
 }
 
-/// The latest calls, in order. Repeating them from `base` gives the state of the checkpoint.
+/// The latest calls, in order. Repeating them from `base` gives the state of the checkpoint. An actor that reads
+/// secrets leaves no arguments, so its journal only tells which calls led there.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Journal {
     /// State before the first call, or `None` if that one created the actor.
     base: Option<Payload>,
     calls: Vec<Call>,
+    /// Names the key of the states, for an actor that reads secrets. What another key made is given up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key: Option<Hash>,
 }
 
 /// One accepted call.
@@ -70,8 +74,8 @@ impl<'de> Deserialize<'de> for Payload {
 }
 
 impl Journal {
-    fn new(state: Option<&Bytes>) -> Self {
-        Self { base: state.cloned().map(Payload), calls: Vec::new() }
+    fn new(state: Option<&Bytes>, key: Option<Hash>) -> Self {
+        Self { base: state.cloned().map(Payload), calls: Vec::new(), key }
     }
 
     fn bytes(&self) -> usize {
@@ -86,7 +90,7 @@ impl Journal {
     fn push(&mut self, call: Call, state: Option<&Bytes>) {
         let size = call.method.len() + call.payload.0.len();
         if self.calls.len() >= JOURNAL_CALLS || self.arguments() + size > JOURNAL_BYTES {
-            *self = Self::new(state);
+            *self = Self::new(state, self.key.take());
         }
         self.calls.push(call);
     }
@@ -158,7 +162,7 @@ impl LocalEngine {
         let slot = self.services().actors.slot(&req.lifetime)?;
         // Calls of one lifetime run one after another. Others do not wait for them.
         let mut held = slot.lifetime.lock().await;
-        let Tip { checkpoint: mut next, token, state, mut journal } = match &*held {
+        let Tip { checkpoint: mut next, token, mut state, mut journal } = match &*held {
             Some(held) => Tip {
                 checkpoint: held.checkpoint.clone(),
                 token: Some(held.token.clone()),
@@ -170,15 +174,29 @@ impl LocalEngine {
         if next.actor != req.actor {
             return Err(invalid(format!("lifetime {} belongs to another actor", req.lifetime)));
         }
+        let key = req.checkpoint_key.as_ref().map(CheckpointKey::fingerprint);
+        if journal.key != key && (next.seq > 0 || state.is_some()) {
+            // A secret of the actor changed. No old state may bring back its earlier value, so this starts anew,
+            // and an owner of the earlier epoch cannot go on either.
+            if held.is_some() {
+                next.epoch += 1;
+            }
+            state = None;
+            journal = Journal::new(None, None);
+        }
+        journal.key = key;
         next.seq += 1;
+        // Workers seal the states of an actor that reads secrets. Its arguments could quote the secrets as well.
+        let confidential = journal.key.is_some() || !req.secrets.is_empty();
         let turn = ActorTurn {
             checkpoint: next.clone(),
             state: state.clone(),
             method: req.method.clone(),
             payload: req.payload.clone(),
+            secrets: Arc::new(req.secrets),
         };
         let outcome = self.services().executor.invoke_actor(turn).await?;
-        let payload = Payload(req.payload.into());
+        let payload = Payload(if confidential { Bytes::new() } else { req.payload.into() });
         let call = Call { epoch: next.epoch, seq: next.seq, method: req.method, payload };
         journal.push(call, state.as_ref());
         let state = Bytes::from(outcome.state);
@@ -227,7 +245,12 @@ impl LocalEngine {
                 journal_extent: None,
                 updated_ms: 0,
             };
-            return Ok(Tip { checkpoint, token: current.token, state: None, journal: Journal::new(None) });
+            return Ok(Tip {
+                checkpoint,
+                token: current.token,
+                state: None,
+                journal: Journal::new(None, None),
+            });
         };
         let mut checkpoint: ActorCheckpoint = decode_cbor(&body)?;
         let mut wanted = vec![checkpoint.state_extent.clone()];
@@ -236,7 +259,7 @@ impl LocalEngine {
         let state = found.next().ok_or_else(|| runtime("the actor state was not read"))?;
         let journal = match found.next() {
             Some(calls) => decode_cbor::<Journal>(&calls)?,
-            None => Journal::new(Some(&state)),
+            None => Journal::new(Some(&state), None),
         };
         if checkpoint.journal_extent.is_some() && !journal.fits(&checkpoint) {
             return Err(runtime(format!("the journal of actor {} does not lead to its state", req.lifetime)));
@@ -257,7 +280,7 @@ mod tests {
     #[test]
     fn a_journal_stays_bounded_and_starts_from_the_state_before_its_first_call() {
         let state = |seq: u64| Bytes::from(seq.to_string());
-        let mut journal = Journal::new(None);
+        let mut journal = Journal::new(None, Some("k".into()));
         for seq in 1..=JOURNAL_CALLS as u64 {
             journal.push(call(seq, 1), Some(&state(seq - 1)));
         }
@@ -266,6 +289,7 @@ mod tests {
         assert_eq!((journal.base.clone(), journal.calls.len()), (Some(Payload(state(64))), 1));
         journal.push(call(66, JOURNAL_BYTES), Some(&state(65)));
         assert_eq!((journal.base.clone(), journal.calls[0].seq), (Some(Payload(state(65))), 66));
+        assert_eq!(journal.key.as_deref(), Some("k"));
         let stored: Journal = decode_cbor(&encode_cbor(&journal).unwrap()).unwrap();
         assert_eq!(stored, journal);
     }

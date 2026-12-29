@@ -1,11 +1,11 @@
 //! Names of targets and inputs, as people write them.
 use tl_core::{Error, Map, Result, Set};
 use tl_graph::{Compilation, InputSpec, NodeId, OpKind, SourceMap, TargetPort};
-use tl_plan::{CacheStatement, PlanRequest, parse_cache};
+use tl_plan::{CacheStatement, PlanRequest, parse_cache, restore_versions};
 use tl_run::CommitId;
-use tl_types::TargetKey;
+use tl_types::{Commit, TargetKey};
 
-use super::head::Resolved;
+use super::head::{Resolved, is_commit_id};
 use crate::access::Access;
 use crate::engine::LocalEngine;
 
@@ -80,21 +80,46 @@ impl LocalEngine {
         let mut versions = Map::<NodeId, (TargetPort, CommitId)>::new();
         for (reference, inputs) in request.selected_versions()?.references {
             // From here on the source names commits, which belong to no branch.
-            access.branch(&reference)?;
-            let Resolved { id: commit_id, commit, .. } = self.resolve(&reference).await?;
+            let Resolved { id: commit_id, commit, .. } = self.resolve_for(access, &reference).await?;
             for (id, source) in inputs {
-                let known = names.historical.get(&id).into_iter().flatten();
-                let archived = known.filter_map(|name| commit.names.get(name)).next();
-                let archived = archived.cloned().unwrap_or_else(|| TargetKey::from(&source));
-                if !commit.tables.contains_key(&archived) || archived.port != source.port {
-                    return Err(Error::VersionGone(format!("this table does not exist at @{reference}")));
-                }
-                let port = TargetPort { node: archived.node, port: archived.port };
+                let port = archived(&commit, &names, &id, &source).ok_or_else(|| {
+                    Error::VersionGone(format!("this table does not exist at @{reference}"))
+                })?;
                 versions.insert(id, (port, commit_id.clone()));
             }
         }
         request.bind_versions(names, versions)
     }
+
+    /// Do the same for the source of an earlier run. What a branch or tag was then is not on record, so only
+    /// commit IDs still say what that run read. Names of everything behind other references stay open.
+    pub(crate) async fn restore_references(&self, compilation: Compilation) -> Result<Compilation> {
+        let mut pins = Map::new();
+        for (site, id) in compilation.names.historical.keys().enumerate() {
+            let Some(OpKind::Input(InputSpec::Version { source, reference })) =
+                compilation.graph.nodes.get(id).map(|node| &node.kind)
+            else {
+                continue;
+            };
+            if !is_commit_id(reference) {
+                continue;
+            }
+            let Some(commit) = self.find_commit(reference).await? else { continue };
+            if let Some(port) = archived(&commit, &compilation.names, id, source) {
+                pins.insert(site as u64, (port, reference.clone()));
+            }
+        }
+        restore_versions(compilation, &pins)
+    }
+}
+
+/// The table of a commit that a reference in a source means.
+fn archived(commit: &Commit, names: &SourceMap, id: &NodeId, source: &TargetPort) -> Option<TargetPort> {
+    let known = names.historical.get(id).into_iter().flatten();
+    let found = known.filter_map(|name| commit.names.get(name)).next();
+    let found = found.cloned().unwrap_or_else(|| TargetKey::from(source));
+    let exists = commit.tables.contains_key(&found) && found.port == source.port;
+    exists.then_some(TargetPort { node: found.node, port: found.port })
 }
 
 pub(crate) fn has_versions(compilation: &Compilation) -> bool {

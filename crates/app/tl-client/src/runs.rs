@@ -18,7 +18,7 @@ use tl_run::{GitRevision, RunId};
 
 /// What `tl run` accepts: a preset, `file.tlane` or `file.tlane:name`.
 /// Several names of one file are separated by spaces.
-fn target(given: &str) -> Result<Target> {
+pub(crate) fn target(given: &str) -> Result<Target> {
     let names: Vec<_> = given.split_whitespace().map(|one| one.split_once(':')).collect();
     if let [None] = names[..] {
         let file = given.ends_with(".tlane");
@@ -42,7 +42,8 @@ fn target(given: &str) -> Result<Target> {
 /// What to plan or run. `show`, `start` or `follow` sends it.
 pub struct Launch {
     db: Project,
-    target: String,
+    /// Why the target is none is said once it is sent.
+    target: Result<Target>,
     source: Option<String>,
     branch: Option<String>,
     cache: Option<String>,
@@ -54,8 +55,8 @@ pub struct Launch {
 }
 
 impl Launch {
-    pub(crate) fn new(db: Project, target: &str) -> Self {
-        let (target, message) = (target.to_owned(), String::new());
+    pub(crate) fn new(db: Project, target: Result<Target>) -> Self {
+        let message = String::new();
         let (source, branch, cache, from, expected, rows) = (None, None, None, None, None, None);
         Launch { db, target, source, branch, cache, from, locked: false, message, expected, rows }
     }
@@ -81,7 +82,11 @@ impl Launch {
     }
     /// Refuse to run anything but this plan.
     pub fn expect(self, plan: &PlanSummary) -> Self {
-        Launch { expected: Some(plan.plan_hash.clone()), ..self }
+        self.expect_hash(&plan.plan_hash)
+    }
+    /// The same with only the `plan_hash` of a plan.
+    pub fn expect_hash(self, plan_hash: impl Into<String>) -> Self {
+        Launch { expected: Some(plan_hash.into()), ..self }
     }
     /// Only the first rows of each table, into `try/<branch>`.
     pub fn try_rows(self, rows: NonZeroU64) -> Self {
@@ -97,19 +102,20 @@ impl Launch {
                     .map_err(|error| Error::new(Kind::Definition, error.to_string()))?,
             ),
         };
-        let branch = match &self.branch {
-            Some(branch) => branch.clone(),
-            None => self.db.at().await?,
+        // The server knows the branch of a preset, and its own default.
+        let branch = match self.branch.as_ref().or(self.db.branch.as_ref()) {
+            Some(branch) => Some(branch.clone()),
+            None => self.db.wire.place().await?.branch.clone(),
         };
         Ok(Plan {
             source,
             overrides: Default::default(),
             selection: Selection {
-                target: target(&self.target)?,
+                target: self.target.clone()?,
                 from_ref: self.from.clone(),
                 cache: self.cache.clone(),
             },
-            branch: Some(branch),
+            branch,
             local_branch: None,
             user_branch: None,
             locked: self.locked,
@@ -144,24 +150,60 @@ impl Launch {
     }
 }
 
+fn wait(limit: Option<Duration>) -> Observe {
+    Observe::Wait { timeout_ms: limit.map(|limit| limit.as_millis() as u64) }
+}
+
 /// The runs of a project.
 pub struct Runs(pub(crate) Project);
 
 impl Runs {
-    async fn find(&self, run: Option<&str>) -> Result<Run> {
-        let (branch, run) = (self.0.at().await?, run.map(str::to_owned));
-        let ask = Operation::Observe { branch, run, mode: Observe::Once };
-        Ok(Run { info: self.0.wire.read(&ask, "Run").await?, db: self.0.clone() })
+    async fn observe(&self, run: Option<&str>, mode: Observe) -> Result<Run> {
+        let ask = Operation::Observe { branch: self.0.at().await?, run: run.map(str::to_owned), mode };
+        Ok(self.of(self.0.wire.read(&ask, "Run").await?))
     }
     pub async fn get(&self, run: &str) -> Result<Run> {
-        self.find(Some(run)).await
+        self.observe(Some(run), Observe::Once).await
     }
     pub async fn latest(&self) -> Result<Run> {
-        self.find(None).await
+        self.observe(None, Observe::Once).await
+    }
+    /// A handle on a run that something else told of. Nothing is asked.
+    pub fn of(&self, info: RunInfo) -> Run {
+        Run { info, db: self.0.clone() }
+    }
+    /// A run, or the latest, once it ends or `limit` is over. A failed one is no error here.
+    pub async fn wait(&self, run: Option<&str>, limit: Option<Duration>) -> Result<Run> {
+        self.observe(run, wait(limit)).await
+    }
+    /// False when it had ended.
+    pub async fn cancel(&self, run: &str) -> Result<bool> {
+        self.0.wire.one(&Operation::CancelRun(run.into()), "Cancelled", once()).await
+    }
+    /// As `Run::retry`. Without a run, the latest that failed.
+    pub async fn retry(
+        &self,
+        run: Option<&str>,
+        only_errors: bool,
+        filter: Option<&str>,
+        workers: Option<NonZeroU32>,
+    ) -> Result<Run> {
+        let retry = Retry {
+            branch: self.0.at().await?,
+            run: run.map(str::to_owned),
+            workers,
+            only_errors,
+            filter: filter.map(str::to_owned),
+        };
+        Ok(self.of(self.0.wire.one(&Operation::Retry(retry), "Run", once()).await?))
     }
     /// `after` is `next` of the page before.
     pub async fn failed(&self, after: Option<(String, String)>) -> Result<FailurePage> {
-        let ask = Operation::Failures { branch: self.0.at().await?, prefix: String::new(), after };
+        self.failures("", after).await
+    }
+    /// The same for the operations whose names start with `prefix`.
+    pub async fn failures(&self, prefix: &str, after: Option<(String, String)>) -> Result<FailurePage> {
+        let ask = Operation::Failures { branch: self.0.at().await?, prefix: prefix.into(), after };
         self.0.wire.read(&ask, "Failures").await
     }
 }
@@ -199,7 +241,7 @@ impl Run {
     }
     /// Ends with the run, or with a run still going once `limit` is over.
     pub async fn wait_for(&mut self, limit: Option<Duration>) -> Result<&RunInfo> {
-        self.observe(Observe::Wait { timeout_ms: limit.map(|limit| limit.as_millis() as u64) }).await?;
+        self.observe(wait(limit)).await?;
         if !matches!(self.info.progress.state, RunState::Failed | RunState::Cancelled) {
             return Ok(&self.info);
         }
@@ -215,7 +257,7 @@ impl Run {
     }
     /// False when it had ended.
     pub async fn cancel(&self) -> Result<bool> {
-        self.db.wire.one(&Operation::CancelRun(self.id().clone()), "Cancelled", once()).await
+        self.db.runs().cancel(self.id()).await
     }
     /// Repeat failed work on its original inputs. `filter` chooses failed
     /// rows as `tl retry --filter` does.
@@ -225,14 +267,9 @@ impl Run {
         filter: Option<&str>,
         workers: Option<NonZeroU32>,
     ) -> Result<Run> {
-        let retry = Operation::Retry(Retry {
-            branch: self.info.branch.clone(),
-            run: Some(self.id().clone()),
-            workers,
-            only_errors,
-            filter: filter.map(str::to_owned),
-        });
-        Ok(Run { info: self.db.wire.one(&retry, "Run", once()).await?, db: self.db.clone() })
+        let runs = Runs(self.db.on(self.info.branch.clone()));
+        let next = runs.retry(Some(self.id()), only_errors, filter, workers).await?;
+        Ok(self.db.runs().of(next.info))
     }
     /// Failed rows by operation.
     pub async fn errors(&mut self) -> Result<&BTreeMap<String, Vec<Failure>>> {

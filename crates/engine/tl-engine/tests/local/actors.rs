@@ -2,11 +2,11 @@
 use std::sync::Arc;
 
 use tl_core::Error;
-use tl_engine::{ActorInvoke, Engine};
+use tl_engine::{ActorInvoke, CheckpointKey, Engine};
 use tl_refs::RefKeys;
 
 use crate::faults::{Fault, FaultyRefs, Verb};
-use crate::rig::{Rig, caller};
+use crate::rig::{Rig, caller, objects};
 use crate::worker::Calls;
 
 fn call(payload: &str) -> ActorInvoke {
@@ -15,6 +15,8 @@ fn call(payload: &str) -> ActorInvoke {
         lifetime: "main/counter".into(),
         method: "add".into(),
         payload: payload.into(),
+        secrets: Default::default(),
+        checkpoint_key: None,
     }
 }
 
@@ -66,4 +68,42 @@ async fn a_call_costs_one_ref_write_whose_answer_may_get_lost() {
     refs.rule(|_, _| Fault::None);
     let reply = rig.engine.invoke_actor(&caller(), call("1")).await.unwrap();
     assert_eq!((reply.seq, reply.payload), (4, b"8".to_vec()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_secret_gives_up_the_states_that_knew_the_old_one() {
+    let rig = Rig::new();
+    let keyed = |payload: &str, key: u8| ActorInvoke {
+        checkpoint_key: Some(CheckpointKey::new([key; 32])),
+        ..call(payload)
+    };
+    let first = rig.engine.invoke_actor(&caller(), keyed("5", 1)).await.unwrap();
+    let second = rig.engine.invoke_actor(&caller(), keyed("1", 1)).await.unwrap();
+    assert_eq!((first.payload, second.payload), (b"5".to_vec(), b"6".to_vec()));
+    let changed = rig.engine.invoke_actor(&caller(), keyed("2", 2)).await.unwrap();
+    assert_eq!((changed.seq, changed.checkpoint.epoch, changed.payload), (3, 2, b"2".to_vec()));
+    // Another replica sees it from the stored journal alone.
+    let other = Rig::reopen(rig.dir.clone(), Calls::default(), |builder| builder);
+    let same = other.engine.invoke_actor(&caller(), keyed("1", 2)).await.unwrap();
+    assert_eq!((same.seq, same.payload), (4, b"3".to_vec()));
+    let third = Rig::reopen(rig.dir.clone(), Calls::default(), |builder| builder);
+    let rotated = third.engine.invoke_actor(&caller(), keyed("7", 3)).await.unwrap();
+    assert_eq!((rotated.seq, rotated.checkpoint.epoch, rotated.payload), (5, 4, b"7".to_vec()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn arguments_of_an_actor_with_secrets_are_never_stored() {
+    for key in [None, Some(CheckpointKey::new([1; 32]))] {
+        let (rig, plain) = (Rig::new(), key.is_none());
+        for payload in ["5", "271828182845"] {
+            let call = ActorInvoke { checkpoint_key: key.clone(), ..call(payload) };
+            rig.engine.invoke_actor(&caller(), call).await.unwrap();
+        }
+        let mut found = false;
+        for name in rig.keys().await {
+            let (data, _) = objects(rig.dir.path()).get(&name).await.unwrap().unwrap();
+            found |= data.windows(12).any(|bytes| bytes == b"271828182845");
+        }
+        assert_eq!(found, plain);
+    }
 }

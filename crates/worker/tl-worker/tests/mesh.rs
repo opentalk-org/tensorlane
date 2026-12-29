@@ -97,7 +97,8 @@ async fn node(authority: &Authority, store: &support::store::Store, peer: &str) 
     let refs = Arc::new(ObjectRefs::new(store.objects.clone()));
     let mesh = Arc::new(PeerMesh::start(config, listener, refs, store.objects.clone()).unwrap());
     mesh.serve(Arc::new(Idle), Arc::new(store.storage.clone()));
-    let info = PeerInfo { peer_id: peer.into(), addr, region: "eu".into(), ..Default::default() };
+    let (peer_id, region) = (peer.into(), "eu".into());
+    let info = PeerInfo { peer_id, addr, region, cpu_millis: 1000, ..Default::default() };
     mesh.heartbeat(&now(&info)).await.unwrap();
     (mesh, info)
 }

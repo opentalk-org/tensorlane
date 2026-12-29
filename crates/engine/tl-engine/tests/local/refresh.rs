@@ -3,7 +3,7 @@ use tl_engine::Engine;
 use tl_tables::EditOp;
 use tl_types::RunStatus;
 
-use crate::rig::{OPS, Rig, caller, compile, compile_with, target};
+use crate::rig::{OPS, Rig, caller, compile, compile_with, integers, target};
 
 const SOURCE: &str = "external numbers: { x: int }
 let a = double(numbers.x)
@@ -135,7 +135,7 @@ async fn a_refresh_after_a_delete_changes_the_rows_that_readers_see() {
     rig.append(&numbers, 1..=5).await;
     rig.run(&source).await;
     let delete = EditOp::DeleteKeys { key_col: "x".into(), keys: vec!["1".into(), "3".into()] };
-    rig.engine.edit(&caller(), "main", &numbers, &[delete]).await.unwrap();
+    rig.engine.edit(&caller(), "main", &integers(&numbers), &[delete]).await.unwrap();
     rig.run(&source).await;
     rig.calls.take("double");
     rig.calls.take("inc");
@@ -147,4 +147,79 @@ async fn a_refresh_after_a_delete_changes_the_rows_that_readers_see() {
     assert_eq!(rig.ints("SELECT value FROM \"a.tlane:b\" ORDER BY _pos").await, [5, 41, 11]);
     rig.submit(&source, Some("UNREFRESH a.tlane:a")).await.unwrap();
     assert_eq!(rig.ints("SELECT value FROM \"a.tlane:a\" ORDER BY _pos").await, [4, 8, 10]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refresh_reaches_the_calls_behind_a_spread() {
+    let rig = Rig::new();
+    let source = "external numbers: { x: int }
+let same = picky(numbers.x)
+let twice = double(numbers.x)
+let both = [...same, ...twice]
+let next = inc(both.value)
+let sum = total(next.value group all)
+";
+    let source = compile(&rig.engine, source);
+    rig.run(&source).await;
+    rig.append(&target(&source, "numbers"), [1, 2, 3]).await;
+    rig.run(&source).await;
+    rig.calls.take("inc");
+    // 2, 3, 4 and then 3, 5, 7.
+    for (filter, repeated) in [("value = 4", [3]), ("_pos = 3", [2]), ("_pos >= 4 AND value < 6", [4])] {
+        let refresh = format!("REFRESH a.tlane:next WHERE {filter}");
+        let outcome = rig.submit(&source, Some(&refresh)).await.unwrap();
+        assert_eq!(outcome.status, RunStatus::Succeeded, "{filter}");
+        assert_eq!(rig.calls.take("inc"), repeated, "{filter}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refresh_of_a_single_call_asks_for_its_result() {
+    let rig = Rig::new();
+    let source = compile(&rig.engine, "let numbers = [1, 2, 3]\nlet sum = total(numbers.value group all)\n");
+    rig.run(&source).await;
+    let units = async |filter: &str| {
+        let refresh = format!("REFRESH a.tlane:sum WHERE {filter}");
+        let outcome = rig.submit(&source, Some(&refresh)).await.unwrap();
+        (outcome.status, outcome.dispatched_units)
+    };
+    assert_eq!(units("value > 100").await, (RunStatus::Succeeded, 0));
+    assert_eq!(units("value = 6").await, (RunStatus::Succeeded, 1));
+    assert_eq!(units("missing = 6").await, (RunStatus::Failed, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_output_of_a_loop_can_be_read_by_its_name() {
+    let rig = Rig::new();
+    let source = compile(
+        &rig.engine,
+        "let start = [5]
+let out = loop(max_iters = 6) until current.value >= 20 {
+  let state = [...start, ...next_val]
+  let current = total(state.value group all)
+  let next_val = double(current.value)
+  return (current, state)
+}
+",
+    );
+    assert_eq!(rig.run(&source).await.status, RunStatus::Succeeded);
+    // The last iteration still adds its result to the state.
+    assert_eq!(rig.ints("SELECT value FROM \"a.tlane:out.current\"").await, [35]);
+    assert_eq!(rig.ints("SELECT value FROM \"a.tlane:out.state\" ORDER BY _pos").await, [5, 70]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_query_that_computes_some_rows_leaves_the_others_in_place() {
+    let rig = Rig::new();
+    let source = "external numbers: { x: int }\nlet a = sql`SELECT x * 2 AS value FROM ${numbers}`\n";
+    let source = compile(&rig.engine, source);
+    rig.run(&source).await;
+    for (more, expected) in [(vec![1, 2, 3], vec![2, 4, 6]), (vec![4, 5], vec![2, 4, 6, 8, 10])] {
+        rig.append(&target(&source, "numbers"), more).await;
+        assert_eq!(rig.run(&source).await.dispatched_units, 1);
+        assert_eq!(rig.ints("SELECT value FROM \"a.tlane:a\" ORDER BY _pos").await, expected);
+    }
+    // The planner cannot tell which calls such a statement means.
+    let refused = rig.submit(&source, Some("REFRESH a.tlane:a WHERE value = 6")).await.unwrap_err();
+    assert!(refused.to_string().contains("REFRESH the whole table"), "{refused}");
 }

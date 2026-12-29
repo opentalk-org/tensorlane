@@ -1,12 +1,19 @@
 //! `tl auth token`: create, list and revoke tokens of the selected project.
-use super::{JOIN_CONTEXT, Login, remote};
-use serde_json::{Value, json};
-use std::{env, path::Path, time::SystemTime};
+use std::time::SystemTime;
+
+use serde_json::json;
 use tl_api::{Access, Permission, Reply, Tokens};
 use tl_core::{Result, invalid, runtime};
 
+use super::Endpoint;
+use crate::{
+    output::{either, emit, listing},
+    place::Place,
+    settings::{Location, Selected},
+};
+
 #[derive(clap::Subcommand)]
-pub(super) enum Token {
+pub enum Token {
     /// Create a token and print it once.
     Create(Box<Create>),
     /// List the tokens and what each allows.
@@ -19,10 +26,12 @@ pub(super) enum Token {
 }
 
 #[derive(clap::Args)]
-pub(super) struct Create {
-    name: String,
-    /// Start from viewer, client, editor, developer, admin or worker.
-    #[arg(long, required_unless_present = "allow")]
+pub struct Create {
+    /// Its name. Otherwise that of the preset, or of the first thing it allows.
+    #[arg(required_unless_present_any = ["preset", "allow"])]
+    name: Option<String>,
+    /// Start from viewer, client, editor, developer, admin or worker. A `node` is a worker.
+    #[arg(long, visible_alias = "role", required_unless_present = "allow")]
     preset: Option<String>,
     /// Allow one more thing: PERMISSION, or PERMISSION=NAME for one table, target, actor or secret.
     #[arg(long, value_name = "PERMISSION[=NAME]")]
@@ -85,72 +94,47 @@ impl Create {
             let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_err(runtime)?;
             access.expires_at_s = Some(now.as_secs().saturating_add(seconds(&text)?));
         }
-        Ok(Tokens::Create { name: self.name, preset: self.preset, access: Box::new(access) })
+        let preset = self.preset.map(|preset| if preset == "node" { "worker".into() } else { preset });
+        let first =
+            self.allow.first().map(|allowed| allowed.split('=').next().unwrap_or_default().to_owned());
+        let name = self.name.or_else(|| preset.clone()).or(first).ok_or_else(|| invalid("name the token"))?;
+        Ok(Tokens::Create { name, preset, access: Box::new(access) })
     }
 }
 
-/// The project a saved login was made for.
-fn project(alias: &str) -> Result<String> {
-    let project = remote(alias)?.project;
-    let project = project.ok_or_else(|| invalid(format!("add --store {alias}:<project>")))?;
-    Ok(format!("{alias}:{project}"))
-}
-
 impl Token {
-    pub(super) fn run(self, alias: Option<&str>, store: Option<String>, json: bool) -> Result<u8> {
-        let store = match (store, alias) {
-            (None, Some(alias)) => Some(project(alias)?),
-            (store, _) => store,
-        };
-        let (selected, _, _) = crate::client::selected(store.clone(), None)?;
-        let server = selected.to_str().and_then(|store| store.split_once(':')).map(|(alias, _)| alias);
+    pub(crate) async fn run(self, place: &dyn Place, selected: &Selected, json: bool) -> Result<u8> {
         let request = match self {
             Token::Create(options) => options.request()?,
             Token::Ls => Tokens::List,
             Token::Revoke { token } => Tokens::Revoke { token },
         };
-        let revoking = matches!(request, Tokens::Revoke { .. });
-        let reply =
-            crate::client::local(store, None, |session, _| async move { session.tokens(request).await })?;
-        match reply {
+        match place.tokens(request).await? {
             Reply::Token { token, secret } => {
-                let record = created(&token, secret, server.map(remote).transpose()?)?;
-                crate::tools::emit(|out| writeln!(out, "{record}"))?;
+                // What `tl auth login` and `tl node` read. It says where the token is good for.
+                let server = match &selected.location {
+                    Location::Remote { alias, project } => {
+                        Endpoint { project: Some(project.clone()), ..super::remote(alias)? }
+                    }
+                    Location::Local(_) => Endpoint::default(),
+                };
+                let endpoint = Endpoint { token: Some(secret), ..server };
+                let mut record = json!(endpoint);
+                record["id"] = json!(token.id);
+                record["name"] = json!(token.name);
+                emit(|out| writeln!(out, "{record}"))?;
             }
-            Reply::Tokens(tokens) if json => {
-                crate::tools::emit(|out| writeln!(out, "{}", json!(tokens)))?;
+            Reply::Tokens(tokens) => {
+                return listing(json, &tokens, |token| {
+                    let id = token.id.get(..12).unwrap_or(&token.id);
+                    format!("{}  {id}  {}", token.name, summary(&token.access))
+                });
             }
-            Reply::Tokens(tokens) => crate::tools::emit(|out| {
-                for token in &tokens {
-                    let verb = if revoking { "Revoked " } else { "" };
-                    writeln!(out, "{verb}{}  {}  {}", token.name, &token.id[..12], summary(&token.access))?;
-                }
-                Ok(())
-            })?,
+            Reply::Done => return either(json, &json!({ "revoked": true }), "Revoked"),
             _ => return Err(invalid("unexpected tokens response")),
         }
         Ok(0)
     }
-}
-
-/// One JSON record: what `tl auth login` and `tl node` read for a server.
-fn created(token: &tl_api::Token, secret: String, server: Option<Login>) -> Result<Value> {
-    let mut record = match server {
-        Some(mut login) => {
-            login.token = secret;
-            let sealing = env::var_os("TL_JOIN_KEY_FILE").filter(|_| token.access.only(Permission::Workers));
-            if let Some(path) = sealing {
-                let key = tl_net::load_envelope_key(Path::new(&path))?;
-                let bytes = serde_json::to_vec(&login).map_err(runtime)?;
-                return Ok(json!({"sealed_join": tl_net::seal_envelope(&key, JOIN_CONTEXT, bytes)?}));
-            }
-            json!(login)
-        }
-        None => json!({"token": secret}),
-    };
-    record["id"] = json!(token.id);
-    record["name"] = json!(token.name);
-    Ok(record)
 }
 
 /// `read  edit=data.tlane:labels  on exp/*  until 1790000000`
@@ -208,8 +192,18 @@ mod tests {
         assert!(access.branch("exp/a").is_ok() && access.branch("main").is_err());
         assert_eq!(access.limits.rows, Some(20));
         assert!(access.expires_at_s.is_some_and(|at| at > 30 * 86_400));
+        let node = Line::try_parse_from(["tl", "create", "--role", "node"]).map_err(runtime)?;
+        let Token::Create(options) = node.token else { panic!("expected create") };
+        assert!(matches!(options.request()?, Tokens::Create { name, preset: Some(preset), .. }
+            if name == "worker" && preset == "worker"));
+        let read =
+            Line::try_parse_from(["tl", "create", "--allow", "read=file.tlane:table"]).map_err(runtime)?;
+        let Token::Create(options) = read.token else { panic!("expected create") };
+        assert!(matches!(options.request()?, Tokens::Create { name, preset: None, access }
+            if name == "read" && access.has(Permission::Read, Some("file.tlane:table"))));
         for wrong in [
             &["ci"][..],
+            &[],
             &["ci", "--allow", "fly"],
             &["ci", "--preset", "viewer", "--expires", "30"],
             &["ci", "--preset", "viewer", "--expires", "é"],

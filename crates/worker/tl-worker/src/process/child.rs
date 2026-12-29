@@ -6,6 +6,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream as StdStream;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::FutureExt;
@@ -17,8 +18,10 @@ use tokio::net::UnixStream;
 use tokio::process::{Child as Process, Command};
 use tokio::runtime::Handle;
 
-use super::blob::Mounts;
+use super::blob::{self, Mounts};
 use super::frame::send_fd;
+use super::printer::Printer;
+use super::secret::Redactor;
 use crate::capacity::kilobytes;
 use crate::lease::Lease;
 
@@ -27,6 +30,8 @@ const EXIT: Duration = Duration::from_secs(1);
 const MEMORY_INTERVAL: Duration = Duration::from_millis(200);
 /// Processes that one worker may have.
 const MAX_PROCESSES: usize = 4096;
+/// Directories inside each other in the scratch space of a worker.
+const MAX_DEPTH: u32 = 128;
 
 /// How to start a worker. None of this may hold a secret: use `ProcessConfig::secrets`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,11 +62,13 @@ pub(super) struct Child {
     process: Option<Process>,
     pid: Pid,
     pub socket: UnixStream,
-    /// Resolves once the process tree outgrows its memory. It runs on from turn to turn, so that many short
+    /// Resolves once the process tree outgrows its memory or its scratch space. It runs on from turn to turn, so that many short
     /// ones are watched as well.
     pub outgrown: BoxFuture<'static, Error>,
     /// Blobs that the process sees as files in its scratch space.
     pub mounts: Option<Mounts>,
+    /// Present if somebody wants to know what the process writes.
+    pub printer: Option<Printer>,
     /// Private scratch space. Deleted after the process is gone.
     scratch: Option<TempDir>,
     /// Released after everything else, when the memory of the process is free.
@@ -71,10 +78,14 @@ pub(super) struct Child {
 /// What a new process may use.
 pub(super) struct Room {
     pub memory_bytes: u64,
+    /// Files in the scratch space count with their full length, even if they are sparse.
+    pub scratch_bytes: u64,
     /// The process holds this until it has been reaped. Without one, nobody accounts for it.
     pub lease: Option<Lease>,
     /// Whether the host puts blobs into the scratch space.
     pub mounts: bool,
+    /// Keep what the process writes to stdout and stderr, but for the secrets that this finds.
+    pub logs: Option<Arc<Redactor>>,
 }
 
 /// A connected pair: this end for the host, the other for a worker, which expects it to block.
@@ -90,6 +101,7 @@ impl Child {
         // Before the process runs, which could put something else there.
         let mounts = room.mounts.then(|| Mounts::new(scratch.path())).transpose()?;
         let (socket, worker) = pair()?;
+        let output = || if room.logs.is_some() { Stdio::piped() } else { Stdio::null() };
         let mut command = Command::new(&launch.program);
         command
             .args(&launch.args)
@@ -102,17 +114,26 @@ impl Child {
             .env("LC_ALL", "C.UTF-8")
             .process_group(0)
             .stdin(Stdio::from(OwnedFd::from(worker)))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stdout(output())
+            .stderr(output());
         if room.mounts {
             command.env("TL_FUSE", "1");
         }
-        let process = command.spawn().map_err(|error| runtime(error).context("cannot start the worker"))?;
+        let mut process =
+            command.spawn().map_err(|error| runtime(error).context("cannot start the worker"))?;
         let id = process.id().and_then(|id| i32::try_from(id).ok());
         let pid = id.and_then(Pid::from_raw).ok_or_else(|| runtime("the worker has no process ID"))?;
-        let outgrown = exceeds(pid, room.memory_bytes).boxed();
+        let outgrown = exceeds(pid, scratch.path().to_owned(), room.memory_bytes, room.scratch_bytes).boxed();
+        let pipes = process.stdout.take().zip(process.stderr.take()).zip(room.logs);
         let (process, scratch, lease) = (Some(process), Some(scratch), room.lease);
-        Ok(Self { process, pid, socket, outgrown, mounts, scratch, lease })
+        let mut child = Self { process, pid, socket, outgrown, mounts, printer: None, scratch, lease };
+        if let Some(((stdout, stderr), redactor)) = pipes {
+            let [stdout, stderr] = [stdout.into_owned_fd(), stderr.into_owned_fd()];
+            let id = pid.as_raw_nonzero().to_string();
+            child.printer =
+                Some(Printer::new(id, stdout.map_err(runtime)?, stderr.map_err(runtime)?, redactor)?);
+        }
+        Ok(child)
     }
 
     /// The private directory of the process.
@@ -180,13 +201,21 @@ async fn was_killed(pid: Pid) -> bool {
     }
 }
 
-/// Wait until the process tree holds more than `limit` bytes. Never returns otherwise.
-async fn exceeds(pid: Pid, limit: u64) -> Error {
+/// Wait until the process tree holds more than `memory` bytes, or its files more than `disk`. Never returns
+/// otherwise.
+async fn exceeds(pid: Pid, scratch: PathBuf, memory: u64, disk: u64) -> Error {
     let pid = pid.as_raw_nonzero().get().unsigned_abs();
     loop {
-        match tokio::task::spawn_blocking(move || resident(pid)).await {
-            Ok(Ok(bytes)) if bytes <= limit => tokio::time::sleep(MEMORY_INTERVAL).await,
-            Ok(Ok(_)) => return Error::Call("out of memory: the worker exceeded its reservation".into()),
+        let scratch = scratch.clone();
+        let used = move || Ok::<_, Error>((resident(pid)?, stored(&scratch, 0)?));
+        match tokio::task::spawn_blocking(used).await {
+            Ok(Ok((bytes, _))) if bytes > memory => {
+                return Error::Call("out of memory: the worker exceeded its reservation".into());
+            }
+            Ok(Ok((_, bytes))) if bytes > disk => {
+                return runtime("the worker exceeded assigned scratch space");
+            }
+            Ok(Ok(_)) => tokio::time::sleep(MEMORY_INTERVAL).await,
             Ok(Err(error)) => return error,
             Err(error) => return runtime(error),
         }
@@ -217,14 +246,36 @@ impl Drop for Child {
     }
 }
 
-/// A process can end between two reads.
-fn existing(read: std::io::Result<String>) -> Result<Option<String>> {
+/// A process can end, and a file can go, between two reads.
+fn existing<T>(read: std::io::Result<T>) -> Result<Option<T>> {
     match read {
-        Ok(text) => Ok(Some(text)),
+        Ok(value) => Ok(Some(value)),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) if error.raw_os_error() == Some(rustix::io::Errno::SRCH.raw_os_error()) => Ok(None),
         Err(error) => Err(runtime(error)),
     }
+}
+
+/// Length of all files that a worker made in its scratch space. The blobs that the host put there have a budget
+/// of their own.
+fn stored(dir: &Path, depth: u32) -> Result<u64> {
+    if depth > MAX_DEPTH {
+        return Err(invalid("the worker nests its scratch directories too deeply"));
+    }
+    let mut bytes = 0_u64;
+    for entry in existing(std::fs::read_dir(dir))?.into_iter().flatten() {
+        let Some(entry) = existing(entry)? else { continue };
+        if depth == 0 && entry.file_name() == blob::DIR {
+            continue;
+        }
+        // Of a link, this is the link itself.
+        let Some(meta) = existing(entry.metadata())? else { continue };
+        bytes = bytes.saturating_add(meta.len());
+        if meta.is_dir() {
+            bytes = bytes.saturating_add(stored(&entry.path(), depth + 1)?);
+        }
+    }
+    Ok(bytes)
 }
 
 /// Memory of a process and all its descendants.
@@ -266,7 +317,7 @@ mod tests {
             dir: "/".into(),
             env: Map::new(),
         };
-        let room = Room { memory_bytes, lease: None, mounts: false };
+        let room = Room { memory_bytes, scratch_bytes: 1 << 30, lease: None, mounts: false, logs: None };
         Child::start(&launch, "sh", room).unwrap()
     }
 
@@ -278,6 +329,17 @@ mod tests {
         assert!(!exited.was_killed().await);
         killed.stop().await;
         exited.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_sparse_file_counts_with_its_length() {
+        let mut child = shell("read x", u64::MAX);
+        let inner = child.scratch().unwrap().join("a");
+        std::fs::create_dir(&inner).unwrap();
+        File::create(inner.join("b")).unwrap().set_len(2 << 30).unwrap();
+        let error = (&mut child.outgrown).await;
+        assert!(error.to_string().contains("exceeded assigned scratch space"), "{error}");
+        child.stop().await;
     }
 
     #[tokio::test]

@@ -2,17 +2,35 @@
 use bytes::Bytes;
 use futures_util::StreamExt;
 use serde::Serialize;
-use tl_core::{Map, Result, invalid, raw_hash};
-use tl_mesh::{OwnerEvent, RunOwner};
+use tl_core::{Error, Map, Result, invalid, raw_hash, runtime};
+use tl_graph::OpNode;
+use tl_mesh::{Mesh, OwnerEvent, RunOwner};
 use tl_storage::Storage;
 use tl_tables::{decode_cbor, encode_cbor};
-use tl_types::{Completion, Extent, Journal, PackReceipt, RunStatus, UnitKey, WorkUnit};
+use tl_types::{Completion, Extent, Journal, LogLine, PackReceipt, PeerInfo, RunStatus, UnitKey, WorkUnit};
 
-use super::units::{Assignment, Job, UnitRun, cancelled, stopped};
+use super::units::{Assignment, Job, UnitRun, cancelled, stopped, take};
 use crate::engine::{Cluster, LocalEngine};
 
 /// Actor states above this size are stored, since a receipt has to fit into one message.
 const MAX_INLINE: usize = 256 << 10;
+/// Output of user code that a receipt carries.
+const MAX_LOGS: usize = 64 << 10;
+
+/// The first lines that fit into so many bytes.
+fn within(mut logs: Vec<LogLine>, bytes: usize) -> Vec<LogLine> {
+    let mut left = bytes;
+    let fits = logs.iter().take_while(|line| {
+        let size = line.line.len() + line.process.len() + line.stream.len() + 32;
+        left.checked_sub(size).map(|rest| left = rest).is_some()
+    });
+    let count = fits.count();
+    if let Some(cut) = logs.get_mut(count) {
+        "further output of this unit is left out".clone_into(&mut cut.line);
+        logs.truncate(count + 1);
+    }
+    logs
+}
 
 async fn store(engine: &LocalEngine, scope: &str, data: Bytes) -> Result<Extent> {
     let mut pack = engine.stores().storage().pack(scope);
@@ -32,7 +50,11 @@ pub(crate) async fn serve(engine: &LocalEngine, unit: WorkUnit) -> Result<PackRe
     let data = data.first().ok_or_else(|| invalid("a stage was not read"))?;
     let assignment: Assignment = decode_cbor(data)?;
     let unit = WorkUnit { inputs: Vec::new(), ..unit };
-    let mut receipt = engine.services().executor.execute(assignment.request(unit)?).await?;
+    let request = assignment.request(unit)?;
+    let logs = request.logs.clone();
+    let mut receipt = engine.services().executor.execute(request).await?;
+    // Of a unit that failed, only the error reaches the owner.
+    receipt.details.logs = within(take(&logs), MAX_LOGS);
     if let Some(Journal::Inline(states)) = &mut receipt.details.journal
         && states.len() > MAX_INLINE
     {
@@ -49,7 +71,36 @@ fn names_gaps(completion: &Completion) -> bool {
     completion.completed == completion.scopes || open
 }
 
+fn no_worker(op: &OpNode) -> Error {
+    // The calls were never made, so a retry can make them once there is a worker.
+    Error::Call(format!("no worker is available for {}; start one with `tl node`", op.id))
+}
+
+/// Whether any peer takes work. The peers known so far only answer if one of them does.
+async fn staffed(cluster: &Cluster) -> Result<bool> {
+    let works = |peers: Vec<PeerInfo>| peers.iter().any(|peer| peer.cpu_millis > 0);
+    Ok(works(cluster.mesh.peers().await?) || works(cluster.mesh.peers_now().await?))
+}
+
 impl Job {
+    /// Run all units, on the peers of the mesh if there are any that work.
+    pub async fn run(&self) -> Result<Vec<UnitRun>> {
+        let services = self.engine.services();
+        let op = &self.assignment.operation;
+        let here = services.executor.accepts(op);
+        // What a peer gets is stored, so units with secrets stay here.
+        let open = self.secrets.is_empty();
+        match &services.cluster {
+            Some(cluster) if open && staffed(cluster).await? => self.run_on(cluster).await,
+            _ if here => self.run_here().await,
+            _ if open => Err(no_worker(op)),
+            _ => Err(invalid(format!(
+                "{} reads secrets, which never leave this server, and the server runs no code of projects",
+                op.id
+            ))),
+        }
+    }
+
     /// Hand all units to the peers of the mesh, and wait for their receipts.
     pub async fn run_on(&self, cluster: &Cluster) -> Result<Vec<UnitRun>> {
         let stage = store_value(&self.engine, &self.assignment.scope, &self.assignment).await?;
@@ -77,9 +128,15 @@ impl Job {
                     self.engine.stop_here(run_id).await?;
                     return Err(cancelled());
                 }
+                // Whoever worked on this may have left, and then nobody ever takes the rest.
+                Some(OwnerEvent::StallDetected { .. } | OwnerEvent::PeerLost(_))
+                    if !staffed(cluster).await? =>
+                {
+                    return Err(no_worker(&self.assignment.operation));
+                }
                 Some(OwnerEvent::Finished { .. }) | None => {
                     let error = owner.last_error(run_id)?;
-                    return Err(error.unwrap_or_else(|| tl_core::runtime("the run stopped early")));
+                    return Err(error.unwrap_or_else(|| runtime("the run stopped early")));
                 }
                 // Events can get lost, receipts cannot.
                 Some(_) => {
@@ -121,7 +178,11 @@ impl Job {
         let outcome = newest.ok_or_else(|| {
             invalid(format!("unit {} reported a result that is not stored in full", unit.partition))
         });
+        let logs = outcome.as_ref().map(|receipt| receipt.details.logs.clone()).unwrap_or_default();
         Ok(UnitRun {
+            logs,
+            // A peer that failed only tells the error, so what was known before stays.
+            emitted: self.assignment.emitted.clone(),
             partition: unit.partition,
             attempt: outcome.as_ref().map_or(unit.attempt, |receipt| receipt.attempt),
             worker: worker.unwrap_or_else(|| "unknown".into()),

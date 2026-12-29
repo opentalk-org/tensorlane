@@ -2,7 +2,7 @@
 use futures_util::{StreamExt, TryStreamExt, stream};
 use tl_core::{Error, Map, Result, Set, digest};
 use tl_graph::{NodeId, Schema};
-use tl_plan::{DerivedKeys, ExternalSource, Pinned, ProbeResult, ProbeSpec};
+use tl_plan::{DerivedKeys, Pinned, ProbeResult, ProbeSpec};
 use tl_types::{
     CompletionProof, Coverage, NodeState, OriginId, Read, RowSource, TableHandle, TableRoot, WorkIndex,
 };
@@ -131,7 +131,10 @@ impl LocalEngine {
                 let current = given.rows.get(&target.node).and_then(|source| source.index.as_ref());
                 let Some(((now, old), new)) = now.zip(index.as_ref()).zip(current) else { continue };
                 let changes = tables.diff_tables(old, new).await?;
-                if changes.removed_rows > 0 || changes.added_rows != now.rows - before.rows {
+                if changes.removed_rows > 0
+                    || changes.redrawn_blocks > 0
+                    || changes.added_rows != now.rows - before.rows
+                {
                     continue;
                 }
                 let work = WorkIndex {
@@ -149,10 +152,6 @@ impl LocalEngine {
 
     /// Files outside the store, by what their current versions are.
     async fn external(&self, spec: &ProbeSpec, probe: &mut ProbeResult) -> Result<()> {
-        if let Some(source) = spec.external.values().find(|source| source.format != "jsonl") {
-            let ExternalSource { format, uri, .. } = source;
-            return Err(Error::Planning(format!("this engine cannot read {format} files, such as {uri}")));
-        }
         let tables = self.stores().tables();
         let uris: Set<_> = spec.external.values().map(|source| source.uri.clone()).collect();
         let ask = |uri: String| {

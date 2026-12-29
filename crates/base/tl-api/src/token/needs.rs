@@ -173,8 +173,10 @@ fn needs(operation: &Operation) -> Needs<'_> {
         Op::Retry(request) => any(Run).on(&request.branch),
         Op::CancelRun(_) => any(Run),
         Op::StageSource(_) => any(Code),
-        Op::OpenActor(request) => need(Call, Of::One(request.name.clone()))
+        // The name may be a short one, so the owner checks the actor that it means.
+        Op::OpenActor(request) => any(Call)
             .maybe_on(vec![request.branch.as_deref()])
+            .commit(matches!(request.source, Source::Recorded(_)))
             .code(is_new(&request.source)),
         Op::ChangeBranch { branch, change } => any(Permission::Branches).maybe_on(match change {
             BranchChange::Delete => vec![Some(branch)],

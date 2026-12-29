@@ -110,6 +110,14 @@ impl Runs {
         }
     }
 
+    /// `abort` for every run.
+    pub async fn abort_all(&self) {
+        let runs: Vec<_> = self.state().runs.keys().cloned().collect();
+        for run_id in runs {
+            self.abort(&run_id).await;
+        }
+    }
+
     pub fn own(&self, run_id: &str, peer: PeerId) {
         let mut state = self.state();
         state.generations += 1;

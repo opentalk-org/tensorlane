@@ -230,7 +230,6 @@ impl TableStore {
                 "the commit does not continue the head of branch {branch} it was read at"
             )));
         }
-        self.check_etags(read_set).await?;
         if !read_set.inputs.is_empty() {
             let base = match &current.head {
                 Some(head) => self.commit(0, head).await?.ok_or_else(|| missing_commit(head))?,
@@ -243,6 +242,9 @@ impl TableStore {
         let size = data.len();
         self.storage.put_commit(&id, data.into()).await?;
         let body = encode_cbor(&HeadRef { head: Some(id.clone()), protected: current.protected })?;
+        // No store can compare its files and swap a ref of another store in one step, so a file that changes between
+        // these two requests is not noticed. Asking last keeps that window to one round trip.
+        self.check_etags(read_set).await?;
         if self.refs.cas(&RefKeys::head(branch), expected, Some(body.into())).await? {
             // The version just replaced is of no use, and the ref store does not tell the new token.
             guard(&self.heads).remove(branch);

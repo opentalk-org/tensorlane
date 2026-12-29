@@ -214,7 +214,8 @@ async fn versions_in_other_stores_compare_like_local_ones() {
         EditOp::Append(rows([-1], "b")),
     ];
     let edited = there.edit_table(&base, &schema, &ops).await.unwrap();
-    let text = TableDiffSummary { changed_columns: vec![1], ..TableDiffSummary::default() };
+    let text =
+        TableDiffSummary { redrawn_blocks: 1, changed_columns: vec![1], ..TableDiffSummary::default() };
     let same = TableDiffSummary::default();
     let whole = TableDiffSummary {
         added_blocks: 1,

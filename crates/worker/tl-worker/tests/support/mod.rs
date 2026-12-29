@@ -15,9 +15,7 @@ use tl_graph::{
     OutputDelivery, PersistMode, Projection, Runtime, SqlSpec, TypeSpec,
 };
 use tl_tables::{Tables, WriteRequest};
-use tl_types::{
-    ActorCheckpoint, PackReceipt, StageWork, TableRoot, TargetKey, UnitKey, WorkKind, WorkUnit, WorkVolume,
-};
+use tl_types::{PackReceipt, StageWork, TableRoot, TargetKey, UnitKey, WorkKind, WorkUnit, WorkVolume};
 use tl_worker::{
     AdmissionBudget, InputSource, InputTable, LocalWorker, OpProcess, Operator, StageResolver, StageSpec,
     WorkerConfig, read_receipt,
@@ -265,7 +263,7 @@ impl OpProcess for Numbers {
         Ok(batch)
     }
 
-    async fn invoke_actor(&self, _: &ActorCheckpoint, _: &str, _: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    async fn invoke_actor(&self, _: &str, _: Option<&[u8]>, _: &str, _: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
         Err(Error::Call("no actor".into()))
     }
 }
@@ -284,7 +282,7 @@ impl OpProcess for Stuck {
         std::future::pending().await
     }
 
-    async fn invoke_actor(&self, _: &ActorCheckpoint, _: &str, _: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    async fn invoke_actor(&self, _: &str, _: Option<&[u8]>, _: &str, _: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
         Err(Error::Call("no actor".into()))
     }
 }
@@ -302,7 +300,7 @@ impl OpProcess for Sum {
         let total = values(&[input.project(&[column]).map_err(tl_core::runtime)?]).iter().sum();
         RecordBatch::try_from_iter([("value", ints([total]))]).map_err(tl_core::runtime)
     }
-    async fn invoke_actor(&self, _: &ActorCheckpoint, _: &str, _: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    async fn invoke_actor(&self, _: &str, _: Option<&[u8]>, _: &str, _: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
         Err(Error::Call("no actor".into()))
     }
 }

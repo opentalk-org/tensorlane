@@ -10,7 +10,7 @@ use tl_refs::{RefKeys, RefsBackend};
 use tl_tables::{EditOp, encode_cbor};
 use tl_types::{InboxEntry, ReadSet, TargetKey};
 
-use crate::rig::{Rig, caller, compile, numbers, objects, target};
+use crate::rig::{Rig, caller, compile, integers, numbers, objects, target};
 use crate::stores::Backends;
 use crate::worker::Calls;
 
@@ -78,7 +78,7 @@ async fn cutover(postgres: Option<String>) {
     let (before, after) = (old.get(&key).await.unwrap(), new.get(&key).await.unwrap());
     assert_eq!((before.body, before.generation), (after.body.clone(), after.generation));
     let late = EditOp::Append(numbers([2]));
-    assert!(store.rig.engine.edit(&caller(), "main", &store.numbers, &[late]).await.is_err());
+    assert!(store.rig.engine.edit(&caller(), "main", &integers(&store.numbers), &[late]).await.is_err());
     // The new backend goes on counting where the old one stopped.
     let generation = after.generation;
     assert!(new.cas(&key, after.token.as_ref(), after.body).await.unwrap());
@@ -121,7 +121,7 @@ async fn an_interrupted_cutover_stays_closed_until_it_is_repeated() {
     assert!(store.go().await.is_err());
     assert!(!store.is_open().await);
     let row = EditOp::Append(numbers([2]));
-    let edit = store.rig.engine.edit(&caller(), "main", &store.numbers, &[row]).await;
+    let edit = store.rig.engine.edit(&caller(), "main", &integers(&store.numbers), &[row]).await;
     assert!(edit.is_err(), "the old refs are closed as well");
 
     store.backends.broken.store(false, SeqCst);
@@ -133,7 +133,7 @@ async fn an_interrupted_cutover_stays_closed_until_it_is_repeated() {
 async fn deleted_refs_and_waiting_commits_move_too() {
     let store = Move::new(None).await;
     let (engine, old) = (&store.rig.engine, store.sides().await.0);
-    let pin = engine.pin(&caller(), "main", None).await.unwrap();
+    let (pin, _) = engine.pin(&caller(), "main", None).await.unwrap();
     assert!(engine.unpin(&caller(), &pin).await.unwrap());
     let key = RefKeys::pin(&pin);
     let gone = old.get(&key).await.unwrap();

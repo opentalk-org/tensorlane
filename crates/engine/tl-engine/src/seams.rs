@@ -1,19 +1,108 @@
 //! What the engine needs from its host: a place to run units, and ways to open other stores.
+use std::fmt;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::sql::RowLabels;
 use async_trait::async_trait;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use tl_core::{Map, Result};
+use tl_core::{Hash, Map, Result, digest};
 use tl_graph::{Compilation, OpNode, PersistMode, Schema};
 use tl_objects::Objects;
 use tl_refs::{ObjectRefs, PostgresRefs, RefListEntry, Refs, RefsBackend};
 use tl_run::GitRun;
-use tl_types::{ActorCheckpoint, CasToken, OriginId, PackReceipt, StageWork, TableRoot, TargetKey, WorkUnit};
+use tl_types::{
+    ActorCheckpoint, CasToken, Emitted, LogLine, OriginId, PackReceipt, StageWork, TableRoot, TargetKey,
+    WorkUnit,
+};
 
-/// One input table of a unit. `rows` limits the driving rows, and side inputs are always whole.
+/// A secret value, for the process that runs a unit or an actor. It never prints, is never stored, and is wiped
+/// from memory when it is dropped.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretGrant {
+    value: Vec<u8>,
+    /// Changes whenever somebody sets the secret, even to the same value.
+    pub version: Hash,
+    /// Encrypts the states of actors that read this secret.
+    checkpoint_key: Option<CheckpointKey>,
+}
+
+/// The granted secrets of a run or an actor, by name.
+pub type SecretGrants = Map<String, SecretGrant>;
+
+/// A key for the states of an actor. It changes with each secret that the actor reads.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CheckpointKey([u8; 32]);
+
+/// Overwrite a value that nobody may find in memory later.
+fn wipe(bytes: &mut [u8]) {
+    bytes.fill(0);
+    // Keeps the compiler from leaving out a write that nothing reads.
+    std::hint::black_box(bytes);
+}
+
+impl SecretGrant {
+    pub fn new(value: String, version: Hash) -> Self {
+        Self { value: value.into_bytes(), version, checkpoint_key: None }
+    }
+
+    #[must_use]
+    pub fn with_checkpoint_key(mut self, key: CheckpointKey) -> Self {
+        self.checkpoint_key = Some(key);
+        self
+    }
+
+    pub fn value(&self) -> &str {
+        std::str::from_utf8(&self.value).unwrap_or_default()
+    }
+
+    pub fn checkpoint_key(&self) -> Option<&CheckpointKey> {
+        self.checkpoint_key.as_ref()
+    }
+}
+
+impl CheckpointKey {
+    pub fn new(key: [u8; 32]) -> Self {
+        Self(key)
+    }
+
+    pub fn bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Names the key without giving it away.
+    pub(crate) fn fingerprint(&self) -> Hash {
+        digest("actor-checkpoint-key-v1", [self.0])
+    }
+}
+
+impl Drop for SecretGrant {
+    fn drop(&mut self) {
+        wipe(&mut self.value);
+    }
+}
+
+impl Drop for CheckpointKey {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+    }
+}
+
+impl fmt::Debug for SecretGrant {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str("SecretGrant(..)")
+    }
+}
+
+impl fmt::Debug for CheckpointKey {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str("CheckpointKey(..)")
+    }
+}
+
+/// One input table of a unit. `rows` limits the rows that calls get one by one. Arguments that all calls share are
+/// always whole.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UnitInput {
     pub schema: Schema,
@@ -26,7 +115,16 @@ pub struct UnitInput {
     /// `RowLabels::page`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub labels: Option<RowLabels>,
+    /// The rows that belong to the calls one by one, if the driving rows come from a filter of this table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picked: Option<Vec<Range<u64>>>,
 }
+
+/// Lines that the calls of one unit wrote.
+pub type UnitLogs = Arc<Mutex<Vec<LogLine>>>;
+
+/// What earlier runs left of a call that failed, and then what this one leaves.
+pub type UnitEvidence = Arc<Mutex<Emitted>>;
 
 /// A unit together with everything that its stage needs, so that an executor keeps no run state.
 #[derive(Clone, Debug)]
@@ -42,6 +140,12 @@ pub struct UnitRequest {
     pub file_version: Option<CasToken>,
     /// State of the operation's actor before this unit, if an earlier call left one.
     pub actor_state: Option<Vec<u8>>,
+    /// Values of the secrets that the operation declares.
+    pub secrets: Arc<SecretGrants>,
+    /// Gets what user code writes to stdout and stderr, also if the unit fails.
+    pub logs: UnitLogs,
+    /// Present for a unit with one iterator call, which has to repeat what earlier runs left of it.
+    pub evidence: Option<UnitEvidence>,
 }
 
 /// One call of an actor method.
@@ -53,6 +157,8 @@ pub struct ActorTurn {
     pub state: Option<Bytes>,
     pub method: String,
     pub payload: Vec<u8>,
+    /// Values of the secrets that the actor declares.
+    pub secrets: Arc<SecretGrants>,
 }
 
 /// What an actor call leaves behind. The engine stores the state before anybody sees the reply.
@@ -83,6 +189,16 @@ pub trait UnitExecutor: Send + Sync {
         }
         Ok(receipts)
     }
+    /// Whether this process may run units of `op`. One that keeps the code of projects out says no to compute
+    /// operations, and refuses actor calls.
+    fn accepts(&self, _op: &OpNode) -> bool {
+        true
+    }
+    /// The next units of `run_id` come from another peer, which owns the run. They have to stop if it falls
+    /// silent.
+    fn own_run(&self, _run_id: &str, _owner: &str) {}
+    /// No unit of `run_id` is left here, so nobody waits for its owner.
+    fn finish_run(&self, _run_id: &str) {}
     async fn invoke_actor(&self, turn: ActorTurn) -> Result<ActorOutcome>;
     /// Abort the active units of a run. Returns how many there were.
     async fn cancel_run(&self, run_id: &str) -> u64;

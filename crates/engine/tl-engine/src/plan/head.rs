@@ -7,10 +7,11 @@ use tl_run::{CommitId, GitRun};
 use tl_tables::{CommitRef, HeadRef, TableStore, Tables, decode_cbor};
 use tl_types::{Commit, CommitMeta, NodeState, TargetKey};
 
+use crate::access::Access;
 use crate::engine::LocalEngine;
 
 /// Qualifier of branches that `fetch` brought here.
-const REMOTE: &str = "remote:";
+pub(crate) const REMOTE: &str = "remote:";
 /// Commits that are searched for the source of a run.
 const HISTORY: usize = 256;
 
@@ -41,6 +42,11 @@ pub(crate) struct Base {
 
 pub(crate) fn key(node: &NodeId, port: &str) -> TargetKey {
     TargetKey { node: node.clone(), port: (!port.is_empty()).then(|| port.to_owned()) }
+}
+
+/// Whether a reference names one version for good, instead of a branch or a tag.
+pub(crate) fn is_commit_id(reference: &str) -> bool {
+    reference.len() == 64 && reference.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
 pub(crate) fn port(key: &TargetKey) -> PortId {
@@ -121,16 +127,21 @@ impl LocalEngine {
         self.find_commit(id).await?.ok_or_else(|| Error::VersionGone(format!("commit {id}")))
     }
 
-    /// Whether a run of the branch used this source, as far back as its recent history goes.
-    pub(crate) async fn has_run(&self, head: &Head, git: &GitRun) -> Result<bool> {
-        if git.git_sha.is_empty() || git.dirty_worktree || git.deps_overridden {
+    /// Whether a run of the branch made `commit`, or without one used this source, as far back as its recent
+    /// history goes.
+    pub(crate) async fn has_run(&self, head: &Head, git: &GitRun, commit: Option<&str>) -> Result<bool> {
+        if commit.is_none() && (git.git_sha.is_empty() || git.dirty_worktree || git.deps_overridden) {
             return Ok(false);
         }
+        let wanted = commit;
         let mut next = head.id.clone();
         for _ in 0..HISTORY {
             let Some(id) = next else { return Ok(false) };
+            if wanted == Some(id.as_str()) {
+                return Ok(true);
+            }
             let Some(commit) = self.stores().tables().read_commit(0, &id).await? else { return Ok(false) };
-            if commit.git.git_sha == git.git_sha && !commit.git.dirty_worktree {
+            if wanted.is_none() && commit.git.git_sha == git.git_sha && !commit.git.dirty_worktree {
                 return Ok(true);
             }
             next = commit.parent;
@@ -176,11 +187,27 @@ impl LocalEngine {
         self.stores().tables().with_origins(&commit.origin_table)
     }
 
+    /// What the caller means by a reference: a branch, or without branch limits also a tag or a commit ID.
+    pub(crate) async fn resolve_for(&self, access: &Access<'_>, reference: &str) -> Result<Resolved> {
+        access.branch(reference)?;
+        if !access.heads_only() {
+            return self.resolve(reference).await;
+        }
+        self.resolve_head(reference.strip_prefix(REMOTE).unwrap_or(reference)).await
+    }
+
+    /// The commit behind a branch, and nothing else of this name.
+    pub(crate) async fn resolve_head(&self, branch: &str) -> Result<Resolved> {
+        let id = self.stores().tables().resolve_head(branch).await?.0;
+        let id = id.ok_or_else(|| Error::NotFound(format!("no branch {branch}")))?;
+        Ok(Resolved { commit: self.commit(&id).await?, id, branch: Some(branch.to_owned()) })
+    }
+
     /// The commit behind a branch, a tag or a commit ID.
     pub(crate) async fn resolve(&self, reference: &str) -> Result<Resolved> {
         let reference = reference.strip_prefix(REMOTE).unwrap_or(reference);
         // A branch cannot shadow a commit, whose ID never changes its meaning.
-        if reference.len() == 64 && reference.bytes().all(|c| c.is_ascii_hexdigit()) {
+        if is_commit_id(reference) {
             let commit = self.commit(reference).await?;
             return Ok(Resolved { id: reference.to_owned(), commit, branch: None });
         }

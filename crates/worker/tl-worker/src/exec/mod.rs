@@ -10,6 +10,7 @@ mod lanes;
 mod once;
 mod pack;
 mod relation;
+mod replicas;
 mod report;
 mod shuffle;
 mod sink;
@@ -32,6 +33,7 @@ use tl_types::{RowFilter, WorkKind, WorkUnit};
 use self::call::{Caller, Runner};
 use self::input::{Given, Inputs};
 use self::pack::Shelf;
+use self::replicas::Replicas;
 use self::report::Rows;
 use self::shuffle::Shuffler;
 use self::sink::{Targets, UnitSink};
@@ -208,6 +210,13 @@ impl StageRun {
         })
     }
 
+    /// As many worker processes as the unit reserved.
+    fn replicas<'a>(&'a self, task: Task<'a>, warm: Option<Warm>) -> Result<Replicas<'a>> {
+        let first = self.caller(task, warm)?;
+        let others = (1..self.budget.processes).map(|_| self.caller(task, None)).collect::<Result<_>>()?;
+        Ok(Replicas { first, others })
+    }
+
     fn caller<'a>(&'a self, task: Task<'a>, warm: Option<Warm>) -> Result<Caller<'a>> {
         let op = task.operation;
         let runner = match self.spec.operator.as_ref() {
@@ -226,6 +235,7 @@ impl StageRun {
                     warm,
                     lease: Some(self.reserved.clone()),
                     blobs: self.blobs.clone(),
+                    logs: self.spec.logs.clone(),
                 };
                 Runner::Process(Session::new(process, supplies)?.into())
             }
@@ -238,6 +248,7 @@ impl StageRun {
             metrics: Some(self.host.metrics.clone()),
             timeout: None,
             sample: None,
+            evidence: self.spec.evidence.clone(),
         })
     }
 
@@ -262,7 +273,7 @@ impl StageRun {
     ) -> Result<Ran> {
         let units = [self.spec.assigned(&self.unit)?];
         let task = self.task(&units);
-        let mut caller = self.caller(task, warm)?;
+        let mut caller = self.replicas(task, warm)?;
         let result = match earlier {
             Some(earlier) => replay_groups(task, inputs, &mut caller, sink, earlier).await,
             None => execute(task, inputs, &mut caller, sink).await,
@@ -300,7 +311,7 @@ impl StageRun {
         }
         let units = [self.spec.assigned(&self.unit)?];
         let task = self.task(&units);
-        let mut caller = self.caller(task, warm)?;
+        let mut caller = self.replicas(task, warm)?;
         let result = if let RowFilter::Map(retry) = &task.stage.row_filter {
             let filter = RetryPredicate::bind(&retry.predicate, &retry.job, &retry.columns, &retry.failures)?;
             let op = &task.operation.id.0;

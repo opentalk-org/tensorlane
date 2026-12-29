@@ -97,23 +97,23 @@ pub(crate) fn key_places(
 }
 
 impl TableStore {
-    /// Find rows by the values of a column that has no index.
+    /// Find rows by the values of a column that has no index, each with its key.
     pub(crate) async fn locate(
         &self,
         table: &TableRoot,
         column: usize,
         keys: &HashSet<Vec<u8>>,
-    ) -> Result<Vec<Place>> {
+    ) -> Result<Vec<(Vec<u8>, Place)>> {
         let units = self.units(table, &[column], 0..u64::MAX, SlabTier::Demand).await?;
         let mut units = std::pin::pin!(units);
         let mut places = Vec::new();
         while let Some(unit) = units.try_next().await? {
             let (block, live) = (unit.block, positions(&unit.row.visibility, unit.row.rows)?);
             for (_, columns) in self.load(vec![unit], SlabTier::Demand).await? {
-                for (i, key) in key_bytes(&columns[0])?.iter().enumerate() {
-                    if keys.contains(key) {
+                for (i, key) in key_bytes(&columns[0])?.into_iter().enumerate() {
+                    if keys.contains(&key) {
                         let row = live.as_ref().map_or(i as u64, |live| live[i]);
-                        places.push(Place { block, row: row as u32 });
+                        places.push((key, Place { block, row: row as u32 }));
                     }
                 }
             }

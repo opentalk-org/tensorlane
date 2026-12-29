@@ -59,6 +59,7 @@ fn a_full_ring_drops_the_oldest_points() {
     let seen = metrics.snapshot();
     assert_eq!((seen.loop_points_emitted, seen.loop_points_buffered, seen.loop_points_dropped), (10, 4, 6));
     let steps = |points: Vec<LoopMetricPoint>| points.iter().map(|point| point.iteration).collect::<Vec<_>>();
+    assert_eq!(steps(metrics.recent_loop_points(3)), [7, 8, 9]);
     assert_eq!(steps(metrics.drain_loop_points(3)), [6, 7, 8]);
     assert_eq!(steps(metrics.drain_loop_points(3)), [9]);
     assert_eq!(metrics.snapshot().loop_points_buffered, 0);

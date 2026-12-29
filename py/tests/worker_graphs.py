@@ -121,13 +121,14 @@ def graphs():
         root = Path(directory)
         (root / "Cargo.toml").write_text(MANIFEST)
         shutil.copyfile(ROOT / "Cargo.lock", root / "Cargo.lock")
-        for name in ("tl-core", "tl-source", "tl-graph", "tl-syntax", "tl-leaf", "tl-lang"):
-            crate = ROOT / "crates" / name
+        crates = ("base/tl-core", "base/tl-source", "base/tl-graph", "lang/tl-syntax", "lang/tl-leaf", "lang/tl-lang")
+        for crate in (ROOT / "crates" / path for path in crates):
+            name = crate.name
             dest = root / name
             dest.mkdir()
             shutil.copyfile(crate / "Cargo.toml", dest / "Cargo.toml")
             (dest / "src").symlink_to(crate / "src", target_is_directory=True)
-        (root / "tl-lang/tests").symlink_to(ROOT / "crates/tl-lang/tests", target_is_directory=True)
+        (root / "tl-lang/tests").symlink_to(ROOT / "crates/lang/tl-lang/tests", target_is_directory=True)
         examples = root / "tl-lang/examples"
         examples.mkdir()
         (examples / "worker.rs").write_text(RUNNER)

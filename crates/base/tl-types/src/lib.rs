@@ -22,7 +22,7 @@ pub use exec::{
     RouteRun, RunRecord, RunStatus, ShareSpec, StageId, UnitDetails, UnitKey, WorkUnit,
 };
 pub use handle::TableHandle;
-pub use meta::{CommitMeta, Gaps, NodeResult, NodeState, Read, RowOrigin, RowSource};
+pub use meta::{CommitMeta, Emitted, Gaps, NodeResult, NodeState, Read, RowOrigin, RowSource, Unkept};
 pub use proof::{CompletionProof, Coverage, Observations, TableChanges, WorkIndex};
 pub use storage::{
     BlobExtent, BlobGen, BlobKey, BlobLocation, CasToken, Extent, OriginId, OriginStore, PackId, PagePtr,

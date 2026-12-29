@@ -28,7 +28,8 @@ async fn overlays_show_and_roll_back() {
             expected[row].1 = text.into();
         }
         assert_eq!((pairs(store, &shown).await, shown.rows), (expected.clone(), base.rows));
-        let changed = TableDiffSummary { changed_columns: vec![1], ..TableDiffSummary::default() };
+        let changed =
+            TableDiffSummary { redrawn_blocks: 1, changed_columns: vec![1], ..TableDiffSummary::default() };
         assert_eq!(store.diff_tables(&base, &shown).await.unwrap(), changed);
         // Statistics cover the new values, and overlays follow a reordered view.
         let filter_hint = Some("text >= '~'".to_owned());
@@ -40,7 +41,14 @@ async fn overlays_show_and_roll_back() {
         assert_eq!(cells.column(0).as_ref(), texts(["~last"]).as_ref());
 
         // Show two base rows again below a second set of overlays, then all of them.
-        let slice = OverlaySlice { base_block: 0, start_row: 3, len: 2, replacement: None, columns: vec![] };
+        let slice = OverlaySlice {
+            base_block: 0,
+            start_row: 3,
+            len: 2,
+            rows: Default::default(),
+            replacement: None,
+            columns: vec![],
+        };
         let req = OverlayRequest { base: shown.clone(), slices: vec![slice], keep_refresh_base: true };
         let partly = store.apply_overlay(req).await.unwrap();
         expected[3..5].clone_from_slice(&before[3..5]);

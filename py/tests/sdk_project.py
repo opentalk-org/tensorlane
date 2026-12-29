@@ -80,29 +80,41 @@ def test_deep_store_uses_its_own_host_socket(repo):
 
 
 def kill_isolated_host(repo):
-    """Stop only a host serving this fixture, with no PID reuse window."""
+    """Stop any background local owner serving this fixture, with no PID reuse window."""
     import select
     import signal
-    import socket
-    import struct
 
-    store = repo / ".tensorlane"
-    with socket.socket(socket.AF_UNIX) as link:
-        link.settimeout(4)
-        directory = os.open(store, os.O_DIRECTORY | os.O_NOFOLLOW)
+    cache_root = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "tensorlane" / "owners"
+    if not cache_root.is_dir():
+        return
+    repo_real = repo.resolve()
+    tl_bin = shutil.which(os.environ["TL_BIN"])
+    for record_path in cache_root.glob("*.json"):
         try:
-            link.connect(f"/proc/self/fd/{directory}/host.sock")
-        finally:
-            os.close(directory)
-        pid, uid, _ = struct.unpack("3i", link.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-        fd = os.pidfd_open(pid)
+            record = json.loads(record_path.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        root = record.get("root")
+        pid = record.get("pid")
+        if not root or not isinstance(pid, int) or pid <= 1:
+            continue
+        try:
+            if Path(root).resolve() != repo_real:
+                continue
+        except OSError:
+            continue
+        try:
+            fd = os.pidfd_open(pid)
+        except OSError:
+            continue
         try:
             proc = Path("/proc") / str(pid)
-            if (pid <= 1 or uid != os.getuid() or not (proc / "cwd").samefile(repo)
-                    or not (proc / "exe").samefile(shutil.which(os.environ["TL_BIN"]))):
-                raise RuntimeError("unrecognized test host")
+            if tl_bin and not (proc / "exe").samefile(tl_bin):
+                continue
             signal.pidfd_send_signal(fd, signal.SIGKILL)
             assert select.select([fd], [], [], 5)[0]
+        except OSError:
+            continue
         finally:
             os.close(fd)
 

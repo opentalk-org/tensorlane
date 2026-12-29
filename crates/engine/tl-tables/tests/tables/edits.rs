@@ -34,14 +34,20 @@ async fn small_tables_stay_inline_through_edits() {
     ];
     objects.take();
     let edited = store.edit_table(&base, &schema, &ops).await.unwrap();
-    assert_eq!(objects.take().puts, 2, "one pack for the appends and one for the upsert");
-    let kept = vec![1, 2, 4, 5, 6, 7, 8, 9];
-    let rows_now = expected(&[("a", kept), ("b", vec![10, 12]), ("c", vec![20, 3])]);
+    assert_eq!(objects.take().puts, 3, "a pack for the appends, one for the changes and one for the new row");
+    let rows_now = expected(&[
+        ("a", vec![1, 2]),
+        ("c", vec![3]),
+        ("a", (4..10).collect()),
+        ("b", vec![10, 12]),
+        ("c", vec![20]),
+    ]);
     assert_eq!(pairs(store, &edited).await, rows_now);
     assert_eq!((edited.rows, base.rows), (12, 10));
     assert_eq!(pairs(store, &base).await.len(), 10, "the old version is untouched");
     let diff = store.diff_tables(&base, &edited).await.unwrap();
     assert_eq!((diff.added_blocks, diff.removed_blocks, diff.changed_columns), (2, 0, vec![0, 1]));
+    assert_eq!(diff.redrawn_blocks, 1);
 
     let emptied = store.edit_table(&edited, &schema, &[delete(0..30)]).await.unwrap();
     assert_eq!((emptied.rows, pairs(store, &emptied).await.len()), (0, 0));
@@ -86,9 +92,11 @@ async fn large_tables_mask_rows_and_reuse_old_blocks() {
         store.edit_table(&deleted, &schema, &[upsert(rows([50, 51, 140_000], "b"))]).await.unwrap();
     assert_eq!(replaced.rows, deleted.rows + 2);
     let now = pairs(store, &replaced).await;
-    assert_eq!(now[now.len() - 3..], expected(&[("b", vec![50, 51, 140_000])]));
+    assert_eq!(now[..2], expected(&[("a", vec![0]), ("b", vec![50])]), "a known row keeps its place");
+    assert_eq!(now[now.len() - 2..], expected(&[("b", vec![51, 140_000])]));
     assert_eq!(now.iter().filter(|(id, _)| *id == 50).count(), 1);
-    assert_eq!(store.diff_tables(&deleted, &replaced).await.unwrap().added_blocks, 1);
+    let diff = store.diff_tables(&deleted, &replaced).await.unwrap();
+    assert_eq!((diff.added_blocks, diff.redrawn_blocks), (1, 1));
     assert_eq!(store.diff_tables(&replaced, &replaced).await.unwrap(), Default::default());
 }
 
@@ -104,13 +112,13 @@ async fn keys_are_unique_and_checked() {
     assert!(edit(EditOp::DeleteKeys { key_col: "text".into(), keys: vec!["a1".into()] }).await.is_err());
     assert!(edit(EditOp::DeleteKeys { key_col: "none".into(), keys: vec![] }).await.is_err());
 
-    // Without a declared key, rows are found by reading the column, and duplicates are all replaced.
+    // Without a declared key, rows are found by reading the column, and duplicates become one.
     let free = crate::support::schema(&[("id", TypeSpec::Int), ("text", TypeSpec::Str)]);
     let base = store.write_table(write(&free, vec![rows([1, 2, 1, 3], "a")])).await.unwrap();
     let ops =
         [upsert(rows([1], "b")), EditOp::DeleteKeys { key_col: "text".into(), keys: vec!["a3".into()] }];
     let edited = store.edit_table(&base, &free, &ops).await.unwrap();
-    assert_eq!((pairs(store, &edited).await, edited.rows), (expected(&[("a", vec![2]), ("b", vec![1])]), 2));
+    assert_eq!((pairs(store, &edited).await, edited.rows), (expected(&[("b", vec![1]), ("a", vec![2])]), 2));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -208,7 +216,7 @@ async fn projections_keep_the_key_index_with_its_column() {
         let edited = store.edit_table(&view, &swapped, &[upsert(row(3)), delete([4])]).await.unwrap();
         assert_eq!(edited.rows as i64, count - 1);
         let back = store.project(&edited, &[1, 0]).await.unwrap();
-        assert_eq!(pairs(store, &back).await.last(), Some(&(3, "new".into())));
+        assert_eq!(pairs(store, &back).await[3], (3, "new".into()));
     }
 }
 

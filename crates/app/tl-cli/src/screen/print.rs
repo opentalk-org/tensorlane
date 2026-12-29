@@ -1,8 +1,9 @@
 //! Tab answers as text: one `key: value` per line, rows as JSON lines.
 use super::people::Tab;
+use crate::output::emit;
 use serde_json::Value;
-use std::{fmt::Write as _, io::Write};
-use tl_core::{Result, runtime};
+use std::fmt::Write as _;
+use tl_core::Result;
 
 /// What a reader looks for first; other keys follow in their own order.
 const FIRST: [&str; 23] = [
@@ -34,7 +35,7 @@ const FIRST: [&str; 23] = [
 const HIDDEN: [&str; 7] = ["focused_s", "focused", "visible", "silent", "closed", "missing", "what"];
 
 pub(super) fn line(text: &str) -> Result<u8> {
-    writeln!(std::io::stdout().lock(), "{text}").map_err(runtime)?;
+    emit(|out| writeln!(out, "{text}"))?;
     Ok(0)
 }
 
@@ -59,7 +60,7 @@ pub(super) fn tabs(tabs: &[Tab]) -> Result<u8> {
         }
         let _ = writeln!(out, "{}", row[4]);
     }
-    std::io::stdout().lock().write_all(out.as_bytes()).map_err(runtime)?;
+    emit(|to| to.write_all(out.as_bytes()))?;
     Ok(0)
 }
 

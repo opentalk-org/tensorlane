@@ -1,0 +1,40 @@
+[package]
+name = "tl"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+arrow-array.workspace = true
+async-trait.workspace = true
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-native-roots"] }
+rustix = { version = "1", features = ["fs", "process"] }
+serde.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+tl-api.workspace = true
+tl-cli.workspace = true
+tl-core.workspace = true
+tl-engine.workspace = true
+tl-gateway.workspace = true
+tl-graph.workspace = true
+tl-lang.workspace = true
+tl-leaf.workspace = true
+tl-mesh.workspace = true
+tl-repo.workspace = true
+tl-run.workspace = true
+tl-server.workspace = true
+tl-source.workspace = true
+tl-sql.workspace = true
+tl-types.workspace = true
+tl-worker.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+toml.workspace = true
+url = "2"
+uuid = { version = "1", features = ["v4", "v7"] }
+
+[dev-dependencies]
+bytes.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rs-worker = { path = "../../worker/rs-worker" }

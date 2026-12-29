@@ -19,7 +19,7 @@ use crate::exec::{Blobs, Descriptor, DiskSpace, PACKED};
 
 const PATH: usize = 4096;
 /// Directory in the scratch space of a worker for the blobs that it opens as files.
-const DIR: &str = "blobs";
+pub(super) const DIR: &str = "blobs";
 
 pub(super) fn is_request(tag: u8) -> bool {
     matches!(tag, b'R' | b'M' | b'W' | b'P' | b'T')

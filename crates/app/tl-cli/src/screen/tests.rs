@@ -1,5 +1,5 @@
 use super::{people::*, *};
-use crate::{Command, Invocation};
+use crate::args::{Command, Invocation};
 use clap::Parser;
 
 fn show(args: &[&str]) -> std::result::Result<Show, clap::Error> {

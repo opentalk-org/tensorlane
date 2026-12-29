@@ -44,7 +44,7 @@ fn unique_ports<'de, D: Deserializer<'de>>(input: D) -> std::result::Result<Map<
 }
 
 /// Split a frame that joins the rows of several parents (`tl.parents`, as `parent:rows;…`).
-fn split(batch: RecordBatch) -> Result<Vec<RecordBatch>> {
+pub(super) fn split(batch: RecordBatch) -> Result<Vec<RecordBatch>> {
     let mut metadata = batch.schema_ref().metadata().clone();
     let Some(runs) = metadata.remove("tl.parents") else { return Ok(vec![batch]) };
     let malformed = || runtime("malformed joined worker frame");
@@ -90,7 +90,14 @@ fn emission(mut batch: RecordBatch) -> Result<Emission> {
 
 /// Deliver one frame.
 pub(crate) async fn deliver(batch: RecordBatch, sink: &mut CheckedOutput<'_, impl Output>) -> Result<()> {
-    let frames = split(batch)?;
+    deliver_all(split(batch)?, sink).await
+}
+
+/// Deliver the parts of one frame.
+pub(super) async fn deliver_all(
+    frames: Vec<RecordBatch>,
+    sink: &mut CheckedOutput<'_, impl Output>,
+) -> Result<()> {
     let joined = frames.len() > 1;
     if joined {
         sink.burst(true).await?;

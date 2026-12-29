@@ -1,20 +1,22 @@
 //! Overlays: slices of rows drawn over immutable chunks, and their rollback.
-use arrow_array::{Array, RecordBatch, cast::AsArray};
+use arrow_array::{Array, ArrayRef, RecordBatch, cast::AsArray};
+use bytes::Bytes;
 use futures_util::future::try_join_all;
 use tl_columns::{decode_column, has_blob_descriptors};
 use tl_core::{Map, Result, Set, invalid, raw_hash};
 use tl_graph::Field;
 use tl_storage::{SlabTier, Storage};
-use tl_types::{Extent, OverlaySlice, TableRoot};
+use tl_types::{Extent, OverlaySlice, RawHash, TableRoot, VisibilityMask};
 
 use super::keys::key_column;
 use crate::OverlayRequest;
 use crate::blobs::BlobRefs;
 use crate::blocks::pack_bytes;
 use crate::filter::stats::{column_stats, widen};
+use crate::layers::{patch, tag_name};
 use crate::manifest::entry::{ColBlock, RowBlock, block_key, decode};
+use crate::manifest::visible::live;
 use crate::manifest::{Edits, Index, Manifest, put};
-use crate::scan::{patch, tag_name};
 use crate::store::{TableStore, spawned};
 
 /// Replacement chunks read together.
@@ -31,6 +33,18 @@ pub struct Replacement {
 
 fn no_block(block: u64) -> tl_core::Error {
     invalid(format!("the table has no block {block}"))
+}
+
+/// Encode chunks on all cores.
+pub(super) async fn encoded(values: Vec<ArrayRef>) -> Result<Vec<(Bytes, RawHash)>> {
+    let encode = |values| {
+        spawned(async move {
+            let data = tl_columns::encode_column(values).await?;
+            let hash = raw_hash(&data);
+            Ok((data, hash))
+        })
+    };
+    try_join_all(values.into_iter().map(encode)).await
 }
 
 impl TableStore {
@@ -75,19 +89,13 @@ impl TableStore {
                 base_block: block,
                 start_row,
                 len: rows.num_rows() as u64,
+                rows: VisibilityMask::Dense,
                 replacement: None,
                 columns: fields.iter().map(|(tag, _)| *tag).collect(),
             });
             values.push(patch(fields)?);
         }
-        let encode = |values| {
-            spawned(async move {
-                let data = tl_columns::encode_column(values).await?;
-                let hash = raw_hash(&data);
-                Ok((data, hash))
-            })
-        };
-        let bodies = try_join_all(values.into_iter().map(encode)).await?;
+        let bodies = encoded(values).await?;
         for (slice, (_, extent)) in slices.iter_mut().zip(pack_bytes(self, scope, bodies).await?) {
             slice.replacement = Some(extent);
         }
@@ -166,7 +174,8 @@ impl TableStore {
         for patches in patches.chunks(READS) {
             let extents: Vec<_> = patches.iter().filter_map(|slice| slice.replacement.clone()).collect();
             for (slice, values) in patches.iter().zip(self.patches(&extents).await?) {
-                if values.len() as u64 != slice.len {
+                let count = live(&slice.rows, slice.len);
+                if values.len() as u64 != count {
                     return Err(invalid("an overlay chunk does not have the rows of its slice"));
                 }
                 if !slice.columns.iter().map(|&tag| tag_name(tag)).eq(values.column_names()) {
@@ -179,8 +188,7 @@ impl TableStore {
                     for (&column, entry) in columns.iter().zip(&mut *entries).filter(|(_, e)| e.tag == tag) {
                         known = true;
                         changed.insert((block, column));
-                        entry.stats =
-                            widen(&entry.stats, rows[&block].rows, &column_stats(values), slice.len);
+                        entry.stats = widen(&entry.stats, rows[&block].rows, &column_stats(values), count);
                         if has_blob_descriptors(values.data_type()) {
                             self.lookup(manifest, column, &BlobRefs::new(), values).await?;
                         }
@@ -203,7 +211,7 @@ impl TableStore {
     }
 
     /// Decoded overlay chunks.
-    async fn patches(&self, extents: &[Extent]) -> Result<Vec<arrow_array::StructArray>> {
+    pub(super) async fn patches(&self, extents: &[Extent]) -> Result<Vec<arrow_array::StructArray>> {
         let extents: Vec<_> = extents.iter().map(|extent| self.place(extent)).collect();
         let data = self.storage.read_with_tier(&extents, SlabTier::Demand).await?;
         let arrays = try_join_all(data.into_iter().map(decode_column)).await?;

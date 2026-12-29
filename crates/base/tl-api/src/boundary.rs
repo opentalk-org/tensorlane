@@ -218,6 +218,20 @@ pub struct LoopMetricPoint {
     pub metrics: Map<String, f64>,
 }
 
+/// What a worker did since it started.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerStats {
+    pub active_units: u32,
+    pub completed_units: u64,
+    pub failed_units: u64,
+    /// Physical calls of operators, and those that failed.
+    pub calls: u64,
+    pub call_errors: u64,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub spilled_bytes: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TelemetryReport {
     pub store: StoreId,
@@ -234,4 +248,7 @@ pub struct TelemetryReport {
     pub services: Vec<OnlineServiceStats>,
     #[serde(default)]
     pub recent_loop_metrics: Vec<LoopMetricPoint>,
+    /// The worker in the process that reports, if it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<WorkerStats>,
 }

@@ -1,15 +1,13 @@
 //! Refine only the edges reached by a sealed result. Keep the admission
 //! fingerprint stable and stage numbers fixed across all completions.
+use super::deltas::Deltas;
 use super::domains;
 use super::sparse::{self, Indexes};
 use super::versions::{self, scope_matches};
 use crate::facts::{Projection, proof};
-use crate::{
-    Accumulated, GroupProjection, NodePlanState, Plan, ProbeResult, ResolvedGraph, ResolvedNode,
-    StageCompletion,
-};
+use crate::{NodePlanState, Plan, ProbeResult, ResolvedGraph, ResolvedNode, StageCompletion};
 use tl_core::{Error, Hash, Map, Result, Set, invalid};
-use tl_graph::{ComputeShape, DesiredGraph, NodeId, OpKind, OpNode, PersistMode, PortId};
+use tl_graph::{ComputeShape, DesiredGraph, InputRef, NodeId, OpKind, OpNode, PersistMode, PortId};
 use tl_types::{
     CompletionProof, MaskSpec, StageWork, TableChanges, TableHandle, WorkIndex, WorkKind, WorkVolume,
 };
@@ -25,39 +23,13 @@ pub(crate) struct Propagation {
     deltas: Deltas,
 }
 
-/// The facts of the probe that a stage with open inputs still needs.
-#[derive(Clone, Debug, Default)]
-struct Deltas {
-    previous_sources: Map<NodeId, TableHandle>,
-    changes: Map<NodeId, TableChanges>,
-    accumulated: Map<NodeId, Accumulated>,
-    accumulated_buckets: Map<NodeId, Accumulated>,
-    buckets: Map<NodeId, Map<Vec<usize>, WorkIndex>>,
-    projected_buckets: Map<NodeId, Map<GroupProjection, WorkIndex>>,
-}
-
 impl Propagation {
     pub(super) fn new(epoch: u64) -> Self {
         Self { epoch, ..Self::default() }
     }
 
-    /// Keep what a stage with open inputs needs to select its changed rows once
-    /// the last of them seals.
     pub(super) fn retain_deltas(&mut self, stages: &[StageWork], graph: &DesiredGraph, probe: &ProbeResult) {
-        fn copy<T: Clone>(from: &Map<NodeId, T>, to: &mut Map<NodeId, T>, ids: &Set<&NodeId>) {
-            to.extend(ids.iter().filter_map(|&id| Some((id.clone(), from.get(id)?.clone()))));
-        }
-        let open = |stage: &&StageWork| matches!(stage.volume, WorkVolume::Dynamic { .. });
-        let readers: Set<_> = stages.iter().filter(open).map(|stage| &stage.node_id).collect();
-        let parents: Set<_> =
-            readers.iter().flat_map(|id| graph.nodes[*id].inputs.values()).map(|r| &r.node).collect();
-        let deltas = &mut self.deltas;
-        copy(&probe.accumulated, &mut deltas.accumulated, &readers);
-        copy(&probe.accumulated_buckets, &mut deltas.accumulated_buckets, &readers);
-        copy(&probe.previous_sources, &mut deltas.previous_sources, &parents);
-        copy(&probe.changes, &mut deltas.changes, &parents);
-        copy(&probe.buckets, &mut deltas.buckets, &parents);
-        copy(&probe.projected_buckets, &mut deltas.projected_buckets, &parents);
+        self.deltas = Deltas::of(stages, graph, probe);
     }
 
     /// Whether a stage still has open inputs.
@@ -112,8 +84,6 @@ fn active(plan: &Plan, index: usize) -> Result<&StageWork> {
 }
 
 impl Plan {
-    /// Keep the logical mask for admission and propagation. A forced whole
-    /// stage can execute over its full assigned domain without a SQL filter.
     /// Whether the stage makes every call, also to repeat them for a REFRESH.
     pub fn whole_call(&self, index: usize) -> bool {
         matches!(self.stages[index].mask, MaskSpec::None) || self.whole_refresh(index)
@@ -123,12 +93,23 @@ impl Plan {
         self.execution.propagation.whole_refresh.contains(&index)
     }
 
+    /// Keep the logical mask for admission and propagation. A forced whole
+    /// stage can execute over its full assigned domain without a SQL filter.
     pub fn assignment_stage(&self, index: usize) -> Result<StageWork> {
         let mut stage = active(self, index)?.clone();
-        if self.whole_refresh(index) && matches!(stage.volume, WorkVolume::Exact { .. }) {
+        let op = &self.graph.nodes[&stage.node_id];
+        let whole = self.whole_refresh(index) && matches!(stage.volume, WorkVolume::Exact { .. });
+        // Only a writer with a parent-to-output mapping can patch a page.
+        let unpaged = matches!(op.kind, OpKind::Compute { .. }) && op.selection_slot().is_none();
+        if matches!(stage.mask, MaskSpec::Pages(_)) && (whole || unpaged) {
+            // The size was that of the pages.
+            stage.mask = MaskSpec::None;
+            (stage.work, stage.volume) = domains::resolved(op, &stage.mask, |input| {
+                root(self, &input.node, input.port.as_deref().unwrap_or_default())
+            })?;
+        } else if whole {
             stage.mask = MaskSpec::None;
         }
-        let op = &self.graph.nodes[&stage.node_id];
         if matches!(op.kind, OpKind::Loop { .. })
             && matches!(stage.work, WorkKind::Loop)
             && let WorkVolume::Exact { chunks, .. } = &mut stage.volume
@@ -136,13 +117,6 @@ impl Plan {
             *chunks = 1;
         }
         let OpKind::Compute { shape, .. } = op.kind else { return Ok(stage) };
-        if matches!(stage.mask, MaskSpec::Pages(_)) && op.selection_slot().is_none() {
-            // Only a writer with a parent-to-output mapping can patch a page.
-            stage.mask = MaskSpec::None;
-            (stage.work, stage.volume) = domains::resolved(op, &stage.mask, |input| {
-                root(self, &input.node, input.port.as_deref().unwrap_or_default())
-            })?;
-        }
         // A refreshed singleton reduction still owns its complete input.
         if matches!(stage.mask, MaskSpec::None)
             || matches!(stage.mask, MaskSpec::PushdownSql(_))
@@ -195,13 +169,21 @@ fn validate(plan: &Plan, result: &StageCompletion) -> Result<()> {
     Ok(())
 }
 
+/// What a stage whose rows were known before learns from its inputs.
+pub(super) struct Rebound {
+    stage: usize,
+    snapshot: Hash,
+    mask: Option<MaskSpec>,
+    size: Option<(WorkKind, WorkVolume)>,
+}
+
 /// Compute a small overlay first. A rejected completion or invalid aggregate
 /// count must leave the entire frontier, including other branches, retryable.
 #[derive(Default)]
 pub(super) struct Release {
     pub(super) remaining: Map<usize, usize>,
     pub(super) cached: Vec<usize>,
-    pub(super) rebound: Vec<(usize, Hash, Option<MaskSpec>)>,
+    pub(super) rebound: Vec<Rebound>,
     pub(super) ready: Vec<(usize, Hash, StageWork)>,
 }
 
@@ -284,7 +266,17 @@ impl<'a> Frontier<'a> {
         // Exact row pipelines can be scheduled immediately, but the
         // predicted dependency hash is never a durable certificate.
         if matches!(stage.volume, WorkVolume::Exact { .. }) {
-            next.rebound.push((i, snapshot, mask));
+            // How many blocks hold the rows is only known now. Predictions take it from the input.
+            let size = match stage.work {
+                WorkKind::Blocks(_) | WorkKind::Chunk { .. } => {
+                    let mask = mask.as_ref().unwrap_or(&stage.mask);
+                    let root =
+                        |input: &InputRef| self.root(&input.node, input.port.as_deref().unwrap_or_default());
+                    Some(domains::resolved(node, mask, root)?)
+                }
+                _ => None,
+            };
+            next.rebound.push(Rebound { stage: i, snapshot, mask, size });
             return Ok(None);
         }
         let prior = plan.reuse.get(id).filter(|_| matches!(stage.mask, MaskSpec::None));
@@ -371,10 +363,14 @@ pub(crate) fn complete(plan: &mut Plan, result: StageCompletion) -> Result<Vec<u
         plan.execution.propagation.changes.insert(id.clone(), changes);
     }
     plan.execution.propagation.remaining.extend(next.remaining);
-    for (i, snapshot, mask) in next.rebound {
-        nodes.get_mut(&plan.stages[i].node_id).unwrap().snapshot_hash = snapshot;
+    for Rebound { stage, snapshot, mask, size } in next.rebound {
+        let stage = &mut plan.stages[stage];
+        nodes.get_mut(&stage.node_id).unwrap().snapshot_hash = snapshot;
         if let Some(mask) = mask {
-            plan.stages[i].mask = mask;
+            stage.mask = mask;
+        }
+        if let Some((work, volume)) = size {
+            (stage.work, stage.volume) = (work, volume);
         }
     }
     plan.report.cached += next.cached.len();

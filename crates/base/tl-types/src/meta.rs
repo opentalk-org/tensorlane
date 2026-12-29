@@ -32,6 +32,18 @@ impl NodeResult {
     }
 }
 
+/// What a failed call took and delivered. Another one that continues the run has to do the same first.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Emitted {
+    /// Rows of each iterator argument that it took, and whether it saw the end.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub positions: Map<String, (u64, bool)>,
+    /// Rows of each output that it delivered, and their digest.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub streams: Map<String, (u64, Hash)>,
+}
+
 /// Parents of a failed call.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +58,23 @@ pub struct Gaps {
     pub dependencies: Hash,
     /// Nothing at all can be kept.
     pub whole: bool,
+    /// More than calls that failed: a worker broke its contract, or the engine could not go on. The run counts
+    /// as failed, whatever else it has.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fatal: bool,
+    /// Known of an iterator call that failed as a whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emitted: Option<Emitted>,
+}
+
+impl Gaps {
+    /// Calls without a result. A failure that belongs to no call is none.
+    pub fn failed_calls(&self) -> u64 {
+        match self.rows.len() as u64 {
+            0 => u64::from(!self.fatal),
+            rows => rows,
+        }
+    }
 }
 
 /// Rows of one table version, whose IDs outlive changes of their positions.
@@ -94,6 +123,17 @@ impl RowOrigin {
     }
 }
 
+/// A result that nobody keeps. A retry computes it again, and has to tell whether it is still the same.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Unkept {
+    /// What names its rows for those that read them.
+    pub version: Hash,
+    /// The rows themselves. `None` if they were never together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<Hash>,
+}
+
 /// What is known about the result of one operation.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -113,6 +153,8 @@ pub struct NodeState {
     /// What its calls read. Later runs keep those that would read the same again.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub reads: Map<TargetKey, Read>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unkept: Option<Unkept>,
 }
 
 impl NodeState {

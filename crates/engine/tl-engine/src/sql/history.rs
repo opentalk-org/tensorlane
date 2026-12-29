@@ -34,6 +34,13 @@ enum Part {
     Page(RecordBatch),
 }
 
+/// The status with a name, or `None` for an unknown one.
+pub(crate) fn status_of(name: &str) -> Option<RunStatus> {
+    use RunStatus::{Active, Cancelled, Cancelling, Failed, Partial, Succeeded};
+    let all = [Active, Cancelling, Succeeded, Partial, Failed, Cancelled];
+    all.into_iter().find(|status| status_name(*status) == name)
+}
+
 pub(crate) fn status_name(status: RunStatus) -> &'static str {
     match status {
         RunStatus::Active => "active",
@@ -52,13 +59,13 @@ pub(super) fn projected(pages: BatchStream, columns: Vec<usize>) -> BatchStream 
 
 impl LocalEngine {
     /// Live refs below a prefix, page by page.
-    pub(super) fn listed(&self, prefix: &'static str) -> BoxStream<'static, Result<RefListEntry>> {
-        let engine = self.clone();
+    pub(crate) fn listed(&self, prefix: impl Into<String>) -> BoxStream<'static, Result<RefListEntry>> {
+        let (engine, prefix) = (self.clone(), prefix.into());
         let pages = stream::try_unfold(Some(None::<String>), move |after| {
-            let engine = engine.clone();
+            let (engine, prefix) = (engine.clone(), prefix.clone());
             async move {
                 let Some(after) = after else { return Ok(None) };
-                let page = engine.stores().refs().list(prefix, after.as_deref(), PAGE).await?;
+                let page = engine.stores().refs().list(&prefix, after.as_deref(), PAGE).await?;
                 let next = page.last().filter(|_| page.len() == PAGE).map(|entry| Some(entry.key.clone()));
                 Ok::<_, tl_core::Error>(Some((stream::iter(page.into_iter().map(Ok)), next)))
             }
@@ -67,13 +74,16 @@ impl LocalEngine {
     }
 
     /// A version and all before it that the store still has, the newest first.
-    fn history(&self, at: &Snapshot) -> BoxStream<'static, Result<(CommitId, Commit)>> {
+    pub(crate) fn history(
+        &self,
+        tip: Option<(CommitId, Commit)>,
+    ) -> BoxStream<'static, Result<(CommitId, Commit)>> {
         enum Next {
             Known(Box<(CommitId, Commit)>),
             Parent(CommitId),
         }
         let engine = self.clone();
-        let first = at.id.clone().map(|id| Next::Known(Box::new((id, at.commit.clone()))));
+        let first = tip.map(|tip| Next::Known(Box::new(tip)));
         let history = stream::try_unfold(first, move |next| {
             let engine = engine.clone();
             async move {
@@ -106,7 +116,7 @@ impl LocalEngine {
             Some(Part::Stored(Box::new((engine.tables_of(commit), commit.sys_tables.get(table)?.clone()))))
         };
         let (own, mut repeated) = (stored.clone(), None);
-        let finished = self.history(at).try_filter_map(move |(id, commit)| {
+        let finished = self.history(at.tip()).try_filter_map(move |(id, commit)| {
             // A compacted commit repeats the one that it replaced, whose own data may be gone.
             let part = if repeated.as_ref() == Some(&id) { None } else { own(&commit) };
             repeated.clone_from(&commit.compacted_from);
@@ -177,7 +187,7 @@ impl LocalEngine {
     pub(super) fn history_of(&self, at: &Snapshot) -> Relation {
         let (engine, at) = (self.clone(), at.clone());
         Relation::Live(Arc::new(move |columns| {
-            let pages = engine.history(&at).map_ok(version_row).try_chunks(PAGE);
+            let pages = engine.history(at.tip()).map_ok(version_row).try_chunks(PAGE);
             let pages = pages.map(|rows| VersionRow::batch(&rows.map_err(|failed| failed.1)?));
             projected(Box::pin(pages), columns)
         }))
@@ -204,7 +214,7 @@ fn version_row((id, commit): (CommitId, Commit)) -> VersionRow {
 }
 
 /// IDs of runs start with the time at which they were made.
-fn made(run_id: &str) -> Option<Time> {
+pub(crate) fn made(run_id: &str) -> Option<Time> {
     let (seconds, nanos) = uuid::Uuid::try_parse(run_id).ok()?.get_timestamp()?.to_unix();
     Some(Time(seconds * 1000 + u64::from(nanos) / 1_000_000))
 }

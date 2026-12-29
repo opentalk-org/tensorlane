@@ -11,8 +11,9 @@ use tl_storage::Storage;
 use tl_tables::{AdoptRequest, BlobRefs, StoredBlocks, TableStore, pack_scope};
 use tl_types::{BlockMeta, Extent, PackReceipt, ParentOffset, RouteRun};
 
-use super::merge::{Sink, Source, merge, steps};
-use super::moves::Span;
+use super::counts::{Counts, MISSING};
+use super::follow::moves::Span;
+use super::merge::{Sink, Source, latest, merge};
 use super::routes::Routes;
 use super::units::UnitRun;
 use crate::rows::{TableWriter, Written, column_versions, hex};
@@ -20,13 +21,11 @@ use crate::sql::lineage;
 
 /// Blocks of a receipt that are fetched ahead.
 const READ_AHEAD: usize = 4;
-/// Marks a call without a complete result.
-pub(crate) const MISSING: i64 = -1;
 
 /// The table of one port. `counts` has the rows of each call, for operations with a call per row.
 pub(crate) struct Port {
     pub written: Written,
-    pub counts: Option<Vec<i64>>,
+    pub counts: Option<Counts>,
 }
 
 /// What the units of a stage delivered.
@@ -128,12 +127,7 @@ pub(crate) async fn collect(sink: Sink<'_>, runs: &[UnitRun], calls: Option<u64>
         let receipts: Vec<_> = runs.iter().map(|run| (run.rows.clone(), run.earlier.get(attempt))).collect();
         sources.push(layer(sink, &receipts, calls).await?.into());
     }
-    let has = |source: &Source, call: usize| {
-        source.counts.values().all(|counts| counts.get(call).is_some_and(|count| *count >= 0))
-    };
-    let choose = |call| sources.iter().position(|source| has(source, call)).unwrap_or(0);
-    let choice: Vec<_> = (0..calls.unwrap_or_default() as usize).map(choose).collect();
-    merge(sink, &sources, &steps(&choice)).await
+    merge(sink, &sources, &latest(&sources, calls.unwrap_or_default())).await
 }
 
 /// One receipt of each unit, with the driving rows of the unit.
@@ -143,15 +137,21 @@ async fn layer(sink: Sink<'_>, units: &Layer<'_>, calls: Option<u64>) -> Result<
     let Sink { op, scope, .. } = sink;
     let mut ports = Map::new();
     for (port, schema) in &op.outputs {
-        let mut counts = calls.map(|calls| vec![MISSING; calls as usize]);
+        let mut counts = calls.map(|_| Counts::default());
         let mut parts = Vec::with_capacity(units.len());
         for (rows, receipt) in units {
             let Some(receipt) = receipt else { continue };
             let part = delivered(receipt, port)?;
-            if let Some(counts) = &mut counts {
-                count(counts, rows.clone(), part.rows, part.parents)?;
+            if let Some((counts, calls)) = counts.as_mut().zip(calls) {
+                count(counts, rows.clone().unwrap_or(0..calls), part.rows, part.parents)?;
             }
             parts.push((*receipt, part));
+        }
+        if let Some((counts, calls)) = counts.as_mut().zip(calls) {
+            if counts.len() > calls {
+                return Err(invalid("a receipt names calls that its stage does not have"));
+            }
+            counts.put(calls, 0, MISSING)?;
         }
         let ready = TableStore::adopts(schema)
             && parts.iter().all(|(receipt, part)| part.is_table(scope, schema.len(), receipt));
@@ -248,19 +248,17 @@ async fn copy(sink: Sink<'_>, schema: &Schema, parts: &[(&PackReceipt, Delivered
     writer.finish().await
 }
 
-fn count(counts: &mut [i64], split: Option<Range<u64>>, rows: u64, parents: &[ParentOffset]) -> Result<()> {
-    let outside = || invalid("a receipt names calls that its unit does not have");
+fn count(counts: &mut Counts, split: Range<u64>, rows: u64, parents: &[ParentOffset]) -> Result<()> {
     if parents.is_empty() {
         // A complete unit with one row per call.
-        let split = split.unwrap_or(0..counts.len() as u64);
         if split.end - split.start != rows {
             return Err(invalid("a receipt does not tell which calls it covers"));
         }
-        counts.get_mut(split.start as usize..split.end as usize).ok_or_else(outside)?.fill(1);
+        return counts.put(split.start, rows, 1);
     }
     for parent in parents {
-        let count = counts.get_mut(parent.parent_row as usize).ok_or_else(outside)?;
-        *count = if parent.completed { i64::try_from(parent.child_len).unwrap_or(i64::MAX) } else { MISSING };
+        let rows = i64::try_from(parent.child_len).unwrap_or(i64::MAX);
+        counts.put(parent.parent_row, 1, if parent.completed { rows } else { MISSING })?;
     }
     Ok(())
 }
@@ -268,8 +266,8 @@ fn count(counts: &mut [i64], split: Option<Range<u64>>, rows: u64, parents: &[Pa
 /// Calls without a result on every port.
 pub(crate) fn missing(ports: &Map<PortId, Port>) -> Vec<u64> {
     let first = ports.values().next().and_then(|port| port.counts.as_ref());
-    let rows = first.into_iter().flatten().enumerate();
-    rows.filter(|(_, count)| **count < 0).map(|(row, _)| row as u64).collect()
+    let runs = first.into_iter().flat_map(Counts::runs);
+    runs.filter(|(_, rows)| *rows < 0).flat_map(|(calls, _)| calls).collect()
 }
 
 #[cfg(test)]
@@ -367,6 +365,8 @@ mod tests {
             earlier,
             worker_s: None,
             wait_s: None,
+            logs: Vec::new(),
+            emitted: None,
         };
         let newest = receipt(&tables, &[None, Some(20), None, Some(40)]).await;
         let first = receipt(&tables, &[Some(1), Some(2), None, None]).await;
@@ -375,7 +375,7 @@ mod tests {
         // The newest attempt wins, and only what no attempt finished stays open.
         assert_eq!(missing(&found.ports), [2]);
         assert_eq!(read_integers(&tables, &found.ports[""].written.root).await.unwrap(), [1, 20, 40]);
-        assert_eq!(found.ports[""].counts, Some(vec![1, 1, MISSING, 1]));
+        assert_eq!(found.ports[""].counts, Some(vec![1, 1, MISSING, 1].into()));
 
         // Rows that are not in the store for good are copied into the table.
         let whole = receipt(&tables, &[Some(1), Some(2), Some(3), Some(4)]).await;

@@ -26,11 +26,14 @@ members = [
     "crates/worker/rs-worker-derive",
     "crates/app/tl-client",
     "crates/app/tl-app",
+    "crates/app/tl-cli",
+    "crates/app/tl-gateway",
+    "crates/app/tl-server",
+    "crates/app/tl",
 ]
 exclude = [
     "old",
     "crates/worker/tl-python",
-    "crates/app/tl-cli",
 ]
 resolver = "3"
 
@@ -63,6 +66,9 @@ tl-engine = { path = "crates/engine/tl-engine" }
 tl-worker = { path = "crates/worker/tl-worker" }
 tl-client = { path = "crates/app/tl-client" }
 tl-app = { path = "crates/app/tl-app" }
+tl-cli = { path = "crates/app/tl-cli" }
+tl-gateway = { path = "crates/app/tl-gateway" }
+tl-server = { path = "crates/app/tl-server" }
 arrow-array = "59"
 async-trait = "0.1"
 bytes = "1"

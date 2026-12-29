@@ -10,7 +10,7 @@ use tl_storage::Storage;
 use tl_tables::{BlobValue, CommitOutcome, EditOp, ScanRequest, Tables, WriteContext};
 use tl_types::{ReadSet, RunStatus};
 
-use crate::rig::{Rig, caller, compile, target};
+use crate::rig::{Rig, caller, compile, editable, target};
 use crate::stores::{Stores, request};
 
 const SOURCE: &str = "external numbers: { x: int }\nlet a = double(numbers.x)\n";
@@ -36,7 +36,7 @@ async fn a_fetched_branch_is_read_where_it_is() {
     let again = here.engine.fetch(&caller(), request(None)).await.unwrap();
     assert_eq!(again.commit, fetched.commit, "nothing new");
     let denied =
-        here.engine.edit(&caller(), "up/main", &target(&compile(&up.engine, SOURCE), "numbers"), &[]).await;
+        here.engine.edit(&caller(), "up/main", &editable(&compile(&up.engine, SOURCE), "numbers"), &[]).await;
     assert!(denied.is_err(), "another store is read-only");
 }
 

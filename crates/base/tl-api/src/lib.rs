@@ -282,7 +282,7 @@ pub use boundary::{
     AppAccess, AppRequest, BlobPutRequest, BlobReceipt, BlobSignRequest, BlobUploadGrant, CommitDelta,
     ContinuousOptions, ContinuousRun, GatewayConfig, LoopMetricPoint, OnlineServiceConfig,
     OnlineServiceStats, ProjectSchema, SchemaActor, SchemaApp, SchemaColumn, SchemaTable, ShadowLogConfig,
-    SignedMedia, SubscribeRequest, TelemetryReport,
+    SignedMedia, SubscribeRequest, TelemetryReport, WorkerStats,
 };
 
 /// A successful read ends explicitly. Socket closure is always interruption.

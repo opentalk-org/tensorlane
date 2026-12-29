@@ -3,12 +3,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use tl_core::Error;
-use tl_engine::Engine;
+use tl_engine::{Engine, ShareRequest};
 use tl_run::{Eviction, GcPolicy};
-use tl_tables::ShareRequest;
 use tl_types::GcMode;
 
-use crate::rig::{Rig, caller, compile, target};
+use crate::rig::{OPS, Rig, caller, compile, compile_with, target};
 
 /// All files below a directory.
 fn stored(dir: &Path) -> Vec<PathBuf> {
@@ -25,8 +24,8 @@ async fn a_share_shows_chosen_rows_until_it_is_withdrawn() {
     let commit = rig.run(&source).await.commit.unwrap();
     let request = ShareRequest {
         share_id: "partner".into(),
-        source_commit: commit,
-        target: target(&source, "a"),
+        reference: commit,
+        table: "a.tlane:a".into(),
         columns: vec!["value".into()],
         filter_sql: Some("value > 6".into()),
     };
@@ -61,4 +60,26 @@ async fn a_share_shows_chosen_rows_until_it_is_withdrawn() {
     }
     // What was proven stays proven for repacked data.
     assert_eq!(rig.run(&source).await.dispatched_units, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn results_of_replaced_code_are_left_over() {
+    let rig = Rig::new();
+    let source = "external numbers: { x: int }\nlet a = double(numbers.x)\nlet b = inc(a.value)\n";
+    let first = compile(&rig.engine, source);
+    rig.run(&first).await;
+    rig.append(&target(&first, "numbers"), 1..=3).await;
+    rig.run(&first).await;
+    let (tester, policy) = (caller(), GcPolicy::default());
+    let left = || async { rig.engine.leftovers(&tester, "main", &policy).await.unwrap() };
+    assert_eq!(left().await, []);
+    let kept = compile_with(&rig.engine, source, &OPS.replace("x * 2", "x + x"));
+    rig.submit(&kept, Some("KEEP a.tlane:a")).await.unwrap();
+    assert_eq!(left().await, [], "KEEP carries the result on");
+    let changed = compile_with(&rig.engine, source, &OPS.replace("x + 1", "1 + x"));
+    rig.submit(&changed, Some("KEEP a.tlane:a")).await.unwrap();
+    let found = left().await;
+    // One result over no rows, and one over three.
+    assert!(!found.is_empty() && found.iter().any(|left| left.bytes > 0), "{found:?}");
+    assert!(found.iter().all(|left| !left.protected && left.replaced_ms > 0), "{found:?}");
 }

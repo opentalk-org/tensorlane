@@ -360,3 +360,24 @@ fn a_map_gathering_a_filters_ancestor_waits_for_the_filter_to_seal() -> Result<(
     assert!(p.stream_stage(index(&combine)).is_none());
     Ok(())
 }
+
+/// How many blocks a result has is only known once it is there.
+#[test]
+fn a_reader_gets_the_blocks_that_its_input_really_has() -> Result<()> {
+    let (mut req, input, first) = audio::clips();
+    let second = map(&mut req, &first, "embed");
+    let facts = audio::source(&input, "original", "audio", "label");
+    let mut p = plan(&req, &support::Base::default(), facts)?;
+    let stage = |p: &Plan| p.stages().iter().position(|stage| stage.node_id == second).unwrap();
+    assert!(matches!(p.stages()[stage(&p)].volume, WorkVolume::Exact { chunks: 500, .. }));
+    let mut done = finish(&p, 0, "transcribed");
+    *done.proof.ports.get_mut("").unwrap() =
+        tl_types::TableHandle { blocks: 13, ..audio::root("transcribed", &["transcribed"]) };
+    done.proof.coverage.scopes = 50_000;
+    done.proof.coverage.completed = 50_000;
+    p.complete_stage(done)?;
+    let read = &p.stages()[stage(&p)];
+    assert!(matches!(read.volume, WorkVolume::Exact { chunks: 13, rows_upper_bound: 50_000 }), "{read:?}");
+    p.assignment_stage(stage(&p))?;
+    Ok(())
+}

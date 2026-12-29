@@ -29,10 +29,12 @@ tl-sql.workspace = true
 tl-storage.workspace = true
 tl-tables.workspace = true
 tl-types.workspace = true
+toml.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 uuid = { version = "1", features = ["v7"] }
 
 [dev-dependencies]
+parquet = { version = "59", default-features = false, features = ["arrow"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 tl-worker.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }

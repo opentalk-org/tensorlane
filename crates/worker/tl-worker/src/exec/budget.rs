@@ -1,8 +1,9 @@
 //! How much a stage reserves, and which part of it uses how much of that.
-use tl_core::{Error, Result};
-use tl_graph::{InvocationScope, OpKind};
+use tl_core::{Error, Result, invalid};
+use tl_graph::{InputSpec, InvocationScope, OpKind};
 use tl_types::{TargetKey, WorkUnit};
 
+use crate::process::RETAINED;
 use crate::stage::{InputSource, Operator, StageSpec};
 use crate::{AdmissionBudget, WorkerConfig};
 
@@ -10,6 +11,8 @@ const MIB: u64 = 1 << 20;
 /// Reserved for a stage that names no memory.
 const PLAIN: u64 = 16 * MIB;
 const QUERY: u64 = 256 * MIB;
+/// Row groups of a Parquet file are fetched whole, as far as they fit.
+const PARQUET: u64 = 256 * MIB;
 /// A query cannot sort or join with less.
 const LEAST_QUERY: u64 = 32 * MIB;
 /// Memory of this process that serves one worker process.
@@ -18,6 +21,8 @@ const HOST: u64 = 32 * MIB;
 const WAITING: u64 = 64 * MIB;
 /// Most disk for a stage that needs some and names none.
 const DISK: u64 = 8 << 30;
+/// Most worker processes of one unit.
+const PROCESSES: u32 = 64;
 
 /// The limits of one user of a reservation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -29,12 +34,16 @@ pub(super) struct Share {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Budget {
     pub reserved: AdmissionBudget,
+    /// Worker processes that share the calls of the unit.
+    pub(super) processes: u32,
     /// Output that waits for the store.
     pub(super) tee: Share,
     /// Arguments that wait for slower ones. Each shuffled input and the calls together have one share.
     pub(super) waiting: Share,
     pub(super) query: Share,
     pub(super) blobs: Share,
+    /// RAM for the parts of a Parquet file on their way to the output.
+    pub(super) file: u64,
 }
 
 /// Whether the stage reads or writes blobs.
@@ -50,26 +59,55 @@ pub(super) fn has_blobs(spec: &StageSpec) -> bool {
     read || op.outputs.values().flatten().any(|field| field.ty.contains_blob())
 }
 
+/// `one` for each of `count` processes.
+fn times(one: AdmissionBudget, count: u32) -> AdmissionBudget {
+    AdmissionBudget {
+        cpu_millis: one.cpu_millis.saturating_mul(count),
+        ram_bytes: one.ram_bytes.saturating_mul(count.into()),
+        gpu_millis: one.gpu_millis.saturating_mul(count),
+        vram_bytes: one.vram_bytes.saturating_mul(count.into()),
+        disk_bytes: one.disk_bytes.saturating_mul(count.into()),
+    }
+}
+
+/// How many processes the operation asks for, as far as this node has room for all of them.
+fn processes(spec: &StageSpec, one: AdmissionBudget, node: &AdmissionBudget) -> Result<u32> {
+    let wanted = match (&spec.operator, spec.operation.hints.get("replicas")) {
+        (Some(Operator::Process(_)), Some(count)) if spec.operation.replicable() => {
+            count.parse::<u32>().map_err(|_| invalid(format!("invalid tune replicas = {count}")))?
+        }
+        _ => 1,
+    };
+    let fits = (1..=wanted.min(PROCESSES)).rev().find(|count| times(one, *count).fits_within(node));
+    Ok(fits.unwrap_or(1))
+}
+
 /// Divide what `spec` reserves. The parts never add up to more than the whole, and what a stage needs but does
 /// not name is added to its reservation.
 pub(crate) fn plan(spec: &StageSpec, unit: &WorkUnit, config: &WorkerConfig) -> Result<Budget> {
     let (op, named) = (&spec.operation, spec.resources);
     let query = !matches!(op.kind, OpKind::Compute { .. } | OpKind::Input(_));
+    let file = matches!(&op.kind, OpKind::Input(InputSpec::External { format, .. }) if format == "parquet");
     let process = match &spec.operator {
         Some(Operator::Process(process)) => process.memory_bytes(),
         _ => 0,
     };
     let most = config.budget.ram_bytes;
     let ram = match (named.ram_bytes, process) {
+        (0, 0) if file => PARQUET.min(most),
         (0, 0) => if query { QUERY } else { PLAIN }.min(most),
         (ram, 0) if query => ram.max(LEAST_QUERY.min(most)),
         (ram, 0) => ram,
         (ram, process) => {
-            let needed = process.checked_add(HOST);
+            let kept = if spec.operation.hints.contains_key("retries") { RETAINED } else { 0 };
+            let needed = process.checked_add(HOST + kept);
             ram.max(needed.ok_or_else(|| Error::Planning("the memory of a worker process overflows".into()))?)
         }
     };
-    let host = ram - process;
+    let processes = processes(spec, AdmissionBudget { ram_bytes: ram, ..named }, &config.budget)?;
+    let named = times(named, processes);
+    let ram = ram.saturating_mul(processes.into());
+    let host = ram - process.saturating_mul(processes.into());
 
     let (tees, blobs) = (unit.persist.durable(), has_blobs(spec));
     let shuffled = |source: &InputSource| matches!(source, InputSource::Shuffle { .. });
@@ -98,10 +136,12 @@ pub(crate) fn plan(spec: &StageSpec, unit: &WorkUnit, config: &WorkerConfig) -> 
     let rest = host - tee.ram - all_waiting - blobs.ram;
     Ok(Budget {
         reserved: AdmissionBudget { ram_bytes: ram, disk_bytes: disk, ..named },
+        processes,
         tee,
         waiting: part(queues > 0, all_waiting.checked_div(queues).unwrap_or_default(), each),
         query: part(query, rest, spare),
         blobs,
+        file: if file { rest } else { 0 },
     })
 }
 
@@ -189,15 +229,18 @@ mod tests {
 
     #[test]
     fn the_parts_never_exceed_the_reservation() {
-        for kind in [query(), call(InvocationScope::Row), call(InvocationScope::Global)] {
+        let parquet = InputSpec::External { format: "parquet".into(), uri: "rows.parquet".into() };
+        let kinds =
+            [query(), call(InvocationScope::Row), call(InvocationScope::Global), OpKind::Input(parquet)];
+        for kind in kinds {
             for ty in [TypeSpec::Int, TypeSpec::Blob] {
                 for (ram_bytes, disk_bytes) in [(0, 0), (1, 1), (3 << 20, 0), (1 << 30, 1 << 30), (0, 100)] {
                     let named = AdmissionBudget { ram_bytes, disk_bytes, ..AdmissionBudget::default() };
                     let budget = budget(kind.clone(), ty.clone(), named);
-                    let Budget { reserved, tee, waiting, query, blobs } = budget;
+                    let Budget { reserved, processes: _, tee, waiting, query, blobs, file } = budget;
                     let parts = [tee, waiting, query, blobs];
                     assert!(
-                        parts.iter().map(|part| part.ram).sum::<u64>() <= reserved.ram_bytes,
+                        parts.iter().map(|part| part.ram).sum::<u64>() + file <= reserved.ram_bytes,
                         "{budget:?}"
                     );
                     assert!(
@@ -208,6 +251,14 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn only_as_many_processes_as_the_node_has_room_for() {
+        let one = AdmissionBudget { cpu_millis: 1500, ..AdmissionBudget::default() };
+        let node = config().budget;
+        let fits = |count| times(one, count).fits_within(&node);
+        assert!(fits(2) && !fits(3));
     }
 
     #[test]

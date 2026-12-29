@@ -1,20 +1,34 @@
 //! Sources of runs in a bare Git repository.
-use std::fs::{self, File};
-use std::io::Seek;
 use std::path::PathBuf;
 
 use async_trait::async_trait;
-use bytes::Bytes;
 use tl_core::{Map, Result, runtime};
 use tl_graph::Compilation;
-use tl_repo::{GitRepository, Repository, RunHistory};
-use tl_run::{GitRevision, GitRun};
+use tl_repo::{Dependency, GitRepository, GitVfs, RunHistory};
+use tl_run::{GitRevision, GitRun, Preview};
+use tl_source::Vfs;
 
 use crate::engine::compile;
 use crate::seams::{RunArchive, SourcePack};
 
-/// The repository that holds the captured commit of each run. Sources with Git dependencies need an archive
-/// that resolves them.
+/// The dependencies of one project as its lock pins them.
+pub fn source_pins(view: &dyn Vfs) -> Result<Map<String, Dependency>> {
+    let (_, pins) = tl_lang::project_pins(view, false)?;
+    let pin = |(alias, pin): (String, tl_lang::Pin)| {
+        let revision = GitRevision::parse(&pin.sha)?;
+        Ok((alias, Dependency { git: pin.git, revision, path: pin.path }))
+    };
+    pins.deps.into_iter().map(pin).collect()
+}
+
+/// The source of an earlier run with its dependencies.
+pub fn archived_source(repo: &GitRepository, sha: &str) -> Result<GitVfs> {
+    let view = repo.at_preview(&repo.run_source("", sha)?)?;
+    let direct = source_pins(&view)?;
+    repo.mount_sources(view, &direct, &Map::new(), None, |_, view| source_pins(view))
+}
+
+/// The repository that holds the commits of runs, with everything that they depend on.
 pub struct GitArchive {
     dir: PathBuf,
 }
@@ -33,25 +47,24 @@ impl RunArchive for GitArchive {
         }
         let (dir, run) = (self.dir.clone(), run.clone());
         let pack = tokio::task::spawn_blocking(move || {
-            let mut file = GitRepository::open(&dir)?.archive_run(&run.run_id, &run.git_sha, None)?;
-            let temp = tempfile::tempdir().map_err(runtime)?;
-            let (pack, index) = (temp.path().join("run.pack"), temp.path().join("run.idx"));
-            let copy = File::create(&pack).and_then(|mut copy| {
-                file.rewind()?;
-                std::io::copy(&mut file, &mut copy)
-            });
-            copy.map_err(runtime)?;
-            tl_repo::index_pack(&pack, &index)?;
-            let read = |path| fs::read(path).map(Bytes::from).map_err(runtime);
-            Ok(Some(SourcePack { pack: read(pack)?, index: read(index)? }))
+            let repo = GitRepository::open(&dir)?;
+            // A run that this repository captured has to be the same one. Others are only known by their commit.
+            let captured = !run.run_id.is_empty() && repo.find_run(&run.run_id)?.is_some();
+            let file = if captured {
+                repo.archive_run(&run.run_id, &run.git_sha, None)?
+            } else {
+                repo.pack_source(&Preview::Commit(GitRevision::parse(&run.git_sha)?))?
+            };
+            let (pack, index) = tl_repo::read_indexed(file)?;
+            Ok(Some(SourcePack { pack: pack.into(), index: index.into() }))
         });
         pack.await.map_err(runtime)?
     }
 
     async fn compile(&self, run: &GitRun) -> Result<Compilation> {
-        let (dir, sha) = (self.dir.clone(), GitRevision::parse(&run.git_sha)?);
+        let (dir, sha) = (self.dir.clone(), run.git_sha.clone());
         let compiled = tokio::task::spawn_blocking(move || {
-            compile(&GitRepository::open(&dir)?.at_commit(&sha, &Map::new())?)
+            compile(&archived_source(&GitRepository::open(&dir)?, &sha)?)
         });
         compiled.await.map_err(runtime)?
     }

@@ -1,7 +1,8 @@
 //! What a run tells about itself in the system tables `jobs`, `calls`, `errors` and `logs`.
-use tl_core::{Error, Result};
-use tl_graph::{OpNode, PersistMode};
+use tl_core::{Error, Map, Result};
+use tl_graph::{NodeId, OpNode, PersistMode};
 use tl_tables::WriteRequest;
+use tl_types::Gaps;
 
 use super::units::UnitRun;
 use crate::engine::now_ms;
@@ -12,6 +13,11 @@ const MAX_ERRORS: usize = 10_000;
 /// Units and printed lines of a run that are listed. All of them are in memory until the run ends.
 const MAX_CALLS: usize = 100_000;
 const MAX_LINES: usize = 100_000;
+/// A message below the first size is only limited by the number of rows. All longer ones share the second.
+const SHORT_TEXT: usize = 1 << 10;
+const LONG_TEXTS: usize = 64 << 10;
+/// What `errors` calls a failure of user code, which leaves other calls alone.
+pub(crate) const CALL: &str = "Call";
 
 /// The first rows of a table, and how many others there were.
 struct Capped<T> {
@@ -28,18 +34,32 @@ impl<T> Capped<T> {
     fn push(&mut self, row: impl FnOnce() -> T) {
         if self.rows.len() < self.limit { self.rows.push(row()) } else { self.left += 1 }
     }
+
+    fn room(&self) -> usize {
+        self.limit - self.rows.len()
+    }
 }
 
 pub(crate) struct Log {
     calls: Capped<CallRow>,
     errors: Capped<ErrorRow>,
     lines: Capped<LogRow>,
+    /// Bytes of long messages in `errors`.
+    long: usize,
 }
 
 impl Default for Log {
     fn default() -> Self {
-        Self { calls: Capped::new(MAX_CALLS), errors: Capped::new(MAX_ERRORS), lines: Capped::new(MAX_LINES) }
+        let (calls, errors) = (Capped::new(MAX_CALLS), Capped::new(MAX_ERRORS));
+        Self { calls, errors, lines: Capped::new(MAX_LINES), long: 0 }
     }
+}
+
+/// An operation: its name, and the ID behind it.
+type Named<'a> = (&'a str, &'a NodeId);
+
+fn kind(error: &Error) -> &'static str {
+    if matches!(error, Error::Call(_)) { CALL } else { error.code() }
 }
 
 fn split_traceback(message: &str) -> (String, Option<String>) {
@@ -64,17 +84,9 @@ fn error_row(job: &str, name: &str, kind: &str, text: &str) -> ErrorRow {
 }
 
 impl Log {
-    /// Note the units of a stage. `ids` names the rows that its calls got.
-    pub fn stage(
-        &mut self,
-        job: &str,
-        name: &str,
-        op: &OpNode,
-        runs: &[UnitRun],
-        ids: Option<&RowIds>,
-    ) -> Result<()> {
+    /// Note the units of a stage and what they printed.
+    pub fn stage(&mut self, job: &str, name: &str, op: &OpNode, runs: &[UnitRun]) {
         for run in runs {
-            let id = call_id(job, &op.id.0, run.partition);
             let (status, rows_out) = match &run.outcome {
                 Ok(receipt) if receipt.details.failures.is_empty() => ("succeeded", Some(receipt.rows)),
                 Ok(receipt) => ("partial", Some(receipt.rows)),
@@ -82,7 +94,7 @@ impl Log {
             };
             // Executors do not measure the rest.
             self.calls.push(|| CallRow {
-                id: id.clone(),
+                id: call_id(job, &op.id.0, run.partition),
                 job: job.into(),
                 op: name.into(),
                 op_hash: op.op_hash.clone(),
@@ -96,25 +108,7 @@ impl Log {
                 wait_s: run.wait_s,
                 ..CallRow::default()
             });
-            let of_call = |row| ErrorRow { call: Some(id.clone()), attempts: u64::from(run.attempt), ..row };
-            match &run.outcome {
-                Err(error) => {
-                    self.errors.push(|| of_call(error_row(job, name, error.code(), &error.to_string())))
-                }
-                Ok(receipt) => {
-                    let failures = &receipt.details.failures;
-                    let room = failures.len().min(self.errors.limit - self.errors.rows.len());
-                    let rows: Vec<_> = failures[..room].iter().map(|(row, _)| *row).collect();
-                    let mut names = ids.map(|ids| ids.names(&rows)).transpose()?.into_iter().flatten();
-                    for (_, text) in failures {
-                        self.errors.push(|| ErrorRow {
-                            _id: names.next(),
-                            ..of_call(error_row(job, name, "Call", text))
-                        });
-                    }
-                }
-            }
-            for line in run.outcome.iter().flat_map(|receipt| &receipt.details.logs) {
+            for line in &run.logs {
                 self.lines.push(|| LogRow {
                     job: job.into(),
                     op: name.into(),
@@ -126,12 +120,91 @@ impl Log {
                 });
             }
         }
+    }
+
+    fn error(&mut self, row: ErrorRow) {
+        let bytes = row.message.len() + row.traceback.as_ref().map_or(0, String::len);
+        let long = if bytes > SHORT_TEXT { bytes } else { 0 };
+        if self.long > LONG_TEXTS {
+            self.errors.left += 1;
+        } else if self.long + long > LONG_TEXTS {
+            let start = row.message.floor_char_boundary(SHORT_TEXT);
+            let start = &row.message[..start];
+            let message = format!("failed assignment diagnostics exceed run limit: {start}");
+            self.errors.push(|| ErrorRow { error_type: "Runtime".into(), message, traceback: None, ..row });
+        } else {
+            self.errors.push(|| row);
+        }
+        self.long += long;
+    }
+
+    /// Note every call without a result. `ids` names the rows that the calls got.
+    pub fn gaps(
+        &mut self,
+        job: &str,
+        (name, id): Named<'_>,
+        gaps: &Gaps,
+        runs: &[UnitRun],
+        ids: Option<&RowIds>,
+    ) -> Result<()> {
+        let listed = gaps.rows.len().min(self.errors.room());
+        self.errors.left += (gaps.rows.len() - listed) as u64;
+        let mut names = ids.map(|ids| ids.names(&gaps.rows[..listed])).transpose()?.into_iter().flatten();
+        let mut tried = Map::new();
+        for run in runs {
+            match &run.outcome {
+                Ok(receipt) => {
+                    tried.extend(receipt.details.failures.iter().map(|(row, _)| (*row, (run, CALL))));
+                }
+                Err(error) => {
+                    let rows = run.rows.clone().unwrap_or_default();
+                    let lost = gaps.rows[..listed].iter().filter(|row| rows.contains(row));
+                    tried.extend(lost.map(|row| (*row, (run, kind(error)))));
+                }
+            }
+        }
+        for (row, text) in gaps.rows[..listed].iter().zip(&gaps.messages) {
+            let (run, kind) = tried.get(row).map_or((None, CALL), |(run, kind)| (Some(run), *kind));
+            self.error(ErrorRow {
+                _id: names.next(),
+                call: run.map(|run| call_id(job, &id.0, run.partition)),
+                attempts: run.map_or(1, |run| u64::from(run.attempt)),
+                ..error_row(job, name, kind, text)
+            });
+        }
         Ok(())
+    }
+
+    /// Note the units that failed as a whole. Returns whether there was one.
+    pub fn lost(&mut self, job: &str, (name, id): Named<'_>, runs: &[UnitRun]) -> bool {
+        let mut found = false;
+        for run in runs {
+            let Err(error) = &run.outcome else { continue };
+            found = true;
+            self.error(ErrorRow {
+                call: Some(call_id(job, &id.0, run.partition)),
+                attempts: u64::from(run.attempt),
+                ..error_row(job, name, kind(error), &error.to_string())
+            });
+        }
+        found
+    }
+
+    /// Note failures of an earlier run that this one leaves alone. Without `ids`, the whole operation failed.
+    pub fn skipped(&mut self, job: &str, name: &str, gaps: &Gaps, ids: &[String]) {
+        let kind = if gaps.fatal { "Runtime" } else { CALL };
+        if gaps.rows.is_empty() {
+            self.error(error_row(job, name, kind, &gaps.message));
+        }
+        let mut ids = ids.iter().cloned();
+        for text in &gaps.messages {
+            self.error(ErrorRow { _id: ids.next(), ..error_row(job, name, kind, text) });
+        }
     }
 
     /// Note a failure that belongs to no unit.
     pub fn failure(&mut self, job: &str, name: &str, error: &Error) {
-        self.errors.push(|| error_row(job, name, error.code(), &error.to_string()));
+        self.error(error_row(job, name, kind(error), &error.to_string()));
     }
 
     /// The tables that have rows.
@@ -177,5 +250,23 @@ mod tests {
         let tables = log.tables("main", JobRow { id: "job".into(), ..JobRow::default() }).unwrap();
         let rows: Vec<_> = tables.iter().map(|(name, table)| (*name, table.batches[0].num_rows())).collect();
         assert_eq!(rows, [("jobs", 1), ("errors", 2), ("logs", 1)]);
+    }
+
+    #[test]
+    fn long_messages_share_a_limit_and_short_ones_do_not() {
+        let mut log = Log::default();
+        for text in ["a", "b", "c"] {
+            log.failure("job", "op", &Error::Call(text.repeat(30_000)));
+        }
+        (0..1000).for_each(|_| log.failure("job", "op", &Error::Call("short".repeat(200))));
+        let kinds: Vec<_> = log.errors.rows.iter().map(|row| row.error_type.as_str()).collect();
+        assert_eq!(kinds, [CALL, CALL, "Runtime"]);
+        assert!(
+            log.errors.rows[2].message.starts_with("failed assignment diagnostics exceed run limit: ccc")
+        );
+        assert_eq!(log.errors.left, 1000, "nothing is listed behind the note");
+        let mut short = Log::default();
+        (0..1000).for_each(|_| short.failure("job", "op", &Error::Call("short".repeat(200))));
+        assert_eq!(short.errors.rows.len(), 1000);
     }
 }

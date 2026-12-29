@@ -6,7 +6,7 @@ use arrow_array::RecordBatch;
 use tl_columns::{concat_pages, literal_pages};
 use tl_core::{Map, Result, digest, invalid};
 use tl_exec::{Destination, Join, Lag, PortReceipt, Read, Streams, UnitRef, ValueIndex};
-use tl_graph::{InputSpec, OpKind, OpNode, Schema, SlotKey};
+use tl_graph::{Delivery, InputSpec, OpKind, OpNode, Schema, SlotKey};
 use tl_run::ArtifactId;
 use tl_types::{TargetKey, WorkUnit, WorkVolume};
 use tokio::sync::{Mutex, mpsc};
@@ -88,6 +88,29 @@ pub(super) fn extent_columns(spec: &StageSpec) -> Option<(usize, Vec<usize>)> {
     Some((table.schema.len(), source::stored_columns(&columns).to_vec()))
 }
 
+/// Positions of the wanted rows in what is read of a table. `selection` counts the driving rows.
+fn positions(table: Option<&InputTable>, selection: Option<&Arc<[u64]>>) -> Result<Option<Arc<[u64]>>> {
+    let picked = table.and_then(|table| Some((table.picked.as_ref()?, table.first_row()?)));
+    let Some((picked, first)) = picked else { return Ok(selection.cloned()) };
+    let rows = picked.iter().cloned().flatten().map(|row| row.checked_sub(first));
+    let mut rows = rows.collect::<Option<Vec<_>>>();
+    if let Some(selection) = selection {
+        rows = rows.and_then(|rows| selection.iter().map(|row| rows.get(*row as usize).copied()).collect());
+    }
+    rows.map(|rows| Some(rows.into())).ok_or_else(|| invalid("a picked row lies outside of the input"))
+}
+
+/// The part of a table that a sample of its latest row needs. An empty table stays as it is, and fails the call.
+fn latest(table: &InputTable) -> InputTable {
+    let mut last = table.clone();
+    if let InputSource::Table { root, rows, .. } = &mut last.source {
+        let end = rows.as_ref().map_or(root.rows, |rows| rows.end);
+        let start = rows.as_ref().map_or(0, |rows| rows.start);
+        *rows = Some(end.saturating_sub(1).max(start)..end);
+    }
+    last
+}
+
 /// What a stage reads apart from its own tables.
 pub(super) struct Given {
     pub upstream: Option<Upstream>,
@@ -154,7 +177,8 @@ impl<'a> Inputs<'a> {
                 }
                 (None, _) => return Err(invalid(format!("no input for {target:?}"))),
             };
-            let lane = Lane::new(slots, pages, selection.clone().map(Selection::new));
+            let rows = positions(spec.inputs.get(&target), selection.as_ref())?;
+            let lane = Lane::new(slots, pages, rows.map(Selection::new));
             for name in names {
                 inputs.routes.insert(name, Route::Lane(lane.clone()));
             }
@@ -258,8 +282,16 @@ impl Streams for Inputs<'_> {
                 let target = TargetKey::from(input.target());
                 let table = self.tables.get(&target);
                 let table = table.ok_or_else(|| invalid(format!("no input for {target:?}")))?;
+                let delivery = self.op.input_delivery(slot);
+                let sample = (delivery == Some(Delivery::Latest)).then(|| latest(table));
+                let table = sample.as_ref().unwrap_or(table);
                 let pages = self.table(table, input.column.into_iter().collect(), false).await?;
                 let (slot, part) = (slot.clone(), input.column.map_or(Part::Count, |_| Part::Column(0)));
+                let paired = matches!(delivery, Some(Delivery::Row | Delivery::Batch));
+                if let Some(rows) = positions(paired.then_some(table), None)? {
+                    let lane = Lane::new(vec![(slot.clone(), part)], pages, Some(Selection::new(rows)));
+                    return Ok(lane.stream(slot));
+                }
                 Ok(pages.map(move |page| slot_page(&slot, part, &page?)).boxed())
             }
         }

@@ -27,7 +27,7 @@ impl Journal {
         }
         let mut states = turn.split(|byte| *byte == b'\n');
         let initial = states.next().unwrap_or_default();
-        let known = self.last().or(self.supplied.as_deref()).is_none_or(|last| last == initial);
+        let known = self.current().is_none_or(|last| last == initial);
         // The rows inside a vector record no state, so only the last line must have one.
         let states: Vec<_> = states.collect();
         let complete = states.len() as u64 == scopes && states.last().is_none_or(|state| !state.is_empty());
@@ -53,6 +53,11 @@ impl Journal {
     /// The state after the last recorded transition, or the initial one.
     pub fn last(&self) -> Option<&[u8]> {
         (!self.data.is_empty()).then(|| &self.data[self.last..])
+    }
+
+    /// The state that the next turn starts from, if it is known.
+    pub fn current(&self) -> Option<&[u8]> {
+        self.last().or(self.supplied.as_deref())
     }
 
     pub fn into_bytes(self) -> Vec<u8> {

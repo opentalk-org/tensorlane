@@ -1,22 +1,21 @@
 //! Lazy scans: manifest entries first, then windows of chunks read and decoded ahead of the consumer.
-use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use arrow_array::{Array, ArrayRef, StructArray, cast::AsArray};
-use arrow_select::concat::concat;
+use arrow_array::ArrayRef;
 use bytes::Bytes;
 use futures_core::Stream;
 use futures_util::future::try_join_all;
 use futures_util::{StreamExt, TryStreamExt, stream};
-use tl_columns::{common_layout, count_batch, decode_column, describe_blobs, project_batch, take_rows};
-use tl_core::{Error, Result, invalid, runtime};
+use tl_columns::{count_batch, decode_column, project_batch, take_rows};
+use tl_core::{Result, invalid, runtime};
 use tl_graph::PersistMode;
 use tl_storage::{SlabTier, Storage};
 use tl_types::{OverlaySlice, TableRoot};
 
 use crate::blocks::BLOCK_ROWS;
 use crate::filter::Predicate;
+use crate::layers::patched;
 use crate::manifest::entry::{ColBlock, Header, RowBlock, block_key, block_number, decode};
 use crate::manifest::visible::{live, positions};
 use crate::manifest::{Index, Manifest, Scans};
@@ -238,94 +237,11 @@ async fn assemble(unit: Unit, chunks: Vec<Bytes>, patches: Vec<Bytes>) -> Result
         if base.len() as u64 != rows {
             return Err(runtime("a column chunk has the wrong number of rows"));
         }
-        let whole = patched(entry, base, &slices)?;
+        let whole = patched(entry.tag, base, &slices)?;
         out.push(match &live {
             Some(live) => take_rows(&whole, live.get(keep.clone()).ok_or_else(torn)?)?,
             None => whole.slice(keep.start, keep.len()),
         });
     }
     Ok((keep.len() as u64, out))
-}
-
-/// Column name of a chunk inside overlay replacements.
-pub(crate) fn tag_name(tag: u64) -> String {
-    format!("{tag:016x}")
-}
-
-/// Lay overlay slices over a chunk in order. A slice without a replacement shows the base again.
-fn patched(
-    entry: &ColBlock,
-    base: ArrayRef,
-    slices: &[(&OverlaySlice, Option<ArrayRef>)],
-) -> Result<ArrayRef> {
-    let name = tag_name(entry.tag);
-    let mut layers: Vec<(&OverlaySlice, Option<ArrayRef>)> = Vec::new();
-    for (slice, patch) in slices {
-        let Some(patch) = patch else {
-            layers.push((slice, None));
-            continue;
-        };
-        if slice.columns.contains(&entry.tag) {
-            let values = patch.as_struct_opt().and_then(|patch| patch.column_by_name(&name));
-            let values = values.ok_or_else(|| runtime("an overlay chunk lacks a column of its slice"))?;
-            layers.push((slice, Some(values.clone())));
-        }
-    }
-    let values = || layers.iter().filter_map(|(_, values)| values.as_ref());
-    if values().next().is_none() {
-        return Ok(base);
-    }
-    let layout = values().fold(base.data_type().clone(), |a, b| common_layout(&a, b.data_type()));
-    let base = aligned(&base, &layout)?;
-    for values in layers.iter_mut().filter_map(|(_, values)| values.as_mut()) {
-        *values = aligned(values, &layout)?;
-    }
-    // The layer that owns each row, where 0 is the base.
-    let mut owner = vec![0; base.len()];
-    let mut starts = HashMap::new();
-    for (i, (slice, values)) in layers.iter().enumerate() {
-        let (start, end) = (slice.start_row as usize, (slice.start_row + slice.len) as usize);
-        let rows = owner.get_mut(start..end).ok_or_else(|| runtime("an overlay is longer than its block"))?;
-        rows.fill(if values.is_some() { i + 1 } else { 0 });
-        starts.insert(i + 1, start);
-    }
-    let mut pieces = Vec::new();
-    let mut at = 0;
-    for run in owner.chunk_by(|a, b| a == b) {
-        let piece = match layers.get(run[0].wrapping_sub(1)) {
-            Some((_, Some(values))) => {
-                let start = at - starts[&run[0]];
-                if start + run.len() > values.len() {
-                    return Err(runtime("an overlay chunk has too few rows"));
-                }
-                values.slice(start, run.len())
-            }
-            _ => base.slice(at, run.len()),
-        };
-        pieces.push(piece);
-        at += run.len();
-    }
-    let pieces: Vec<&dyn Array> = pieces.iter().map(|piece| &**piece).collect();
-    concat(&pieces).map_err(|e| Error::Schema(e.to_string()))
-}
-
-/// The same values in another layout, such as a timestamp that names its zone.
-fn aligned(array: &ArrayRef, layout: &arrow_schema::DataType) -> Result<ArrayRef> {
-    if array.data_type() == layout {
-        return Ok(array.clone());
-    }
-    let inline = |_, _: &[u8]| Err(Error::Schema("an overlay mixes inline and stored blobs".into()));
-    describe_blobs(array, layout, &mut { inline })
-}
-
-/// The struct stored for an overlay slice.
-pub(crate) fn patch(columns: Vec<(u64, ArrayRef)>) -> Result<ArrayRef> {
-    let fields = columns.into_iter().map(|(tag, array)| {
-        (Arc::new(arrow_schema::Field::new(tag_name(tag), array.data_type().clone(), true)), array)
-    });
-    let fields: Vec<_> = fields.collect();
-    if fields.is_empty() {
-        return Err(invalid("an overlay needs at least one column"));
-    }
-    Ok(Arc::new(StructArray::from(fields)))
 }

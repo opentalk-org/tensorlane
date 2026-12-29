@@ -13,18 +13,27 @@ use super::stream::{Broken, Reader, SendStream, Wire, lost};
 use super::tls::{PeerIdentity, Tls};
 
 /// A relay endpoint. Dropping it closes its connections.
-pub struct Relay(JoinHandle<()>);
+pub struct Relay {
+    tls: Arc<Tls>,
+    task: JoinHandle<()>,
+}
 
 impl Relay {
     pub fn start(listener: PeerListener, identity: PeerIdentity) -> Result<Self> {
         let tls = Arc::new(Tls::new(identity)?);
-        Ok(Self(tokio::spawn(listen(tls, listener.tcp, None, Arc::new(Waiting::default())))))
+        let task = tokio::spawn(listen(tls.clone(), listener.tcp, None, Arc::new(Waiting::default())));
+        Ok(Self { tls, task })
+    }
+
+    /// Use another certificate of the same peer from now on.
+    pub fn renew(&self, identity: &PeerIdentity) -> Result<()> {
+        self.tls.renew(identity)
     }
 }
 
 impl Drop for Relay {
     fn drop(&mut self) {
-        self.0.abort();
+        self.task.abort();
     }
 }
 

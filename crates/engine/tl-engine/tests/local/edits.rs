@@ -3,12 +3,16 @@ use std::sync::Arc;
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use tl_api::Volume;
-use tl_engine::Engine;
+use tl_core::{Error, Map};
+use tl_engine::{EditSource, Engine};
 use tl_graph::Compilation;
-use tl_tables::EditOp;
+use tl_refs::RefKeys;
+use tl_run::{Caller, Once};
+use tl_tables::{EditOp, decode_cbor, encode_cbor};
 use tl_types::RunStatus;
 
-use crate::rig::{Rig, caller, compile, target};
+use crate::rig::{Rig, caller, compile, editable, integers, numbers, target};
+use crate::worker::Calls;
 
 const BLOCK: i64 = 65_536;
 const KEYED: &str = "external numbers: { key id: str, x: int }
@@ -26,7 +30,7 @@ fn people(rows: impl IntoIterator<Item = (i64, i64)>) -> RecordBatch {
 }
 
 async fn edit(rig: &Rig, source: &Compilation, op: EditOp) {
-    rig.engine.edit(&caller(), "main", &target(source, "numbers"), &[op]).await.unwrap();
+    rig.engine.edit(&caller(), "main", &editable(source, "numbers"), &[op]).await.unwrap();
 }
 
 /// Arguments that each function saw in a run.
@@ -127,4 +131,67 @@ async fn rows_keep_their_id_and_origin_after_others_are_gone() {
         jobs.iter().all(|job| [&first.run_id, &second.run_id].contains(&job)) && !jobs.is_empty(),
         "{jobs:?}"
     );
+}
+
+/// A caller whose edit may be sent again.
+fn repeatable(key: &str, body: &str) -> Caller {
+    Caller { once: Some(Once::new("tester", key, "Edit", body.as_bytes())), ..caller() }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_edit_of_a_source_creates_its_table() {
+    let rig = Rig::new();
+    let source = compile(&rig.engine, KEYED);
+    let numbers = editable(&source, "numbers");
+    let append = |rows: &[i64]| [EditOp::Append(people(rows.iter().map(|i| (*i, *i))))];
+    let elsewhere = editable(&compile(&rig.engine, &format!("{KEYED}let more = [1]\n")), "numbers");
+    assert_eq!(elsewhere, numbers);
+    // Two at once: one creates the table, and the other adds to it.
+    let (one, two) = (append(&[1]), append(&[2]));
+    let caller = caller();
+    let both = tokio::join!(
+        rig.engine.edit(&caller, "main", &numbers, &one),
+        rig.engine.edit(&caller, "main", &numbers, &two)
+    );
+    assert_ne!(both.0.unwrap(), both.1.unwrap());
+    let rows = "SELECT x FROM \"a.tlane:numbers\" ORDER BY x";
+    assert_eq!(rig.ints(rows).await, [1, 2]);
+    // An edit without rows leaves a table too.
+    rig.engine.edit(&caller, "other", &numbers, &[]).await.unwrap();
+    assert_eq!(rig.engine.tables(&caller, "other").await.unwrap()["a.tlane:numbers"], numbers.target);
+    let outcome = rig.run(&source).await;
+    assert_eq!((outcome.status, sum(&rig, "a").await), (RunStatus::Succeeded, 6));
+    assert!(EditSource::find(&source.names, "a.tlane:a").is_err());
+    assert!(EditSource::find(&source.names, "a.tlane:missing").is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeated_edit_happens_once_on_every_replica_and_after_a_restart() {
+    let rig = Rig::new();
+    let source = compile(&rig.engine, "external numbers: { x: int }\nlet a = double(numbers.x)\n");
+    rig.run(&source).await;
+    let numbers_of = target(&source, "numbers");
+    let append = [EditOp::Append(numbers([1]))];
+    let send = async |rig: &Rig, caller: Caller| {
+        rig.engine.edit(&caller, "main", &integers(&numbers_of), &append).await
+    };
+    let first = send(&rig, repeatable("k", "a")).await.unwrap();
+    rig.append(&numbers_of, [2]).await;
+
+    let other = Rig::reopen(rig.dir.clone(), Calls::usual(), |builder| builder);
+    assert_eq!(send(&other, repeatable("k", "a")).await.as_ref(), Ok(&first));
+    assert!(matches!(send(&other, repeatable("k", "b")).await, Err(Error::Definition(_))));
+    // The answer got lost before its record was complete. The branch still has the commit.
+    let (refs, once) = (rig.engine.stores().refs(), repeatable("k", "a").once.unwrap());
+    let key = RefKeys::control(&format!("once/e-{}", once.id));
+    let state = refs.get(&key).await.unwrap();
+    let mut record: Map<String, serde_json::Value> = decode_cbor(state.body.as_ref().unwrap()).unwrap();
+    record.insert("done".into(), serde_json::Value::Null);
+    let body = encode_cbor(&record).unwrap();
+    assert!(refs.cas(&key, state.token.as_ref(), Some(body.into())).await.unwrap());
+    assert_eq!(send(&other, repeatable("k", "a")).await, Ok(first));
+
+    let both = tokio::join!(send(&rig, repeatable("c", "")), send(&other, repeatable("c", "")));
+    assert_eq!(both.0.unwrap(), both.1.unwrap(), "two replicas that get one request make one edit");
+    assert_eq!(rig.ints("SELECT x FROM \"a.tlane:numbers\" ORDER BY x").await, [1, 1, 2]);
 }

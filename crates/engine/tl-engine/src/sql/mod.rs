@@ -1,28 +1,32 @@
 //! SQL over the tables of any version, and over what the store knows about itself.
 mod history;
 mod labels;
+mod records;
 mod relation;
 mod schema;
 mod system;
 
+use arrow_array::RecordBatch;
+use futures_util::{StreamExt, stream};
 use tl_api::{Permission, Query};
 use tl_core::{Error, Hash, Map, Result, digest, invalid};
 use tl_graph::{Field, NodeId, ROW_COLUMNS};
 use tl_run::{Caller, CommitId};
 use tl_sql::{Batches, CatalogView, InputSchema, PreparedQuery, Scan};
-use tl_tables::{BatchStream, Tables};
+use tl_tables::BatchStream;
 use tl_types::{Commit, RowSource, TargetKey};
 
 use crate::access;
 use crate::engine::LocalEngine;
-use crate::plan::Resolved;
+use crate::plan::{Resolved, is_commit_id};
 
-pub(crate) use history::status_name;
+pub(crate) use history::{made, status_name, status_of};
 pub use labels::RowLabels;
 pub(crate) use labels::{Labelled, RowIds, Wanted, call_id, identity, lineage};
-pub(crate) use relation::{Relation, StoredView, VIEWS, View, views_table};
+pub(crate) use records::JobRecord;
+pub(crate) use relation::{Relation, StoredView, VIEWS, View, names_column, views_table};
 pub(crate) use schema::{CallRow, ErrorRow, JobRow, LogRow, SystemRow, Time, schema};
-pub(crate) use system::known;
+pub(crate) use system::{decode, known};
 
 const EMPTY: &str = "empty";
 
@@ -37,6 +41,12 @@ struct Snapshot {
     views: Map<String, View>,
 }
 
+impl Snapshot {
+    fn tip(&self) -> Option<(CommitId, Commit)> {
+        Some((self.id.clone()?, self.commit.clone()))
+    }
+}
+
 fn unknown(name: &str, commit: &Commit) -> Error {
     let dropped = |target: &TargetKey| commit.auto_drops.iter().any(|drop| drop.node == target.node);
     if commit.names.get(name).is_some_and(dropped) {
@@ -47,28 +57,64 @@ fn unknown(name: &str, commit: &Commit) -> Error {
     Error::NotFound(format!("no table {name} here"))
 }
 
+/// The rows of a query in at least one page, so that a result without rows still tells its columns.
+fn pages(rows: Batches) -> BatchStream {
+    let empty = RecordBatch::new_empty(rows.schema().clone());
+    Box::pin(stream::unfold((rows, Some(empty)), |(mut rows, empty)| async move {
+        let page = rows.next().await.or_else(|| empty.map(Ok))?;
+        Some((page, (rows, None)))
+    }))
+}
+
+/// The branch and the commit of `<branch>@<commit ID>`.
+fn pin(version: &str) -> Option<(&str, &str)> {
+    version.rsplit_once('@').filter(|(branch, id)| !branch.is_empty() && is_commit_id(id))
+}
+
 impl LocalEngine {
-    /// Run a query of a user. Names without a qualifier belong to `branch`.
-    pub(crate) async fn sql(&self, caller: &Caller, branch: &str, query: &Query) -> Result<BatchStream> {
+    /// Run a query of a user. Names without a qualifier belong to `version`: a branch, a commit ID, or
+    /// `<branch>@<commit ID>` for a commit that the name of the branch means too.
+    pub(crate) async fn sql(&self, caller: &Caller, version: &str, query: &Query) -> Result<BatchStream> {
         let access = access::enter(&self.config().store_id, caller, Permission::Read)?;
-        access.branch(branch)?;
+        let pin = pin(version);
+        if pin.is_some() {
+            // The commit may belong to any branch, so a pattern that matches this one does not allow it.
+            if caller.scope.branches.as_ref().is_some_and(|allowed| !allowed.contains(version)) {
+                return Err(Error::PermissionDenied(format!("this token does not allow version {version}")));
+            }
+        } else {
+            access.branch(version)?;
+        }
         let query = PreparedQuery::parse(query)?;
         for (qualifier, name) in query.tables() {
-            if let Some(qualifier) = qualifier {
-                access.branch(qualifier)?;
+            if let Some(name) =
+                qualifier.filter(|name| pin.is_none_or(|(branch, id)| ![branch, id].contains(name)))
+            {
+                access.branch(name)?;
             }
             match schema(name) {
                 Some(_) => access.reads_all()?,
                 None => access.table(name)?,
             };
         }
-        let (id, _) = self.stores().tables().resolve_head(branch).await?;
-        let commit = match &id {
-            Some(id) => self.commit(id).await?,
-            None => Commit::default(),
+        let heads_only = access.heads_only();
+        let found = match pin {
+            // A caller that may read exactly this commit has named it above.
+            Some((_, id)) => self.resolve(id).await,
+            None => self.resolve_for(&access, version).await,
         };
-        let tip = Snapshot { branch: Some(branch.to_owned()), id, commit, views: Map::new() };
-        Ok(Box::pin(self.answer(query, tip, None).await?))
+        let tip = match found {
+            Ok(Resolved { id, commit, branch }) => {
+                Snapshot { branch, id: Some(id), commit, views: Map::new() }
+            }
+            // A branch that nobody has written yet.
+            Err(Error::NotFound(_)) if pin.is_none() && !is_commit_id(version) => {
+                Snapshot { branch: Some(version.to_owned()), ..Snapshot::default() }
+            }
+            Err(error) => return Err(error),
+        };
+        let names = pin.map(|(branch, id)| [branch, id]);
+        Ok(pages(self.answer(query, tip, names.as_ref().map_or(&[], |names| names), heads_only).await?))
     }
 
     /// Run a query of the engine itself over one version, which `branch` names too.
@@ -81,7 +127,7 @@ impl LocalEngine {
     ) -> Result<BatchStream> {
         let query = PreparedQuery::parse(&Query { statement: sql, parameters: Default::default() })?;
         let version = Snapshot { id: Some(id.clone()), commit: commit.clone(), ..Snapshot::default() };
-        Ok(Box::pin(self.answer(query, version, Some(branch)).await?))
+        Ok(Box::pin(self.answer(query, version, &[branch], false).await?))
     }
 
     /// Columns and rows of a query over one version, of which it can name nothing but tables.
@@ -91,29 +137,37 @@ impl LocalEngine {
         (id, commit): (CommitId, Commit),
     ) -> Result<(tl_graph::Schema, Batches)> {
         let version = Snapshot { id: Some(id), commit, ..Snapshot::default() };
-        let rows = self.answer(query, version, None).await?;
+        let rows = self.answer(query, version, &[], false).await?;
         Ok((tl_sql::logical_schema(rows.schema())?, rows))
     }
 
+    /// The qualifiers `names` mean the first version. With `heads_only`, any other one means a branch and never
+    /// a tag of the same name.
     async fn answer(
         &self,
         query: PreparedQuery,
         mut first: Snapshot,
-        alias: Option<&str>,
+        names: &[&str],
+        heads_only: bool,
     ) -> Result<Batches> {
         first.views = self.views(&first.commit).await?;
         let mut snapshots = Map::from([(None::<String>, first.clone())]);
-        snapshots.extend(alias.map(|alias| (Some(alias.to_owned()), first)));
+        snapshots.extend(names.iter().map(|name| (Some((*name).to_owned()), first.clone())));
         let mut relations = Map::new();
         let mut catalogs = Map::<Option<String>, CatalogView>::new();
         for (qualifier, name) in query.tables() {
             let qualifier = qualifier.map(str::to_owned);
             if let Some(reference) = qualifier.as_ref().filter(|_| !snapshots.contains_key(&qualifier)) {
-                let Resolved { id, commit, branch } = self.resolve(reference).await?;
+                let found = match heads_only {
+                    true => self.resolve_head(reference).await,
+                    false => self.resolve(reference).await,
+                };
+                let Resolved { id, commit, branch } = found?;
                 let views = self.views(&commit).await?;
                 snapshots.insert(qualifier.clone(), Snapshot { branch, id: Some(id), commit, views });
             }
-            let snapshot = &snapshots[&qualifier];
+            let missing = || tl_core::runtime("a version of the query was not read");
+            let snapshot = snapshots.get(&qualifier).ok_or_else(missing)?;
             let key = digest("sql-input-v1", [qualifier.as_deref().unwrap_or_default(), "\0", name]);
             let (relation, fields) = self.relation(snapshot, name, (&query, &key)).await?;
             relations.insert(key.clone(), relation);
@@ -129,7 +183,7 @@ impl LocalEngine {
             Some(relation) => relation.read(scan.projection.to_vec()),
             None => {
                 let error = invalid("a query reads a table that it did not name");
-                Box::pin(futures_util::stream::iter([Err(error)])) as BatchStream
+                Box::pin(stream::iter([Err(error)])) as BatchStream
             }
         };
         let catalogs: Vec<_> = catalogs.into_values().collect();
@@ -164,7 +218,8 @@ impl LocalEngine {
     /// Where the rows of a table of a commit come from.
     async fn labels(&self, commit: &Commit, target: &TargetKey, wanted: Wanted) -> Result<RowLabels> {
         let meta = self.meta(commit).await?;
-        let root = &commit.tables[target];
+        let gone = || Error::NotFound(format!("this version has no rows of {}", target.node));
+        let root = commit.tables.get(target).ok_or_else(gone)?;
         let computed = meta.computed.contains(&target.node);
         let labelled = Labelled {
             root,
@@ -178,9 +233,10 @@ impl LocalEngine {
             node: meta.nodes.get(&target.node),
         };
         let name = |node: &NodeId| {
-            // A name with a dot is that of a column.
-            let table = |name: &str| !name.rsplit(':').next().is_some_and(|name| name.contains('.'));
-            let mut names = commit.names.iter().filter(|(name, known)| known.node == *node && table(name));
+            let mut names = commit
+                .names
+                .iter()
+                .filter(|(name, known)| known.node == *node && !names_column(commit, name));
             names.next().map(|(name, _)| name.clone())
         };
         labelled.labels(&self.tables_of(commit), wanted, name).await

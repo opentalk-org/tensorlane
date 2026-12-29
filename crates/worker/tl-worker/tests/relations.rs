@@ -111,3 +111,23 @@ async fn rows_of_a_join_cannot_be_selected() {
     let error = soon(fixture.worker.execute_unit(some)).await.unwrap_err();
     assert!(error.to_string().contains("one input"), "{error}");
 }
+
+#[tokio::test]
+async fn an_aligned_query_computes_only_the_selected_rows() {
+    let fixture = fixture(config());
+    let root = write(&fixture.store, 100..120).await;
+    fixture.stages.add("twice", move || {
+        let mut op = sql("twice", "SELECT value * 2 AS value FROM \"$in0\"", false, "value");
+        let OpKind::Sql(spec) = &mut op.kind else { unreachable!() };
+        spec.aligned = true;
+        let mut spec = by_row(op, 6);
+        spec.inputs.insert(target("numbers"), table(&root, 4..10));
+        spec
+    });
+    let mut some = unit("run", "twice", PersistMode::Stored);
+    some.selected_parents = Some(vec![5, 8]);
+    let receipt = soon(fixture.worker.execute_unit(some)).await.unwrap();
+    assert_eq!(fixture.read(&receipt).await, [210, 216]);
+    let rows: Vec<_> = receipt.parent_offsets.iter().map(|o| (o.parent_row, o.child_len)).collect();
+    assert_eq!(rows, [(5, 1), (8, 1)]);
+}

@@ -1,29 +1,20 @@
 //! Continuing a failed run: its complete results stay, and only what failed or never ran is computed.
-use arrow_array::Array;
-use arrow_array::cast::AsArray;
-use futures_util::TryStreamExt;
 use tl_api::Permission;
-use tl_core::{Error, Map, Result, Set, invalid, runtime};
-use tl_graph::{Compilation, NodeId};
+use tl_core::{Error, Map, Result, Set, invalid};
+use tl_graph::{Compilation, NodeId, OpNode};
 use tl_plan::{FailedAssignment, SavedRows};
 use tl_refs::RefKeys;
 use tl_run::GitRun;
 use tl_tables::{Tables, decode_cbor};
-use tl_types::{Commit, FailedRunRecord, Gaps, NodeState, RowOrigin, TargetKey};
+use tl_types::{Emitted, FailedRunRecord, Gaps, NodeState, RowOrigin};
 
 use super::{Request, Run};
 use crate::engine::LocalEngine;
 use crate::plan::{Prepared, Retry, label};
 use crate::publish::same_stores;
-use crate::rows::scan;
-use crate::sql::{RowIds, schema};
+use crate::refs::names;
+use crate::sql::RowIds;
 use crate::{RetryRequest, RunOutcome, access};
-
-/// Fields of the `jobs` row of the failed run that its retry repeats.
-struct Job {
-    targets: Vec<TargetKey>,
-    options: Map<String, String>,
-}
 
 /// What a failed operation left. `ids` names the rows that its calls got.
 fn failure(node: &NodeState, gaps: &Gaps, ids: Option<&RowIds>) -> Result<FailedAssignment> {
@@ -76,6 +67,9 @@ fn choose(retry: &mut Retry, filter: &str, compilation: &Compilation) -> Result<
     let (mut skipped, mut omitted) = (Set::new(), Map::new());
     for (id, failed) in &retry.spec.failed {
         let Some(ids) = selected.get(&names[id]) else {
+            if retry.saved.get(id).and_then(|node| node.gaps.as_ref()).is_some_and(|gaps| gaps.fatal) {
+                return Err(invalid(format!("{} broke the run, so a retry cannot leave it out", names[id])));
+            }
             skipped.insert(id.clone());
             continue;
         };
@@ -97,7 +91,8 @@ fn choose(retry: &mut Retry, filter: &str, compilation: &Compilation) -> Result<
 impl LocalEngine {
     pub(crate) async fn retry(&self, req: RetryRequest, compilation: &Compilation) -> Result<RunOutcome> {
         let access = access::enter(&self.config().store_id, &req.caller, Permission::Run)?;
-        access.branch(&req.branch)?;
+        access.writes(&req.branch)?;
+        names::id("run", &req.run_id)?;
         let state = self.stores().refs().get(&RefKeys::failed(&req.run_id)).await?;
         let body = state.body.ok_or_else(|| Error::NotFound(format!("no failed run {}", req.run_id)))?;
         let record: FailedRunRecord = decode_cbor(&body)?;
@@ -117,7 +112,9 @@ impl LocalEngine {
         for (id, node) in nodes {
             match &node.gaps {
                 None if node.is_stored() => drop(retry.accepted.insert(id, node)),
-                None => {}
+                None => {
+                    retry.unkept.extend(node.unkept.map(|unkept| (id, (node.op_hash, unkept))));
+                }
                 Some(gaps) => {
                     let ids = match &node.origin {
                         RowOrigin::Same(source) | RowOrigin::Each(source) if !gaps.whole => {
@@ -145,14 +142,16 @@ impl LocalEngine {
             }
             retry.spec.filter = Some(filter.clone());
         }
-        let job = self.job(&commit).await?;
+        let gone = || invalid("the failed run did not leave a description of itself");
+        let job = self.job_record(&commit).await?.ok_or_else(gone)?;
         let mut options = Map::from([("only_errors".to_owned(), req.only_errors.to_string())]);
         options.extend(req.filter.clone().map(|filter| ("filter".to_owned(), filter)));
         let request = Request {
             caller: req.caller,
             branch: req.branch,
+            secrets: req.secrets,
             targets: job.targets,
-            git: GitRun { run_id: String::new(), ..commit.git },
+            git: GitRun { run_id: req.new_run.unwrap_or_default(), ..commit.git },
             cache: job.options.get("cache").cloned(),
             expected: None,
             detach: false,
@@ -163,27 +162,18 @@ impl LocalEngine {
         };
         self.launch(request, compilation).await
     }
-
-    async fn job(&self, commit: &Commit) -> Result<Job> {
-        let gone = || invalid("the failed run did not leave a description of itself");
-        let fields = schema("jobs").unwrap_or_default();
-        let columns = ["targets", "options"];
-        let columns = columns.iter().filter_map(|name| fields.iter().position(|field| field.name == *name));
-        let root = commit.sys_tables.get("jobs").ok_or_else(gone)?;
-        let mut pages = scan(&self.tables_of(commit), root, &fields, Some(columns.collect())).await?;
-        let page = pages.try_next().await?.filter(|page| page.num_rows() == 1).ok_or_else(gone)?;
-        let text = |i: usize| {
-            let column = page.column(i).as_string_opt::<i32>().filter(|column| column.is_valid(0));
-            column.map(|column| column.value(0).to_owned()).ok_or_else(gone)
-        };
-        Ok(Job {
-            targets: serde_json::from_str(&text(0)?).map_err(runtime)?,
-            options: serde_json::from_str(&text(1)?).map_err(runtime)?,
-        })
-    }
 }
 
 impl Prepared {
+    /// A retry repeats calls. With other inputs they would be other ones.
+    pub(super) fn same_inputs(&self, retry: &Retry) -> Result<()> {
+        let Some(id) = self.plan.changed_since(&retry.spec) else { return Ok(()) };
+        let (name, run) = (self.label(id), &retry.spec.run_id);
+        Err(invalid(format!(
+            "the data or code behind {name} changed since run {run} failed, start a new run"
+        )))
+    }
+
     /// Let the workers evaluate a filter over the inputs of the failed operation.
     pub(super) fn bind_filter(&mut self, retry: &Retry) -> Result<()> {
         if retry.spec.filter.is_none() {
@@ -200,20 +190,45 @@ impl Run {
         let Some(retry) = &self.request.retry else { return };
         for id in &retry.spec.skipped {
             let Some(node) = retry.saved.get(id) else { continue };
-            let message = node.gaps.as_ref().map(|gaps| gaps.message.clone()).unwrap_or_default();
-            self.failed.insert(id.clone(), format!("{}: not selected: {message}", self.prepared.label(id)));
+            let Some(gaps) = &node.gaps else { continue };
+            let name = self.prepared.label(id);
+            let saved = retry.spec.failed.get(id).and_then(|failed| failed.saved.as_ref());
+            self.log.skipped(&self.id, &name, gaps, saved.map_or(&[], |saved| &saved.ids));
+            self.failed.insert(id.clone(), format!("{name}: not selected: {}", gaps.message));
             self.partial.insert(id.clone(), node.clone());
         }
     }
 
-    /// Rows that the failed run saved for this operation, if its code and inputs are still the same.
-    pub(super) fn saved(&self, id: &NodeId) -> Option<(&NodeState, Map<u64, String>)> {
-        let retry = self.request.retry.as_ref()?;
-        let node = retry.saved.get(id)?;
-        let gaps = node.gaps.as_ref().filter(|gaps| !gaps.whole)?;
+    /// What the failed run left of the only call of an operation, which this one has to repeat.
+    pub(super) fn emitted(&self, op: &OpNode) -> Emitted {
+        let node = self.request.retry.as_ref().and_then(|retry| retry.saved.get(&op.id));
+        let gaps = node.filter(|node| node.op_hash == op.op_hash).and_then(|node| node.gaps.as_ref());
+        let same = &self.prepared.plan.resolved().nodes[&op.id].snapshot_hash;
+        gaps.filter(|gaps| gaps.dependencies == *same)
+            .and_then(|gaps| gaps.emitted.clone())
+            .unwrap_or_default()
+    }
+
+    /// Rows that the failed run saved for this operation. Without the same code and inputs they are worth nothing,
+    /// and the calls that a filter leaves out cannot be told from the others any more.
+    pub(super) fn saved(&self, id: &NodeId) -> Result<Option<(&NodeState, Map<u64, String>)>> {
+        let Some(retry) = &self.request.retry else { return Ok(None) };
+        let Some(node) = retry.saved.get(id) else { return Ok(None) };
+        let Some(gaps) = node.gaps.as_ref().filter(|gaps| !gaps.whole) else { return Ok(None) };
         let plan = &self.prepared.plan;
-        let same = gaps.dependencies == plan.resolved().nodes.get(id)?.snapshot_hash
-            && node.op_hash == plan.graph().nodes.get(id)?.op_hash;
-        same.then(|| (node, retry.omitted.get(id).cloned().unwrap_or_default()))
+        let known = plan.resolved().nodes.get(id).zip(plan.graph().nodes.get(id));
+        let omitted = retry.omitted.get(id).cloned().unwrap_or_default();
+        if known.is_some_and(|(now, op)| gaps.dependencies == now.snapshot_hash && node.op_hash == op.op_hash)
+        {
+            return Ok(Some((node, omitted)));
+        }
+        if omitted.is_empty() && retry.spec.filter.is_none() {
+            return Ok(None);
+        }
+        Err(invalid(format!(
+            "the inputs of {} changed since run {} failed, so its filter fits none of the calls; retry without one",
+            self.prepared.label(id),
+            retry.spec.run_id
+        )))
     }
 }

@@ -7,6 +7,7 @@ use tl_types::{Commit, CommitMeta, NodeResult, NodeState, TargetKey};
 use super::Run;
 use crate::engine::{LocalEngine, now_ms};
 use crate::plan::{SCOPE, attach, key};
+use crate::publish::same_stores;
 use crate::sql::{VIEWS, View, views_table};
 
 /// A commit in memory, with the parts of it that are not stored yet.
@@ -62,12 +63,6 @@ impl LocalEngine {
 }
 
 impl Run {
-    /// Results that this run adds, as far as they are kept.
-    pub(super) fn additions(&self) -> impl Iterator<Item = (&NodeId, &NodeState)> {
-        let fresh = self.fresh.iter().filter_map(|id| Some((id, self.results.get(id)?)));
-        fresh.filter(|(_, node)| node.is_stored())
-    }
-
     pub(super) async fn compose(&self) -> Result<Composed> {
         let (head, plan) = (&self.prepared.head, &self.prepared.plan);
         let mut commit = Commit {
@@ -105,6 +100,7 @@ impl Run {
                 commit.tables.insert(target, root.clone());
             }
         }
+        self.show_pinned(&mut commit, &mut meta);
         let known = self.engine.stored_views(&head.commit).await?;
         let views = self.name(&mut commit, &known);
         self.retire(&mut commit, &meta.computed, &views);
@@ -135,6 +131,24 @@ impl Run {
         }
         let views = (views != known && !views.is_empty()).then_some(views);
         Ok(Composed { commit, meta, views })
+    }
+
+    /// Names of the source can stand for tables of older versions, or add columns to them. The commit lists those
+    /// tables too. They are results, which go with the last name that leads to them.
+    fn show_pinned(&self, commit: &mut Commit, meta: &mut CommitMeta) {
+        let tables = self.prepared.names.tables.values().filter(|table| !table.ephemeral);
+        let views: Vec<_> = tables.filter_map(|table| View::of(&table.clone().stored())).collect();
+        for target in views.iter().flat_map(View::sources) {
+            let Some((root, schema, origins)) = self.prepared.given.pinned.get(&target.node) else {
+                continue;
+            };
+            // A root names stores by their place in the origin table of its own commit.
+            if same_stores(origins, &commit.origin_table) {
+                commit.tables.insert(target.clone(), root.clone());
+                commit.schemas.insert(target.clone(), schema.clone());
+                meta.computed.insert(target.node.clone());
+            }
+        }
     }
 
     /// Leave out what the metadata says about tables that are gone, and about results that no source computes
