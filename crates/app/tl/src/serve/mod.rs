@@ -10,12 +10,12 @@ pub mod workbench;
 use std::sync::Arc;
 
 use tl_core::{Result, runtime};
-use tl_run::GcPolicy;
 use tl_server::{Door, Server};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+use crate::extension::{HostOperations, committed};
 use crate::keys::vault;
 use crate::project::Project;
 
@@ -60,18 +60,24 @@ pub async fn serve_doors(
     result
 }
 
-/// A project as `tl-server` serves it.
+/// A project of whoever runs this process, as `tl-server` serves it.
 pub async fn served(project: &Arc<Project>, name: String, branch: String) -> Result<tl_server::Project> {
-    let retention: GcPolicy = project.store.retention().await?;
+    offer(project, name, branch, false)
+}
+
+/// The same for a project that may be `hosted` for others.
+fn offer(project: &Arc<Project>, name: String, branch: String, hosted: bool) -> Result<tl_server::Project> {
+    let extension = HostOperations { project: project.clone(), name: name.clone(), hosted };
     Ok(tl_server::Project {
         name,
         branch,
         store: project.store.id.clone(),
         engine: Arc::new(project.engine.clone()),
-        sources: Arc::new(project.sources()),
+        sources: committed::sources(project, hosted),
         vault: vault(&project.store)?,
-        retention,
-        extension: Some(Arc::new(crate::extension::HostOperations(project.clone()))),
+        retention: Arc::new(project.store.clone()),
+        hosted,
+        extension: Some(Arc::new(extension)),
         objects: Some(Arc::new(project.store.clone())),
     })
 }

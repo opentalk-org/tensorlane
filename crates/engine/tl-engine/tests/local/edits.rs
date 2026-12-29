@@ -8,11 +8,11 @@ use tl_engine::{EditSource, Engine};
 use tl_graph::Compilation;
 use tl_refs::RefKeys;
 use tl_run::{Caller, Once};
-use tl_tables::{EditOp, decode_cbor, encode_cbor};
+use tl_tables::{EditOp, Tables, decode_cbor, encode_cbor};
 use tl_types::RunStatus;
 
 use crate::rig::{Rig, caller, compile, editable, integers, numbers, target};
-use crate::worker::Calls;
+use crate::worker::{Calls, has_python};
 
 const BLOCK: i64 = 65_536;
 const KEYED: &str = "external numbers: { key id: str, x: int }
@@ -194,4 +194,186 @@ async fn a_repeated_edit_happens_once_on_every_replica_and_after_a_restart() {
     let both = tokio::join!(send(&rig, repeatable("c", "")), send(&other, repeatable("c", "")));
     assert_eq!(both.0.unwrap(), both.1.unwrap(), "two replicas that get one request make one edit");
     assert_eq!(rig.ints("SELECT x FROM \"a.tlane:numbers\" ORDER BY x").await, [1, 1, 2]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn groups_and_windows_that_an_edit_leaves_alone_keep_their_results() {
+    if !has_python() {
+        return;
+    }
+    let rig = Rig::new();
+    let source = "external numbers: { x: int }
+let sums = tally(numbers.x group by numbers.x)
+let parts = repeat(numbers.x group by numbers.x)
+let pairs = tally(numbers.x, @batch=2)
+";
+    let source = compile(&rig.engine, source);
+    let numbers = target(&source, "numbers");
+    let read =
+        async |table: &str| rig.ints(&format!("SELECT value FROM \"a.tlane:{table}\" ORDER BY _pos")).await;
+    let tables = async || (read("sums").await, read("parts").await, read("pairs").await);
+    rig.append(&numbers, [1, 2, 2]).await;
+    rig.turn(100);
+    assert_eq!(rig.run(&source).await.status, RunStatus::Succeeded);
+    assert_eq!(tables().await, (vec![101, 104], vec![101, 102, 102], vec![103, 102]));
+    rig.asked();
+
+    // The group of 1 and the first window have the same rows as before.
+    rig.append(&numbers, [2, 3]).await;
+    rig.turn(200);
+    assert_eq!(rig.run(&source).await.status, RunStatus::Succeeded);
+    let edited = (vec![101, 206, 203], vec![101, 202, 202, 202, 203], vec![103, 204, 203]);
+    assert_eq!(tables().await, edited);
+    assert_eq!(rig.asked(), [3, 3, 3, 4, 6, 6]);
+
+    // What stays of a refreshed result is still the work of the REFRESH.
+    let every =
+        |verb: &str| ["sums", "parts", "pairs"].map(|name| format!("{verb} a.tlane:{name}")).join("; ");
+    rig.turn(300);
+    rig.submit(&source, Some(&every("REFRESH"))).await.unwrap();
+    rig.append(&numbers, [3]).await;
+    rig.turn(400);
+    rig.run(&source).await;
+    let mixed = (vec![301, 306, 406], vec![301, 302, 302, 302, 403, 403], vec![303, 304, 406]);
+    assert_eq!(tables().await, mixed);
+    rig.asked();
+    rig.turn(500);
+    let undo = rig.submit(&source, Some(&every("UNREFRESH"))).await.unwrap();
+    assert_eq!(undo.status, RunStatus::Succeeded);
+    let undone = (vec![501, 506, 506], vec![501, 502, 502, 502, 503, 503], vec![503, 504, 506]);
+    assert_eq!(tables().await, undone);
+    assert_eq!(rig.asked(), [1, 1, 3, 4, 6, 6, 6, 6, 6]);
+    assert_eq!(rig.run(&source).await.dispatched_units, 0);
+}
+
+/// The rows from before the REFRESH belong to the inputs of that time.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_undo_after_an_edit_brings_no_group_of_the_old_rows_back() {
+    if !has_python() {
+        return;
+    }
+    let rig = Rig::new();
+    let source = "external numbers: { x: int }\nlet sums = tally(numbers.x group by numbers.x)\n";
+    let source = compile(&rig.engine, source);
+    let numbers = target(&source, "numbers");
+    let sums = "SELECT value FROM \"a.tlane:sums\" ORDER BY _pos";
+    rig.append(&numbers, [1, 2, 2]).await;
+    rig.turn(100);
+    rig.run(&source).await;
+    rig.turn(200);
+    rig.submit(&source, Some("REFRESH a.tlane:sums")).await.unwrap();
+    rig.append(&numbers, [3]).await;
+    rig.turn(300);
+    rig.run(&source).await;
+    assert_eq!(rig.ints(sums).await, [201, 204, 303]);
+    // It only remembers that there was a REFRESH, without holding any rows from before it.
+    let stores = rig.engine.stores().tables();
+    let commit = stores.read_commit(0, &rig.head().await.unwrap()).await.unwrap().unwrap();
+    let meta = stores.commit_meta(&commit).await.unwrap().unwrap();
+    let before = meta.nodes[&target(&source, "sums").node].original.clone().unwrap();
+    assert!(before.tables.is_empty() && before.counts.is_empty(), "{before:?}");
+    rig.turn(400);
+    let undo = rig.submit(&source, Some("UNREFRESH a.tlane:sums")).await.unwrap();
+    assert_eq!(undo.status, RunStatus::Succeeded);
+    assert_eq!(rig.ints(sums).await, [401, 404, 403]);
+    assert_eq!(rig.run(&source).await.dispatched_units, 0);
+}
+
+/// An edit that takes back the one before makes the inputs of an outdated REFRESH current again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_undo_never_needs_groups_that_an_edit_let_go() {
+    if !has_python() {
+        return;
+    }
+    let rig = Rig::new();
+    let source = "external numbers: { x: int }\nlet sums = tally(numbers.x group by numbers.x)\n";
+    let source = compile(&rig.engine, source);
+    let numbers = target(&source, "numbers");
+    let sums = "SELECT value FROM \"a.tlane:sums\" ORDER BY _pos";
+    rig.append(&numbers, [1, 2, 2]).await;
+    rig.turn(100);
+    rig.run(&source).await;
+    rig.turn(200);
+    rig.submit(&source, Some("REFRESH a.tlane:sums")).await.unwrap();
+    rig.append(&numbers, [3]).await;
+    rig.run(&source).await;
+    let gone = EditOp::DeleteId { rows: vec![3] };
+    rig.engine.edit(&caller(), "main", &integers(&numbers), &[gone]).await.unwrap();
+    rig.run(&source).await;
+    assert_eq!(rig.ints(sums).await, [201, 204]);
+    rig.turn(300);
+    let undo = rig.submit(&source, Some("UNREFRESH a.tlane:sums")).await.unwrap();
+    assert_eq!(undo.status, RunStatus::Succeeded);
+    assert_eq!(rig.ints(sums).await, [301, 304]);
+}
+
+/// What an edit left of the rows from before a REFRESH does not get in the way of the next one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refresh_after_an_edit_of_a_refreshed_table_succeeds() {
+    if !has_python() {
+        return;
+    }
+    let rig = Rig::new();
+    let source = "external numbers: { x: int }\nlet sums = tally(numbers.x group by numbers.x)\n";
+    let source = compile(&rig.engine, source);
+    let sums = "SELECT value FROM \"a.tlane:sums\" ORDER BY _pos";
+    rig.append(&target(&source, "numbers"), [1, 2, 2]).await;
+    rig.turn(100);
+    rig.run(&source).await;
+    rig.turn(200);
+    rig.submit(&source, Some("REFRESH a.tlane:sums")).await.unwrap();
+    rig.append(&target(&source, "numbers"), [3]).await;
+    rig.turn(300);
+    rig.run(&source).await;
+    assert_eq!(rig.ints(sums).await, [201, 204, 303]);
+    for (turn, verb) in [(400, "REFRESH"), (500, "REFRESH"), (600, "UNREFRESH")] {
+        rig.turn(turn);
+        let done = rig.submit(&source, Some(&format!("{verb} a.tlane:sums"))).await.unwrap();
+        assert_eq!(done.status, RunStatus::Succeeded, "{verb}");
+        assert_eq!(rig.ints(sums).await, [turn + 1, turn + 4, turn + 3]);
+        assert_eq!(rig.run(&source).await.dispatched_units, 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn groups_are_not_compared_across_a_change_of_columns() {
+    if !has_python() {
+        return;
+    }
+    let rig = Rig::new();
+    let text = |columns: &str| {
+        format!(
+            "external numbers: {{ x: int }}\nlet picked = sql`SELECT {columns} FROM ${{numbers}}`\n\
+             let sums = tally(picked.x group by picked.x)\n"
+        )
+    };
+    let source = compile(&rig.engine, &text("x"));
+    rig.append(&target(&source, "numbers"), [1, 2]).await;
+    rig.turn(100);
+    assert_eq!(rig.run(&source).await.status, RunStatus::Succeeded);
+    // The column `x` has another number now.
+    let wider = compile(&rig.engine, &text("x + 50 AS note, x"));
+    rig.append(&target(&wider, "numbers"), [2]).await;
+    let done = rig.run(&wider).await;
+    assert_eq!(done.status, RunStatus::Succeeded, "{:?}", rig.texts("SELECT message FROM errors").await);
+    let sums = rig.ints("SELECT value % 100 FROM \"a.tlane:sums\" ORDER BY _pos").await;
+    assert_eq!(sums, [1, 4]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn row_ids_of_a_query_select_the_rows_of_an_edit() {
+    let rig = Rig::new();
+    let source = compile(&rig.engine, KEYED);
+    let numbers = editable(&source, "numbers");
+    edit(&rig, &source, EditOp::Append(people([(0, 0), (1, 1), (2, 2)]))).await;
+    let query = "SELECT _id FROM \"a.tlane:numbers\" ORDER BY _pos";
+    let before = rig.texts(query).await;
+    let rows = numbers.row_numbers(&before[1..]).unwrap();
+    edit(&rig, &source, EditOp::DeleteId { rows: rows[..1].to_vec() }).await;
+    edit(&rig, &source, EditOp::UpsertId { rows: rows[1..].to_vec(), batch: people([(2, 20)]) }).await;
+    assert_eq!(rig.ints("SELECT x FROM \"a.tlane:numbers\" ORDER BY _pos").await, [0, 20]);
+    assert_eq!(rig.texts(query).await, [before[0].clone(), before[2].clone()]);
+    for wrong in ["", "0", &"g".repeat(32), &before[0].to_uppercase(), &"0".repeat(32)] {
+        assert!(numbers.row_numbers(&[wrong.to_owned()]).is_err(), "{wrong}");
+    }
 }

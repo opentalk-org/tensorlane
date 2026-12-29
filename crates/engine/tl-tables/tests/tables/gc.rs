@@ -218,17 +218,28 @@ async fn pending_uploads_shares_and_damage() {
         filter_sql: None,
     };
     sharing.materialize_share(request).await.unwrap();
-    let BlobValue::Stored { key, .. } = store.write_blob_value("main", noise(3, 5 << 20)).await.unwrap()
-    else {
-        panic!("stored inline")
-    };
-    let hash = blake3::Hash::from_bytes(key.blake3).to_hex().to_string();
-    set(refs, &RefKeys::pending_blob(&hash), Some(&true)).await;
+    // One upload has an object of its own, and a small one lies in a pack.
+    let (large, small) = (noise(3, 5 << 20), noise(4, 100));
+    store.hold_blob("main", large.clone(), 2 * HOUR * 1000).await.unwrap();
+    store.hold_blob("main", small.clone(), 1).await.unwrap();
+    let hashes = [&large, &small].map(|data| *blake3::hash(data).as_bytes());
+    let names = hashes.map(|hash| RefKeys::pending_blob(&blake3::Hash::from_bytes(hash).to_hex()));
     objects.wait(HOUR - 60);
     assert_eq!(gc(store, GcMode::Manual).await.deleted_objects, 0);
+    assert!(store.held_blob(&hashes[0]).await.unwrap().is_some());
+    assert!(store.held_blob(&hashes[1]).await.unwrap().is_none(), "it stays only for edits that found it");
     objects.wait(HOUR);
-    assert_eq!(gc(store, GcMode::Manual).await.deleted_objects, 1, "the upload was never used");
-    assert!(refs.get(&RefKeys::pending_blob(&hash)).await.unwrap().body.is_none());
+    assert_eq!(gc(store, GcMode::Manual).await.deleted_objects, 1, "the small upload was never used");
+    assert!(refs.get(&names[1]).await.unwrap().body.is_none());
+    // The same upload again only waits longer.
+    objects.take();
+    store.hold_blob("main", large.clone(), 2 * HOUR * 1000).await.unwrap();
+    assert_eq!(objects.keys("blobs/").await.len(), 1);
+    objects.wait(2 * HOUR + 60);
+    assert_eq!(gc(store, GcMode::Manual).await.deleted_objects, 0, "expired, but within the grace period");
+    objects.wait(HOUR);
+    assert_eq!(gc(store, GcMode::Manual).await.deleted_objects, 1);
+    assert!(refs.get(&names[0]).await.unwrap().body.is_none());
 
     let shared = objects.keys("shared/s/").await.len() as u64;
     assert!(shared >= 4);

@@ -1,4 +1,5 @@
 //! Reading and writing table rows with bounded memory, and naming what was written.
+use std::ops::Range;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
@@ -50,6 +51,17 @@ pub(crate) fn column_versions(columns: &[Vec<Hash>]) -> Vec<Hash> {
 /// A raw hash as text.
 pub(crate) fn hex(hash: &RawHash) -> Hash {
     hash.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The raw hash behind such a text.
+pub(crate) fn raw_hash_of(text: &str) -> Result<RawHash> {
+    let byte = |i: usize| u8::from_str_radix(text.get(2 * i..2 * i + 2)?, 16).ok();
+    let mut hash = RawHash::default();
+    let digits = text.len() == 2 * hash.len() && text.bytes().all(|byte| byte.is_ascii_hexdigit());
+    for (i, place) in hash.iter_mut().enumerate() {
+        *place = byte(i).filter(|_| digits).ok_or_else(|| invalid(format!("{text:?} is no hash")))?;
+    }
+    Ok(hash)
 }
 
 /// Writes pages in order. Block borders depend on the rows only, not on how they arrive.
@@ -206,17 +218,28 @@ pub(crate) async fn scan(
     schema: &Schema,
     projection: Option<Vec<usize>>,
 ) -> Result<BatchStream> {
+    scan_rows(tables, root, schema, projection, 0..root.rows).await
+}
+
+/// `scan` of the rows at some positions.
+pub(crate) async fn scan_rows(
+    tables: &TableStore,
+    root: &TableRoot,
+    schema: &Schema,
+    projection: Option<Vec<usize>>,
+    rows: Range<u64>,
+) -> Result<BatchStream> {
     let request = ScanRequest {
         table: root.clone(),
         schema: schema.clone(),
         projection,
-        row_range: None,
+        row_range: Some(rows),
         filter_hint: None,
     };
     tables.scan(request).await
 }
 
-fn integers() -> Schema {
+pub(crate) fn integers() -> Schema {
     vec![Field::new("rows", TypeSpec::Int)]
 }
 

@@ -9,6 +9,7 @@ use crate::auth::Meters;
 use crate::http::Repeats;
 use crate::listen::Visits;
 use crate::neighbours::{Listed, Looks, Slot, slots};
+use crate::ops::{Continuous, Feeds};
 use crate::registry::Registry;
 use crate::screen::Screen;
 use crate::sealing::Kek;
@@ -49,6 +50,10 @@ pub struct Server {
     pub(crate) screen: Screen,
     /// By project. Has one reference more than there are open queries.
     pub(crate) queries: Map<String, Arc<()>>,
+    pub(crate) continuous: Continuous,
+    pub(crate) feeds: Feeds,
+    /// By project. Collections of one project run one after another here.
+    pub(crate) collections: Map<String, tokio::sync::Mutex<()>>,
 }
 
 impl Server {
@@ -56,6 +61,7 @@ impl Server {
         let ServerConfig { kek, registry, projects, listed, admission, visitors, assets, url } = config;
         let named = slots(projects, listed)?;
         let queries = named.keys().map(|name| (name.clone(), Arc::default())).collect();
+        let collections = named.keys().map(|name| (name.clone(), Default::default())).collect();
         let visitors =
             visitors.map(|given| Ok::<_, tl_core::Error>((Arc::new(given.access()?), given.hosts)));
         Ok(Arc::new(Self {
@@ -72,6 +78,9 @@ impl Server {
             repeats: Repeats::default(),
             screen: Screen::default(),
             queries,
+            continuous: Continuous::default(),
+            feeds: Feeds::new()?,
+            collections,
         }))
     }
 
@@ -87,6 +96,6 @@ impl Assets {
         if built.is_dir() {
             return Self { root: built, sdk: None };
         }
-        Self { root: ui.to_owned(), sdk: ui.parent().map(|repository| repository.join("js")) }
+        Self { root: ui.to_owned(), sdk: ui.parent().map(|repository| repository.join("sdks/js")) }
     }
 }

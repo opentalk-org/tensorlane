@@ -5,12 +5,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use arrow_array::RecordBatch;
 use async_trait::async_trait;
 use tl_core::{Map, Result, invalid};
-use tl_engine::{RowLabels, UnitRequest};
+use tl_engine::{EarlierPort, RowLabels, UnitInput, UnitRequest};
 use tl_graph::OpKind;
 use tl_types::WorkUnit;
 use tl_worker::{
-    AdmissionBudget, InputProvenance, InputSource, InputTable, Operator, RowIdentities, StageResolver,
-    StageSpec,
+    AdmissionBudget, EarlierResult, EarlierTable, InputProvenance, InputSource, InputTable, Operator,
+    RowIdentities, StageResolver, StageSpec,
 };
 
 use super::capacity::needs;
@@ -24,6 +24,22 @@ impl RowIdentities for Labels {
     fn page(&self, rows: Range<u64>) -> Result<RecordBatch> {
         self.0.page(rows)
     }
+}
+
+fn table(input: UnitInput) -> InputTable {
+    let root = Box::new(input.root);
+    let (rows, origins, persist) = (input.rows, input.origins, input.persist);
+    let mut table = InputTable::new(input.schema, InputSource::Table { root, rows, origins, persist });
+    table.picked = input.picked;
+    table.provenance = input.labels.map(|labels| InputProvenance {
+        rows: labels.provenance.clone(),
+        identities: Arc::new(Labels(labels)),
+    });
+    table
+}
+
+fn stored(port: EarlierPort) -> EarlierTable {
+    EarlierTable { rows: table(port.rows), counts: port.counts.map(table) }
 }
 
 type UnitName = (String, String, u32, u32);
@@ -74,17 +90,12 @@ impl StageResolver for Stages {
         let request = request.ok_or_else(|| invalid("the engine asked for no such unit"))?;
         let mut spec = StageSpec::new(request.operation.clone(), request.work, request.scope);
         for (target, input) in request.inputs {
-            let root = Box::new(input.root);
-            let (rows, origins, persist) = (input.rows, input.origins, input.persist);
-            let source = InputSource::Table { root, rows, origins, persist };
-            let mut table = InputTable::new(input.schema, source);
-            table.picked = input.picked;
-            table.provenance = input.labels.map(|labels| InputProvenance {
-                rows: labels.provenance.clone(),
-                identities: Arc::new(Labels(labels)),
-            });
-            spec.inputs.insert(target, table);
+            spec.inputs.insert(target, table(input));
         }
+        spec.earlier = request.earlier.map(|earlier| EarlierResult {
+            inputs: earlier.inputs.into_iter().map(|(target, input)| (target, table(input))).collect(),
+            ports: earlier.ports.into_iter().map(|(name, port)| (name, stored(port))).collect(),
+        });
         spec.file_version = request.file_version;
         spec.actor_state = request.actor_state;
         spec.logs = request.logs;

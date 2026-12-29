@@ -24,7 +24,7 @@ members = [
     "crates/worker/tl-worker",
     "crates/worker/rs-worker",
     "crates/worker/rs-worker-derive",
-    "crates/app/tl-client",
+    "sdks/rust",
     "crates/app/tl-app",
     "crates/app/tl-cli",
     "crates/app/tl-gateway",
@@ -64,7 +64,7 @@ tl-sql = { path = "crates/engine/tl-sql" }
 tl-exec = { path = "crates/engine/tl-exec" }
 tl-engine = { path = "crates/engine/tl-engine" }
 tl-worker = { path = "crates/worker/tl-worker" }
-tl-client = { path = "crates/app/tl-client" }
+tl-client = { path = "sdks/rust" }
 tl-app = { path = "crates/app/tl-app" }
 tl-cli = { path = "crates/app/tl-cli" }
 tl-gateway = { path = "crates/app/tl-gateway" }

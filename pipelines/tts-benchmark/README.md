@@ -84,7 +84,7 @@ results = asr.predict([Path("one.wav"), Path("two.wav")])
 bench=pipelines/tts-benchmark
 cargo test --locked -p tl --test tts_benchmark
 uv run --locked --project "$bench" python -m unittest discover -s "$bench/tests" -t .
-uv run --locked --project py --extra worker python -m unittest pipelines.tts-benchmark.tests.test_worker.WorkerWeights
+uv run --locked --project sdks/python --extra worker python -m unittest pipelines.tts-benchmark.tests.test_worker.WorkerWeights
 ```
 
 The Rust test checks compiler dependencies and the effects of batch width, revision and model edits. Python tests use DataFusion for SQL fixtures and exercise inference with installed checkpoints. Set `SANO_WEIGHTS` to a directory containing `amy-en-1p46m` and `heartnano`, then set `FULL_SPEECH=1` to test all ten scoring networks. Inflect, Piper and Supertonic read `INFLECT_WEIGHTS`, `PIPER_WEIGHTS` and `SUPERTONIC_WEIGHTS` respectively.

@@ -95,7 +95,23 @@ fn collection_follows_a_stored_policy() {
     desk.args(&["gc", "--config", "set", &policy.to_string()]).ok();
     assert_eq!(desk.tl("--json gc --config get").json()[0]["Policy"], policy);
     assert!(desk.args(&["gc", "--config", "set", "{\"nonsense\":1}"]).failed().contains("invalid policy"));
-    assert!(desk.tl("gc --drop a.tlane:a").failed().contains("not available"));
+}
+
+#[test]
+fn a_computed_table_can_be_given_up_and_comes_back() {
+    let desk = Desk::started();
+    desk.append(&[("a", 1)]);
+    desk.tl("run a.tlane:a").ok();
+    let count = "SELECT count(*) AS n FROM \"a.tlane:a\"";
+    assert!(desk.tl("gc --drop a.tlane:a --dry-run").ok().starts_with("Would withdraw a.tlane:a, "));
+    assert_eq!(desk.sql(count), json!([{"n": 1}]));
+    let done = desk.tl("--json gc --drop a.tlane:a").json()[0]["Collection"].take();
+    assert_eq!((&done["target"], &done["dry_run"]), (&json!("a.tlane:a"), &json!(false)));
+    assert!(done["retired_bytes"].as_u64().unwrap() > 0, "{done}");
+    desk.args(&["sql", count]).failed();
+    assert!(desk.tl("gc --drop a.tlane:numbers").failed().contains("a source"));
+    desk.tl("run a.tlane:a").ok();
+    assert_eq!(desk.sql(count), json!([{"n": 1}]));
 }
 
 #[test]
@@ -106,7 +122,8 @@ fn branches_move_between_two_stores() {
     up.append(&[("a", 1), ("b", -2)]);
     let url = format!("file://{}", up.root().display());
     let fetched = here.tl(&format!("--json fetch {url}")).json();
-    let branch = text(&fetched["branch"]);
+    let branch = text(&fetched["reference"]);
+    assert_eq!(fetched["branch"], "main");
     assert_eq!(fetched["objects_copied"], 0, "tracking copies no data");
     let from = format!("SELECT x FROM \"{branch}\".\"a.tlane:numbers\" ORDER BY x");
     assert_eq!(here.sql(&from), json!([{"x": -2}, {"x": 1}]));

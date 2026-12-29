@@ -13,9 +13,9 @@ Minimize the overhead of its guarantees relative to optimized, hand-written Pyth
 
 ## Repository structure
 
-- `crates/` holds Rust crates in six downward layers (`base/`, `lang/`, `kernel/`, `engine/`, `worker/`, `app/`), including the standalone `crates/worker/tl-python` extension. See [docs/crates/README.md](docs/crates/README.md).
+- `crates/` holds Rust crates in six downward layers (`base/`, `lang/`, `kernel/`, `engine/`, `worker/`, `app/`), and the standalone `crates/worker/tl-python` extension. See [docs/crates/README.md](docs/crates/README.md).
 - `old/` holds quarantined legacy crates excluded from `Cargo.toml` for read-only reference during the rewrite — never import from, compile, or edit `old/`.
-- `py/` holds the Python SDK, worker adapter and tests. `ui/` contains the Workbench. `editors/` contains editor integrations and the language grammar.
+- `sdks/` holds the client SDKs: `sdks/python/` with the Python worker adapter and tests, `sdks/js/` for JavaScript/TypeScript, which the Workbench also serves to custom views as `/tl.js`, and `sdks/rust/` (crate `tl-client`, in layer `app/`). `ui/` contains the Workbench. `editors/` contains editor integrations and the language grammar.
 - `pipelines/` holds real workloads. `benches/` holds performance benchmarks. `scripts/` contains verification and development tools.
 
 ## Code quality
@@ -98,3 +98,10 @@ Minimize the overhead of its guarantees relative to optimized, hand-written Pyth
 - Never commit, push or perform destructive Git operations without approval.
 - Add dependencies only with concrete justification. Fix root causes and avoid workarounds that conceal architectural problems.
 - Keep explanations concise and distinguish implemented behavior from proposals.
+
+## Agent workflow
+
+- Implementation and review pipeline: **Opus 5.6 (medium)** implements → **Astra 6.3 (medium)** reviews → **Neon (medium)** reviews again (always auditing for correctness, security, overengineering, and simplification).
+- Pipeline work aggressively: as soon as an implementation step finishes, kick off its review while immediately assigning the next independent work to Opus instead of waiting idle.
+- Do not artificially cap at one agent per model/role: run multiple agents of the same type in parallel (e.g., 2+ Astra 6.3 reviews or multiple Opus 5.6 implementers on unrelated crates/worktrees) whenever pipelining or independent tasks allow.
+- Write code fixes in batches first, then compile and run targeted tests once at the end rather than running slow/full suites between individual edits.

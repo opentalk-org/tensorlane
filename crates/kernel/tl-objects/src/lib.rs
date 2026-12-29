@@ -1,6 +1,8 @@
-//! Domain-agnostic immutable object I/O and multi-bucket routing (`LocalObjects`, `S3Objects`, `ObjectRouter`).
+//! Domain-agnostic immutable object I/O and multi-bucket routing (`LocalObjects`, `S3Objects`, `HttpObjects`,
+//! `ObjectRouter`).
 #![forbid(unsafe_code)]
 
+mod http;
 mod inputs;
 mod keys;
 mod local;
@@ -24,6 +26,7 @@ use self::pieces::Pieces;
 
 pub use aws_credential_types::Credentials;
 pub use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider};
+pub use http::HttpObjects;
 pub use inputs::InputFiles;
 pub use keys::{check_key, check_prefix};
 pub use local::{LocalObjects, LocalObjectsConfig};

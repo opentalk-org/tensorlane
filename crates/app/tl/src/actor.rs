@@ -1,36 +1,35 @@
 //! `tl __actor`: one actor of a local project, called over a socket by whoever has its ticket. Each call goes
 //! through the engine, so the state is in the store before the answer is out.
-use std::collections::HashSet;
-use std::fmt;
+mod wire;
+
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::time::Duration;
 
-use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
-use serde::Deserialize;
-use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
+use futures_util::{FutureExt, StreamExt, stream};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tl_api::{ActorPeer, OpenActor, Source};
 use tl_cli::LocalProject;
 use tl_core::{Error, Map, Result, Set, digest, invalid, raw_hash, runtime};
-use tl_engine::{ActorInvoke, Engine};
+use tl_engine::{ActorInvoke, ActorReply, Engine, Feed};
 use tl_graph::ActorId;
 use tl_leaf::{ActorMethod, Passing, actor_methods};
 use tl_run::Caller;
 use tl_server::{Sources, Vault, check_peer, named_actor, random_token};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::mpsc;
 
 use crate::keys::vault;
 use crate::paths::{cache, lock_file, private_dir, private_socket};
 use crate::project::Project;
 use crate::source::blocking;
+use wire::{Call, Streamed, json, parse, receive, send, value};
 
-/// Most bytes of a request or an answer.
-const LIMIT: usize = 64 << 20;
 const TICKET: usize = 32;
 /// For the client to connect and to show its ticket. Until then nobody else can have the lifetime.
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -65,6 +64,9 @@ impl Drop for Address {
         let _none = std::fs::remove_file(&self.path);
     }
 }
+
+type Reader = ReadHalf<BufReader<UnixStream>>;
+type Writer = WriteHalf<BufReader<UnixStream>>;
 
 struct Session {
     project: Project,
@@ -141,84 +143,6 @@ fn kind(passing: Passing, rest: bool) -> u8 {
     }
 }
 
-async fn send(socket: &mut (impl AsyncWriteExt + Unpin), tag: u8, body: &[u8]) -> Result<()> {
-    let size = u32::try_from(body.len()).ok().filter(|size| *size as usize <= LIMIT);
-    let size = size.ok_or_else(|| invalid("the answer of the actor is too large"))?;
-    let mut frame = Vec::with_capacity(5 + body.len());
-    frame.push(tag);
-    frame.extend(size.to_be_bytes());
-    frame.extend(body);
-    socket.write_all(&frame).await.map_err(runtime)
-}
-
-/// The next frame, or `None` if the client left.
-async fn receive(socket: &mut (impl AsyncReadExt + Unpin)) -> Result<Option<(u8, Vec<u8>)>> {
-    let mut head = [0; 5];
-    if socket.read(&mut head[..1]).await.map_err(runtime)? == 0 {
-        return Ok(None);
-    }
-    socket.read_exact(&mut head[1..]).await.map_err(runtime)?;
-    let size = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
-    if !(1..=LIMIT).contains(&size) {
-        return Err(invalid("a call of an actor has up to 64 MiB"));
-    }
-    let mut body = vec![0; size];
-    socket.read_exact(&mut body).await.map_err(runtime)?;
-    Ok(Some((head[0], body)))
-}
-
-#[derive(Deserialize)]
-struct Call(u64, String, Vec<Box<RawValue>>, Map<String, Box<RawValue>>);
-
-/// JSON that means the same to everybody: no name twice, and no number that a float cannot hold.
-struct Exact;
-
-impl<'de> Deserialize<'de> for Exact {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        deserializer.deserialize_any(Self)
-    }
-}
-
-impl<'de> Visitor<'de> for Exact {
-    type Value = Self;
-
-    fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        out.write_str("JSON")
-    }
-    fn visit_unit<E: de::Error>(self) -> std::result::Result<Self, E> {
-        Ok(self)
-    }
-    fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<Self, E> {
-        Ok(self)
-    }
-    fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<Self, E> {
-        Ok(self)
-    }
-    fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<Self, E> {
-        Ok(self)
-    }
-    fn visit_f64<E: de::Error>(self, value: f64) -> std::result::Result<Self, E> {
-        if value.is_finite() { Ok(self) } else { Err(E::custom("a number is too large")) }
-    }
-    fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<Self, E> {
-        Ok(self)
-    }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> std::result::Result<Self, A::Error> {
-        while items.next_element::<Self>()?.is_some() {}
-        Ok(self)
-    }
-    fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> std::result::Result<Self, A::Error> {
-        let mut names = HashSet::new();
-        while let Some(name) = entries.next_key::<String>()? {
-            entries.next_value::<Self>()?;
-            if !names.insert(name) {
-                return Err(de::Error::custom("an object has the same name twice"));
-            }
-        }
-        Ok(self)
-    }
-}
-
 /// Wait for the client and what it shows as its ticket. Nobody else can connect afterwards.
 async fn meet(listener: UnixListener, path: &Path) -> Result<(BufReader<UnixStream>, [u8; TICKET])> {
     let (socket, _) = listener.accept().await.map_err(runtime)?;
@@ -229,12 +153,6 @@ async fn meet(listener: UnixListener, path: &Path) -> Result<(BufReader<UnixStre
     let mut given = [0; TICKET];
     socket.read_exact(&mut given).await.map_err(runtime)?;
     Ok((socket, given))
-}
-
-fn parse(body: &[u8]) -> Result<Call> {
-    let wrong = |error| invalid(format!("a call that an actor cannot take: {error}"));
-    serde_json::from_slice::<Exact>(body).map_err(wrong)?;
-    serde_json::from_slice(body).map_err(wrong)
 }
 
 impl Session {
@@ -255,11 +173,17 @@ impl Session {
         if start != *b"S" {
             return Err(invalid("a local actor repeats no earlier answers, start the session with S"));
         }
-        while let Some((tag, body)) = receive(&mut socket).await? {
-            if tag != b'C' {
-                return Err(invalid("a local actor takes only whole calls, without streamed input"));
+        let (mut reader, mut writer) = tokio::io::split(socket);
+        while let Some((tag, body)) = receive(&mut reader).await? {
+            match tag {
+                b'C' => self.call(&mut writer, parse(&body)?, None).await?,
+                b'N' => {
+                    let Streamed(seq, method, args, kwargs, field) = parse(&body)?;
+                    self.call(&mut writer, Call(seq, method, args, kwargs), Some((field, &mut reader)))
+                        .await?;
+                }
+                _ => return Err(invalid("a client of a local actor sends calls, and values for them")),
             }
-            self.call(&mut socket, parse(&body)?).await?;
         }
         Ok(())
     }
@@ -274,13 +198,23 @@ impl Session {
         serde_json::to_vec(&methods.collect::<Map<_, _>>()).map_err(runtime)
     }
 
-    async fn call(&mut self, socket: &mut BufReader<UnixStream>, call: Call) -> Result<()> {
+    /// Answer one call. The values of the parameter in `input` come over the socket while the method runs.
+    async fn call(
+        &mut self,
+        socket: &mut Writer,
+        call: Call,
+        input: Option<(String, &mut Reader)>,
+    ) -> Result<()> {
         let Call(seq, method, args, kwargs) = call;
         if seq != self.position {
             return Err(invalid(format!("expected call {} of the actor, not {seq}", self.position)));
         }
         self.position += 1;
         let Some(yields) = self.methods.get(&method).map(|method| method.yields) else {
+            if let Some((_, reader)) = input {
+                send(socket, b'Q', b"0").await?;
+                feed(reader, None).await?;
+            }
             let missing = format!("the actor has no method {method}");
             return send(socket, b'E', &json([&json!(seq), &json!("AttributeError"), &json!(missing)])?)
                 .await;
@@ -296,7 +230,12 @@ impl Session {
             method,
             payload: serde_json::to_vec(&(args, kwargs)).map_err(runtime)?,
         };
-        let payload = match self.project.engine.invoke_actor(&self.caller, invoke).await {
+        let fed = input.is_some();
+        let outcome = match input {
+            None => self.project.engine.invoke_actor(&self.caller, invoke).await,
+            Some((field, reader)) => self.stream(socket, seq, invoke, field, reader).await?,
+        };
+        let payload = match outcome {
             Ok(reply) => reply.payload,
             Err(Error::Call(message)) => {
                 let (kind, message) = tl_server::raised(&message);
@@ -304,20 +243,86 @@ impl Session {
             }
             Err(error) => return Err(error),
         };
-        if !yields {
+        // What a method with a feed yields is out already.
+        if fed || !yields {
             let value: &RawValue = serde_json::from_slice(&payload).map_err(runtime)?;
             return send(socket, b'V', &serde_json::to_vec(&(seq, value)).map_err(runtime)?).await;
         }
         let values: Vec<&RawValue> = serde_json::from_slice(&payload).map_err(runtime)?;
         for value in values {
-            send(socket, b'Y', &serde_json::to_vec(&(seq, value)).map_err(runtime)?).await?;
+            yielded(socket, seq, value.get().as_bytes()).await?;
         }
         send(socket, b'V', &json([&json!(seq), &Value::Null])?).await
     }
+
+    /// Run a call between its values and what it yields. The outer error is one of the socket. Afterwards the
+    /// client is at its next call.
+    async fn stream(
+        &self,
+        socket: &mut Writer,
+        seq: u64,
+        invoke: ActorInvoke,
+        field: String,
+        reader: &mut Reader,
+    ) -> Result<Result<ActorReply>> {
+        // One value waits while the last one is used, which slows both sides.
+        let (give, values) = mpsc::channel(1);
+        let (say, mut said) = mpsc::channel(1);
+        let yields = move |value: Vec<u8>| {
+            let say = say.clone();
+            async move { say.send(value).await.map_err(|_| runtime("the client of the actor left")) }.boxed()
+        };
+        let values = stream::unfold(values, |mut values| async { Some((values.recv().await?, values)) });
+        let fed = Feed { field, values: values.boxed(), yields: Box::new(yields) };
+        let call = self.project.engine.feed_actor(&self.caller, invoke, fed);
+        let mut input = pin!(feed(reader, Some(give)).fuse());
+        let mut ended = false;
+        let answer = {
+            let mut call = pin!(call);
+            loop {
+                tokio::select! {
+                    // What it yielded comes before its result.
+                    biased;
+                    Some(value) = said.recv() => yielded(socket, seq, &value).await?,
+                    done = &mut input, if !ended => {
+                        done?;
+                        ended = true;
+                    }
+                    answer = &mut call => break answer,
+                }
+            }
+        };
+        while let Ok(value) = said.try_recv() {
+            yielded(socket, seq, &value).await?;
+        }
+        if !ended {
+            send(socket, b'Q', b"0").await?;
+            input.await?;
+        }
+        Ok(answer)
+    }
 }
 
-fn json<const N: usize>(values: [&Value; N]) -> Result<Vec<u8>> {
-    serde_json::to_vec(&values[..]).map_err(runtime)
+async fn yielded(socket: &mut Writer, seq: u64, value: &[u8]) -> Result<()> {
+    let value: &RawValue = serde_json::from_slice(value).map_err(runtime)?;
+    send(socket, b'Y', &serde_json::to_vec(&(seq, value)).map_err(runtime)?).await
+}
+
+/// Hand on the values of a call until the client says that there are no more. Those that nobody takes are dropped.
+async fn feed(reader: &mut Reader, give: Option<mpsc::Sender<Result<Vec<u8>>>>) -> Result<()> {
+    loop {
+        match receive(reader).await? {
+            Some((b'I', body)) => {
+                let value = value(&body)?;
+                if let Some(give) = &give {
+                    let _unused = give.send(Ok(value)).await;
+                }
+            }
+            Some((b'Z', _)) => return Ok(()),
+            Some(_) => return Err(invalid("expected values for the call of an actor, or their end")),
+            None => return Err(runtime("the client of the actor left in the middle of a call")),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -336,14 +341,5 @@ mod tests {
         let place = long.path.parent().unwrap().to_owned();
         drop(long);
         assert!(!place.exists(), "nothing is left");
-    }
-
-    #[test]
-    fn arguments_that_would_lose_something_are_refused() {
-        assert!(parse(br#"[0,"f",[{"a":[1.5,null,"x"]}],{"b":-1}]"#).is_ok());
-        for bad in ["NaN", "-Infinity", "[1e309]", r#"{"a":1,"a":2}"#, r#"{"a":1,"\u0061":2}"#] {
-            assert!(parse(format!(r#"[0,"f",[{bad}],{{}}]"#).as_bytes()).is_err(), "{bad}");
-        }
-        assert!(parse(br#"[0,"f",[],{"a":1,"a":2}]"#).is_err());
     }
 }

@@ -11,7 +11,8 @@ crates/
 ├── kernel/      tl-objects, tl-refs, tl-storage
 ├── engine/      tl-tables, tl-plan, tl-sql, tl-exec, tl-mesh, tl-engine
 ├── worker/      tl-worker, tl-python (standalone workspace), rs-worker, rs-worker-derive
-└── app/         tl-client, tl-app, tl-cli, tl-server, tl-gateway, tl
+└── app/         tl-app, tl-cli, tl-server, tl-gateway, tl
+sdks/rust/       tl-client (layer app/)
 ```
 
 ## Allowed Layer Edges

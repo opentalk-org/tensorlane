@@ -14,7 +14,7 @@ use tl_types::{Commit, TableRoot, TargetKey};
 
 use super::RowLabels;
 use crate::engine::LocalEngine;
-use crate::rows::{bytes_table, read_bytes, scan};
+use crate::rows::{bytes_table, read_bytes, scan_rows};
 
 /// Entry of `Commit::sys_tables` with the views that a name and a schema do not describe.
 pub(crate) const VIEWS: &str = "views";
@@ -107,6 +107,8 @@ pub(crate) struct StoredView {
     pub tables: TableStore,
     pub view: View,
     pub roots: Map<TargetKey, (TableRoot, Schema)>,
+    /// Positions of the rows to read.
+    pub rows: Range<u64>,
     /// Without them, rows are named by their position.
     pub labels: Option<RowLabels>,
 }
@@ -120,11 +122,8 @@ impl StoredView {
             let schema = commit.schemas.get(target).ok_or_else(gone)?;
             roots.insert(target.clone(), (root.clone(), schema.clone()));
         }
-        Ok(Self { tables, view, roots, labels: None })
-    }
-
-    pub fn rows(&self) -> u64 {
-        self.roots[&self.view.row].0.rows
+        let rows = 0..roots[&view.row].0.rows;
+        Ok(Self { tables, view, roots, rows, labels: None })
     }
 
     /// The columns `_pos` and `_id` of some rows.
@@ -150,10 +149,12 @@ impl StoredView {
         let mut sides = Vec::new();
         for (target, columns) in wanted {
             let (root, schema) = &self.roots[target];
-            let pages = scan(&self.tables, root, schema, Some(columns.clone())).await?;
+            let rows = self.rows.clone();
+            let pages = scan_rows(&self.tables, root, schema, Some(columns.clone()), rows).await?;
             sides.push(Side { target: target.clone(), columns, pages, page: None });
         }
-        let state = Zip { view: self, projection, sides, row: 0 };
+        let row = self.rows.start;
+        let state = Zip { view: self, projection, sides, row };
         Ok(Box::pin(stream::try_unfold(state, |mut state| async move {
             Ok(state.next().await?.map(|page| (page, state)))
         })))

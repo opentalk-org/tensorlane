@@ -36,7 +36,7 @@ pub(crate) fn same_data(a: &Commit, b: &Commit) -> bool {
 }
 
 /// What a commit says about a result that it does not keep: what was computed, but not where it is.
-fn unkept(node: &NodeState) -> NodeState {
+pub(crate) fn unkept(node: &NodeState) -> NodeState {
     let result = NodeResult { proof: node.result.proof.clone(), ..NodeResult::default() };
     NodeState { result, original: None, reads: Map::new(), ..node.clone() }
 }
@@ -65,17 +65,19 @@ impl LocalEngine {
 impl Run {
     pub(super) async fn compose(&self) -> Result<Composed> {
         let (head, plan) = (&self.prepared.head, &self.prepared.plan);
+        let (start, mut meta) = self.prepared.start();
+        let known = self.engine.stored_views(&start).await?;
+        let had = start.sys_tables.get(VIEWS).cloned();
         let mut commit = Commit {
-            parent: head.id.clone(),
+            parent: head.latest().id.clone().or_else(|| head.id.clone()),
             compacted_from: None,
             git: self.request.git.clone(),
             keep_map: plan.keep_map().clone(),
             op_answers: plan.answers().clone(),
             created_ms: now_ms(),
             sys_tables: Map::new(),
-            ..head.commit.clone()
+            ..start
         };
-        let mut meta = head.meta.clone();
         for id in &self.fresh {
             let Some(node) = self.results.get(id).filter(|node| node.gaps.is_none()) else { continue };
             if !node.is_stored() {
@@ -101,7 +103,6 @@ impl Run {
             }
         }
         self.show_pinned(&mut commit, &mut meta);
-        let known = self.engine.stored_views(&head.commit).await?;
         let views = self.name(&mut commit, &known);
         self.retire(&mut commit, &meta.computed, &views);
         self.forget(&commit, &mut meta);
@@ -126,8 +127,7 @@ impl Run {
         }
         commit.auto_drops = drops;
         if views == known {
-            let root = head.commit.sys_tables.get(VIEWS);
-            commit.sys_tables.extend(root.map(|root| (VIEWS.to_owned(), root.clone())));
+            commit.sys_tables.extend(had.map(|root| (VIEWS.to_owned(), root)));
         }
         let views = (views != known && !views.is_empty()).then_some(views);
         Ok(Composed { commit, meta, views })
@@ -156,18 +156,22 @@ impl Run {
     fn forget(&self, commit: &Commit, meta: &mut CommitMeta) {
         attach(commit, &mut meta.nodes);
         let stored: Set<_> = commit.tables.keys().map(|target| &target.node).collect();
-        meta.computed.retain(|id| stored.contains(id));
         let active = self.prepared.plan.active();
         let named: Set<_> = self.prepared.names.tables.values().map(|table| &table.row.node).collect();
         meta.nodes.retain(|id, node| {
             node.is_stored() && stored.contains(id) || active.contains(id) || named.contains(id)
         });
+        // A result that was withdrawn or dropped is still no source, which an edit could write to.
+        meta.computed.retain(|id| stored.contains(id) || meta.nodes.contains_key(id));
     }
 
     /// Bind the names of the source to tables of the commit. Returns the views that need a description.
     fn name(&self, commit: &mut Commit, known: &Map<String, View>) -> Map<String, View> {
         let mut views = Map::new();
-        let computed = |target: &TargetKey| self.prepared.head.meta.computed.contains(&target.node);
+        let head = &self.prepared.head;
+        let computed = |target: &TargetKey| {
+            head.meta.computed.contains(&target.node) || head.latest().meta.computed.contains(&target.node)
+        };
         // A name that the source lost goes, unless it is all that leads to data that no code can compute.
         let sources = &self.prepared.names.tables;
         commit.names.retain(|name, target| {

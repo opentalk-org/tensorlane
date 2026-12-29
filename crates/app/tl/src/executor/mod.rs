@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use tl_core::{Error, Result, invalid, runtime};
-use tl_engine::{ActorOutcome, ActorTurn, EngineStores, UnitExecutor, UnitRequest};
+use tl_engine::{ActorOutcome, ActorTurn, EngineStores, Feed, UnitExecutor, UnitRequest};
 use tl_graph::{OpKind, OpNode};
 use tl_types::PackReceipt;
 use tl_worker::{FusedStage, HostCapacity, LocalWorker, UnitReport, Worker, WorkerConfig, WorkerMetrics};
@@ -72,6 +72,13 @@ impl Executor {
         self.worker.metrics()
     }
 
+    async fn call(&self, turn: ActorTurn, feed: Option<Feed>) -> Result<ActorOutcome> {
+        if !self.compute {
+            return Err(secluded());
+        }
+        actor::invoke(&self.operators, turn, feed).await
+    }
+
     async fn run(&self, chain: Vec<UnitRequest>) -> Result<Vec<PackReceipt>> {
         if !chain.iter().all(|request| self.accepts(&request.operation)) {
             return Err(secluded());
@@ -105,10 +112,11 @@ impl UnitExecutor for Executor {
     }
 
     async fn invoke_actor(&self, turn: ActorTurn) -> Result<ActorOutcome> {
-        if !self.compute {
-            return Err(secluded());
-        }
-        actor::invoke(&self.operators, turn).await
+        self.call(turn, None).await
+    }
+
+    async fn feed_actor(&self, turn: ActorTurn, feed: Feed) -> Result<ActorOutcome> {
+        self.call(turn, Some(feed)).await
     }
 
     fn accepts(&self, op: &OpNode) -> bool {

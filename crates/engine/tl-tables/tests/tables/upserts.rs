@@ -111,3 +111,80 @@ async fn tables_of_keys_alone_have_nothing_to_change() {
     let more = store.edit_table(&base, &schema, &[upsert(keys(vec![2, 3]))]).await.unwrap();
     assert_eq!(more.rows, 3);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn row_ids_name_the_rows_that_an_edit_means() {
+    let Fixture { store, .. } = &fixture(0);
+    let mut free = keyed();
+    free[0].key = false;
+    for schema in [keyed(), free] {
+        let has_key = schema[0].key;
+        let edit = |base: TableRoot, op: EditOp| {
+            let (schema, store) = (schema.clone(), store.clone());
+            async move { store.edit_table(&base, &schema, &[op]).await }
+        };
+        let update = |ids: Vec<u64>, batch| EditOp::UpsertId { rows: ids, batch };
+        let base = store.write_table(write(&schema, vec![rows(0..70_000, "a")])).await.unwrap();
+        // One row in each block. Removing them again is fine.
+        let gone = EditOp::DeleteId { rows: vec![66_000, 1] };
+        let less = edit(base, gone.clone()).await.unwrap();
+        assert_eq!(less.rows, 69_998);
+        assert_eq!(edit(less.clone(), gone).await.unwrap(), less);
+        let table = edit(less, update(vec![69_999, 2], rows([69_999, 2], "b"))).await.unwrap();
+        let version = |id: i64| if [2, 69_999].contains(&id) { "b" } else { "a" };
+        let ids = (0..70_000).filter(|id| ![1, 66_000].contains(id));
+        let expected: Vec<_> = ids.map(|id| named(id, version(id))).collect();
+        assert!(pairs(store, &table).await == expected, "every row stays in its place");
+
+        for (op, reason) in [
+            (update(vec![1], rows([1], "c")), "unknown or deleted"),
+            (update(vec![70_000], rows([70_000], "c")), "unknown or deleted"),
+            (update(vec![5, 5], rows([5, 5], "c")), "duplicate"),
+            (update(vec![5, 6], rows([5], "c")), "one ID for each row"),
+        ] {
+            let error = edit(table.clone(), op).await.unwrap_err();
+            assert!(error.to_string().contains(reason), "{reason}: {error}");
+        }
+        let twice = edit(table.clone(), EditOp::DeleteId { rows: vec![5, 5] }).await.unwrap();
+        let once = edit(table.clone(), EditOp::DeleteId { rows: vec![5] }).await.unwrap();
+        assert_eq!(twice.rows, 69_997);
+        assert_eq!(pairs(store, &twice).await, pairs(store, &once).await);
+        let moved = edit(table.clone(), update(vec![5], rows([900_000], "c"))).await;
+        assert_eq!(moved.is_err(), has_key, "only a key cannot change: {moved:?}");
+        // A key that is free again belongs to a new row.
+        let more = edit(table, EditOp::Append(rows([1], "d"))).await.unwrap();
+        assert_eq!(pairs(store, &more).await.last(), Some(&named(1, "d")));
+        let again = edit(more, update(vec![70_000], rows([1], "e"))).await.unwrap();
+        assert_eq!(pairs(store, &again).await.last(), Some(&named(1, "e")));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn edits_by_row_id_see_the_operations_before_them() {
+    let Fixture { store, .. } = &fixture(0);
+    let base = store.write_table(write(&keyed(), vec![rows(0..3, "a")])).await.unwrap();
+    let ops = [
+        EditOp::Append(rows([3, 4], "a")),
+        EditOp::UpsertId { rows: vec![4, 0], batch: rows([4, 0], "b") },
+        EditOp::DeleteId { rows: vec![3, 1] },
+        EditOp::Append(rows([3], "c")),
+    ];
+    let table = store.edit_table(&base, &keyed(), &ops).await.unwrap();
+    let expected = [named(0, "b"), named(2, "a"), named(4, "b"), named(3, "c")];
+    assert_eq!(pairs(store, &table).await, expected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_last_of_several_updates_of_a_row_wins() {
+    let Fixture { store, .. } = &fixture(0);
+    let base = store.write_table(write(&keyed(), vec![rows(0..3, "a")])).await.unwrap();
+    let update = |version| EditOp::UpsertId { rows: vec![1], batch: rows([1], version) };
+    let between = || EditOp::Append(rows([3], "a"));
+    let next = [update("b"), update("c"), between()];
+    let apart = [update("b"), between(), update("c")];
+    for ops in [next, apart] {
+        let table = store.edit_table(&base, &keyed(), &ops).await.unwrap();
+        let expected = [named(0, "a"), named(1, "c"), named(2, "a"), named(3, "a")];
+        assert_eq!(pairs(store, &table).await, expected);
+    }
+}

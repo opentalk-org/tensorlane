@@ -10,12 +10,13 @@ use tl_tables::decode_cbor;
 use tl_types::{RunRecord, RunStatus};
 
 use super::header::HEADER;
-use super::project::{Place, ProjectStore, StoreHost};
+use super::project::{ORIGINS, Place, ProjectStore, StoreHost};
 
 /// What the refs of a store say while it is deleted. Nobody can write them then.
 pub(super) const REMOVED: &str = "removed";
 /// The only things that a store has.
-const KINDS: [&str; 9] = ["blobs", "commits", "git", "inbox", "manifests", "packs", "refs", "shared", HEADER];
+const KINDS: [&str; 10] =
+    ["blobs", "commits", "git", "inbox", "manifests", "packs", "refs", "shared", ORIGINS, HEADER];
 const PAGE: usize = 1000;
 /// Rounds of deletion. Each one has to make progress, and more than one is only needed after an error.
 const ROUNDS: usize = 16;
@@ -197,7 +198,8 @@ impl ProjectStore {
         if let Place::Disk(dir) = &self.place {
             prune(dir)?;
         }
-        for dir in [self.host().slabs().join(&self.id.0), self.host().locks(&self.id)] {
+        let caches = [self.host().slabs().join(&self.id.0), self.host().locks(&self.id)];
+        for dir in caches.into_iter().chain([self.place.origins()]) {
             if dir.exists() {
                 fs::remove_dir_all(dir).map_err(runtime)?;
             }
@@ -255,6 +257,7 @@ fn prune(dir: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use bytes::Bytes;
+    use tl_repo::GitRepository;
     use tl_tables::encode_cbor;
 
     async fn store(dir: &Path) -> ProjectStore {
@@ -281,6 +284,7 @@ mod tests {
         assert_eq!(store.remove(&old).await, Err(Error::PlanStale));
         // The refusal leaves a store that works.
         put(&store, &RefKeys::tag("later")).await;
+        GitRepository::init_sources(&store.place.origins().join("1")).unwrap();
 
         let notes = dir.path().join("store/notes.txt");
         fs::write(&notes, "mine").unwrap();

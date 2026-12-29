@@ -17,7 +17,8 @@ mod worker;
 
 use arrow_array::RecordBatch;
 use async_trait::async_trait;
-use tl_core::Result;
+use tl_core::{Result, invalid};
+use tl_exec::Feed;
 use tl_graph::Runtime;
 use tl_types::{PackReceipt, PeerId, WorkUnit};
 
@@ -31,8 +32,8 @@ pub use metrics::{
 pub use process::{FrameMode, Launch, ProcessConfig, Secret, SubprocessOp, UnitEvidence, UnitLogs};
 pub use runs::OwnerPulse;
 pub use stage::{
-    InputProvenance, InputSource, InputTable, Operator, RowIdentities, ShuffleOutput, StageResolver,
-    StageSpec,
+    EarlierResult, EarlierTable, InputProvenance, InputSource, InputTable, Operator, RowIdentities,
+    ShuffleOutput, StageResolver, StageSpec,
 };
 pub use worker::LocalWorker;
 
@@ -79,6 +80,18 @@ pub trait OpProcess: Send + Sync {
         method: &str,
         payload: &[u8],
     ) -> Result<(Vec<u8>, Vec<u8>)>;
+    /// Do the same while the values of one argument arrive. What a generator yields goes to the feed instead of
+    /// the reply, before the caller has the next state.
+    async fn feed_actor(
+        &self,
+        _actor: &str,
+        _state: Option<&[u8]>,
+        _method: &str,
+        _payload: &[u8],
+        _feed: Feed,
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        Err(invalid("this process takes no streamed arguments"))
+    }
 }
 
 /// Peer worker executing prefetched units without holding coordinator leases.

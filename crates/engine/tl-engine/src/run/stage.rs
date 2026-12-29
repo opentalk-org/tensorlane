@@ -10,6 +10,7 @@ use tl_types::{Journal, NodeResult, NodeState, RowFilter, SliceAction, TableHand
 
 use super::collect::{Collected, Port, collect, missing};
 use super::follow::align::Filters;
+use super::follow::groups::group_rows;
 use super::follow::moves::{Span, extend, split};
 use super::follow::origins::Question;
 use super::merge::{Sink, Source, follow, merge, source, steps, uneven};
@@ -218,6 +219,10 @@ impl StageTask {
             Source { tables: base.result.tables.clone(), ..Source::default() }
         };
         let choice = self.before.select(&self.job.engine, &op, actions, &current, calls as usize).await?;
+        if base.original.is_none() && !choice.contains(&COMPUTE) {
+            // Nothing was ever refreshed, so there is nothing to take back.
+            return self.seal(base.result, None);
+        }
         let all = |act: usize| choice.iter().all(|other| *other == act);
         if all(RESTORE) {
             // What was there before the first REFRESH, without copying anything.
@@ -316,7 +321,8 @@ impl StageTask {
         // Whatever else belongs to the result goes into one pack.
         let (mut names, mut extras) = (Vec::new(), Vec::new());
         for (port, table) in &collected.ports {
-            if let Some(counts) = uneven(&op, table) {
+            let grouped = group_rows(&op, runs, port);
+            if let Some(counts) = uneven(&op, table).or(grouped.as_ref()) {
                 names.push(port.clone());
                 extras.push(integers_table(&self.scope, &counts.values().collect::<Vec<_>>())?);
             }

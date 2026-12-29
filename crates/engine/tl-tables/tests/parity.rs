@@ -161,7 +161,7 @@ async fn run(repeat: usize, latency_ms: u64) {
     let dir = tempfile::tempdir().unwrap();
     let here = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let python = std::env::var_os("TL_PARITY_PYTHON").map(PathBuf::from);
-    let python = python.unwrap_or_else(|| here.join("../../../py/.venv/bin/python"));
+    let python = python.unwrap_or_else(|| here.join("../../../sdks/python/.venv/bin/python"));
     let script = Command::new(python)
         .arg(here.join("tests/parity.py"))
         .arg(dir.path())

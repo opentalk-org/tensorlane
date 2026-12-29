@@ -182,3 +182,62 @@ async fn a_run_that_fails_or_gets_lost_is_never_a_success() {
         assert_eq!(host.ask(Some(OPERATOR), "demo", &observe("0123")).await.0, 404);
     }
 }
+
+/// The version that a run of everything makes.
+async fn ran(db: &tl_client::Project) -> String {
+    let mut run = db.run("a.tlane").start().await.unwrap();
+    let RunState::Succeeded(commit) = &run.wait().await.unwrap().progress.state else { panic!("it failed") };
+    commit.clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_tries_a_few_rows_or_starts_from_another_version() {
+    let host = Host::new().await;
+    let db = filled(&host).await;
+    let first = ran(&db).await;
+    db.table("a.tlane:numbers").append(&[json!({"x": 3})]).await.unwrap();
+    let run = async |more: Value, trial: Value| {
+        let mut plan = json!({"source": "Current", "branch": "main",
+            "selection": {"target": {"File": {"path": "a.tlane", "names": ["a"]}}}});
+        plan["branch"] = more["branch"].clone();
+        plan["selection"]["from_ref"] = more["from"].clone();
+        let run = json!({"plan": plan, "expected_plan_hash": null, "message": "", "detach": false,
+            "trial": trial});
+        let (status, answer) = host.post(Some(OPERATOR), "/v1/demo/Run", run.to_string()).await;
+        assert_eq!(status, 200, "{answer}");
+        let runs: Vec<Value> = answer.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        let last = runs[runs.len() - 2]["Run"].clone();
+        assert!(last["progress"]["state"]["Succeeded"].is_string(), "{answer}");
+        last["branch"].as_str().unwrap().to_owned()
+    };
+    let rows = async |branch: &str| {
+        let ask = json!({"branch": branch, "query": {"statement": "SELECT count(*) AS n FROM \"a.tlane:a\"", "parameters": {"positional": [], "named": {}}}});
+        host.post(Some(OPERATOR), "/v1/demo/Sql", ask.to_string()).await.1
+    };
+    let tried = run(json!({"branch": "main"}), json!({"rows": 1})).await;
+    assert_eq!(tried, "try/main", "it leaves its own branch alone");
+    let from = run(json!({"branch": "exp/copy", "from": first}), Value::Null).await;
+    assert_eq!(from, "exp/copy");
+    assert!(rows("exp/copy").await.contains("{\"n\":2}"), "{}", rows("exp/copy").await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_inspection_says_where_its_rows_are() {
+    let host = Host::new().await;
+    let db = filled(&host).await;
+    let commit = ran(&db).await;
+    let ask = |position: u64| {
+        json!({"branch": "main", "query": {"statement": "SELECT count(*) AS n FROM \"a.tlane:a\"", "parameters": {"positional": [], "named": {}}},
+        "read": {"commit": commit, "live": false, "block": 0, "position": position, "trace": true}})
+        .to_string()
+    };
+    let (status, answer) = host.post(Some(OPERATOR), "/v1/demo/Inspect", ask(0)).await;
+    assert_eq!(status, 200, "{answer}");
+    let first: Value = serde_json::from_str(answer.lines().next().unwrap()).unwrap();
+    assert_eq!(first["Snapshot"]["commit"], json!(commit));
+    assert_eq!(first["Snapshot"]["tables"]["a.tlane:a"]["rows"], 2, "{answer}");
+    let lineage = first["Snapshot"]["lineage"].to_string();
+    assert!(lineage.contains("a.tlane:numbers"), "{lineage}");
+    assert!(answer.lines().count() > 2, "the rows follow: {answer}");
+    assert_eq!(host.post(Some(OPERATOR), "/v1/demo/Inspect", ask(99)).await.0, 404);
+}

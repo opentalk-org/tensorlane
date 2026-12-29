@@ -209,7 +209,7 @@ impl Choice<'_> {
             ..Commit::default()
         };
         let read_set = ReadSet { branch: BRANCH.into(), ..ReadSet::default() };
-        match share.publish(BRANCH, None, &read_set, &shared_commit).await? {
+        match share.publish(BRANCH, None, &read_set, &shared_commit, None).await? {
             CommitOutcome::Published(share_commit) => Ok(ShareSpec {
                 share_id: req.share_id.clone(),
                 source_commit: req.source_commit.clone(),

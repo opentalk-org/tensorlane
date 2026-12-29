@@ -68,7 +68,8 @@ impl LocalEngine {
                         Some(root) => root.clone(),
                         None => TableWriter::new(&tables, SCOPE, schema, "").finish().await?.root,
                     };
-                    tables.edit_table(&root, schema, ops).await?
+                    let (ops, files) = self.locate_files(caller, (&head.commit, &tables), &root, ops).await?;
+                    tables.edit_table_with(&root, schema, &ops, &files).await?
                 }
             };
             edited = Some((known_root.clone(), new.clone()));

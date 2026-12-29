@@ -9,7 +9,8 @@ fn an_app_reads_what_it_declares_through_the_background_server() {
     let desk = Desk::new();
     desk.write("q.tlane", SQL);
     desk.run("q.tlane:big");
-    let sdk = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3).unwrap().join("py");
+    let sdk =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3).unwrap().join("sdks/python");
     let script = format!(
         "import sys\nsys.path.insert(0, {:?})\nimport tensorlane as tl\nfrom tensorlane.sdk.errors import PermissionDenied\nproject = tl.connect()\n\
          print(list(project.sql('SELECT id, m FROM \"q.tlane:big\"')), flush=True)\n\

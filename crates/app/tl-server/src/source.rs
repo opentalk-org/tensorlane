@@ -55,6 +55,8 @@ pub struct Frozen {
     pub compilation: Arc<Compilation>,
     /// Names the code for projects that depend on it.
     pub preview: Preview,
+    /// It has changes that no commit of the project has. Whoever made them chose what its presets run.
+    pub edited: bool,
     pub held: Arc<dyn Held>,
     pub presets: Map<String, Preset>,
     pub apps: Vec<SchemaApp>,
@@ -80,7 +82,7 @@ pub trait Extension: Send + Sync {
     async fn answer(&self, caller: &Caller, operation: Operation) -> Result<Option<Vec<Reply>>>;
 }
 
-/// Objects of a project for workers without storage credentials. Keys are checked before they get here.
+/// Objects of a project for workers without storage credentials, and for stores that fetch from it. Keys are checked before they get here.
 #[async_trait]
 pub trait ObjectProxy: Send + Sync {
     /// A part of an object, or all of it. `None` if there is no such object.
@@ -98,6 +100,24 @@ impl ObjectProxy for ProjectStore {
 
     async fn put(&self, key: &str, size: Option<u64>, body: BoxStream<'static, Result<Bytes>>) -> Result<()> {
         self.write_object(key, size, body).await
+    }
+}
+
+/// What collection keeps. It is stored with the data, so that all replicas agree on it.
+#[async_trait]
+pub trait Retention: Send + Sync {
+    async fn policy(&self) -> Result<GcPolicy>;
+    async fn change(&self, policy: &GcPolicy) -> Result<()>;
+}
+
+#[async_trait]
+impl Retention for ProjectStore {
+    async fn policy(&self) -> Result<GcPolicy> {
+        self.retention().await
+    }
+
+    async fn change(&self, policy: &GcPolicy) -> Result<()> {
+        self.set_retention(policy).await
     }
 }
 
@@ -125,7 +145,9 @@ pub struct Project {
     pub sources: Arc<dyn Sources>,
     pub vault: Vault,
     /// What collection keeps, unless a request says otherwise.
-    pub retention: GcPolicy,
+    pub retention: Arc<dyn Retention>,
+    /// Others than whoever runs this process use the project, so its files and logins are not theirs.
+    pub hosted: bool,
     pub extension: Option<Arc<dyn Extension>>,
     pub objects: Option<Arc<dyn ObjectProxy>>,
 }

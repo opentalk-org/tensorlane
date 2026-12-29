@@ -3,17 +3,18 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use futures::{StreamExt, stream};
+use futures::{FutureExt, StreamExt, future::BoxFuture, stream};
 use hyper::body::Incoming;
 use hyper::{Method, Request, Response};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tl_api::{Permission, Source};
-use tl_core::{Error, Map, Result, invalid};
+use tl_core::{Error, Map, Result, Set, invalid};
 
 use crate::auth::{Entry, Refusal};
 use crate::http::{Answer, Body, drain, finish, line, read};
+use crate::listen::Way;
 use crate::neighbours::Seen;
 use crate::server::Server;
 use crate::source::{Dependency, Frozen};
@@ -58,8 +59,9 @@ pub(crate) async fn serve(
     request: Request<Incoming>,
     path: &str,
 ) -> std::result::Result<Response<Body>, Refusal> {
+    let way = Way::of(&request);
     let (parts, body) = request.into_parts();
-    let known = match server.identify(&parts.headers).await {
+    let known = match server.identify(&parts.headers, way).await {
         Ok(Some(credential)) => server.admit(&credential).map(|()| Some(credential)),
         other => other,
     };
@@ -103,9 +105,12 @@ async fn answer(
 }
 
 /// Ask every project, a few at a time, and keep their order.
-async fn each<'a, T, F: Future<Output = T>>(entries: &'a [Seen], ask: impl Fn(&'a Seen) -> F) -> Vec<T> {
-    let asked: Vec<_> = entries.iter().map(ask).collect();
-    stream::iter(asked).buffered(PARALLEL).collect().await
+fn each<'a, T: Send + 'a, F: Future<Output = T> + Send + 'a>(
+    entries: &'a [Seen],
+    ask: impl Fn(&'a Seen) -> F + Send + 'a,
+) -> BoxFuture<'a, Vec<T>> {
+    // The compiler cannot tell that the closure is `Send` once this is part of a larger future.
+    stream::iter(entries.iter().map(ask)).buffered(PARALLEL).collect().boxed()
 }
 
 async fn summary(server: &Server, seen: &Seen) -> Value {
@@ -284,10 +289,12 @@ async fn plans(server: &Server, seen: &Seen, overrides: Map<String, tl_run::Prev
         project.sources.freeze(&branch, &Source::Current, &overrides),
         project.engine.tables(&caller, &branch)
     )?;
-    let names = &frozen.compilation.names.tables;
+    let names = &frozen.compilation.names;
     // Only what the branch has can be recomputed.
-    let targets = names.iter().filter(|(name, _)| stored.contains_key(*name));
-    let targets: Vec<_> = targets.map(|(_, table)| tl_types::TargetKey::from(table.row.target())).collect();
+    let tables = names.tables.keys().filter(|name| stored.contains_key(*name));
+    let inputs = tables.filter_map(|name| names.target(name)).flatten();
+    let targets: Set<_> = inputs.map(|input| tl_types::TargetKey::from(input.target())).collect();
+    let targets: Vec<_> = targets.into_iter().collect();
     if targets.is_empty() {
         return Ok(json!([]));
     }

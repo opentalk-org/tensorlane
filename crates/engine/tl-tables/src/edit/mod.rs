@@ -1,4 +1,6 @@
 //! Appends, upserts and deletes. Old chunks stay as they are: rows are hidden, drawn over or added.
+mod blobs;
+mod ids;
 pub(crate) mod keys;
 pub(crate) mod overlay;
 mod upsert;
@@ -13,6 +15,7 @@ use tl_graph::Field;
 use tl_storage::TreeEdit;
 use tl_types::TableRoot;
 
+use self::blobs::Hidden;
 use self::keys::{key_bytes, key_column, key_places, parse_key};
 use self::upsert::Drawn;
 use crate::EditOp;
@@ -28,12 +31,14 @@ enum Step<'a> {
     Append(Vec<RecordBatch>),
     Upsert(&'a str, Vec<RecordBatch>),
     Delete(&'a str, Vec<&'a [String]>),
+    UpsertIds(Vec<(&'a [u64], RecordBatch)>),
+    DeleteIds(Vec<&'a [u64]>),
 }
 
 fn steps<'a>(schema: &[Field], ops: &'a [EditOp]) -> Result<Vec<Step<'a>>> {
     let mut steps: Vec<Step> = Vec::new();
     for op in ops {
-        if let EditOp::Append(batch) | EditOp::Upsert { batch, .. } = op {
+        if let EditOp::Append(batch) | EditOp::Upsert { batch, .. } | EditOp::UpsertId { batch, .. } = op {
             check_schema(schema, batch)?;
         }
         match (steps.last_mut(), op) {
@@ -46,9 +51,17 @@ fn steps<'a>(schema: &[Field], ops: &'a [EditOp]) -> Result<Vec<Step<'a>>> {
             {
                 keys.push(more);
             }
+            (Some(Step::UpsertIds(changes)), EditOp::UpsertId { rows, batch }) => {
+                changes.push((rows, batch.clone()));
+            }
+            (Some(Step::DeleteIds(ids)), EditOp::DeleteId { rows }) => ids.push(rows),
             (_, EditOp::Append(batch)) => steps.push(Step::Append(vec![batch.clone()])),
             (_, EditOp::Upsert { key_col, batch }) => steps.push(Step::Upsert(key_col, vec![batch.clone()])),
             (_, EditOp::DeleteKeys { key_col, keys }) => steps.push(Step::Delete(key_col, vec![keys])),
+            (_, EditOp::UpsertId { rows, batch }) => {
+                steps.push(Step::UpsertIds(vec![(rows, batch.clone())]));
+            }
+            (_, EditOp::DeleteId { rows }) => steps.push(Step::DeleteIds(vec![rows])),
         }
     }
     Ok(steps)
@@ -98,6 +111,8 @@ struct Editor<'a> {
     drawn: Drawn,
     /// Places of overlay chunks that this edit stores.
     fresh: Set<(String, u64)>,
+    /// Rows with stored blobs that are not shown anymore.
+    hidden: Vec<Hidden>,
     header: Header,
     rows: u64,
     /// Column of the key index, if the table has one.
@@ -141,6 +156,7 @@ impl TableStore {
             added: Map::new(),
             drawn: Drawn::default(),
             fresh: Set::new(),
+            hidden: Vec::new(),
             header,
             rows: base.rows,
             indexed: key.filter(|_| index.is_some() || new),
@@ -158,6 +174,8 @@ impl TableStore {
                     editor.upsert(last_rows(batches, column)?, column).await?;
                 }
                 Step::Delete(name, keys) => editor.delete(name, keys.into_iter().flatten()).await?,
+                Step::UpsertIds(changes) => editor.upsert_ids(changes).await?,
+                Step::DeleteIds(ids) => editor.delete_ids(ids).await?,
             }
         }
         editor.finish().await
@@ -287,13 +305,15 @@ impl Editor<'_> {
             let mut row: RowBlock = decode(&entry)?;
             gone.sort_unstable();
             let before = live(&row.visibility, row.rows);
-            row.visibility = hide(&row.visibility, row.rows, &gone)?;
-            let after = live(&row.visibility, row.rows);
+            let visibility = hide(&row.visibility, row.rows, &gone)?;
+            let after = live(&visibility, row.rows);
             self.rows -= before - after;
             let key = block_key(block);
             if after == before {
                 continue;
             }
+            self.note_hidden(block, &row, &gone).await?;
+            row.visibility = visibility;
             if after > 0 {
                 edits.entry(Index::Rows).or_default().push(put(key, &row)?);
                 continue;
@@ -319,6 +339,7 @@ impl Editor<'_> {
         });
         let edits = edits.collect();
         let index = async { self.manifest.edit(self.store, edits).await?.seal(self.store, self.rows).await };
-        Ok(try_join(index, self.uploads.finish()).await?.0)
+        let (root, ()) = try_join(index, self.uploads.finish()).await?;
+        if self.hidden.is_empty() { Ok(root) } else { self.store.forget_blobs(root, &self.hidden).await }
     }
 }

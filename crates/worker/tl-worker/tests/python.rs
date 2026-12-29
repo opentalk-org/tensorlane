@@ -1,4 +1,4 @@
-//! The worker of the Python SDK, from the environment in `py/`: calls, actor stages and actor methods.
+//! The worker of the Python SDK, from the environment in `sdks/python/`: calls, actor stages and actor methods.
 mod support;
 
 use std::sync::Arc;
@@ -80,7 +80,7 @@ def edit(blob: Path) -> Path:
     return out
 "#;
 
-const PYTHON: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../py/.venv/bin/python");
+const PYTHON: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../sdks/python/.venv/bin/python");
 
 /// A directory with the operations, or nothing where the environment does not exist.
 fn source() -> Option<TempDir> {

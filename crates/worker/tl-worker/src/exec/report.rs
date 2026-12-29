@@ -28,7 +28,7 @@ impl UnitReport {
     pub fn into_receipt(self) -> PackReceipt {
         let Self { receipt, failures, journal, blobs, consumed: _ } = self;
         let details =
-            UnitDetails { failures, journal: journal.map(Journal::Inline), blobs, logs: Vec::new() };
+            UnitDetails { failures, journal: journal.map(Journal::Inline), blobs, ..UnitDetails::default() };
         PackReceipt { details, ..receipt }
     }
 }

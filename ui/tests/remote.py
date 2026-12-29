@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 
 import tensorlane as tl
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "py/tests"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "sdks/python/tests"))
 import cli  # noqa: E402
 
 Path("tones.py").write_text("""

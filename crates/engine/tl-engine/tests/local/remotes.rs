@@ -4,15 +4,17 @@ use std::sync::Arc;
 use arrow_array::cast::AsArray;
 use arrow_array::{ArrayRef, FixedSizeBinaryArray, Int64Array, RecordBatch};
 use futures_util::TryStreamExt;
+use tl_api::BranchChange;
 use tl_core::{Error, Map};
-use tl_engine::Engine;
+use tl_engine::{Engine, RunSubmission, TransferRequest, is_upstream};
 use tl_storage::Storage;
 use tl_tables::{BlobValue, CommitOutcome, EditOp, ScanRequest, Tables, WriteContext};
-use tl_types::{ReadSet, RunStatus};
+use tl_types::{OriginId, OriginStore, ReadSet, RunStatus};
 
-use crate::rig::{Rig, caller, compile, editable, target};
+use crate::rig::{Rig, caller, compile, editable, submission, target};
 use crate::stores::{Stores, request};
 
+const REMOTE: &str = "remote:up/main";
 const SOURCE: &str = "external numbers: { x: int }\nlet a = double(numbers.x)\n";
 
 /// A store with some data, and an empty one that knows it.
@@ -36,8 +38,164 @@ async fn a_fetched_branch_is_read_where_it_is() {
     let again = here.engine.fetch(&caller(), request(None)).await.unwrap();
     assert_eq!(again.commit, fetched.commit, "nothing new");
     let denied =
-        here.engine.edit(&caller(), "up/main", &editable(&compile(&up.engine, SOURCE), "numbers"), &[]).await;
+        here.engine.edit(&caller(), REMOTE, &editable(&compile(&up.engine, SOURCE), "numbers"), &[]).await;
     assert!(denied.is_err(), "another store is read-only");
+    assert!(here.engine.branches(&caller()).await.unwrap().is_empty(), "it is no branch of this store");
+    here.engine.change_branch(&caller(), REMOTE, &BranchChange::Delete).await.unwrap();
+    assert!(here.engine.change_branch(&caller(), REMOTE, &BranchChange::Delete).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_never_becomes_another_store() {
+    let (up, source, _) = pair().await;
+    let other = Rig::new();
+    other.run(&source).await;
+    for rig in [&up, &other] {
+        let dev = RunSubmission { branch: "dev".into(), ..submission(None) };
+        rig.engine.run(dev, &source).await.unwrap();
+    }
+    let places = [("store://up", &up), ("store://other", &other)];
+    let known = Stores(places.map(|(url, rig)| (url.to_owned(), rig.dir.path().to_owned())).into());
+    let here = Rig::with(|builder| builder.remotes(Arc::new(known)));
+    let ask = |url: &str, branch: &str| TransferRequest {
+        remote_url: url.into(),
+        branch: branch.into(),
+        ..request(None)
+    };
+    here.engine.fetch(&caller(), request(None)).await.unwrap();
+    // Neither the fetched branch nor another one of the same remote.
+    for branch in ["main", "dev"] {
+        let refused = here.engine.fetch(&caller(), ask("store://other", branch)).await.unwrap_err();
+        assert!(
+            refused.to_string().contains("the remote up already is another store"),
+            "{branch}: {refused}"
+        );
+    }
+    let remote = "SELECT value FROM \"remote:up/main\".\"a.tlane:a\" ORDER BY _pos";
+    assert_eq!(here.ints(remote).await, [2, 4, 6, 8]);
+    here.engine.fetch(&caller(), ask("store://up", "dev")).await.unwrap();
+    let other = TransferRequest { remote: "other".into(), ..ask("store://other", "main") };
+    here.engine.fetch(&caller(), other).await.unwrap();
+
+    // The name keeps its meaning without any fetched branch.
+    for branch in ["remote:up/main", "remote:up/dev"] {
+        here.engine.change_branch(&caller(), branch, &BranchChange::Delete).await.unwrap();
+    }
+    assert!(here.engine.fetch(&caller(), ask("store://other", "main")).await.is_err());
+    here.engine.fetch(&caller(), ask("store://up", "dev")).await.unwrap();
+    // A branch that is not there claims nothing.
+    let free = |url: &str, branch: &str| TransferRequest { remote: "free".into(), ..ask(url, branch) };
+    assert!(here.engine.fetch(&caller(), free("store://up", "nothing")).await.is_err());
+    here.engine.fetch(&caller(), free("store://other", "main")).await.unwrap();
+}
+
+/// Two first fetches of different branches would each find the name unused.
+#[tokio::test(flavor = "multi_thread")]
+async fn stores_that_race_for_a_name_never_share_it() {
+    let (up, source, _) = pair().await;
+    let other = Rig::new();
+    let dev = RunSubmission { branch: "dev".into(), ..submission(None) };
+    other.engine.run(dev, &source).await.unwrap();
+    for _ in 0..16 {
+        let places = [("store://up", &up), ("store://other", &other)];
+        let known = Stores(places.map(|(url, rig)| (url.to_owned(), rig.dir.path().to_owned())).into());
+        let here = Rig::with(|builder| builder.remotes(Arc::new(known)));
+        let second =
+            TransferRequest { remote_url: "store://other".into(), branch: "dev".into(), ..request(None) };
+        let me = caller();
+        let both = tokio::join!(here.engine.fetch(&me, request(None)), here.engine.fetch(&me, second));
+        assert!(both.0.is_err() || both.1.is_err());
+        let tables = here.engine.stores().tables();
+        let heads = [tables.resolve_head(REMOTE).await, tables.resolve_head("remote:up/dev").await];
+        let found = heads.map(|head| head.unwrap().0.is_some());
+        assert_eq!(found, [both.0.is_ok(), both.1.is_ok()]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transfer_names_a_branch_and_a_remote_that_can_be_written() {
+    let (_up, _, here) = pair().await;
+    for (remote, branch) in [("..", "main"), ("a/b", "main"), ("", "main"), ("up", "a//b"), ("up", "../x")] {
+        let bad = || TransferRequest { remote: remote.into(), branch: branch.into(), ..request(None) };
+        for refused in [
+            here.engine.fetch(&caller(), bad()).await,
+            here.engine.pull(&caller(), bad()).await,
+            here.engine.push(&caller(), bad()).await,
+        ] {
+            assert!(refused.unwrap_err().to_string().contains("cannot name"), "{remote:?} {branch:?}");
+        }
+    }
+    // Each of them is short enough, but not the name that they make.
+    let (remote, branch) = ("r".repeat(200), "b".repeat(200));
+    let refused = here.engine.fetch(&caller(), TransferRequest { remote, branch, ..request(None) }).await;
+    assert!(refused.unwrap_err().to_string().contains("cannot name a version"));
+}
+
+/// The commit that reads another store is older than what this store has already.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_part_of_a_copied_history_reads_further_stores() {
+    let (up, _, here) = pair().await;
+    smuggle(&up, 7, "store://secret").await;
+    // The next commit is fine by itself.
+    let tables = up.engine.stores().tables();
+    let (head, state) = tables.resolve_head("main").await.unwrap();
+    let mut commit = tables.read_commit(0, head.as_ref().unwrap()).await.unwrap().unwrap();
+    (commit.origins, commit.origin_table, commit.parent) = (Map::new(), Vec::new(), head.clone());
+    let read_set = ReadSet { branch: "main".into(), expected_head: head.clone(), ..ReadSet::default() };
+    tables.commit_cas("main", state.token.as_ref(), &read_set, &commit).await.unwrap();
+    // Somebody brought the older history here in another way.
+    let head = head.unwrap();
+    std::fs::create_dir_all(here.dir.path().join("store/commits")).unwrap();
+    let mut next = Some(head.clone());
+    while let Some(id) = next {
+        let file = format!("store/commits/{id}.cbor");
+        std::fs::copy(up.dir.path().join(&file), here.dir.path().join(&file)).unwrap();
+        next = tables.read_commit(0, &id).await.unwrap().unwrap().parent;
+    }
+    let body = tl_tables::encode_cbor(&tl_tables::HeadRef { head: Some(head.clone()), protected: false });
+    let refs = here.engine.stores().refs();
+    assert!(refs.cas(&tl_refs::RefKeys::head("main"), None, Some(body.unwrap().into())).await.unwrap());
+    let refused = here.engine.pull(&caller(), request(None)).await;
+    assert!(matches!(&refused, Err(Error::PermissionDenied(text)) if text.contains("further stores")));
+    assert_eq!(here.engine.stores().tables().resolve_head("main").await.unwrap().0, Some(head));
+}
+
+/// Give the branch `main` another commit that also reads the store `url`, which it calls `id`.
+async fn smuggle(rig: &Rig, id: OriginId, url: &str) {
+    let tables = rig.engine.stores().tables();
+    let (head, state) = tables.resolve_head("main").await.unwrap();
+    let mut commit = tables.read_commit(0, head.as_ref().unwrap()).await.unwrap().unwrap();
+    commit.origins.insert(id, OriginStore { id, url: url.into(), region: None });
+    commit.origin_table = vec![0, id];
+    commit.parent = head.clone();
+    let read_set = ReadSet { branch: "main".into(), expected_head: head, ..ReadSet::default() };
+    let done = tables.commit_cas("main", state.token.as_ref(), &read_set, &commit).await.unwrap();
+    assert!(matches!(done, CommitOutcome::Published(_)), "{done:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_store_cannot_name_further_ones() {
+    let (up, _, here) = pair().await;
+    smuggle(&up, 7, "store://secret").await;
+    let slice = "SELECT * FROM \"a.tlane:numbers\"";
+    for refused in [
+        here.engine.fetch(&caller(), request(None)).await,
+        here.engine.pull(&caller(), request(None)).await,
+        here.engine.pull(&caller(), request(Some(slice))).await,
+    ] {
+        assert!(matches!(&refused, Err(Error::PermissionDenied(text)) if text.contains("further stores")));
+    }
+    assert_eq!(here.head().await, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_cannot_give_a_store_the_id_of_another() {
+    let (_up, source, here) = pair().await;
+    here.run(&source).await;
+    // The address could be opened, and only its ID is wrong.
+    smuggle(&here, 7, "store://up").await;
+    let refused = here.try_sql("SELECT value FROM \"a.tlane:a\"").await.unwrap_err();
+    assert!(refused.to_string().contains("the ID of another store"), "{refused}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -158,4 +316,14 @@ async fn a_slice_brings_the_files_of_its_rows() {
     }
     found.sort();
     assert_eq!(found, [files[1].clone(), files[3].clone()]);
+}
+
+#[test]
+fn a_server_hands_out_versions_and_nothing_private() {
+    let given =
+        ["commits/0a.cbor", "packs/main/0a.pk", "refs/heads/exp/a", "refs/git/r1", "refs/_migrated_to"];
+    assert!(given.iter().all(|key| is_upstream(key)));
+    let kept =
+        ["refs/control/secrets", "refs/control/tokens", "refs/actors/a", "refs/runs/r1", "shared/x/y", "x"];
+    assert!(!kept.iter().any(|key| is_upstream(key)));
 }

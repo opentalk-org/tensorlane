@@ -87,7 +87,7 @@ impl Access<'_> {
     }
 
     /// Tables that the caller may touch with this permission, or `None` for all.
-    fn limit(&self) -> Option<&Set<String>> {
+    pub fn limit(&self) -> Option<&Set<String>> {
         let scope = &self.caller.scope;
         match self.permission {
             Permission::Run => scope.runs.as_ref().or_else(|| self.readable()),
@@ -200,6 +200,14 @@ impl Access<'_> {
     /// The table that a caller names by its key only. Without a name, only an unlimited caller may touch it.
     pub fn target(&self, names: impl IntoIterator<Item = String>) -> Result<&Self> {
         if self.limit().is_none_or(|items| names.into_iter().any(|name| items.contains(&name))) {
+            return Ok(self);
+        }
+        denied("this token does not allow this table")
+    }
+
+    /// The caller may change what is stored of this table, whether it may read it or not.
+    pub fn stores(&self, name: &str) -> Result<&Self> {
+        if self.caller.scope.tables.as_ref().is_none_or(|tables| tables.contains(name)) {
             return Ok(self);
         }
         denied("this token does not allow this table")

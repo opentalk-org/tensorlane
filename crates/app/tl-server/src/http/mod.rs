@@ -11,11 +11,11 @@ use hyper::{HeaderMap, Method, Request, Response};
 use tl_api::{About, Permission};
 use tl_core::{Error, invalid};
 
-pub(crate) use answer::{Answer, Body, Lines, finish, json, line, lines, plain, record, streamed};
+pub(crate) use answer::{Answer, Body, Lines, finish, json, line, lines, plain, readable, record, streamed};
 pub(crate) use repeat::{Repeats, complete};
 pub(crate) use request::{MAX_JSON, drain, read};
 
-use crate::auth::{Ask, Entry, Refusal};
+use crate::auth::{Ask, Entry, Refusal, foreign};
 use crate::listen::Way;
 use crate::neighbours::Slot;
 use crate::ops::Task;
@@ -25,7 +25,8 @@ use crate::source::Admission;
 /// A path after `/v1/`, with the project decoded.
 fn split(path: &str) -> Option<(String, &str)> {
     let (project, rest) = path.strip_prefix("/v1/")?.split_once('/')?;
-    Some((decode(project)?, rest))
+    let project = decode(project).filter(|name| !matches!(name.as_str(), "." | ".."))?;
+    Some((project, rest))
 }
 
 /// A percent-encoded path segment. Text that is encoded twice stays encoded once.
@@ -56,6 +57,9 @@ pub(crate) async fn route(server: &Arc<Server>, request: Request<Incoming>) -> R
     let path = request.uri().path().to_owned();
     let origin = request.headers().get("origin").cloned();
     let api = path.starts_with("/v1/");
+    // A link to a file has no token that names sites, so its own answer says who may read it.
+    let file = split(&path).is_some_and(|(_, name)| name.starts_with("File/"));
+    let open = api && (!file || request.method() == Method::OPTIONS);
     let mut response = match path.as_str() {
         "/health" => json(200, &serde_json::json!({ "status": "ok" })),
         "/version" => json(
@@ -68,9 +72,15 @@ pub(crate) async fn route(server: &Arc<Server>, request: Request<Incoming>) -> R
             Err(refusal) => answer::refuse(&refusal),
         },
         _ if path.starts_with(crate::screen::PREFIX) => crate::screen::serve(server, request).await,
-        _ => server.page(&request, &path).await,
+        _ => {
+            let (parts, body) = request.into_parts();
+            if parts.method != Method::GET {
+                drain(body).await;
+            }
+            server.page(&Request::from_parts(parts, ()), &path).await
+        }
     };
-    if api && let Some(origin) = origin {
+    if open && let Some(origin) = origin {
         answer::readable(&mut response, origin);
     }
     response
@@ -85,11 +95,18 @@ async fn serve(
     if path == "/v1/projects" || path.starts_with("/v1/projects/") {
         return crate::projects::serve(server, request, path).await;
     }
-    let (project, name) = split(path).ok_or_else(missing)?;
+    let Some((project, name)) = split(path) else {
+        drain(request.into_body()).await;
+        return Err(missing().into());
+    };
+    let way = Way::of(&request);
     if let Some(key) = name.strip_prefix("objects/") {
         return crate::proxy::serve(server, &project, key, request).await;
     }
-    let found = match server.find(&project, request.headers()).await {
+    if let Some(ticket) = name.strip_prefix("File/") {
+        return crate::files::serve(server, &project, ticket, request).await;
+    }
+    let found = match server.find(&project, request.headers(), way).await {
         Ok(_) if request.method() != Method::POST => Err(invalid("expected POST").into()),
         found => found,
     };
@@ -99,20 +116,24 @@ async fn serve(
             return crate::neighbours::forward(&listed, &credential.access, name, request).await;
         }
         Err(refusal) => {
-            request::drain(request.into_body()).await;
+            drain(request.into_body()).await;
             return Err(refusal);
         }
     };
     let entry = Entry { project, principal: credential.principal, access: credential.access };
     let (parts, body) = request.into_parts();
-    let key = request::repeats(&parts.headers)?.map(str::to_owned);
-    let way = parts.extensions.get::<Way>().copied();
-    let way = way.unwrap_or(Way { encrypted: false, private: false });
+    let key = match request::repeats(&parts.headers) {
+        Ok(key) => key.map(str::to_owned),
+        Err(error) => {
+            drain(body).await;
+            return Err(error.into());
+        }
+    };
     if name == "join" {
         let admission = match may_join(server, &entry, way) {
             Ok(admission) => admission,
             Err(error) => {
-                request::drain(body).await;
+                drain(body).await;
                 return Err(error.into());
             }
         };
@@ -121,11 +142,12 @@ async fn serve(
         return Ok(json(200, &admission.welcome(&entry.project.name, join.peer.as_deref()).await?));
     }
     let address = address(server, &parts.headers, way.encrypted);
-    let task = Task { server: server.clone(), entry, key, address };
+    let page = foreign(&parts.headers, way.encrypted, server.url.as_deref()).map(str::to_owned);
+    let task = Task { server: server.clone(), entry, key, address, page };
     if !name.starts_with(|first: char| first.is_ascii_uppercase()) {
-        let ask = crate::ops::needs(name).ok_or_else(missing)?;
-        if let Err(error) = task.entry.allow(&Ask::Whole(ask)) {
-            request::drain(body).await;
+        let ask = crate::ops::needs(name).ok_or_else(missing);
+        if let Err(error) = ask.and_then(|ask| task.entry.allow(&Ask::Whole(ask))) {
+            drain(body).await;
             return Err(error.into());
         }
         let body = read(body, MAX_JSON).await?;
@@ -134,6 +156,10 @@ async fn serve(
     if name == "Continue" {
         let body = read(body, MAX_JSON).await?;
         return Ok(finish(task.resume(&body).await?).await?);
+    }
+    if name == "Feed" {
+        let body = read(body, MAX_JSON).await?;
+        return Ok(finish(task.feed(&body).await?).await?);
     }
     let (operation, whole, rows) = request::operation(name, body, &task.entry.access, |bytes| {
         let limit = task.entry.access.limits.upload_bytes_per_min;
@@ -197,7 +223,15 @@ mod tests {
     fn projects_are_decoded_once() {
         assert_eq!(split("/v1/a%2Fb/Plan"), Some(("a/b".into(), "Plan")));
         assert_eq!(split("/v1/a%252Fb/objects/x/y"), Some(("a%2Fb".into(), "objects/x/y")));
-        for bad in ["/v1/a", "/v1//Plan", "/v1/%zz/Plan", "/v1/%f/Plan", "/v1/%ff/Plan"] {
+        for bad in [
+            "/v1/a",
+            "/v1//Plan",
+            "/v1/%zz/Plan",
+            "/v1/%f/Plan",
+            "/v1/%ff/Plan",
+            "/v1/../Plan",
+            "/v1/%2e/Plan",
+        ] {
             assert_eq!(split(bad), None, "{bad}");
         }
     }

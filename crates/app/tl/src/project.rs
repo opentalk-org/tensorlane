@@ -32,12 +32,13 @@ pub struct Setup {
     /// Whether code of the project runs here. Without it, only other peers compute.
     pub compute: bool,
     pub member: Option<Member>,
+    pub remotes: Remotes,
 }
 
 impl Setup {
     /// A project of this machine alone, with the inputs that the environment names.
     pub fn local() -> Result<Self> {
-        Ok(Self { inputs: crate::store::inputs()?, compute: true, member: None })
+        Ok(Self { inputs: crate::store::inputs()?, compute: true, member: None, remotes: Remotes::Local })
     }
 }
 
@@ -53,7 +54,7 @@ pub struct Project {
 
 impl Project {
     pub fn open(root: &Path, store: ProjectStore, setup: Setup) -> Result<Self> {
-        let Setup { mut inputs, compute, member } = setup;
+        let Setup { mut inputs, compute, member, remotes } = setup;
         let scratch = Scratch::new()?;
         let capacity = HostCapacity::sample(scratch.path(), gpus())?;
         let bare = GitRepository::open(root).is_ok_and(|repo| repo.bare());
@@ -79,9 +80,10 @@ impl Project {
             Arc::new(Executor::new(&stores, catalog.clone(), scratch, &capacity, member.as_ref(), compute)?);
         let units = (capacity.budget.cpu_millis / 1000).max(1) as usize;
         let mut builder = LocalEngine::builder(config, stores, executor.clone())
-            .remotes(Arc::new(Remotes))
+            .remotes(Arc::new(remotes))
             .refs_opener(Arc::new(store.clone()))
             .archive(archive)
+            .mirrors(store.place.origins())
             .parallelism(units);
         let clustered = member.is_some();
         if let Some(Member { mesh, owner, .. }) = member {

@@ -6,10 +6,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use hyper::HeaderMap;
 use tl_api::{About, Access, Operation, Permission};
-use tl_core::{Error, Map, Result};
+use tl_core::{Error, Map, Result, invalid};
 use tl_run::{Caller, Scope};
 use tokio::time::Instant;
 
+use crate::listen::Way;
 use crate::neighbours::Slot;
 use crate::registry::{Credential, now_s};
 use crate::server::Server;
@@ -83,14 +84,29 @@ pub(crate) fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers.get("authorization")?.to_str().ok()?.strip_prefix("Bearer ")
 }
 
-/// The site of the page that sent a request, when it is another one.
-pub(crate) fn foreign(headers: &HeaderMap) -> Option<&str> {
-    let origin = headers.get("origin")?.to_str().unwrap_or("null");
-    let host = headers.get("host").and_then(|host| host.to_str().ok());
+/// Scheme, host and port of an address.
+fn origin_of(url: &str) -> Option<&str> {
+    let (scheme, rest) = url.split_once("://")?;
+    Some(&url[..scheme.len() + 3 + rest.find('/').unwrap_or(rest.len())])
+}
+
+/// The site of the page that sent a request, when it is another one. `url` is the address that the operator gave
+/// this server.
+pub(crate) fn foreign<'a>(headers: &'a HeaderMap, encrypted: bool, url: Option<&str>) -> Option<&'a str> {
     // A proxy that ends HTTPS may rewrite the host, but no page can choose what its browser says of the site.
-    let same = origin.split_once("://").is_some_and(|(_, own)| Some(own) == host)
-        || headers.get("sec-fetch-site").is_some_and(|site| site == "same-origin");
-    (!same).then_some(origin)
+    let site = headers.get("sec-fetch-site").map(|site| site.as_bytes());
+    if site == Some(b"same-origin") {
+        return None;
+    }
+    let Some(origin) = headers.get("origin") else {
+        // Links and images have no origin. A browser still says that another page has them.
+        return (!matches!(site, None | Some(b"none"))).then_some("another site");
+    };
+    let origin = origin.to_str().unwrap_or("null");
+    let host = headers.get("host").and_then(|host| host.to_str().ok());
+    let scheme = if encrypted { "https" } else { "http" };
+    let own = origin.split_once("://").is_some_and(|(how, at)| how == scheme && Some(at) == host);
+    (!own && url.and_then(origin_of) != Some(origin)).then_some(origin)
 }
 
 /// Whether the browser reached this machine under an address of its own. A website can point its own name
@@ -107,13 +123,14 @@ fn own_name(headers: &HeaderMap, named: &tl_core::Set<String>) -> bool {
 
 impl Server {
     /// Who sent a request, or nothing for a stranger.
-    pub(crate) async fn identify(&self, headers: &HeaderMap) -> Result<Option<Credential>> {
+    pub(crate) async fn identify(&self, headers: &HeaderMap, way: Way) -> Result<Option<Credential>> {
+        let foreign = foreign(headers, way.encrypted, self.url.as_deref());
         let credential = match (headers.contains_key("authorization"), bearer(headers)) {
             (true, Some(secret)) => self.registry.admit(secret).await?,
             (true, None) => None,
             // Without a token only pages of this machine itself may enter, where the operator allows that.
             (false, _) => self.visitors.as_ref().and_then(|(access, hosts)| {
-                let admitted = own_name(headers, hosts) && foreign(headers).is_none();
+                let admitted = own_name(headers, hosts) && foreign.is_none();
                 admitted.then(|| Credential {
                     principal: "visitor".into(),
                     project: None,
@@ -123,7 +140,7 @@ impl Server {
             }),
         };
         let Some(credential) = credential else { return Ok(None) };
-        if let Some(origin) = foreign(headers)
+        if let Some(origin) = foreign
             && !credential.access.origins.contains(origin)
         {
             return Err(Error::PermissionDenied(format!("this token does not allow pages of {origin}")));
@@ -141,8 +158,9 @@ impl Server {
         &self,
         project: &str,
         headers: &HeaderMap,
+        way: Way,
     ) -> std::result::Result<(Slot, Credential), Refusal> {
-        let credential = self.identify(headers).await?.ok_or(Refusal::Unknown)?;
+        let credential = self.identify(headers, way).await?.ok_or(Refusal::Unknown)?;
         let slot = self.projects.get(project).filter(|slot| credential.covers(slot.store()));
         let slot = slot.ok_or(Refusal::Unknown)?.clone();
         // A token for objects only is no caller of the API.
@@ -184,9 +202,12 @@ impl Meters {
         Ok(())
     }
 
-    /// Count an upload, or say when there is room for it. One upload always fits into an empty minute.
+    /// Count bytes of an upload before anybody keeps them, or say when there is room.
     pub fn upload(&self, principal: &str, limit: Option<u64>, bytes: u64) -> Result<()> {
         let Some(limit) = limit else { return Ok(()) };
+        if bytes > limit {
+            return Err(invalid(format!("this token may upload up to {limit} bytes in a minute")));
+        }
         let mut used = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let now = now_s();
         used.admit(principal);
@@ -194,7 +215,7 @@ impl Meters {
         if *minute != now / 60 {
             (*minute, *sent) = (now / 60, 0);
         }
-        if *sent > 0 && sent.saturating_add(bytes) > limit {
+        if sent.saturating_add(bytes) > limit {
             return Err(Error::RateLimited((60 - now % 60) * 1000));
         }
         *sent += bytes;
@@ -240,10 +261,26 @@ mod tests {
 
     #[test]
     fn pages_of_other_sites_are_told_apart() {
-        let same = headers(&[("host", "a.com"), ("origin", "https://a.com")]);
-        assert_eq!(foreign(&same), None);
-        let other = headers(&[("host", "a.com"), ("origin", "https://b.com")]);
-        assert_eq!(foreign(&other), Some("https://b.com"));
+        let at = |origin: &str, encrypted, url: Option<&str>| {
+            foreign(&headers(&[("host", "a.com"), ("origin", origin)]), encrypted, url).map(str::to_owned)
+        };
+        assert_eq!((at("https://a.com", true, None), at("http://a.com", false, None)), (None, None));
+        for (origin, encrypted) in [
+            ("https://b.com", true),
+            ("http://a.com", true),
+            ("https://a.com", false),
+            ("http://a.com:81", false),
+        ] {
+            assert_eq!(at(origin, encrypted, None).as_deref(), Some(origin));
+        }
+        // Behind a proxy that ends TLS only the operator knows the address.
+        let url = Some("https://tl.example:8443/base");
+        assert_eq!(at("https://tl.example:8443", false, url), None);
+        assert!(at("https://tl.example", false, url).is_some());
+
+        let site = |site: &str| foreign(&headers(&[("sec-fetch-site", site)]), true, None).is_some();
+        assert!(site("cross-site") && site("same-site") && !site("same-origin") && !site("none"));
+        assert_eq!(foreign(&headers(&[]), true, None), None, "no browser");
     }
 
     #[test]
@@ -252,7 +289,8 @@ mod tests {
         meters.request("a", Some(1)).unwrap();
         assert!(matches!(meters.request("a", Some(1)), Err(Error::RateLimited(1..=1000))));
         meters.request("b", Some(1)).unwrap();
-        meters.upload("a", Some(10), 20).unwrap();
+        assert!(matches!(meters.upload("a", Some(10), 11), Err(Error::Definition(_))), "not even the first");
+        meters.upload("a", Some(10), 10).unwrap();
         assert!(matches!(meters.upload("a", Some(10), 1), Err(Error::RateLimited(_))));
         for i in 0..METERS * 2 {
             meters.request(&i.to_string(), Some(1)).unwrap();

@@ -1,5 +1,6 @@
 //! `/screen/`: the open tabs of the Workbench, for `tl ui tabs|state|show`. Everything here needs a token, or a
 //! visitor of this machine where those may enter without one.
+mod pages;
 mod state;
 
 use std::time::Duration;
@@ -14,6 +15,7 @@ use tl_core::{Error, Result, Set, invalid};
 pub(crate) use state::Screen;
 
 use crate::http::{self, Body};
+use crate::listen::Way;
 use crate::registry::Credential;
 use crate::server::Server;
 
@@ -36,7 +38,7 @@ fn projects(server: &Server, credential: &Credential, permission: Permission) ->
 }
 
 pub(crate) async fn serve(server: &Server, request: Request<Incoming>) -> Response<Body> {
-    let refusal = match server.identify(request.headers()).await {
+    let refusal = match server.identify(request.headers(), Way::of(&request)).await {
         Ok(Some(credential)) if credential.objects.is_none() => match server.admit(&credential) {
             Ok(()) => return answer(server, credential, request).await,
             Err(error) => refuse(429, &error.to_string()),
@@ -69,17 +71,17 @@ async fn answer(server: &Server, credential: Credential, request: Request<Incomi
         return refuse(403, "this needs the permission screen");
     }
     let host = request.headers().get("host").and_then(|host| host.to_str().ok()).map(str::to_owned);
-    let principal = credential.principal;
+    let principal = &credential.principal;
     let answer = async {
         let body = http::read(request.into_body(), MAX_BODY).await?;
         match path.as_str() {
-            "report" => screen.report(parse(&body)?, principal, &seen, host),
-            "poll" => Ok(screen.poll(parse(&body)?, &principal, &seen, POLL).await),
-            "tabs" => Ok(screen.tabs(&shown)),
-            "ask" => Ok(screen.ask(parse(&body)?, &principal, &shown).await),
+            "report" => screen.report(parse(&body)?, &credential, &seen, host),
+            "poll" => Ok(screen.poll(parse(&body)?, principal, &seen, POLL).await),
+            "tabs" => Ok(screen.tabs(&credential, &shown)),
+            "ask" => Ok(screen.ask(parse(&body)?, principal, &shown).await),
             "page" => {
                 let html = String::from_utf8(body.into()).map_err(|_| invalid("expected UTF-8 HTML"))?;
-                Ok(json!({ "page": screen.keep(html, principal, shown)? }))
+                Ok(json!({ "page": screen.keep(html, &credential, shown)? }))
             }
             _ => Err(Error::NotFound("no such route".into())),
         }

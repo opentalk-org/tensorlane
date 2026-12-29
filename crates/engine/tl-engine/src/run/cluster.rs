@@ -1,4 +1,6 @@
 //! Units that other peers run. The stage travels as one stored value, and receipts tell everything about results.
+use std::sync::PoisonError;
+
 use bytes::Bytes;
 use futures_util::StreamExt;
 use serde::Serialize;
@@ -7,9 +9,12 @@ use tl_graph::OpNode;
 use tl_mesh::{Mesh, OwnerEvent, RunOwner};
 use tl_storage::Storage;
 use tl_tables::{decode_cbor, encode_cbor};
-use tl_types::{Completion, Extent, Journal, LogLine, PackReceipt, PeerInfo, RunStatus, UnitKey, WorkUnit};
+use tl_types::{
+    Completion, Emitted, Extent, Journal, LogLine, PackReceipt, ParentOffset, PeerInfo, PortOutput,
+    PortRoutes, RunStatus, UnitDetails, UnitKey, WorkUnit,
+};
 
-use super::units::{Assignment, Job, UnitRun, cancelled, stopped, take};
+use super::units::{Assignment, Job, UnitRun, cancelled, fatal, stopped, take};
 use crate::engine::{Cluster, LocalEngine};
 
 /// Actor states above this size are stored, since a receipt has to fit into one message.
@@ -43,6 +48,43 @@ async fn store_value(engine: &LocalEngine, scope: &str, value: &impl Serialize) 
     store(engine, scope, encode_cbor(value)?.into()).await
 }
 
+/// What a unit left whose only call failed: no rows, and what the next attempt of the run has to repeat.
+fn broken(assignment: &Assignment, unit: WorkUnit, error: &Error, emitted: Emitted) -> PackReceipt {
+    let open = ParentOffset { parent_row: 0, child_start: 0, child_len: 0, completed: false };
+    let message = match error {
+        Error::Call(message) | Error::Runtime(message) => message.clone(),
+        error => error.to_string(),
+    };
+    let ports = &assignment.operation.outputs;
+    let (mut parent_offsets, mut union_routes) = (vec![open], Map::new());
+    if ports.len() > 1 {
+        let routes = PortRoutes { parent_offsets: std::mem::take(&mut parent_offsets), runs: Vec::new() };
+        let port = PortOutput { routes, ..PortOutput::default() };
+        union_routes = ports.keys().map(|name| (name.clone(), port.clone())).collect();
+    }
+    PackReceipt {
+        run_id: unit.run_id,
+        stage: unit.stage,
+        partition: unit.partition,
+        attempt: unit.attempt,
+        pack_id: 0,
+        scope: assignment.scope.clone(),
+        extents: Vec::new(),
+        blocks: Vec::new(),
+        rows: 0,
+        parent_offsets,
+        union_routes,
+        // There is nothing that the store could lack.
+        durable: true,
+        details: UnitDetails {
+            failures: vec![(0, message)],
+            emitted: Some(emitted),
+            fatal: fatal(error),
+            ..UnitDetails::default()
+        },
+    }
+}
+
 /// Run a unit for the owner of its run. An error means that the unit left nothing.
 pub(crate) async fn serve(engine: &LocalEngine, unit: WorkUnit) -> Result<PackReceipt> {
     let stage = unit.inputs.first().ok_or_else(|| invalid("a unit came without its stage"))?;
@@ -50,10 +92,20 @@ pub(crate) async fn serve(engine: &LocalEngine, unit: WorkUnit) -> Result<PackRe
     let data = data.first().ok_or_else(|| invalid("a stage was not read"))?;
     let assignment: Assignment = decode_cbor(data)?;
     let unit = WorkUnit { inputs: Vec::new(), ..unit };
-    let request = assignment.request(unit)?;
-    let logs = request.logs.clone();
-    let mut receipt = engine.services().executor.execute(request).await?;
-    // Of a unit that failed, only the error reaches the owner.
+    let request = assignment.request(unit.clone())?;
+    let (logs, evidence) = (request.logs.clone(), request.evidence.clone());
+    let mut receipt = match engine.services().executor.execute(request).await {
+        Ok(receipt) => receipt,
+        Err(error) => {
+            let left = evidence.map(|left| left.lock().unwrap_or_else(PoisonError::into_inner).clone());
+            // Another peer can still run a unit that did not get as far as its call, or that is no such call.
+            let told = matches!(error, Error::Call(_)) || left != assignment.emitted;
+            match left.filter(|_| told) {
+                Some(left) => broken(&assignment, unit, &error, left),
+                None => return Err(error),
+            }
+        }
+    };
     receipt.details.logs = within(take(&logs), MAX_LOGS);
     if let Some(Journal::Inline(states)) = &mut receipt.details.journal
         && states.len() > MAX_INLINE
@@ -175,16 +227,26 @@ impl Job {
         attempts.reverse();
         let mut attempts = attempts.into_iter();
         let newest = attempts.next().filter(|_| completion.is_some_and(names_gaps));
-        let outcome = newest.ok_or_else(|| {
+        let mut outcome = newest.ok_or_else(|| {
             invalid(format!("unit {} reported a result that is not stored in full", unit.partition))
         });
         let logs = outcome.as_ref().map(|receipt| receipt.details.logs.clone()).unwrap_or_default();
+        let attempt = outcome.as_ref().map_or(unit.attempt, |receipt| receipt.attempt);
+        // What was known before stays, unless the call failed again.
+        let mut emitted = self.assignment.emitted.clone();
+        if let Ok(receipt) = &mut outcome
+            && let Some(left) = receipt.details.emitted.take()
+        {
+            emitted = Some(left);
+            let failure = receipt.details.failures.pop();
+            let message = failure.map(|(_, message)| message).unwrap_or_default();
+            outcome = Err(if receipt.details.fatal { runtime(message) } else { Error::Call(message) });
+        }
         Ok(UnitRun {
             logs,
-            // A peer that failed only tells the error, so what was known before stays.
-            emitted: self.assignment.emitted.clone(),
+            emitted,
             partition: unit.partition,
-            attempt: outcome.as_ref().map_or(unit.attempt, |receipt| receipt.attempt),
+            attempt,
             worker: worker.unwrap_or_else(|| "unknown".into()),
             rows: self.assignment.rows(unit.partition)?,
             call_key: self.call_key(unit),

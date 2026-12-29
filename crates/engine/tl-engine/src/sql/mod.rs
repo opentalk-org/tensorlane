@@ -1,10 +1,14 @@
 //! SQL over the tables of any version, and over what the store knows about itself.
 mod history;
+mod inspect;
 mod labels;
 mod records;
 mod relation;
 mod schema;
 mod system;
+mod trace;
+
+use std::ops::Range;
 
 use arrow_array::RecordBatch;
 use futures_util::{StreamExt, stream};
@@ -19,6 +23,7 @@ use tl_types::{Commit, RowSource, TargetKey};
 use crate::access;
 use crate::engine::LocalEngine;
 use crate::plan::{Resolved, is_commit_id};
+use crate::withdraw::WITHDRAWN;
 
 pub(crate) use history::{made, status_name, status_of};
 pub use labels::RowLabels;
@@ -39,6 +44,8 @@ struct Snapshot {
     id: Option<CommitId>,
     commit: Commit,
     views: Map<String, View>,
+    /// Rows to read of the only table in the query. All, if it is not set.
+    page: Option<Range<u64>>,
 }
 
 impl Snapshot {
@@ -48,11 +55,19 @@ impl Snapshot {
 }
 
 fn unknown(name: &str, commit: &Commit) -> Error {
-    let dropped = |target: &TargetKey| commit.auto_drops.iter().any(|drop| drop.node == target.node);
-    if commit.names.get(name).is_some_and(dropped) {
-        return Error::NotFound(format!(
-            "{name} was not kept, since computing it again is cheaper. Declare it with `store`, or run it directly"
-        ));
+    let dropped = |target: &TargetKey| commit.auto_drops.iter().find(|drop| drop.node == target.node);
+    match commit.names.get(name).and_then(dropped) {
+        Some(drop) if drop.reason == WITHDRAWN => {
+            return Error::NotFound(format!(
+                "the rows of {name} were withdrawn. Run it to compute them again"
+            ));
+        }
+        Some(_) => {
+            return Error::NotFound(format!(
+                "{name} was not kept, since computing it again is cheaper. Declare it with `store`, or run it directly"
+            ));
+        }
+        None => {}
     }
     Error::NotFound(format!("no table {name} here"))
 }
@@ -105,7 +120,7 @@ impl LocalEngine {
         };
         let tip = match found {
             Ok(Resolved { id, commit, branch }) => {
-                Snapshot { branch, id: Some(id), commit, views: Map::new() }
+                Snapshot { branch, id: Some(id), commit, ..Snapshot::default() }
             }
             // A branch that nobody has written yet.
             Err(Error::NotFound(_)) if pin.is_none() && !is_commit_id(version) => {
@@ -164,7 +179,8 @@ impl LocalEngine {
                 };
                 let Resolved { id, commit, branch } = found?;
                 let views = self.views(&commit).await?;
-                snapshots.insert(qualifier.clone(), Snapshot { branch, id: Some(id), commit, views });
+                snapshots
+                    .insert(qualifier.clone(), Snapshot { branch, id: Some(id), commit, views, page: None });
             }
             let missing = || tl_core::runtime("a version of the query was not read");
             let snapshot = snapshots.get(&qualifier).ok_or_else(missing)?;
@@ -199,17 +215,38 @@ impl LocalEngine {
         if let Some(fields) = schema(name) {
             return Ok((self.system(name, snapshot).await?, fields.into()));
         }
-        let Snapshot { commit, views, .. } = snapshot;
-        let view = views.get(name).ok_or_else(|| unknown(name, commit))?;
+        let Snapshot { commit, views, page, .. } = snapshot;
+        let view = views.get(name).ok_or_else(|| match commit.names.contains_key(name) {
+            true => unknown(name, commit),
+            // To a query, a table that never was is like a column that never was.
+            false => Error::Schema(format!("no table {name} here")),
+        })?;
+        let mut stored = StoredView::new(self.tables_of(commit), commit, view.clone())?;
+        // A blob is inline in some blocks and a descriptor in others.
+        let mut inline = Map::new();
+        for (i, (_, target, column)) in
+            view.columns.iter().enumerate().filter(|(_, (field, ..))| field.ty.contains_blob())
+        {
+            let rows = stored.tables.inline_rows(&stored.roots[target].0, *column).await?;
+            if rows > 0 {
+                inline.insert(i, rows);
+            }
+        }
         let mut fields = view.schema();
         fields.extend(ROW_COLUMNS.map(|(name, ty)| Field::new(name, ty)));
-        let mut fields = InputSchema::from(fields);
-        let mut stored = StoredView::new(self.tables_of(commit), commit, view.clone())?;
+        let mut fields = InputSchema::stored(fields, stored.rows.end, &inline)?;
+        if let Some(page) = page {
+            stored.rows = page.clone();
+        }
         // Any other query reads nothing about the origin of rows.
         if query.needs_writers() || query.needs_identities() {
             let wanted = Wanted { writers: query.needs_writers(), parents: query.needs_parents() };
             let labels = self.labels(commit, &view.row, wanted).await?;
-            fields = fields.with_provenance(key, stored.rows(), labels.provenance.clone())?;
+            fields = fields.with_provenance(
+                key,
+                stored.rows.end - stored.rows.start,
+                labels.provenance.clone(),
+            )?;
             stored.labels = Some(labels);
         }
         Ok((Relation::Stored(stored.into()), fields))

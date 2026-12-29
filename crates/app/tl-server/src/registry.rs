@@ -140,6 +140,16 @@ impl Registry {
         }))
     }
 
+    /// What a principal may do in this project now, or nothing without a valid token.
+    pub(crate) async fn current(&self, project: &StoreId, principal: &str) -> Result<Option<Access>> {
+        if self.operator.as_ref().is_some_and(|(operator, _)| operator == principal) {
+            return Ok(Some(Access::everything()));
+        }
+        let (tokens, now) = (self.tokens.read().await?, now_s());
+        let valid = |record: &&Record| record.project == *project && !record.token.access.expired(now);
+        Ok(tokens.get(principal).filter(valid).map(|record| record.token.access.clone()))
+    }
+
     /// Tokens of a project, without those that only reach objects or have expired.
     pub async fn list(&self, project: &StoreId) -> Result<Vec<Token>> {
         let (tokens, now) = (self.tokens.read().await?, now_s());

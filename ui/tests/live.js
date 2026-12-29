@@ -9,7 +9,7 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
-import { connect } from '../../js/index.js'
+import { connect } from '../../sdks/js/index.js'
 import { locateChromium, openTable, until } from './workbench.js'
 
 const binary = resolve(process.env.TL_BIN || 'target/debug/tl')

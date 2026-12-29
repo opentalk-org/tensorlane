@@ -11,7 +11,7 @@ use tl_engine::ActorInvoke;
 use tl_graph::ActorId;
 use tl_run::{Caller, GitRun, Scope};
 
-use super::{Task, unavailable};
+use super::Task;
 use crate::http::{Answer, record};
 use crate::registry::now_s;
 use crate::sealing::{hex, unhex};
@@ -23,7 +23,7 @@ const IDLE_S: u64 = 3600;
 /// What a client may call next. It cannot read or change this.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Session {
+pub(super) struct Session {
     principal: String,
     branch: String,
     name: String,
@@ -100,7 +100,7 @@ impl Task {
         secrets.iter().try_for_each(|name| caller.scope.secret(name))
     }
 
-    fn seal(&self, session: &Session) -> Result<Vec<u8>> {
+    pub(super) fn seal(&self, session: &Session) -> Result<Vec<u8>> {
         let store = &self.entry.project.store.0;
         let sealed = self.server.kek.seal(PURPOSE, store, &serde_json::to_vec(session).map_err(runtime)?)?;
         record("Continue", &hex(&sealed))
@@ -112,6 +112,8 @@ impl Task {
             return Err(invalid("a lifetime has a name of up to 256 bytes"));
         }
         let branch = open.branch.unwrap_or_else(|| project.branch.clone());
+        self.entry.access.branch(&branch)?;
+        self.check_source(caller, &open.source).await?;
         let frozen = project.sources.freeze(&branch, &open.source, &Map::new()).await?;
         let missing = || Error::NotFound(format!("no actor {}", open.name));
         let (name, actor) = callable(&frozen.compilation.names.actors, &self.entry.access, &open.name)?;
@@ -133,7 +135,7 @@ impl Task {
         if new_code {
             self.may_run_new(caller, &secrets)?;
         }
-        project.vault.grants(&secrets).await?;
+        project.vault.require(&secrets).await?;
         // Nobody else can name this lifetime, whatever they send.
         let lifetime = digest("actor-lifetime", [&caller.principal, &branch, &name, &open.lifetime]);
         let session = Session {
@@ -171,8 +173,8 @@ impl Task {
         let Step::Call { method, args, kwargs, input } = step else {
             return Ok(Answer::complete(Bytes::new()));
         };
-        if input.is_some() {
-            return Err(unavailable("a call whose input is still coming"));
+        if input.as_ref().is_some_and(|field| kwargs.contains_key(field)) {
+            return Err(invalid("one argument is both a value and a stream"));
         }
         let yields = session.methods.get(&method);
         let yields = *yields.ok_or_else(|| Error::NotFound(format!("the actor has no method {method}")))?;
@@ -192,15 +194,14 @@ impl Task {
             method,
             payload: serde_json::to_vec(&(args, kwargs)).map_err(runtime)?,
         };
+        session.expires_at_s = now_s() + IDLE_S;
+        if let Some(field) = input {
+            return self.stream(session, caller, invoke, field);
+        }
         let mut said = match self.entry.project.engine.invoke_actor(&caller, invoke).await {
             Ok(reply) => returned(&reply.payload, yields)?,
-            Err(Error::Call(message)) => {
-                let (kind, message) = raised(&message);
-                record("Raised", &json!({ "type": kind, "message": message }))?
-            }
-            Err(error) => return Err(error),
+            Err(error) => exception(error)?,
         };
-        session.expires_at_s = now_s() + IDLE_S;
         said.extend(self.seal(&session)?);
         Ok(Answer::Open(stream::iter([Ok(said.into())]).boxed()))
     }
@@ -215,8 +216,15 @@ impl Task {
     }
 }
 
+/// The record of an exception in the method. Other errors stay errors.
+pub(super) fn exception(error: Error) -> Result<Vec<u8>> {
+    let Error::Call(message) = error else { return Err(error) };
+    let (kind, message) = raised(&message);
+    record("Raised", &json!({ "type": kind, "message": message }))
+}
+
 /// Records of what a call gave back.
-fn returned(payload: &[u8], yields: bool) -> Result<Vec<u8>> {
+pub(super) fn returned(payload: &[u8], yields: bool) -> Result<Vec<u8>> {
     let bad = |_| runtime("the actor returned something other than JSON");
     if !yields {
         return record("Returned", &serde_json::from_slice::<Box<RawValue>>(payload).map_err(bad)?);

@@ -7,25 +7,29 @@ use bytes::Bytes;
 use futures::stream::{self, BoxStream};
 use futures::{StreamExt, TryStreamExt};
 use tl_api::{About, Event, Fault, Health, Observe, Operation, Reply, RunInfo, watchable};
-use tl_core::{Error, Result};
+use tl_core::{Error, Result, invalid};
 use tl_run::{Caller, RunId};
 use tokio::time::{Instant, sleep, timeout_at};
 
-use super::{Task, unavailable};
+use super::Task;
 use crate::http::{Answer, Lines, line};
 
 /// Pauses between two looks at a run.
-const PAUSES: (Duration, Duration) = (Duration::from_millis(50), Duration::from_secs(2));
+pub(super) const PAUSES: (Duration, Duration) = (Duration::from_millis(50), Duration::from_secs(2));
 /// Between two samples of the health.
 const SAMPLE: Duration = Duration::from_secs(5);
 
-fn said(info: RunInfo) -> Result<Bytes> {
+pub(super) fn said(info: RunInfo) -> Result<Bytes> {
     line(&Reply::Run(Box::new(info))).map(Bytes::from)
 }
 
 impl Task {
     /// What is known about a run, or about the latest one. One that the caller may not follow is not there.
     async fn run_now(&self, caller: &Caller, branch: &str, run: Option<&str>) -> Result<RunInfo> {
+        let continuous = run.and_then(|run| self.server.continuous.info(caller, branch, run));
+        if let Some(info) = continuous {
+            return Ok(info);
+        }
         let found = self.entry.project.engine.run_info(caller, branch, run).await?;
         let missing = || match run {
             Some(run) => Error::NotFound(format!("no run {run} on {branch}")),
@@ -35,29 +39,27 @@ impl Task {
     }
 
     /// Each new state of a run up to the last one. States come in order, and those up to `known` are left out.
-    fn states(
+    pub(super) fn states(
         &self,
         caller: &Caller,
         branch: String,
         run: RunId,
-        known: u64,
+        known: Option<u64>,
     ) -> BoxStream<'static, Result<RunInfo>> {
-        let task = Self {
-            entry: self.entry.clone(),
-            server: self.server.clone(),
-            key: None,
-            address: String::new(),
-        };
-        let first = (task, caller.clone(), branch, run, Some(known));
-        let next = |(task, caller, branch, run, known): (Self, Caller, String, RunId, Option<u64>)| async move {
-            let Some(known) = known else { return Ok(None) };
+        let first = (self.again(), caller.clone(), branch, run, known, false);
+        type Seen = (Task, Caller, String, RunId, Option<u64>, bool);
+        let next = |(task, caller, branch, run, known, over): Seen| async move {
+            if over {
+                return Ok(None);
+            }
             let mut pause = PAUSES.0;
             loop {
                 let info = task.run_now(&caller, &branch, Some(&run)).await?;
                 let sequence = info.progress.sequence;
-                if sequence > known {
-                    let known = (!info.progress.state.terminal()).then_some(sequence);
-                    return Ok(Some((info, (task, caller, branch, run, known))));
+                // A new run is at 0, which nobody may miss.
+                if known.is_none_or(|known| sequence > known) {
+                    let over = info.progress.state.terminal();
+                    return Ok(Some((info, (task, caller, branch, run, Some(sequence), over))));
                 }
                 sleep(pause).await;
                 pause = (pause * 2).min(PAUSES.1);
@@ -68,7 +70,7 @@ impl Task {
 
     /// The states of a run after one that was said already.
     pub(super) fn follow(&self, caller: &Caller, branch: String, info: &RunInfo) -> Lines {
-        let states = self.states(caller, branch, info.progress.run.clone(), info.progress.sequence);
+        let states = self.states(caller, branch, info.progress.run.clone(), Some(info.progress.sequence));
         states.map(|info| said(info?)).boxed()
     }
 
@@ -83,7 +85,8 @@ impl Task {
         if latest.progress.state.terminal() || matches!(mode, Observe::Once) {
             return Ok(Answer::complete(said(latest)?));
         }
-        let mut states = self.states(caller, branch, latest.progress.run.clone(), latest.progress.sequence);
+        let (id, known) = (latest.progress.run.clone(), latest.progress.sequence);
+        let mut states = self.states(caller, branch, id, Some(known));
         let Observe::Wait { timeout_ms } = mode else {
             let first = stream::iter([Ok(latest)]);
             return Ok(Answer::Lines(first.chain(states).map(|info| said(info?)).boxed()));
@@ -106,14 +109,15 @@ impl Task {
     /// A sample now, and with `watch` whenever it differs from the one before.
     fn samples(&self, caller: &Caller, watch: bool) -> BoxStream<'static, Result<Health>> {
         let (project, caller) = (self.entry.project.clone(), caller.clone());
-        let queries = self.server.queries.get(&project.name).cloned().unwrap_or_default();
+        // It does not hold on to the count, or each of these streams would pass for a query.
+        let queries = self.server.queries.get(&project.name).map(Arc::downgrade).unwrap_or_default();
         let next = move |seen: Option<(u32, u32)>| {
             let (project, caller, queries) = (project.clone(), caller.clone(), queries.clone());
             async move {
                 loop {
                     let runs = project.engine.active_runs(&caller).await?.len();
-                    // Those of the server, of this stream and of this step are no queries.
-                    let open = Arc::strong_count(&queries).saturating_sub(3);
+                    // The one of the server is no query.
+                    let open = queries.strong_count().saturating_sub(1);
                     let count = |count: usize| u32::try_from(count).unwrap_or(u32::MAX);
                     let counts = (count(open), count(runs));
                     if seen != Some(counts) {
@@ -138,16 +142,29 @@ impl Task {
 
     /// Several subjects on one stream. One that ends or fails leaves the others alone.
     pub(super) fn watch(&self, caller: &Caller, watched: Vec<Operation>) -> Result<Answer> {
+        // It allows only `Watch` for runs, so each of these goes on until its run is over.
         watchable(&watched)?;
         let subjects = (0u32..).zip(watched).map(|(of, operation)| {
             let about = About::request(&operation);
             let replies = match operation {
                 Operation::Observe { branch, run: Some(run), .. } => {
-                    let states = self.states(caller, branch, run, 0);
+                    let states = self.states(caller, branch, run, None);
                     states.map_ok(|info| Reply::Run(Box::new(info))).boxed()
                 }
+                Operation::Observe { branch, run: None, .. } => {
+                    let (task, caller) = (self.again(), caller.clone());
+                    let latest = async move {
+                        let info = task.run_now(&caller, &branch, None).await?;
+                        Ok::<_, Error>(task.states(&caller, branch, info.progress.run, None))
+                    };
+                    let states = stream::once(latest).try_flatten();
+                    states.map_ok(|info| Reply::Run(Box::new(info))).boxed()
+                }
+                Operation::Subscribe(table) => {
+                    self.deltas(caller, table).map_ok(|delta| Reply::Delta(Box::new(delta))).boxed()
+                }
                 Operation::Health { .. } => self.samples(caller, true).map_ok(Reply::Health).boxed(),
-                _ => stream::iter([Err(unavailable("a watch of tables or of the latest run"))]).boxed(),
+                _ => stream::iter([Err(invalid("this operation cannot be watched"))]).boxed(),
             };
             // Nothing follows a failure, so only a subject that ends well says so.
             let events = replies.map_ok(Some).chain(stream::iter([Ok(None)]));

@@ -23,7 +23,7 @@ pub use batch::worker_fields;
 pub use cursors::Cursors;
 pub use driver::{RetryPredicate, execute, literal, retry_rows};
 pub use groups::replay::{Earlier, EarlierPort, replay_groups};
-pub use host::{Emission, Join, Lag, Output, Streams, WorkerCall};
+pub use host::{Emission, Feed, Join, Lag, Output, Streams, WorkerCall};
 pub use invocation::{CheckedOutput, Invocation, Replica};
 pub use receipt::{Destination, PortReceipt, UnitReceipt};
 pub use relational::relational;

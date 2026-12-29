@@ -5,7 +5,7 @@ import sys
 
 total = core = 0
 errors = []
-for root in ("crates", "py", "ui", "editors", "scripts"):
+for root in ("crates", "sdks", "ui", "editors", "scripts"):
     for path in Path(root).rglob("*"):
         if {"target", "node_modules", ".venv", "dist", "__pycache__"}.intersection(path.parts):
             continue

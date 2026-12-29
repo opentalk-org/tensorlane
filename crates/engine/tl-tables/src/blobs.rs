@@ -1,8 +1,11 @@
 //! Blobs by size: inline up to 64 KiB, in packs up to 4 MiB and as objects of their own above that.
-use arrow_array::ArrayRef;
+use std::sync::Arc;
+
+use arrow_array::{Array, ArrayRef, RecordBatch, cast::AsArray};
+use arrow_schema::{DataType, Schema};
 use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt, stream};
-use tl_columns::{BlobHint, read_blob_hint, visible_blobs, write_blob_hint};
+use tl_columns::{BlobHint, describe_blobs, read_blob_hint, visible_blobs, write_blob_hint};
 use tl_core::{Error, Map, Result, Set, invalid, raw_hash, runtime};
 use tl_objects::{Payload, check_key};
 use tl_storage::{SlabTier, Storage};
@@ -12,11 +15,15 @@ use uuid::Uuid;
 use crate::blocks::{pack_bytes, threads};
 use crate::manifest::entry::{blob_extent, blob_key, decode, hex, origin, parse_blob_key};
 use crate::manifest::{Index, Manifest, put};
+use crate::scan::{Unit, grouped};
 use crate::store::{TableStore, spawned};
 
 const MAX_INLINE: usize = 64 << 10;
 const MAX_PACKED: usize = 4 << 20;
 const UPLOADS: usize = 8;
+/// Read at once from a column whose blobs are looked for.
+const SCAN_BYTES: u64 = 16 << 20;
+const SCAN_BLOCKS: usize = 32;
 /// Names tried for one object.
 const ATTEMPTS: usize = 8;
 
@@ -32,13 +39,33 @@ pub enum BlobValue {
     Stored { descriptor: [u8; 52], key: BlobKey, extent: BlobExtent },
 }
 
-fn stored(hash: &RawHash, len: usize, hint: BlobHint, extent: BlobExtent) -> Result<BlobValue> {
+fn stored(scope: &str, key: BlobKey, len: usize, location: BlobLocation) -> Result<BlobValue> {
+    let extent = BlobExtent { origin_idx: 0, scope_id: scope.to_owned(), location };
+    Ok(BlobValue::Stored { descriptor: described(&key, len as u64, &extent)?, key, extent })
+}
+
+/// The descriptor of a blob that this store keeps at `extent`.
+pub(crate) fn described(key: &BlobKey, len: u64, extent: &BlobExtent) -> Result<[u8; 52]> {
     // The layout of `tl_columns::blob_descriptor`, which would hash the value again.
     let mut descriptor = [0; 52];
-    descriptor[..32].copy_from_slice(hash);
-    descriptor[44..].copy_from_slice(&(len as u64).to_le_bytes());
+    descriptor[..32].copy_from_slice(&key.blake3);
+    descriptor[44..].copy_from_slice(&len.to_le_bytes());
+    let hint = match &extent.location {
+        BlobLocation::Packed { pack_id, offset, .. } => {
+            let offset = u32::try_from(*offset).map_err(runtime)?;
+            BlobHint::Packed { origin_idx: 0, scope_idx: 0, offset, pack_tag: *pack_id as u16 }
+        }
+        BlobLocation::Standalone { .. } => {
+            BlobHint::Standalone { origin_idx: 0, scope_idx: 0, generation: key.gen_or_0 }
+        }
+    };
     write_blob_hint(&mut descriptor, hint)?;
-    Ok(BlobValue::Stored { descriptor, key: descriptor_key(&descriptor)?, extent })
+    Ok(descriptor)
+}
+
+/// Bytes behind a descriptor, by what it says itself.
+pub fn blob_len(descriptor: &[u8; 52]) -> u64 {
+    descriptor.last_chunk().map_or(0, |len| u64::from_le_bytes(*len))
 }
 
 /// Index key a descriptor asks for. An unknown hint counts as packed and is resolved by hash.
@@ -51,6 +78,21 @@ fn descriptor_key(descriptor: &[u8]) -> Result<BlobKey> {
         _ => 0,
     };
     Ok(BlobKey { blake3, gen_or_0 })
+}
+
+/// Hashes of the stored blobs in a column.
+pub(crate) fn hashes(array: &ArrayRef) -> impl Iterator<Item = RawHash> {
+    visible_blobs(array).filter_map(|descriptor| descriptor.first_chunk().copied())
+}
+
+/// Whether an array has inline blobs, or bytes, which look the same.
+fn has_inline(array: &ArrayRef) -> bool {
+    match array.data_type() {
+        DataType::Binary => array.null_count() < array.len(),
+        DataType::List(_) => has_inline(array.as_list::<i32>().values()),
+        DataType::Struct(_) => array.as_struct().columns().iter().any(has_inline),
+        _ => false,
+    }
 }
 
 fn same_blob(given: &BlobRefs, key: &BlobKey) -> Option<(BlobKey, BlobExtent)> {
@@ -68,9 +110,19 @@ impl TableStore {
 
     /// Store values in order. Medium ones share packs, and equal ones are stored once.
     pub async fn write_blob_values(&self, scope: &str, values: Vec<Bytes>) -> Result<Vec<BlobValue>> {
-        let hash = |data: Bytes| async {
+        self.store_values(scope, values, true).await
+    }
+
+    /// Without `inline`, small values are stored as well, for columns that hold others by their descriptors.
+    pub(crate) async fn store_values(
+        &self,
+        scope: &str,
+        values: Vec<Bytes>,
+        inline: bool,
+    ) -> Result<Vec<BlobValue>> {
+        let hash = |data: Bytes| async move {
             // An inline value needs no name.
-            let hash = if data.len() > MAX_INLINE {
+            let hash = if !inline || data.len() > MAX_INLINE {
                 let data = data.clone();
                 Some(spawned(async move { Ok(raw_hash(&data)) }).await?)
             } else {
@@ -87,17 +139,13 @@ impl TableStore {
         let mut done = Map::new();
         for ((hash, data), (pack_id, place)) in medium.iter().zip(pack_bytes(self, scope, bodies).await?) {
             let location = BlobLocation::Packed { pack_id, offset: place.offset, len: place.len };
-            let offset = u32::try_from(place.offset).map_err(runtime)?;
-            let hint = BlobHint::Packed { origin_idx: 0, scope_idx: 0, offset, pack_tag: pack_id as u16 };
-            let extent = BlobExtent { origin_idx: 0, scope_id: scope.to_owned(), location };
-            done.insert(*hash, stored(hash, data.len(), hint, extent)?);
+            done.insert(*hash, stored(scope, BlobKey { blake3: *hash, gen_or_0: 0 }, data.len(), location)?);
         }
         let uploads = large.into_iter().map(|(hash, data)| self.upload_blob(scope, hash, data));
-        let uploads: Vec<_> = uploads.collect();
-        done.extend(stream::iter(uploads).buffer_unordered(UPLOADS).try_collect::<Vec<_>>().await?);
-        let value = |(hash, data): (Option<RawHash>, _)| {
-            hash.and_then(|hash| done.get(&hash).cloned()).unwrap_or(BlobValue::Inline(data))
-        };
+        let uploads = stream::iter(uploads.collect::<Vec<_>>()).buffer_unordered(UPLOADS);
+        done.extend(uploads.try_collect::<Vec<_>>().await?);
+        let find = |hash: RawHash| done.get(&hash).cloned();
+        let value = |(hash, data): (Option<_>, _)| hash.and_then(find).unwrap_or(BlobValue::Inline(data));
         Ok(values.into_iter().map(value).collect())
     }
 
@@ -115,9 +163,8 @@ impl TableStore {
                 continue;
             }
             let location = BlobLocation::Standalone { key, len: data.len() as u64 };
-            let extent = BlobExtent { origin_idx: 0, scope_id: scope.to_owned(), location };
-            let hint = BlobHint::Standalone { origin_idx: 0, scope_idx: 0, generation };
-            return Ok((hash, stored(&hash, data.len(), hint, extent)?));
+            let key = BlobKey { blake3: hash, gen_or_0: generation };
+            return Ok((hash, stored(scope, key, data.len(), location)?));
         }
         Err(runtime(format!("no free name for blob {}", hex(&hash))))
     }
@@ -171,22 +218,130 @@ impl TableStore {
     pub async fn find_blobs(&self, table: &TableRoot, column: usize, array: &ArrayRef) -> Result<BlobRefs> {
         let manifest = &Manifest::open(table)?;
         let wanted = visible_blobs(array).map(descriptor_key).collect::<Result<Set<_>>>()?;
-        let lookups =
-            wanted.into_iter().map(|key| async move { self.find_blob(manifest, column, &key).await });
-        let found = stream::iter(lookups.collect::<Vec<_>>()).buffer_unordered(64);
+        let finds = wanted.into_iter().map(|key| async move { self.find_blob(manifest, column, &key).await });
+        let found = stream::iter(finds.collect::<Vec<_>>()).buffer_unordered(64);
         found.try_filter_map(|found| std::future::ready(Ok(found))).try_collect().await
+    }
+
+    /// `find_blobs` without those that no row shows anymore. Edits take these out of the index, but tables from
+    /// before they did still name them. Once a table has hidden rows, this reads the descriptors of the column until
+    /// all were found.
+    pub async fn shown_blobs(&self, table: &TableRoot, column: usize, array: &ArrayRef) -> Result<BlobRefs> {
+        let mut found = self.find_blobs(table, column, array).await?;
+        // Every row of a table without hidden ones has an ID below this.
+        if found.is_empty() || Manifest::open(table)?.header(self).await?.next_row_id == table.rows {
+            return Ok(found);
+        }
+        let mut hidden = found.keys().map(|key| key.blake3).collect();
+        self.discard_shown(table, column, &mut hidden).await?;
+        found.retain(|key, _| !hidden.contains(&key.blake3));
+        Ok(found)
+    }
+
+    /// Take out of `blobs` what some visible row of a column has.
+    pub(crate) async fn discard_shown(
+        &self,
+        table: &TableRoot,
+        column: usize,
+        blobs: &mut Set<RawHash>,
+    ) -> Result<()> {
+        let units = self.units(table, &[column], 0..u64::MAX, SlabTier::Demand).await?;
+        let mut groups = std::pin::pin!(grouped(units, SCAN_BYTES, SCAN_BLOCKS));
+        while !blobs.is_empty()
+            && let Some(units) = groups.try_next().await?
+        {
+            let loaded = self.load(units, SlabTier::Demand).await?;
+            for hash in loaded.iter().flat_map(|(_, columns)| columns).flat_map(hashes) {
+                blobs.remove(&hash);
+            }
+        }
+        Ok(())
+    }
+
+    /// How many rows of a blob column are in blocks that hold their values inline: all of them, none, or a number
+    /// between if other blocks hold descriptors. Blocks of nulls count as the others do. Blobs inside of lists and
+    /// records have no statistics, so this reads some blocks of them and takes a longer column to have both.
+    pub async fn inline_rows(&self, table: &TableRoot, column: usize) -> Result<u64> {
+        if !Manifest::open(table)?.contains(Index::Blobs(column)) {
+            return Ok(table.rows);
+        }
+        let units = self.units(table, &[column], 0..u64::MAX, SlabTier::Demand).await?;
+        let mut groups = std::pin::pin!(grouped(units, SCAN_BYTES, SCAN_BLOCKS));
+        let (mut inline, mut stored, mut sample, mut longer) = (0, false, Vec::new(), false);
+        while let Some(units) = groups.try_next().await? {
+            for Unit { columns, keep, row, .. } in &units {
+                // Only inline values have bounds.
+                match columns[0].stats.min {
+                    Some(_) => inline += keep.end - keep.start,
+                    None => stored |= columns[0].stats.nulls < row.rows,
+                }
+                if inline > 0 && stored {
+                    return Ok(inline);
+                }
+            }
+            longer |= !sample.is_empty();
+            sample.extend(units.into_iter().filter(|_| !longer));
+        }
+        if !stored {
+            return Ok(inline.min(1) * table.rows);
+        }
+        // The first block tells whether the blobs are inside of other values at all.
+        let (rest, mut stored) = (sample.split_off(1), longer);
+        for units in [sample, rest] {
+            for (rows, columns) in self.load(units, SlabTier::Demand).await? {
+                if !columns[0].data_type().is_nested() {
+                    return Ok(0);
+                }
+                inline += u64::from(longer || has_inline(&columns[0])) * rows;
+                stored |= hashes(&columns[0]).next().is_some();
+            }
+        }
+        // Fields of one record can differ in a single row.
+        Ok(if stored { inline.min((table.rows - 1).max(1)) } else { inline.min(1) * table.rows })
+    }
+
+    /// Store the values of these columns that are still inline, for columns that hold other blobs by their
+    /// descriptors: a chunk has all of its blobs in one layout. Adds their places to `refs`.
+    pub async fn outline(
+        &self,
+        scope: &str,
+        batch: &RecordBatch,
+        refs: &mut Map<usize, BlobRefs>,
+    ) -> Result<RecordBatch> {
+        let (mut fields, mut columns) = (batch.schema().fields().to_vec(), batch.columns().to_vec());
+        for (&column, refs) in refs.iter_mut() {
+            let array = batch.columns().get(column).ok_or_else(|| invalid("no such blob column"))?;
+            if array.data_type() != &DataType::Binary {
+                continue;
+            }
+            let mut values = Vec::new();
+            let mut hold = |_, value: &[u8]| {
+                values.push(Bytes::copy_from_slice(value));
+                Ok(())
+            };
+            let layout = DataType::FixedSizeBinary(52);
+            columns[column] = describe_blobs(array, &layout, &mut hold)?;
+            fields[column] = Arc::new(fields[column].as_ref().clone().with_data_type(layout));
+            for value in self.store_values(scope, values, false).await? {
+                if let BlobValue::Stored { key, extent, .. } = value {
+                    refs.insert(key, extent);
+                }
+            }
+        }
+        let schema = Schema::new_with_metadata(fields, batch.schema().metadata().clone());
+        RecordBatch::try_new(Arc::new(schema), columns).map_err(runtime)
     }
 
     /// Copy blobs to another store, and return their entries there.
     pub async fn copy_blobs(&self, to: &TableStore, scope: &str, blobs: BlobRefs) -> Result<BlobRefs> {
         let stored = |location| BlobExtent { origin_idx: 0, scope_id: scope.to_owned(), location };
-        let packed = |blob: &BlobExtent| matches!(blob.location, BlobLocation::Packed { .. });
-        let (medium, large): (Vec<_>, Vec<_>) = blobs.into_iter().partition(|(_, blob)| packed(blob));
+        let packed = |(_, blob): &(_, BlobExtent)| matches!(blob.location, BlobLocation::Packed { .. });
+        let (medium, large): (Vec<_>, Vec<_>) = blobs.into_iter().partition(packed);
         let mut copied = BlobRefs::new();
         // Up to 4 MiB each, so a group stays below 64 MiB.
         for group in medium.chunks(16) {
             let extents = group.iter().map(|(key, blob)| blob_extent(key, blob, &self.origins));
-            let extents: Vec<_> = extents.collect::<Result<_>>()?;
+            let extents = extents.collect::<Result<Vec<_>>>()?;
             let bodies = self.storage().read_with_tier(&extents, SlabTier::Bypass).await?;
             let bodies = bodies.into_iter().zip(group).map(|(data, (key, _))| (data, key.blake3)).collect();
             for ((key, _), (pack_id, place)) in group.iter().zip(pack_bytes(to, scope, bodies).await?) {
@@ -226,8 +381,7 @@ impl TableStore {
                 invalid(format!("column {column} refers to blob {hash}, which has no known location"))
             })
         });
-        let lookups = lookups.collect::<Vec<_>>();
-        stream::iter(lookups).buffer_unordered(64).try_collect().await
+        stream::iter(lookups.collect::<Vec<_>>()).buffer_unordered(64).try_collect().await
     }
 
     /// Let `column` refer to more blobs, for overlays that bring new descriptors. Rows stay as they are, so

@@ -6,6 +6,7 @@ mod actor;
 mod archive;
 mod data;
 mod engine;
+mod files;
 mod inbox;
 mod meter;
 mod migrate;
@@ -13,6 +14,7 @@ mod peer;
 mod plan;
 mod publish;
 mod refs;
+mod requests;
 mod rows;
 mod run;
 mod seams;
@@ -20,36 +22,45 @@ mod sql;
 mod state;
 mod stores;
 mod transfer;
+mod withdraw;
 
+use std::ops::Range;
 use std::path::PathBuf;
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use tl_api::{
-    BranchChange, BranchHead, BranchSummary, FailurePage, HistoryEntry, PlanSummary, Query, RunInfo,
+    BranchChange, BranchHead, BranchSummary, FailurePage, HistoryEntry, Inspection, Query, Snapshot,
     TagChange, TagPage,
 };
-use tl_core::{Error, Hash, Map, Result, invalid};
-use tl_graph::{ActorId, Compilation, Schema, SourceMap};
+use tl_core::{Map, Result, invalid};
+use tl_graph::Compilation;
 use tl_run::{Caller, CommitId, GcCandidate, GcPolicy, GitRun, RunId, StoreId};
-use tl_types::{
-    ActorCheckpoint, AutoDropRecord, GcMode, GcReport, OriginId, ReadSet, RunStatus, ShareSpec, TargetKey,
-    UnitKey, WorkUnit,
-};
+use tl_types::{GcMode, GcReport, ShareSpec, TargetKey, WorkUnit};
 
 pub use archive::{GitArchive, archived_source, source_pins};
 pub use engine::{EngineBuilder, LocalEngine};
+pub use files::with_files;
+pub use plan::resolve as resolve_target;
+pub use requests::{
+    ActiveRun, ActorInvoke, ActorReply, EditSource, MigrateRefsResult, PlanOutcome, RetryRequest, RunDetails,
+    RunOptions, RunOutcome, RunSubmission, ShareRequest, TableDiff, TransferOutcome, TransferRequest,
+    Withdrawn,
+};
 pub use seams::{
-    ActorOutcome, ActorTurn, CheckpointKey, MigratableRefs, RefsOpener, RemoteOpener, RemoteStore,
-    RunArchive, SecretGrant, SecretGrants, SourcePack, UnitEvidence, UnitExecutor, UnitInput, UnitLogs,
-    UnitRequest,
+    ActorOutcome, ActorTurn, CheckpointKey, EarlierPort, EarlierResult, MigratableRefs, RefsOpener,
+    RemoteOpener, RemoteStore, RunArchive, SecretGrant, SecretGrants, SourcePack, UnitEvidence, UnitExecutor,
+    UnitInput, UnitLogs, UnitRequest,
 };
 pub use sql::RowLabels;
 pub use stores::{
     Bucket, BucketKeys, BucketService, Census, Document, EngineStores, InputPlace, ObjectStream, Place,
-    ProjectStore, StoreHost, StoreUse, StoresConfig, input_files,
+    ProjectStore, StoreHost, StoreUse, StoresConfig, input_files, is_upstream,
 };
 
 // Types of other crates that the methods of `Engine` take and return.
+pub use tl_exec::Feed;
+pub use tl_objects::ByteStream;
 pub use tl_refs::RefsBackend;
 pub use tl_tables::{BatchStream, EditOp, PinKind, PinRef};
 
@@ -59,161 +70,6 @@ pub struct EngineConfig {
     pub store_id: StoreId,
     pub refs_backend: RefsBackend,
     pub local_socket_dir: PathBuf,
-}
-
-/// Result of pure planning + batched `Refs::batch_get` cache probe (zero internal payload I/O).
-#[derive(Clone, Debug)]
-pub struct PlanOutcome {
-    pub summary: PlanSummary,
-    pub plan_hash: Hash,
-    pub unit_keys: Vec<UnitKey>,
-    pub read_set: ReadSet,
-}
-
-/// Authorized run submission reaching `tl-engine` identically locally and via `tl-server`.
-#[derive(Clone)]
-pub struct RunSubmission {
-    pub caller: Caller,
-    pub branch: String,
-    pub targets: Vec<TargetKey>,
-    pub git: GitRun,
-    /// One ordered `--cache` program, as in [`tl_api::Selection`]. Planning binds its names.
-    pub cache: Option<String>,
-    pub expected_plan_hash: Option<Hash>,
-    pub detach: bool,
-    pub force_commit_on_hit: bool,
-    /// Values of the secrets that the targets declare. A run that lacks one fails before anything starts.
-    pub secrets: SecretGrants,
-}
-
-/// A table whose rows can be edited, as the code declares it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EditSource {
-    pub name: String,
-    pub target: TargetKey,
-    pub schema: Schema,
-}
-
-impl EditSource {
-    pub fn find(names: &SourceMap, name: &str) -> Result<Self> {
-        let table = names.tables.get(name).ok_or_else(|| Error::NotFound(format!("no table {name}")))?;
-        if !names.editable.contains(name) {
-            return Err(invalid(format!("{name} is computed. Only sources can be edited")));
-        }
-        let (target, schema) = (TargetKey::from(table.row.target()), table.schema.clone());
-        Ok(Self { name: name.to_owned(), target, schema })
-    }
-}
-
-/// Terminal or detached outcome of a submitted run.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RunOutcome {
-    pub run_id: RunId,
-    pub status: RunStatus,
-    pub commit: Option<CommitId>,
-    pub failed_commit: Option<CommitId>,
-    pub auto_drops: Vec<AutoDropRecord>,
-    pub dispatched_units: u64,
-    pub payload_gets: u64,
-    pub payload_puts: u64,
-}
-
-/// Retry request resuming salvaged progress from `refs/failed/<run_id>`.
-#[derive(Clone)]
-pub struct RetryRequest {
-    pub caller: Caller,
-    pub branch: String,
-    pub run_id: RunId,
-    pub only_errors: bool,
-    pub filter: Option<String>,
-    /// ID of the new run, or nothing for a new one.
-    pub new_run: Option<RunId>,
-    /// As in [`RunSubmission`].
-    pub secrets: SecretGrants,
-}
-
-/// Stateful actor invocation routed to an epoch-fenced actor lifetime.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ActorInvoke {
-    pub actor: ActorId,
-    pub lifetime: String,
-    pub method: String,
-    pub payload: Vec<u8>,
-    /// Values of the secrets that the actor declares.
-    pub secrets: SecretGrants,
-    /// Encrypts the states of an actor that reads secrets. With another key than before, it starts anew.
-    pub checkpoint_key: Option<CheckpointKey>,
-}
-
-/// Reply returned by a stateful actor invocation alongside its durable checkpoint tip.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ActorReply {
-    pub seq: u64,
-    pub checkpoint: ActorCheckpoint,
-    pub payload: Vec<u8>,
-}
-
-/// Multi-bucket transfer request (`fetch`, `pull`, or `push`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TransferRequest {
-    pub remote: String,
-    pub remote_url: String,
-    pub branch: String,
-    pub slice_sql: Option<String>,
-}
-
-/// Result of a `fetch`, `pull`, or `push` transfer.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TransferOutcome {
-    pub origin: OriginId,
-    pub commit: CommitId,
-    pub objects_copied: u64,
-}
-
-/// One table of a version, to be copied into a share of its own.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ShareRequest {
-    pub share_id: String,
-    /// A branch, a tag or a commit.
-    pub reference: String,
-    pub table: String,
-    /// All, if empty.
-    pub columns: Vec<String>,
-    pub filter_sql: Option<String>,
-}
-
-/// A run in progress.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ActiveRun {
-    pub run_id: RunId,
-    pub branch: String,
-    /// `Active` or `Cancelling`.
-    pub status: RunStatus,
-}
-
-/// What is known about a run. `status` is exact, and `info` says the same as clients read it.
-#[derive(Clone, Debug)]
-pub struct RunDetails {
-    pub status: RunStatus,
-    pub info: RunInfo,
-}
-
-/// A table whose rows differ between two versions. `None` stands for one that does not have it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TableDiff {
-    pub name: String,
-    pub target: TargetKey,
-    pub before: Option<Hash>,
-    pub after: Option<Hash>,
-}
-
-/// Result of a write-fenced `ObjectRefs <-> PostgresRefs` cutover (zero payload rewrites).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MigrateRefsResult {
-    pub from: RefsBackend,
-    pub to: RefsBackend,
-    pub refs_copied: u64,
-    pub commits_mirrored: u64,
 }
 
 /// Single authorized orchestration surface exposed to `tl-server`, `tl-gateway`, and local `tl-cli`. No answer
@@ -232,6 +88,18 @@ pub trait Engine: Send + Sync {
     /// With [`Caller::once`], the same request has the same run on every replica and after a restart. A repeated
     /// one gets the outcome of the first, which is `Active` as long as that goes on.
     async fn run(&self, sub: RunSubmission, compilation: &Compilation) -> Result<RunOutcome>;
+    /// Start from another version, or try a few rows. The branch of a try is the one that it leaves alone.
+    async fn run_with(
+        &self,
+        sub: RunSubmission,
+        options: RunOptions,
+        compilation: &Compilation,
+    ) -> Result<RunOutcome> {
+        match options {
+            RunOptions { from: None, trial: None } => self.run(sub, compilation).await,
+            _ => Err(invalid("this engine starts runs only from the head of their branch")),
+        }
+    }
     async fn retry(&self, req: RetryRequest, compilation: &Compilation) -> Result<RunOutcome>;
     /// Whether the recent history of a branch has this commit, or without one a run of this source.
     async fn ran(&self, caller: &Caller, branch: &str, git: &GitRun, commit: Option<&str>) -> Result<bool>;
@@ -268,7 +136,51 @@ pub trait Engine: Send + Sync {
     /// `reference` is a branch, a tag or a commit ID. The first batch always comes, even without rows, because
     /// it has the columns.
     async fn sql(&self, caller: &Caller, reference: &str, query: &Query) -> Result<BatchStream>;
+    /// The same for one version named by `read`, which also selects one block or one row of the only table in the
+    /// query. Returns where the rows are, and the rows. A limited caller does not learn who ran what.
+    async fn inspect(
+        &self,
+        _caller: &Caller,
+        _branch: &str,
+        _query: &Query,
+        _read: &Inspection,
+    ) -> Result<(Snapshot, BatchStream)> {
+        Err(invalid("this engine cannot inspect tables"))
+    }
+    /// Where the row at `position` of a table came from, or its value in `column`.
+    async fn trace(
+        &self,
+        _caller: &Caller,
+        _reference: &str,
+        _table: &str,
+        _position: u64,
+        _column: Option<&str>,
+    ) -> Result<Snapshot> {
+        Err(invalid("this engine cannot trace rows"))
+    }
+
+    /// Store a file, which stays for `ttl_s` seconds without a row that refers to it. Returns its descriptor, for
+    /// [`with_files`].
+    async fn put_blob(&self, _caller: &Caller, _data: Bytes, _ttl_s: u64) -> Result<[u8; 52]> {
+        Err(invalid("this engine takes no files"))
+    }
+    /// Bytes of a file in a table of a version.
+    async fn read_blob(
+        &self,
+        _caller: &Caller,
+        _reference: &str,
+        _descriptor: &[u8; 52],
+        _range: Option<Range<u64>>,
+    ) -> Result<ByteStream> {
+        Err(invalid("this engine reads no files"))
+    }
+
     async fn invoke_actor(&self, caller: &Caller, req: ActorInvoke) -> Result<ActorReply>;
+    /// Do the same while the values of one argument arrive. The reader of the feed gets what the method yields
+    /// before the next state is stored. If either end of the feed fails, the actor keeps the state that it had.
+    async fn feed_actor(&self, _caller: &Caller, _req: ActorInvoke, _feed: Feed) -> Result<ActorReply> {
+        Err(invalid("this engine takes no streamed arguments"))
+    }
 
     async fn share(&self, caller: &Caller, req: ShareRequest) -> Result<ShareSpec>;
     async fn revoke_share(&self, caller: &Caller, share_id: &str) -> Result<bool>;
@@ -319,6 +231,17 @@ pub trait Engine: Send + Sync {
     /// Stored results in the history of a branch that its code no longer has.
     async fn leftovers(&self, caller: &Caller, branch: &str, policy: &GcPolicy) -> Result<Vec<GcCandidate>>;
     async fn gc(&self, caller: &Caller, mode: GcMode, dry_run: bool, policy: &GcPolicy) -> Result<GcReport>;
+    /// Give up a computed table or column of a branch. Its operation runs again once somebody needs the rows.
+    async fn withdraw(
+        &self,
+        _caller: &Caller,
+        _branch: &str,
+        _table: &str,
+        _dry_run: bool,
+        _policy: &GcPolicy,
+    ) -> Result<Withdrawn> {
+        Err(invalid("this engine cannot withdraw tables"))
+    }
 
     async fn migrate_refs(&self, caller: &Caller, target: RefsBackend) -> Result<MigrateRefsResult>;
 

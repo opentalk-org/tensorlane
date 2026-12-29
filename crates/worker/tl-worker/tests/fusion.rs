@@ -4,10 +4,10 @@ mod support;
 use std::sync::Arc;
 
 use support::{Fixture, Numbers, by_row, compute, config, fixture, soon, table, target, unit, write};
-use tl_core::Error;
+use tl_core::{Error, Map};
 use tl_graph::{ComputeShape, PersistMode, Runtime};
 use tl_types::WorkUnit;
-use tl_worker::{FusedStage, Worker};
+use tl_worker::{EarlierResult, EarlierTable, FusedStage, Worker};
 
 const ROWS: i64 = 10_000;
 
@@ -122,4 +122,37 @@ async fn stages_that_do_not_follow_each_other_are_refused() {
     other[2].run_id = "other".into();
     let mixed = FusedStage { stages: other, micro_batch_rows: 100, micro_batch_bytes: 1 << 20 };
     assert!(fixture.worker.execute_fused(mixed).await.is_err());
+}
+
+/// Rows of a running stage come once, so nothing of them can be compared first.
+#[tokio::test]
+async fn a_stage_behind_a_running_one_compares_no_earlier_groups() {
+    let fixture = fixture(config());
+    let root = write(&fixture.store, 0..5).await;
+    // The same rows as those that will come, with a result that shows if it stays.
+    let (before, kept) = (write(&fixture.store, 1..6).await, write(&fixture.store, 0..5).await);
+    let shift = Numbers::new(|x| Ok(vec![x + 1]));
+    fixture.stages.add("shift", move || {
+        let mut spec = by_row(compute("shift", "numbers", ComputeShape::Map1To1, Runtime::Rust), 5);
+        spec.inputs.insert(target("numbers"), table(&root, 0..5));
+        spec.operator = shift.operator();
+        spec
+    });
+    let total = Numbers::new(|x| Ok(vec![x * 10]));
+    fixture.stages.add("total", move || {
+        let mut spec = by_row(compute("total", "shift", ComputeShape::Map1To1, Runtime::Rust), 5);
+        spec.earlier = Some(EarlierResult {
+            inputs: Map::from([(target("shift"), table(&before, 0..5))]),
+            ports: Map::from([(String::new(), EarlierTable { rows: table(&kept, 0..5), counts: None })]),
+        });
+        spec.operator = total.operator();
+        spec
+    });
+    let fused = FusedStage {
+        stages: vec![unit("run", "shift", PersistMode::Ephemeral), unit("run", "total", PersistMode::Stored)],
+        micro_batch_rows: 2,
+        micro_batch_bytes: 1 << 20,
+    };
+    let receipts = soon(fixture.worker.execute_fused(fused)).await.unwrap();
+    assert_eq!(fixture.read(&receipts[1]).await, [10, 20, 30, 40, 50]);
 }

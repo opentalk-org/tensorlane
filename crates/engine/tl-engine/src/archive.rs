@@ -1,12 +1,16 @@
 //! Sources of runs in a bare Git repository.
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
+use futures_util::TryStreamExt;
 use tl_core::{Map, Result, runtime};
 use tl_graph::Compilation;
+use tl_objects::ByteStream;
 use tl_repo::{Dependency, GitRepository, GitVfs, RunHistory};
 use tl_run::{GitRevision, GitRun, Preview};
 use tl_source::Vfs;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 use crate::engine::compile;
 use crate::seams::{RunArchive, SourcePack};
@@ -26,6 +30,61 @@ pub fn archived_source(repo: &GitRepository, sha: &str) -> Result<GitVfs> {
     let view = repo.at_preview(&repo.run_source("", sha)?)?;
     let direct = source_pins(&view)?;
     repo.mount_sources(view, &direct, &Map::new(), None, |_, view| source_pins(view))
+}
+
+/// Take the directory `dir` for the repository of another store, which other fetches of any process then wait for.
+fn hold(dir: &Path) -> Result<File> {
+    fs::create_dir_all(dir).map_err(runtime)?;
+    let held = File::open(dir).map_err(runtime)?;
+    held.lock().map_err(runtime)?;
+    Ok(held)
+}
+
+/// Make sure that there is a repository at `dir`. One whose creation was interrupted holds nothing yet and is made
+/// again. The caller has to hold the directory, which stays.
+fn ensure(dir: &Path) -> Result<()> {
+    let Err(error) = GitRepository::init_sources(dir) else { return Ok(()) };
+    let packs = fs::read_dir(dir.join("objects/pack"));
+    if packs.is_ok_and(|mut packs| packs.next().is_some()) {
+        return Err(error);
+    }
+    for entry in fs::read_dir(dir).map_err(runtime)? {
+        let entry = entry.map_err(runtime)?;
+        let folder = entry.file_type().map_err(runtime)?.is_dir();
+        let removed = if folder { fs::remove_dir_all(entry.path()) } else { fs::remove_file(entry.path()) };
+        removed.map_err(runtime)?;
+    }
+    GitRepository::init_sources(dir)
+}
+
+/// Whether the repository at `dir` has the source of a fetched version.
+pub(crate) async fn mirrored(dir: &Path, sha: &str) -> Result<bool> {
+    let (dir, source) = (dir.to_owned(), Preview::Commit(GitRevision::parse(sha)?));
+    let known = tokio::task::spawn_blocking(move || {
+        let _held = hold(&dir)?;
+        ensure(&dir)?;
+        Ok(GitRepository::open(&dir)?.stage_source(&source, None)?.is_none())
+    });
+    known.await.map_err(runtime)?
+}
+
+/// Put the source of a fetched version into the bare repository at `dir`, once its pack proves to be complete.
+/// The pack goes to a file as it comes, so that its size does not matter here.
+pub(crate) async fn mirror(dir: &Path, sha: &str, mut pack: ByteStream) -> Result<()> {
+    let mut file = tokio::fs::File::from_std(tempfile::tempfile().map_err(runtime)?);
+    while let Some(part) = pack.try_next().await? {
+        file.write_all(&part).await.map_err(runtime)?;
+    }
+    file.flush().await.map_err(runtime)?;
+    file.rewind().await.map_err(runtime)?;
+    let file = file.into_std().await;
+    let (dir, sha) = (dir.to_owned(), sha.to_owned());
+    let kept = tokio::task::spawn_blocking(move || {
+        let _held = hold(&dir)?;
+        ensure(&dir)?;
+        GitRepository::unpack_assignment(&dir, &sha, file).map(drop)
+    });
+    kept.await.map_err(runtime)?
 }
 
 /// The repository that holds the commits of runs, with everything that they depend on.
@@ -78,5 +137,29 @@ impl RunArchive for GitArchive {
             repo.release(&id, &run)
         });
         released.await.map_err(runtime)?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_interrupted_mirror_is_made_again_and_a_full_one_is_kept() {
+        let parent = tempfile::tempdir().unwrap();
+        let (dir, sha) = (parent.path().join("0a"), "a".repeat(40));
+        // What `git init` leaves that was killed.
+        fs::create_dir_all(dir.join("refs")).unwrap();
+        fs::write(dir.join("config"), "[core").unwrap();
+        let asked = [mirrored(&dir, &sha), mirrored(&dir, &sha), mirrored(&dir, &sha)];
+        for known in futures_util::future::join_all(asked).await {
+            assert_eq!(known, Ok(false));
+        }
+        assert!(GitRepository::open(&dir).unwrap().bare());
+
+        fs::write(dir.join("config"), "[core").unwrap();
+        fs::write(dir.join("objects/pack/some.pack"), "data").unwrap();
+        assert!(mirrored(&dir, &sha).await.is_err());
+        assert!(dir.join("objects/pack/some.pack").exists());
     }
 }

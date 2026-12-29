@@ -2,16 +2,21 @@
 mod actor;
 pub use actor::{named_actor, raised};
 mod commands;
+mod continuous;
+pub(crate) use continuous::Continuous;
 mod edit;
+mod feed;
+pub(crate) use feed::Feeds;
 mod launch;
 mod manage;
 mod observe;
 mod query;
+mod tables;
 
 use std::sync::Arc;
 
 use bytes::Bytes;
-use tl_api::{Operation, Permission, Reply};
+use tl_api::{Operation, Permission, Reply, Source};
 use tl_core::{Error, Result, invalid};
 use tl_run::{Caller, Once};
 
@@ -33,6 +38,8 @@ pub(crate) struct Task {
     pub key: Option<String>,
     /// Where the sender reached the server.
     pub address: String,
+    /// The other site whose page sent the request. The token names it.
+    pub page: Option<String>,
 }
 
 /// What a route needs that is no operation of `tl-api`, or `None` for an unknown one.
@@ -46,6 +53,26 @@ fn unavailable(what: &str) -> Error {
 }
 
 impl Task {
+    /// The same sender again, for work that goes on after the answer.
+    fn again(&self) -> Self {
+        Self {
+            server: self.server.clone(),
+            entry: self.entry.clone(),
+            key: None,
+            address: String::new(),
+            page: None,
+        }
+    }
+
+    /// The code of a version is read with the rights of the server, so ask the engine first whether the caller may
+    /// see that version. Nothing may freeze a source of a request before this.
+    async fn check_source(&self, caller: &Caller, source: &Source) -> Result<()> {
+        if let Source::Recorded(commit) = source {
+            self.entry.project.engine.log(caller, commit, 1).await?;
+        }
+        Ok(())
+    }
+
     /// The name of a change. A sender with several projects may use one key in each.
     pub fn once(&self, caller: &Caller, key: &str, name: &str, body: &[u8]) -> Once {
         Once::new(&caller.principal, &format!("{} {key}", self.entry.project.store.0), name, body)
@@ -60,7 +87,7 @@ impl Task {
         Ok(Answer::complete(self.server.repeats.run(caller.once.as_ref(), work).await?))
     }
 
-    /// Answer an operation that `caller` may do. `rows` follow it in an edit.
+    /// Answer an operation that `caller` may do. `rows` follow it in an edit, and the bytes of a file in an upload.
     pub async fn answer(
         self,
         caller: Caller,
@@ -75,6 +102,7 @@ impl Task {
                 Answer::one(Reply::Permissions(self.entry.access.allow.keys().copied().collect()))
             }
             Op::Sql { branch, query, pin } => self.sql(&caller, branch, &query, pin, arrow).await,
+            Op::Inspect { branch, query, read } => self.inspect(&caller, &branch, &query, &read).await,
             Op::Schema { branch, commit } => self.schema(&caller, branch, commit).await,
             Op::Branches => Answer::many(engine.branches(&caller).await?.into_iter().map(Reply::Branch)),
             Op::BranchHeads { branch } => {
@@ -107,6 +135,9 @@ impl Task {
             Op::Run(run) => self.run(caller, *run).await,
             Op::Retry(retry) => self.retry(caller, retry).await,
             Op::CancelRun(run) => {
+                if let Some(running) = self.server.continuous.stop(&caller, &run).await? {
+                    return Answer::one(Reply::Cancelled(running));
+                }
                 let (by, work) = (caller.clone(), async move {
                     Ok(record("Cancelled", &engine.cancel(&caller, &run).await?)?.into())
                 });
@@ -117,6 +148,10 @@ impl Task {
                 let page = engine.failures(&caller, &branch, &prefix, after.as_ref(), FAILURES).await?;
                 Answer::one(Reply::Failures(Box::new(page)))
             }
+            Op::Subscribe(table) => Ok(self.subscribe(&caller, table)),
+            Op::RunContinuous(run) => self.run_on(caller, *run).await,
+            Op::BlobPut(put) => self.put_blob(caller, put, rows).await,
+            Op::BlobSign(sign) => self.sign_blob(&caller, sign).await,
             Op::Watch(watched) => self.watch(&caller, watched),
             Op::Health { watch } => self.health(&caller, watch),
             Op::Edit(edit) => self.edit(caller, *edit, rows).await,
@@ -126,8 +161,7 @@ impl Task {
             Op::Tokens(tokens) => self.tokens(caller, tokens).await,
             Op::App(request) => crate::app::attach(self, *request).await,
             // Reads and changes of what only the host has, such as a checkout or its processes.
-            Op::Inspect { .. }
-            | Op::SnapshotTables { .. }
+            Op::SnapshotTables { .. }
             | Op::PlanInputs(_)
             | Op::PlanFiles { .. }
             | Op::PlanFingerprint { .. }
@@ -141,11 +175,7 @@ impl Task {
             | Op::Doctor { .. }
             | Op::Resources
             | Op::Telemetry
-            | Op::OnlineServices
-            | Op::Subscribe(_)
-            | Op::RunContinuous(_)
-            | Op::BlobPut(_)
-            | Op::BlobSign(_) => self.host(caller, operation).await,
+            | Op::OnlineServices => self.host(caller, operation).await,
             // Steps between two `tl` processes, and those of a session that HTTP does not have.
             Op::Delegate { .. }
             | Op::Receive { .. }

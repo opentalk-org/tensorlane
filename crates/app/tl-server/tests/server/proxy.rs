@@ -1,5 +1,5 @@
 //! Objects for workers without storage credentials.
-use tl_api::Operation;
+use tl_api::{Access, Operation, Permission};
 use tl_server::ObjectScope;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -68,6 +68,36 @@ async fn a_worker_reaches_the_objects_below_its_prefix_only() {
         let scope = ObjectScope { prefix: prefix.into(), write: false };
         assert!(registry.grant(&demo(), "bad", scope, NEVER).await.is_err(), "{prefix}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_store_reads_versions_with_a_token_for_all_data() {
+    let host = Host::new().await;
+    for key in ["commits/0a.cbor", "refs/heads/main", "refs/control/secrets"] {
+        host.shelf.objects.lock().unwrap().insert(key.into(), "data".into());
+    }
+    let access = |permissions: &[Permission]| Access {
+        allow: permissions.iter().map(|permission| (*permission, None)).collect(),
+        ..Access::default()
+    };
+    let registry = host.server.registry();
+    let reads = access(&[Permission::Read, Permission::Storage]);
+    let (token, all) = registry.create(&demo(), "all", reads.clone()).await.unwrap();
+    let (_, viewer) = registry.create(&demo(), "viewer", access(&[Permission::Read])).await.unwrap();
+    let branches = Some(["main".to_owned()].into());
+    let (_, limited) = registry.create(&demo(), "limited", Access { branches, ..reads }).await.unwrap();
+    let get = async |key: &str, token: &str| {
+        host.raw("GET", &format!("/v1/demo/objects/{key}"), Some(token)).await.0
+    };
+    for key in ["commits/0a.cbor", "refs/heads/main"] {
+        assert_eq!((get(key, &all).await, get(key, OPERATOR).await), (200, 200), "{key}");
+        assert_eq!((get(key, &viewer).await, get(key, &limited).await), (403, 403), "{key}");
+        assert_eq!(host.raw("PUT", &format!("/v1/demo/objects/{key}"), Some(&all)).await.0, 403, "{key}");
+    }
+    assert_eq!(get("commits/0b.cbor", &all).await, 404);
+    assert_eq!(get("refs/control/secrets", OPERATOR).await, 403);
+    registry.revoke(&demo(), &token.id).await.unwrap();
+    assert_eq!(get("commits/0a.cbor", &all).await, 401);
 }
 
 #[tokio::test(flavor = "multi_thread")]

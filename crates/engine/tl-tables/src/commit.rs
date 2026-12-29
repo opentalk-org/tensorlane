@@ -200,6 +200,19 @@ impl TableStore {
         stream::iter(checks).buffer_unordered(ETAG_CHECKS).try_collect().await
     }
 
+    /// Publish the first commit of a branch, which continues `seed`, a version of another one. What the branch had at
+    /// `expected` goes.
+    pub async fn start_branch(
+        &self,
+        branch: &str,
+        expected: Option<&CasToken>,
+        read_set: &ReadSet,
+        commit: &Commit,
+        seed: &CommitId,
+    ) -> Result<CommitOutcome> {
+        self.publish(branch, expected, read_set, commit, Some(seed)).await
+    }
+
     /// Publish `commit` if the branch and everything else is still what the run read. Input files that
     /// changed fail with `PlanStale`.
     pub(crate) async fn publish(
@@ -208,6 +221,7 @@ impl TableStore {
         expected: Option<&CasToken>,
         read_set: &ReadSet,
         commit: &Commit,
+        seed: Option<&CommitId>,
     ) -> Result<CommitOutcome> {
         if read_set.branch != branch {
             return Err(invalid(format!("the read set is for branch {:?}, not {branch:?}", read_set.branch)));
@@ -222,16 +236,19 @@ impl TableStore {
                 current_head => CommitOutcome::Conflict { current_head },
             })
         };
-        if token.as_ref() != expected || current.head != read_set.expected_head {
+        // A token names one state of the ref, so a start over needs no other proof of what it replaces.
+        let moved = seed.is_none() && current.head != read_set.expected_head;
+        if token.as_ref() != expected || moved {
             return conflict(current.head);
         }
-        if commit.parent != read_set.expected_head {
+        let base = seed.or(current.head.as_ref());
+        if commit.parent.as_ref() != base {
             return Err(invalid(format!(
                 "the commit does not continue the head of branch {branch} it was read at"
             )));
         }
         if !read_set.inputs.is_empty() {
-            let base = match &current.head {
+            let base = match base {
                 Some(head) => self.commit(0, head).await?.ok_or_else(|| missing_commit(head))?,
                 None => Arc::default(),
             };

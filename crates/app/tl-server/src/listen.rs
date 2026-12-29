@@ -82,6 +82,13 @@ pub(crate) struct Visits {
     last: AtomicU64,
 }
 
+impl Way {
+    /// How a request of a connection came. One that nobody can tell anything about gets the least trust.
+    pub fn of<B>(request: &Request<B>) -> Self {
+        request.extensions().get().copied().unwrap_or(Self { encrypted: false, private: false })
+    }
+}
+
 impl Default for Visits {
     fn default() -> Self {
         Self { open: AtomicUsize::new(0), started: Instant::now(), last: AtomicU64::new(0) }
@@ -174,7 +181,8 @@ impl Door {
 impl Server {
     /// Time without any connection.
     pub fn idle(&self) -> Duration {
-        if self.visits.open.load(Ordering::SeqCst) > 0 {
+        // A continuous run without a client still needs this process.
+        if self.visits.open.load(Ordering::SeqCst) > 0 || self.continuous.running() {
             return Duration::ZERO;
         }
         let last = Duration::from_millis(self.visits.last.load(Ordering::SeqCst));
@@ -226,7 +234,8 @@ impl Server {
         drop(door);
         closing.send_replace(true);
         let rest = async { while connections.join_next().await.is_some() {} };
-        let _cut = timeout(GRACE, rest).await;
+        // Continuous runs end first, since clients that follow one keep their connection until then.
+        let _cut = timeout(GRACE, async { tokio::join!(self.continuous.close(), rest) }).await;
         Ok(())
     }
 

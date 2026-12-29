@@ -65,6 +65,7 @@ fn pushed(root: &Path, branch: &str) -> Result<GitRevision> {
 struct Read {
     view: GitVfs,
     preview: Preview,
+    edited: bool,
     git: GitRun,
     /// Changes of a checkout that no commit has.
     edit: Option<Arc<GitVfs>>,
@@ -75,14 +76,15 @@ fn checkout(repo: &GitRepository, replaced: &Map<String, Preview>) -> Result<Rea
     let view = repo.working_tree(&Map::new())?;
     let (preview, mut replacing) = (view.preview(), overrides(repo, &view)?);
     replacing.extend(replaced.clone());
+    let edited = matches!(preview, Preview::Tree(_)) || !replacing.is_empty();
     if !replacing.is_empty() {
         // No commit could name these dependencies, so the run has no source that anybody could compile again.
         let git = GitRun { dirty_worktree: true, deps_overridden: true, ..GitRun::default() };
-        return Ok(Read { view: mount(repo, view, &replacing)?, preview, git, edit: None });
+        return Ok(Read { view: mount(repo, view, &replacing)?, preview, edited, git, edit: None });
     }
     let edit = repo.assign_edit(repo.root(), &preview)?;
     let view = mount(repo, repo.at_preview(&preview)?, &Map::new())?;
-    Ok(Read { view, preview, git: GitRun::default(), edit: Some(Arc::new(edit)) })
+    Ok(Read { view, preview, edited, git: GitRun::default(), edit: Some(Arc::new(edit)) })
 }
 
 /// A commit as it was, perhaps with other dependencies.
@@ -95,7 +97,8 @@ fn commit(repo: &GitRepository, sha: &str, replaced: &Map<String, Preview>) -> R
         deps_overridden: !replaced.is_empty(),
         ..GitRun::default()
     };
-    Ok(Read { view, preview: Preview::Commit(GitRevision::parse(sha)?), git, edit: None })
+    let edited = git.dirty_worktree || git.deps_overridden;
+    Ok(Read { view, preview: Preview::Commit(GitRevision::parse(sha)?), edited, git, edit: None })
 }
 
 /// Keeps code for a run: changes that no commit has under a ref of their own, and all of it in the store if other
@@ -168,7 +171,7 @@ fn dependencies(view: &GitVfs) -> Result<Vec<Dependency>> {
 }
 
 fn compile(root: &Path, read: Read, catalog: &Catalog, shared: Option<ProjectStore>) -> Result<Frozen> {
-    let Read { view, preview, git, edit } = read;
+    let Read { view, preview, edited, git, edit } = read;
     let version = Version::compile(view)?;
     catalog.learn(&version);
     let Version { view, manifest, compilation } = version;
@@ -188,7 +191,7 @@ fn compile(root: &Path, read: Read, catalog: &Catalog, shared: Option<ProjectSto
     });
     let dependencies = dependencies(&view)?;
     let (presets, apps) = (presets.collect(), apps.collect());
-    Ok(Frozen { compilation, preview, held, presets, apps, actors, dependencies })
+    Ok(Frozen { compilation, preview, edited, held, presets, apps, actors, dependencies })
 }
 
 #[async_trait]

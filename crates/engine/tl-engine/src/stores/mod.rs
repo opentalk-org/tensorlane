@@ -23,6 +23,7 @@ pub use bucket::{Bucket, BucketKeys, BucketService};
 pub use documents::{Document, ObjectStream};
 pub use inputs::{InputPlace, input_files};
 pub use project::{Place, ProjectStore, StoreHost, StoreUse};
+pub use remote::is_upstream;
 pub use removal::Census;
 
 /// What `EngineStores::open` needs.

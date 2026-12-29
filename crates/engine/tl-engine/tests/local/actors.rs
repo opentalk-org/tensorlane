@@ -2,7 +2,7 @@
 use std::sync::Arc;
 
 use tl_core::Error;
-use tl_engine::{ActorInvoke, CheckpointKey, Engine};
+use tl_engine::{ActorInvoke, CheckpointKey, Engine, Feed};
 use tl_refs::RefKeys;
 
 use crate::faults::{Fault, FaultyRefs, Verb};
@@ -106,4 +106,43 @@ async fn arguments_of_an_actor_with_secrets_are_never_stored() {
         }
         assert_eq!(found, plain);
     }
+}
+
+/// A feed of `values`, and what the actor yields to it.
+fn feed(values: Vec<Result<&'static str, Error>>) -> (Feed, tokio::sync::mpsc::Receiver<Vec<u8>>) {
+    let (sender, receiver) = tokio::sync::mpsc::channel(16);
+    let values = values.into_iter().map(|value| value.map(|value| value.as_bytes().to_vec()));
+    let yields = move |value| {
+        let sender = sender.clone();
+        let sent = async move { sender.send(value).await.map_err(|_| Error::Call("nobody reads".into())) };
+        Box::pin(sent) as futures_util::future::BoxFuture<'static, _>
+    };
+    let values = Box::pin(futures_util::stream::iter(values));
+    (Feed { field: "values".into(), values, yields: Box::new(yields) }, receiver)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_streamed_argument_counts_only_if_both_ends_hold() {
+    let rig = Rig::new();
+    let key = || Some(CheckpointKey::new([1; 32]));
+    let call = |payload| ActorInvoke { checkpoint_key: key(), ..call(payload) };
+    rig.engine.invoke_actor(&caller(), call("5")).await.unwrap();
+    let (values, mut yielded) = feed(vec![Ok("1"), Ok("2")]);
+    let reply = rig.engine.feed_actor(&caller(), call("0"), values).await.unwrap();
+    assert_eq!((reply.seq, reply.payload), (2, b"8".to_vec()));
+    let seen = [yielded.recv().await, yielded.recv().await, yielded.recv().await];
+    assert_eq!(seen, [Some(b"6".to_vec()), Some(b"8".to_vec()), None]);
+
+    let (broken, _yielded) = feed(vec![Ok("1"), Err(Error::Call("no more".into()))]);
+    let error = rig.engine.feed_actor(&caller(), call("0"), broken).await.unwrap_err();
+    assert_eq!(error, Error::Call("no more".into()));
+    let (unread, reader) = feed(vec![Ok("1")]);
+    drop(reader);
+    assert!(rig.engine.feed_actor(&caller(), call("0"), unread).await.is_err());
+    // Another process finds the state after the last whole stream, under the same key.
+    let other = Rig::reopen(rig.dir.clone(), Calls::default(), |builder| builder);
+    let next = other.engine.invoke_actor(&caller(), call("1")).await.unwrap();
+    assert_eq!((next.seq, next.payload), (3, b"9".to_vec()));
+    let (values, _yielded) = feed(vec![]);
+    assert_eq!(other.engine.feed_actor(&caller(), call("0"), values).await.unwrap().seq, 4);
 }

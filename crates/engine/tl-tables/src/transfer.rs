@@ -6,7 +6,7 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 use tl_core::{Map, Result, invalid, raw_hash, runtime};
 use tl_objects::{Objects, Payload};
 use tl_storage::{Storage, read_pack_trailer};
-use tl_types::{OriginId, PackId};
+use tl_types::{Commit, OriginId, PackId};
 
 use crate::store::TableStore;
 use crate::walk::{Reach, commit_key, missing_commit};
@@ -18,8 +18,17 @@ const COPIES: usize = 4;
 impl TableStore {
     /// Copy a commit, its history and all their objects that `dst` lacks. Data that a commit reads from
     /// further stores stays there. Commits are written last and oldest first, so that an interrupted copy
-    /// leaves no commit without its data.
-    pub(crate) async fn transfer(&self, src: OriginId, dst: OriginId, commit_id: &str) -> Result<u64> {
+    /// leaves no commit without its data. So an ancestor that `dst` has with its data ends the walk, since all
+    /// before it is there too. Collection there can keep a commit as a link without its data, which is copied again.
+    /// The commit itself is always checked with its data. `vet` sees each commit up to and including that ancestor
+    /// before anything is copied, and its error ends the transfer.
+    pub async fn transfer_vetted(
+        &self,
+        src: OriginId,
+        dst: OriginId,
+        commit_id: &str,
+        vet: &(dyn Fn(&Commit) -> Result<()> + Send + Sync),
+    ) -> Result<u64> {
         if src == dst {
             return Err(invalid("a transfer needs two different stores"));
         }
@@ -28,24 +37,33 @@ impl TableStore {
         let mut commits = Vec::new();
         let mut commit =
             self.stored_commit(src, commit_id).await?.ok_or_else(|| missing_commit(commit_id))?;
+        vet(&commit)?;
         self.reach_commit(commit_id, &commit, &mut reach).await?;
         commits.push(commit_id.to_owned());
         // Retention may have dropped old history.
         while let Some(id) = commit.parent.clone()
             && let Some(parent) = self.stored_commit(src, &id).await?
         {
+            vet(&parent)?;
+            let there = to.head(&commit_key(&id)).await?.is_some();
             // Compaction moved the data of a superseded revision, which is only a link to older ones now.
             if commit.compacted_from.as_ref() != Some(&id) {
+                if there {
+                    let mut own = Reach { home: src, chunks: Some(Map::new()), ..Reach::default() };
+                    self.reach_commit(&id, &parent, &mut own).await?;
+                    if absent(&to, payloads(&own)).await?.is_empty() {
+                        break;
+                    }
+                }
                 self.reach_commit(&id, &parent, &mut reach).await?;
             }
-            commits.push(id);
+            if !there {
+                commits.push(id);
+            }
             commit = parent;
         }
-        let mut keys: Vec<_> =
-            reach.objects.iter().filter(|key| !key.starts_with("commits/")).cloned().collect();
-        keys.sort_unstable();
         let mut copied = 0;
-        let missing = absent(&to, keys).await?;
+        let missing = absent(&to, payloads(&reach)).await?;
         let copies: Vec<_> = missing.into_iter().map(|key| self.copy(&reach, &from, &to, key)).collect();
         let mut copies = stream::iter(copies).buffer_unordered(COPIES);
         while copies.try_next().await?.is_some() {
@@ -53,7 +71,8 @@ impl TableStore {
         }
         for id in commits.iter().rev() {
             let key = commit_key(id);
-            if to.head(&key).await?.is_some() {
+            // The others are known to be absent.
+            if id == commit_id && to.head(&key).await?.is_some() {
                 continue;
             }
             let data = self.storage.get_commit(src, id).await?.ok_or_else(|| missing_commit(id))?;
@@ -86,6 +105,13 @@ impl TableStore {
         };
         to.put(&key, data).await.map(drop)
     }
+}
+
+/// Everything that was found but the commits, in order.
+fn payloads(reach: &Reach) -> Vec<String> {
+    let mut keys: Vec<_> = reach.objects.iter().filter(|key| !key.starts_with("commits/")).cloned().collect();
+    keys.sort_unstable();
+    keys
 }
 
 /// Keys that `store` does not have.

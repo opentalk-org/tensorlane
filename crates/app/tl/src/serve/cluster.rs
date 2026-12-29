@@ -21,6 +21,7 @@ use super::authority::{Authority, Identity};
 use crate::executor::gpus;
 use crate::paths::Scratch;
 use crate::project::{Member, Project, Setup};
+use crate::store::Remotes;
 
 const HEARTBEAT: Duration = Duration::from_secs(1);
 const STALE_MS: u64 = 30_000;
@@ -207,7 +208,8 @@ pub async fn join(root: &std::path::Path, store: ProjectStore, part: Part) -> Re
     let mesh = Arc::new(PeerMesh::start(config, listener, store.refs().clone(), store.objects().clone())?);
     let owner = Arc::new(LocalRunOwner::new(mesh.clone(), store.refs().clone(), OwnerConfig::default())?);
     let member = Member { peer: peer.clone(), mesh: mesh.clone(), owner };
-    let project = Arc::new(Project::open(root, store, Setup { inputs, compute, member: Some(member) })?);
+    let setup = Setup { inputs, compute, member: Some(member), remotes: Remotes::Hosted };
+    let project = Arc::new(Project::open(root, store, setup)?);
     let storage = Arc::new(project.engine.stores().storage().clone());
     mesh.serve(project.engine.peer_service()?, storage);
     let info = PeerInfo { peer_id: peer, addr: address, region, labels, ..PeerInfo::default() };

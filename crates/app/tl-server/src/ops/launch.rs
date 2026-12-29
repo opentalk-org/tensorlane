@@ -1,79 +1,134 @@
 //! Plans and runs.
+use std::sync::Arc;
+
 use bytes::Bytes;
 use futures::{StreamExt, stream};
-use tl_api::{Plan, Retry, Run, RunInfo, Source, Target};
+use tl_api::{Permission, Plan, PlanSummary, Retry, Run, RunInfo, Source, Target, Trial};
 use tl_core::{Error, Map, Result, Set, invalid};
-use tl_engine::{RetryRequest, RunDetails, RunOutcome, RunSubmission, SecretGrants};
+use tl_engine::{
+    RetryRequest, RunDetails, RunOptions, RunOutcome, RunSubmission, SecretGrants, resolve_target,
+};
 use tl_run::{Caller, GitRevision, GitRun, RunId, Scope};
 use tl_types::{RunStatus, TargetKey};
 
 use super::{Task, unavailable};
 use crate::http::{Answer, complete, record};
-use crate::source::Frozen;
+use crate::source::{Frozen, Preset};
 
 /// A request bound to one version of the code.
-struct Order {
-    caller: Caller,
-    branch: String,
+pub(super) struct Order {
+    pub caller: Caller,
+    /// What the caller may do, without the names of the targets.
+    pub asked: Arc<Scope>,
+    pub branch: String,
+    /// What the targets are called.
+    pub names: Vec<String>,
     targets: Vec<TargetKey>,
     cache: Option<String>,
+    /// The version with the data to start from, if that is not the head of the branch.
+    pub from: Option<String>,
     frozen: Frozen,
+    /// The request replaced dependencies.
+    overridden: bool,
 }
 
-/// Tables that `file.tlane:table` or `file.tlane` names.
-fn resolve(frozen: &Frozen, item: &str) -> Result<Vec<(String, TargetKey)>> {
-    let names = &frozen.compilation.names;
-    let file = format!("{item}:");
-    let tables = names.tables.iter().filter(|(name, table)| {
-        *name == item || name.starts_with(&file) && !table.ephemeral && !names.unresolved.contains(*name)
-    });
-    let found: Vec<_> =
-        tables.map(|(name, table)| (name.clone(), TargetKey::from(table.row.target()))).collect();
-    if found.is_empty() {
-        return Err(Error::NotFound(format!("the source defines no {item}")));
-    }
-    Ok(found)
+fn preset_of<'a>(frozen: &'a Frozen, name: &str) -> Result<&'a Preset> {
+    frozen.presets.get(name).ok_or_else(|| Error::NotFound(format!("the project has no run {name}")))
+}
+
+/// The targets that a token for a preset may run: those that the committed code of the project gives it. Nobody has
+/// agreed to changes that are in no commit, so those give nothing.
+fn preset_targets(frozen: &Frozen, name: &str) -> Result<Set<String>> {
+    let Some(preset) = frozen.presets.get(name).filter(|_| !frozen.edited) else { return Ok(Set::new()) };
+    let targets = preset.targets.iter().map(|item| resolve_target(&frozen.compilation.names, item));
+    Ok(targets.collect::<Result<Vec<_>>>()?.concat().into_iter().map(|(name, _)| name).collect())
+}
+
+/// Whether `items` allow a target, which they can also do with its whole file.
+pub(super) fn within(items: Option<&Set<String>>, target: &str) -> bool {
+    items.is_none_or(|items| {
+        items.contains(target) || target.split_once(':').is_some_and(|(file, _)| items.contains(file))
+    })
 }
 
 impl Task {
-    async fn order(&self, caller: &Caller, plan: Plan<Source>) -> Result<Order> {
-        if plan.selection.from_ref.is_some() {
-            return Err(unavailable("a run that starts from the data of another version"));
-        }
+    /// Bind a request to its code. `to` says what the caller is about to do with it: plan it, which is `Read`, or
+    /// run it.
+    pub(super) async fn order(&self, caller: &Caller, plan: Plan<Source>, to: Permission) -> Result<Order> {
         if plan.locked && !plan.overrides.is_empty() {
             return Err(invalid("a locked run takes no other versions of its dependencies"));
         }
+        let overridden = !plan.overrides.is_empty();
+        let from = plan.selection.from_ref;
         let project = &self.entry.project;
-        let named = plan.branch.or(plan.local_branch);
-        let branch = named.clone().unwrap_or_else(|| project.branch.clone());
-        let frozen = project.sources.freeze(&branch, &plan.source, &plan.overrides).await?;
-        let (mut items, mut cache, mut branch) =
-            (plan.selection.target.items(), plan.selection.cache, branch);
-        if let Target::Preset(name) = &plan.selection.target {
-            let preset = frozen.presets.get(name);
-            let preset = preset.ok_or_else(|| Error::NotFound(format!("the project has no run {name}")))?;
+        let named = plan.branch.is_some();
+        let mut branch = plan.branch.or(plan.local_branch).unwrap_or_else(|| project.branch.clone());
+        // No code of a branch is read before the caller may enter it.
+        caller.scope.branch(&branch)?;
+        self.check_source(caller, &plan.source).await?;
+        let mut frozen = project.sources.freeze(&branch, &plan.source, &plan.overrides).await?;
+        let (mut items, mut cache) = (plan.selection.target.items(), plan.selection.cache);
+        let preset = match &plan.selection.target {
+            Target::Preset(name) => Some(name),
+            _ => None,
+        };
+        if let Some(name) = preset {
+            let own = preset_of(&frozen, name)?.branch.clone();
+            if let Some(own) = own.filter(|own| !named && *own != branch) {
+                // It runs there, so what runs is the code of that branch.
+                caller.scope.branch(&own)?;
+                frozen = project.sources.freeze(&own, &plan.source, &plan.overrides).await?;
+                branch = own;
+            }
+            let preset = preset_of(&frozen, name)?;
             items.clone_from(&preset.targets);
             cache = cache.or_else(|| preset.cache.clone());
-            if let (None, Some(own)) = (named, &preset.branch) {
-                branch.clone_from(own);
+        }
+        let found = items.iter().map(|item| resolve_target(&frozen.compilation.names, item));
+        let found = found.collect::<Result<Vec<_>>>()?.concat();
+        if let Some(preset) = preset.filter(|_| to == Permission::Run) {
+            let names = found.iter().map(|(name, _)| name);
+            let more: Vec<_> = names.filter(|name| !within(caller.scope.runs.as_ref(), name)).collect();
+            if !more.is_empty() {
+                let given = match plan.source {
+                    Source::Current if !overridden => preset_targets(&frozen, preset)?,
+                    // Whoever sends the code chooses what a preset there runs, so ask the code of the project.
+                    _ => {
+                        let own = project.sources.freeze(&branch, &Source::Current, &Map::new()).await?;
+                        preset_targets(&own, preset)?
+                    }
+                };
+                if let Some(name) = more.into_iter().find(|name| !given.contains(*name)) {
+                    return Err(Error::PermissionDenied(format!("this token does not allow run for {name}")));
+                }
             }
         }
-        let found = items.iter().map(|item| resolve(&frozen, item)).collect::<Result<Vec<_>>>()?.concat();
         // The token names what the request named, such as a file. The engine asks for each of its tables.
         let mut scope = Scope::clone(&caller.scope);
         if let Some(runs) = &mut scope.runs {
             runs.extend(found.iter().map(|(name, _)| name.clone()));
         }
+        let names = found.iter().map(|(name, _)| name.clone()).collect::<Set<_>>().into_iter().collect();
         let targets: Set<_> = found.into_iter().map(|(_, target)| target).collect();
+        let asked = caller.scope.clone();
         let caller = Caller { scope: scope.into(), ..caller.clone() };
-        Ok(Order { caller, branch, targets: targets.into_iter().collect(), cache, frozen })
+        let targets = targets.into_iter().collect();
+        Ok(Order { caller, asked, branch, names, targets, cache, from, frozen, overridden })
     }
 
     pub(super) async fn plan(&self, caller: &Caller, plan: Plan<Source>) -> Result<Answer> {
-        let Order { caller, branch, targets, cache, frozen } = self.order(caller, plan).await?;
+        let order = self.order(caller, plan, Permission::Read).await?;
+        Ok(Answer::complete(record("Plan", &self.outlook(&order).await?)?))
+    }
+
+    /// What a run of the order would do now.
+    pub(super) async fn outlook(&self, order: &Order) -> Result<PlanSummary> {
+        let Order { caller, branch, targets, cache, from, frozen, .. } = order;
+        if from.is_some() {
+            return Err(unavailable("a plan that starts from the data of another version"));
+        }
         let engine = &self.entry.project.engine;
-        let plan = engine.plan(&caller, &frozen.compilation, &branch, &targets, cache.as_deref()).await?;
-        Ok(Answer::complete(record("Plan", &plan.summary)?))
+        Ok(engine.plan(caller, &frozen.compilation, branch, targets, cache.as_deref()).await?.summary)
     }
 
     /// Values of the secrets that the code declares, as far as they are there and this caller may use them.
@@ -86,11 +141,30 @@ impl Task {
     /// Start a run. The answer has its first state, and without `detach` every later one.
     pub(super) async fn run(self, caller: Caller, run: Run<Source>) -> Result<Answer> {
         let Run { plan, expected_plan_hash, message, detach, trial } = run;
-        if trial.is_some() {
-            return Err(unavailable("a run of the first rows only"));
+        let order = self.order(&caller, plan, Permission::Run).await?;
+        let by = order.caller.clone();
+        let info = self.start(order, message, expected_plan_hash, trial).await?;
+        let first = stream::iter([record("Run", &info).map(Bytes::from)]);
+        if detach || info.progress.state.terminal() {
+            return Ok(Answer::Lines(first.boxed()));
         }
-        let overridden = !plan.overrides.is_empty();
-        let Order { caller, branch, targets, cache, frozen } = self.order(&caller, plan).await?;
+        let rest = self.follow(&by, info.branch.clone(), &info);
+        Ok(Answer::Lines(first.chain(rest).boxed()))
+    }
+
+    /// Start a run, also when its sender leaves, and return its first state.
+    pub(super) async fn start(
+        &self,
+        order: Order,
+        message: String,
+        expected_plan_hash: Option<String>,
+        trial: Option<Trial>,
+    ) -> Result<RunInfo> {
+        let Order { caller, branch, targets, cache, from, frozen, overridden, .. } = order;
+        // Where the results go, which for a try is never the branch that it tries.
+        let into = trial.as_ref().map(|trial| trial.into.clone().unwrap_or_else(|| Trial::branch(&branch)));
+        let into = into.unwrap_or_else(|| branch.clone());
+        let options = RunOptions { from, trial };
         let secrets = self.secrets_of(&caller, &frozen).await?;
         let kept = frozen.held.keep().await?;
         // The engine names the run, and gives the same name to a request that is sent again.
@@ -100,13 +174,13 @@ impl Task {
             deps_overridden: kept.deps_overridden || overridden,
             ..kept
         };
-        let (project, by, on) = (self.entry.project.clone(), caller.clone(), branch.clone());
+        let project = self.entry.project.clone();
         let work = async move {
             let (git_sha, run_message) = (git.git_sha.clone(), git.run_message.clone());
             let plan_hash = expected_plan_hash.clone().unwrap_or_default();
             let submission = RunSubmission {
                 caller: caller.clone(),
-                branch: branch.clone(),
+                branch,
                 targets,
                 git,
                 cache,
@@ -116,23 +190,17 @@ impl Task {
                 secrets,
             };
             let RunOutcome { run_id, status, commit, failed_commit, .. } =
-                project.engine.run(submission, &frozen.compilation).await?;
+                project.engine.run_with(submission, options, &frozen.compilation).await?;
             // Only a repeated request finds a run that failed already. The store knows why.
             if !matches!(status, RunStatus::Active | RunStatus::Cancelling | RunStatus::Succeeded)
-                && let Some(known) = project.engine.run_info(&caller, &branch, Some(&run_id)).await?
+                && let Some(known) = project.engine.run_info(&caller, &into, Some(&run_id)).await?
             {
                 return Ok(known.info);
             }
-            let details = RunDetails::new(run_id, &branch, status, commit.or(failed_commit));
+            let details = RunDetails::new(run_id, &into, status, commit.or(failed_commit));
             Ok(RunInfo { git_sha, run_message, plan_hash, ..details.info })
         };
-        let info = complete(work).await?;
-        let first = stream::iter([record("Run", &info).map(Bytes::from)]);
-        if detach || info.progress.state.terminal() {
-            return Ok(Answer::Lines(first.boxed()));
-        }
-        let rest = self.follow(&by, on, &info);
-        Ok(Answer::Lines(first.chain(rest).boxed()))
+        complete(work).await
     }
 
     /// Repeat what failed. The engine has no detached retry, so this answers when it is over.

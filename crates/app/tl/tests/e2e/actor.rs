@@ -12,7 +12,10 @@ const LIFETIME: &str = "0123456789abcdef0123456789abcdef";
 const CODE: &str = "class Sum:\n    def __init__(self, start: int):\n        self.total = start\n\
     \x20   def add(self, x: int) -> int:\n        self.total += x\n        return self.total\n\
     \x20   def fail(self):\n        raise ValueError('unlucky')\n\
-    \x20   def upto(self, n: int = 2, *, step=1):\n        yield from range(0, n, step)\n";
+    \x20   def upto(self, n: int = 2, *, step=1):\n        yield from range(0, n, step)\n\
+    \x20   def running(self, values, plus: int = 0):\n        for value in values:\n            self.total += value\n\
+    \x20           yield self.total + plus\n\
+    \x20   def first(self, values) -> int:\n        return next(values)\n";
 
 struct Actor {
     child: Child,
@@ -52,6 +55,8 @@ impl Actor {
             "add": {"params": [["x", 1, false]]},
             "fail": {"params": []},
             "upto": {"params": [["n", 1, true], ["step", 3, true]]},
+            "running": {"params": [["values", 1, false], ["plus", 1, true]]},
+            "first": {"params": [["values", 1, false]]},
         });
         assert_eq!(actor.receive(), ('M', methods));
         actor.socket.write_all(b"S").unwrap();
@@ -59,9 +64,13 @@ impl Actor {
     }
 
     fn send(&mut self, call: &str) {
-        self.socket.write_all(b"C").unwrap();
-        self.socket.write_all(&u32::try_from(call.len()).unwrap().to_be_bytes()).unwrap();
-        self.socket.write_all(call.as_bytes()).unwrap();
+        self.frame(b'C', call);
+    }
+
+    fn frame(&mut self, tag: u8, body: &str) {
+        self.socket.write_all(&[tag]).unwrap();
+        self.socket.write_all(&u32::try_from(body.len()).unwrap().to_be_bytes()).unwrap();
+        self.socket.write_all(body.as_bytes()).unwrap();
     }
 
     fn receive(&mut self) -> (char, Value) {
@@ -79,6 +88,8 @@ impl Actor {
 
     /// Hang up, and return whether the command ends well.
     fn close(mut self) -> bool {
+        // Its standard input is another way to end it. `wait` would close that at the same moment.
+        let _input = self.child.stdin.take();
         drop(self.socket);
         self.child.wait().unwrap().success()
     }
@@ -124,6 +135,39 @@ fn an_actor_answers_and_goes_on_where_it_was() {
 
     desk.write("a.py", &CODE.replace("+= x", "+= 2 * x"));
     assert!(Actor::start(&desk, "R").unwrap_err().contains("the actor changed"));
+}
+
+#[test]
+fn a_method_answers_while_its_values_still_come() {
+    let Some(desk) = desk() else { return };
+    let mut actor = Actor::open(&desk, "N");
+    actor.frame(b'N', "[0,\"running\",[],{\"plus\":100},\"values\"]");
+    // Each answer is out before the next value is sent.
+    for (value, total) in [(1, 111), (2, 113)] {
+        actor.frame(b'I', &format!("[{value}]"));
+        assert_eq!(actor.receive(), ('Y', json!([0, total])));
+    }
+    actor.frame(b'Z', "0");
+    assert_eq!(actor.receive(), ('V', json!([0, null])));
+
+    // A method that wants no more says so, and the client goes on with its next call.
+    actor.frame(b'N', "[1,\"first\",[],{},\"values\"]");
+    actor.frame(b'I', "[7]");
+    assert_eq!(actor.receive().0, 'Q');
+    actor.frame(b'I', "[8]");
+    actor.frame(b'Z', "0");
+    assert_eq!(actor.receive(), ('V', json!([1, 7])));
+    actor.send("[2,\"add\",[1],{}]");
+    assert_eq!(actor.receive(), ('V', json!([2, 14])));
+
+    // A client that leaves in the middle changes nothing.
+    actor.frame(b'N', "[3,\"running\",[],{},\"values\"]");
+    actor.frame(b'I', "[1000]");
+    assert_eq!(actor.receive(), ('Y', json!([3, 1014])));
+    assert!(!actor.close());
+    let mut actor = Actor::open(&desk, "R");
+    actor.send("[3,\"add\",[1],{}]");
+    assert_eq!(actor.receive(), ('V', json!([3, 15])));
 }
 
 #[test]

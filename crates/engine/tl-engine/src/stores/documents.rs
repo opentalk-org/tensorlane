@@ -2,8 +2,8 @@
 use std::ops::Range;
 
 use bytes::Bytes;
-use futures_util::TryStreamExt;
-use futures_util::stream::BoxStream;
+use futures_util::stream::{self, BoxStream};
+use futures_util::{StreamExt, TryStreamExt};
 use tl_core::{Error, Result, invalid, raw_hash, runtime};
 use tl_graph::ActorId;
 use tl_objects::Payload;
@@ -110,9 +110,16 @@ impl ProjectStore {
             .ok_or_else(|| Error::VersionGone(format!("the source {sha} was collected")))
     }
 
-    /// One object, for a worker without a key of the bucket.
+    /// One object, for a worker without a key of the bucket. Nothing comes for a range behind its end.
     pub async fn read_object(&self, key: &str, range: Option<Range<u64>>) -> Result<Option<ObjectStream>> {
+        if range.as_ref().is_some_and(|range| range.start > range.end) {
+            return Err(invalid("reversed byte range"));
+        }
         let Some(meta) = self.objects().head(key).await? else { return Ok(None) };
+        let range = range.map(|range| range.start.min(meta.len)..range.end.min(meta.len));
+        if range.as_ref().is_some_and(Range::is_empty) {
+            return Ok(Some(ObjectStream { size: meta.len, data: stream::empty().boxed() }));
+        }
         let data = self.objects().get_stream(key, range, Some(&meta.token)).await?;
         Ok(Some(ObjectStream { size: meta.len, data }))
     }
@@ -141,4 +148,34 @@ async fn whole(mut body: BoxStream<'static, Result<Bytes>>) -> Result<Bytes> {
         whole.extend_from_slice(&part);
     }
     Ok(whole.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stores::{Place, StoreHost};
+
+    #[tokio::test]
+    async fn a_range_ends_with_its_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = StoreHost { cache: dir.path().join("cache"), postgres: None };
+        let store = ProjectStore::open(Place::Disk(dir.path().join("store")), &host).await.unwrap();
+        for (key, text) in [("jobs/7/empty", ""), ("jobs/7/five", "hello")] {
+            store.objects().put(key, Payload::Bytes(Bytes::from(text))).await.unwrap();
+        }
+        let read = async |key: &str, range| {
+            let found = store.read_object(key, range).await.unwrap().unwrap();
+            (found.size, whole(found.data).await.unwrap())
+        };
+        assert_eq!(read("jobs/7/empty", Some(0..1)).await, (0, Bytes::new()));
+        assert_eq!(read("jobs/7/empty", None).await, (0, Bytes::new()));
+        assert_eq!(read("jobs/7/five", Some(5..9)).await, (5, Bytes::new()));
+        assert_eq!(read("jobs/7/five", Some(3..9)).await, (5, Bytes::from("lo")));
+        assert!(store.read_object("jobs/7/none", Some(0..1)).await.unwrap().is_none());
+        // Also behind the end, where both sides would come down to the same place.
+        for (start, end) in [(3, 1), (9, 7)] {
+            let refused = store.read_object("jobs/7/five", Some(Range { start, end })).await;
+            assert!(refused.is_err_and(|error| error.to_string().contains("reversed")));
+        }
+    }
 }

@@ -1,5 +1,5 @@
-//! `/v1/<project>/objects/<key>`: objects for workers that have no storage credentials. Each request is checked
-//! against the live token, so that revoking it ends all access.
+//! `/v1/<project>/objects/<key>`: objects for workers that have no storage credentials, and for other stores that
+//! fetch a branch. Each request is checked against the live token, so that revoking it ends all access.
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,13 +11,16 @@ use futures::{FutureExt, StreamExt, TryStreamExt, stream};
 use http_body_util::BodyDataStream;
 use hyper::body::{Body as _, Incoming};
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
+use tl_api::Permission;
 use tl_core::{Error, Result, invalid, runtime};
+use tl_engine::is_upstream;
 use tokio::time::{Instant, sleep_until};
 
-use crate::auth::{Refusal, bearer};
+use crate::auth::{Ask, Refusal, bearer};
 use crate::http::{Body, decode, drain, plain, streamed};
+use crate::listen::Way;
 use crate::neighbours::Slot;
-use crate::registry::ObjectScope;
+use crate::registry::{Credential, ObjectScope};
 use crate::server::Server;
 use crate::source::ObjectProxy;
 
@@ -40,6 +43,37 @@ pub(crate) fn check_key(key: &str) -> Result<()> {
 fn covers(scope: &ObjectScope, key: &str) -> bool {
     let prefix = scope.prefix.trim_end_matches('/');
     key.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/') && rest.len() > 1)
+}
+
+/// What a request may do with objects.
+#[derive(Clone, PartialEq, Eq)]
+enum Reach {
+    /// A worker, below its prefix.
+    Scope(ObjectScope),
+    /// A user of all data, who reads the versions of the store and nothing else of it.
+    Upstream,
+}
+
+impl Reach {
+    fn of(credential: &Credential) -> Result<Self> {
+        match &credential.objects {
+            Some(scope) => Ok(Self::Scope(scope.clone())),
+            None => Ask::Whole(&[Permission::Read, Permission::Storage])
+                .check(&credential.access)
+                .map(|()| Self::Upstream),
+        }
+    }
+
+    fn covers(&self, key: &str) -> bool {
+        match self {
+            Self::Scope(scope) => covers(scope, key),
+            Self::Upstream => is_upstream(key),
+        }
+    }
+
+    fn writes(&self) -> bool {
+        matches!(self, Self::Scope(scope) if scope.write)
+    }
 }
 
 /// `bytes=start-end`, the only form that workers use.
@@ -134,19 +168,19 @@ async fn transfer(
     raw: &str,
     request: &Request<Incoming>,
 ) -> std::result::Result<(Arc<dyn ObjectProxy>, String, Admitted), Refusal> {
-    let credential = server.identify(request.headers()).await?.ok_or(Refusal::Unknown)?;
+    let credential = server.identify(request.headers(), Way::of(request)).await?.ok_or(Refusal::Unknown)?;
     let project = server.projects.get(project).filter(|slot| credential.covers(slot.store()));
     let project = project.ok_or(Refusal::Unknown)?;
     server.admit(&credential)?;
-    let scope = credential.objects.ok_or_else(|| denied("this token does not reach objects"))?;
+    let reach = Reach::of(&credential)?;
     let key = decode(raw).ok_or_else(|| denied("this is not the key of an object"))?;
     check_key(&key)?;
-    if key.ends_with('/') || !covers(&scope, &key) {
+    if key.ends_with('/') || !reach.covers(&key) {
         return Err(denied("this token does not reach this object").into());
     }
     match *request.method() {
         Method::GET => {}
-        Method::PUT if scope.write => {}
+        Method::PUT if reach.writes() => {}
         Method::PUT => return Err(denied("this token only reads objects").into()),
         _ => return Err(invalid("expected GET or PUT").into()),
     }
@@ -156,13 +190,15 @@ async fn transfer(
         Slot::Listed(_) => None,
     };
     let objects = objects.ok_or_else(missing)?;
-    let secret = bearer(request.headers()).unwrap_or_default().to_owned();
+    let secret = bearer(request.headers()).map(str::to_owned);
     let server = server.clone();
     let admitted = move || {
-        let (server, secret, scope) = (server.clone(), secret.clone(), scope.clone());
+        let (server, secret, reach) = (server.clone(), secret.clone(), reach.clone());
         let check = async move {
-            match server.registry.admit(&secret).await?.and_then(|now| now.objects) {
-                Some(now) if now == scope => Ok(()),
+            // Visitors have no token that anybody could revoke.
+            let Some(secret) = secret else { return Ok(()) };
+            match server.registry.admit(&secret).await? {
+                Some(now) if Reach::of(&now).is_ok_and(|now| now == reach) => Ok(()),
                 _ => Err(denied("this token was revoked")),
             }
         };
@@ -189,8 +225,10 @@ async fn exchange(
         return Ok(plain(204, "text/plain", ""));
     }
     let range = range(request.headers())?;
+    let part = range.clone();
     let missing = || Error::NotFound("no such object".into());
     let found = objects.get(key, range.clone()).await?.ok_or_else(missing)?;
+    let size = found.size;
     let mut response = plain(200, "application/octet-stream", "");
     if let Some(Range { start, end }) = range {
         let part = if start < found.size {
@@ -208,6 +246,9 @@ async fn exchange(
     let limits = Limits { bytes: u64::MAX, ..LIMITS };
     let data = guarded(found.data, limits, admitted);
     *response.body_mut() = streamed("application/octet-stream", data).into_body();
+    // The reader then notices an answer that ends too early or goes on too long.
+    let len = part.map_or(size, |part| part.end.min(size) - part.start);
+    response.headers_mut().insert("content-length", len.into());
     Ok(response)
 }
 

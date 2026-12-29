@@ -3,7 +3,7 @@ use crate::{
     CheckedOutput, Destination, Invocation, IteratorPositions, PortReceipt, Read, UnitRef, ValueIndex,
 };
 use arrow_array::RecordBatch;
-use futures_core::{Stream, future::BoxFuture};
+use futures_core::{Stream, future::BoxFuture, stream::BoxStream};
 use std::{sync::Arc, time::Duration};
 use tl_core::{Hash, Result, invalid};
 use tl_graph::PortId;
@@ -110,4 +110,15 @@ pub trait Streams: Sync {
     /// Store the rows declared inline in the operation. No payload or
     /// alternate schema is accepted.
     fn literal(&self, destination: Destination) -> impl Future<Output = Result<PortReceipt>> + Send;
+}
+
+/// An argument of an actor method whose values arrive while the method runs, and the reader of what it yields
+/// meanwhile. All values are JSON.
+pub struct Feed {
+    /// Name of the parameter.
+    pub field: String,
+    /// An error ends the call, which then has no effect on the actor, and is the error of the call.
+    pub values: BoxStream<'static, Result<Vec<u8>>>,
+    /// Takes one yielded value. The actor waits for a slow reader, and an error ends the call as above.
+    pub yields: Box<dyn FnMut(Vec<u8>) -> BoxFuture<'static, Result<()>> + Send>,
 }

@@ -2,16 +2,16 @@
 
 Self-contained offline example showing:
 - **Static View (`views/eval.html`)** powered by `/tl.js` (SQL reads, Range `<audio>` playback, live SSE `subscribe`).
-- **Interactive App (`apps/rater/app.py`)** using `py/tensorlane` persistent client (`tl.connect`) for blind MOS rating and binary WAV recording upload with RMS quality checks.
+- **Interactive App (`apps/rater/app.py`)** using `sdks/python/tensorlane` persistent client (`tl.connect`) for blind MOS rating and binary WAV recording upload with RMS quality checks.
 
 ## Run in an isolated scratch copy
 
 When running from a Tensorlane checkout without installing the Python wheel,
-export `PYTHONPATH="$PWD/py"` (and `TL_WORKER_PYTHON` if your Python worker
+export `PYTHONPATH="$PWD/sdks/python"` (and `TL_WORKER_PYTHON` if your Python worker
 environment is not the default `python3`) before changing into the scratch directory:
 
 ```sh
-export PYTHONPATH="$PWD/py"
+export PYTHONPATH="$PWD/sdks/python"
 export TL_WORKER_PYTHON="$(which python3)"
 
 demo=$(mktemp -d)

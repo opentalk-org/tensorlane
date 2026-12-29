@@ -74,7 +74,9 @@ async fn a_project_on_a_server_answers_like_a_local_one() {
             tl("secret rm KEY").ok();
             assert_eq!(tl("--json secret ls").json(), json!([]));
             assert!(tl("schema").ok().contains("a.tlane:numbers"));
-            assert!(tl("run a.tlane:a --from main").failed().len() > 10);
+            assert_eq!(tl("--json run a.tlane:a --from main").json()["status"], "succeeded");
+            assert_eq!(tl("--json run a.tlane:a --try 1").json()["branch"], "try/main");
+            assert!(tl("gc --drop a.tlane:a --dry-run").ok().starts_with("Would withdraw a.tlane:a, "));
             assert!(tl("store rm --yes demo").failed().contains("is on a server"));
 
             let api = tl("api").json();

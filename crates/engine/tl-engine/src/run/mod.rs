@@ -17,6 +17,7 @@ mod refresh;
 mod retry;
 mod routes;
 mod stage;
+mod submit;
 mod units;
 
 use std::sync::{Arc, PoisonError};
@@ -35,19 +36,26 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::engine::{Active, LocalEngine, now_ms};
-use crate::plan::{Order, Prepared, Retry, writable};
+use crate::plan::{Order, Prepared, Retry};
 use crate::refs::{names, once};
-use crate::{RunOutcome, RunSubmission, SecretGrants, access};
+use crate::{RunOutcome, SecretGrants, access};
 
 pub(crate) use cluster::serve;
-pub(crate) use compose::same_data;
+pub(crate) use compose::{same_data, unkept};
 pub(crate) use log::CALL;
 pub(crate) use record::{Pulse, update_ref};
+
+/// The option of a job whose run was a try.
+const REPLACES: &str = "replaces";
 
 /// A run that is about to be planned.
 pub(crate) struct Request {
     pub caller: Caller,
     pub branch: String,
+    /// Commit to start from, unless it is what the branch has.
+    pub from: Option<String>,
+    /// The version made from it takes the place of whatever the branch has.
+    pub replaces: bool,
     pub secrets: SecretGrants,
     pub targets: Vec<TargetKey>,
     pub git: GitRun,
@@ -98,35 +106,6 @@ pub(crate) struct Run {
 }
 
 impl LocalEngine {
-    pub(crate) async fn run(&self, sub: RunSubmission, compilation: &Compilation) -> Result<RunOutcome> {
-        let RunSubmission {
-            caller,
-            branch,
-            targets,
-            git,
-            cache,
-            expected_plan_hash,
-            detach,
-            force_commit_on_hit,
-            secrets,
-        } = sub;
-        let request = Request {
-            caller,
-            branch,
-            secrets,
-            targets,
-            git,
-            cache,
-            expected: expected_plan_hash,
-            detach,
-            force: force_commit_on_hit,
-            retry: None,
-            parent_job: None,
-            options: Map::new(),
-        };
-        self.launch(request, compilation).await
-    }
-
     pub(crate) async fn launch(&self, request: Request, compilation: &Compilation) -> Result<RunOutcome> {
         let tally = Arc::new(Tally::default());
         tally.count(self.launch_counted(request, compilation, tally.clone())).await
@@ -157,6 +136,8 @@ impl LocalEngine {
             access: &access,
             compilation,
             branch: &request.branch,
+            from: request.from.as_deref(),
+            replaces: request.replaces,
             targets: &request.targets,
             cache: request.cache.as_deref(),
             expected: request.expected.as_ref(),
@@ -167,25 +148,8 @@ impl LocalEngine {
             prepared.same_inputs(retry)?;
             prepared.bind_filter(retry)?;
         }
-        let secrets = prepared.secrets();
-        access.selects(&prepared.paths)?.secrets(&secrets)?;
-        request.secrets.retain(|name, _| secrets.contains(name));
-        if let Some(name) = secrets.iter().find(|name| !request.secrets.contains_key(*name)) {
-            return Err(Error::NotFound(format!("missing declared secret {name}")));
-        }
         access::provenance(&request.branch, &prepared.head.rules()?, &request.git)?;
-        // A retry repeats what the store has a record of.
-        if request.retry.is_none()
-            && !caller.scope.code
-            && !self.has_run(&prepared.head, &request.git, None).await?
-        {
-            access.new_code()?;
-        }
-        writable(&request.branch, &prepared.head.commit)?;
-        prepared.check_locked()?;
-        if let Some(reason) = &prepared.plan.report().refused {
-            return Err(Error::Planning(reason.clone()));
-        }
+        self.admit(&access, &mut request, &prepared).await?;
         if let Some(once) = &caller.once
             && !self.claim_run(&request.branch, &id, once).await?
         {

@@ -3,6 +3,7 @@
 mod blobs;
 mod budget;
 mod call;
+mod earlier;
 mod files;
 mod input;
 mod lag;
@@ -150,8 +151,17 @@ impl StageRun {
             waiting: self.budget.waiting,
         };
         let mut sink = UnitSink::new(&self.spec.operation, targets, sparse);
-        // An overflow makes the comparison read its inputs again, which a shuffle cannot repeat.
-        let earlier = self.spec.earlier.take().filter(|_| !self.reads_shuffle());
+        // An overflow makes the comparison read its inputs again, which neither a shuffle nor the running stage
+        // before this one can repeat.
+        let repeatable = given.upstream.is_none() && !self.reads_shuffle();
+        let earlier = match self.spec.earlier.take().filter(|_| repeatable) {
+            // It only saves calls. Without it, all of them are made.
+            Some(earlier) => {
+                let loaded = earlier.load(&self.host, &self.unit, &self.spec, self.budget.waiting).await;
+                loaded.unwrap_or_default()
+            }
+            None => None,
+        };
         let inputs = Inputs::new(&self.host, &self.unit, &self.spec, given).await?;
 
         let mut kept = Vec::new();

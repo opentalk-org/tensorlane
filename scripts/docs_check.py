@@ -20,7 +20,7 @@ IGNORED_PARTS = {".venv", "node_modules", "target", ".git", ".pytest_cache"}
 
 GLOB_DOC_FILES = [
     p
-    for base in (ROOT / "docs", ROOT / "skills", ROOT / "pipelines")
+    for base in (ROOT / "docs", ROOT / "skills", ROOT / "pipelines", ROOT / "sdks")
     for p in sorted(base.rglob("*.md"))
     if not any(part in IGNORED_PARTS for part in p.parts)
 ]

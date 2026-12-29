@@ -190,10 +190,11 @@ pub(crate) fn remote(alias: &str) -> Result<Endpoint> {
     }
 }
 
-/// The server and project of exactly `https://host/project`, or `None` for an address of another kind.
+/// The server and project of `https://host/project`, with or without a slash behind it, or `None` for an address of another kind.
 pub(crate) fn project_at(address: &str) -> Result<Option<(String, String)>> {
     let Some((scheme @ ("http" | "https"), rest)) = address.split_once("://") else { return Ok(None) };
     let (host, project) = rest.split_once('/').unwrap_or((rest, ""));
+    let project = project.strip_suffix('/').unwrap_or(project);
     if matches!(project, "" | "." | "..") || project.contains(['/', '\\', '?', '#']) {
         return Err(invalid("expected https://host/project"));
     }
@@ -311,11 +312,13 @@ fn a_credential_without_a_token_is_refused() {
 fn an_address_names_exactly_one_project() {
     let found = |address: &str| project_at(address).unwrap();
     assert_eq!(found("https://a:8443/audio"), Some(("https://a:8443".into(), "audio".into())));
+    assert_eq!(found("https://a:8443/audio/"), found("https://a:8443/audio"));
     assert_eq!((found("s3://bucket/a/b"), found("cluster:audio")), (None, None));
     for bad in [
         "https://a",
         "https://a/",
-        "https://a/audio/",
+        "https://a//",
+        "https://a/audio//",
         "https://a/audio/x",
         "https://a//audio",
         "https://a/x/../audio",

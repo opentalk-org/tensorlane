@@ -130,11 +130,11 @@ pub(crate) fn mixed_column(values: &ArrayRef, target: &Field) -> Result<Option<A
     let fail = |e: datafusion::arrow::error::ArrowError| Error::Schema(e.to_string());
     match target.data_type() {
         // A block of nulls or empty lists can have the layout of its siblings.
-        DataType::Binary
-            if *values.data_type() == DataType::FixedSizeBinary(52)
+        DataType::Binary | DataType::FixedSizeBinary(52)
+            if matches!(values.data_type(), DataType::Binary | DataType::FixedSizeBinary(52))
                 && values.logical_null_count() == values.len() =>
         {
-            Ok(Some(new_null_array(&DataType::Binary, values.len())))
+            Ok(Some(new_null_array(target.data_type(), values.len())))
         }
         DataType::FixedSizeList(item, width) => {
             let Some(list) = values.as_any().downcast_ref::<FixedSizeListArray>() else { return Ok(None) };

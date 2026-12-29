@@ -11,7 +11,7 @@ use super::{MAX_HISTORY, PARALLEL};
 use crate::TableDiff;
 use crate::access::{self, Access};
 use crate::engine::LocalEngine;
-use crate::plan::Resolved;
+use crate::plan::{REMOTE, Resolved};
 use crate::sql::{JobRecord, decode, names_column};
 
 /// Commits of one answer, and those that a comparison of branches reads of each.
@@ -69,11 +69,13 @@ fn entry(
 }
 
 impl LocalEngine {
-    /// Every branch that has a version and that the caller may name.
+    /// Every branch of this store that has a version and that the caller may name.
     async fn heads(&self, access: &Access<'_>) -> Result<Vec<(BranchHead, bool)>> {
         let heads = self.listed(RefKeys::heads()).try_filter_map(|entry| {
             let name = entry.key.strip_prefix(RefKeys::heads()).unwrap_or(&entry.key).to_owned();
-            let head = if access.enters(&name) { decode::<HeadRef>(&entry).map(Some) } else { Ok(None) };
+            let ours = !name.starts_with(REMOTE);
+            let head =
+                if ours && access.enters(&name) { decode::<HeadRef>(&entry).map(Some) } else { Ok(None) };
             std::future::ready(head.map(|head| {
                 let HeadRef { head, protected, .. } = head?;
                 Some((BranchHead { name, commit: head?, updated_at: entry.modified_ms / 1000 }, protected))

@@ -55,13 +55,25 @@ impl Redactor {
     /// Replace every value among the first `limit` bytes, also one that goes on behind them. Values that overlap
     /// are replaced together. Returns at most about `limit` bytes, and whether that is all of the text.
     pub fn redact(&self, text: &[u8], limit: usize) -> (Vec<u8>, bool) {
+        self.replace(text, 0, limit)
+    }
+
+    /// The end of a text whose beginning is unknown. What may be the rest of a value is left out.
+    pub fn redact_end(&self, text: &[u8]) -> Vec<u8> {
+        self.replace(text, self.longest().saturating_sub(1), usize::MAX).0
+    }
+
+    /// Without what comes before `skip`, except for a value that ends behind it.
+    fn replace(&self, text: &[u8], skip: usize, limit: usize) -> (Vec<u8>, bool) {
         let mut first = [false; 256];
         self.0.iter().for_each(|form| first[usize::from(form[0])] = true);
         let (mut out, mut at) = (Vec::with_capacity(text.len().min(limit)), 0);
         while at < text.len().min(limit) && out.len() < limit {
             let found = first[usize::from(text[at])].then(|| self.end(text, at)).flatten();
             let Some(mut end) = found else {
-                out.push(text[at]);
+                if at >= skip {
+                    out.push(text[at]);
+                }
                 at += 1;
                 continue;
             };
@@ -70,7 +82,9 @@ impl Redactor {
                 end = self.end(text, at).map_or(end, |other| end.max(other));
                 at += 1;
             }
-            out.extend(b"[secret]");
+            if end > skip {
+                out.extend(b"[secret]");
+            }
         }
         (out, at >= text.len())
     }
@@ -136,6 +150,16 @@ mod tests {
         assert_eq!(redactor.redact(b"ab key", 4), (b"ab [secret]".to_vec(), true));
         assert_eq!(redactor.redact(b"ab key and", 4), (b"ab [secret]".to_vec(), false));
         assert!(redactor.redact(&b"e".repeat(1000), 1000).0.len() < 1010);
+    }
+
+    #[test]
+    fn the_end_of_a_text_starts_with_no_part_of_a_value() {
+        let redactor = Redactor::new(&[Secret::new("secret"), Secret::new("tail")]);
+        // The text was "a secret b" and so on, cut within the value.
+        assert_eq!(redactor.redact_end(b"ecret b tail c"), b" b [secret] c");
+        assert_eq!(redactor.redact_end(b"et secret c"), b"[secret] c");
+        assert_eq!(redactor.redact_end(b"et"), b"");
+        assert_eq!(Redactor::new(&[]).redact_end(b"all"), b"all");
     }
 
     #[test]

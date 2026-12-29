@@ -1,4 +1,4 @@
-// The cases of js/tests/calls.js in a real page, which `crates/tl/tests/api/sdk.py`
+// The cases of sdks/js/tests/calls.js in a real page, which `crates/tl/tests/api/sdk.py`
 // starts like the other SDKs. A local project opens in its `window`, a `tl ui`.
 import { chromium } from 'playwright-core'
 import { readFileSync } from 'node:fs'
@@ -13,7 +13,7 @@ try {
   const page = await browser.newPage(), { origin } = new URL(url)
   page.on('console', message => console.log(message.text()))
   await page.route('**/workbench/sdk/tests/calls.js', route => route.fulfill({
-    contentType: 'text/javascript', body: readFileSync(new URL('../../js/tests/calls.js', import.meta.url), 'utf8'),
+    contentType: 'text/javascript', body: readFileSync(new URL('../../sdks/js/tests/calls.js', import.meta.url), 'utf8'),
   }))
   await page.goto(origin)
   failed = await page.evaluate(async ({ url, window, options }) => {

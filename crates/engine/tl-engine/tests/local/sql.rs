@@ -3,13 +3,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::TryStreamExt;
-use tl_api::Query;
-use tl_core::Error;
+use tl_api::{Inspection, Query, Snapshot};
+use tl_core::{Error, Result};
 use tl_engine::{Engine, RunSubmission};
 use tl_refs::RefKeys;
 use tl_run::{Caller, GitRun, Scope};
+use tl_tables::EditOp;
 
-use crate::rig::{Rig, caller, compile, soon, submission, target};
+use crate::rig::{Rig, caller, compile, integers, numbers as numbers_of, soon, submission, target};
 
 const SOURCE: &str = "external numbers: { x: int }
 let a = double(numbers.x)
@@ -33,7 +34,7 @@ async fn queries_join_tables_and_versions() {
     );
     assert_eq!(rig.ints(&versions).await, [3]);
     let missing = rig.try_sql("SELECT * FROM \"a.tlane:nothing\"").await.unwrap_err();
-    assert!(matches!(missing, Error::NotFound(_)), "{missing}");
+    assert!(matches!(missing, Error::Schema(_)), "{missing}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -230,4 +231,99 @@ async fn a_query_of_an_old_commit_sees_it_and_always_tells_the_columns() {
         assert_eq!(pages[0].schema().field(0).name(), "x");
         assert_eq!(pages.iter().map(|page| page.num_rows()).sum::<usize>(), rows, "{reference}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trace_leads_from_a_row_to_the_ones_behind_it() {
+    let rig = Rig::new();
+    let source = compile(&rig.engine, &format!("{SOURCE}let many = count_to(numbers.x)\n"));
+    rig.append(&target(&source, "numbers"), [2, 3]).await;
+    rig.run(&source).await;
+    let by = &caller();
+    let trace = |table: &'static str, row, column| rig.engine.trace(by, "main", table, row, column);
+    let steps = |found: &Snapshot| -> Vec<_> {
+        let rows = found.lineage.as_ref().unwrap().iter();
+        rows.map(|row| (row.table.clone(), row.position, row.emission)).collect()
+    };
+    let step = |table: &str, row, emission| (format!("a.tlane:{table}"), row, emission);
+    let found = trace("a.tlane:b", 1, None).await.unwrap();
+    assert_eq!(steps(&found), [step("a", 1, None), step("numbers", 1, None)]);
+    let ids = rig.texts("SELECT _id FROM \"a.tlane:a\" ORDER BY _pos").await;
+    assert_eq!(found.lineage.unwrap()[0].id, ids[1]);
+    // The third row is the first one that the second call returned.
+    assert_eq!(steps(&trace("a.tlane:many", 2, None).await.unwrap()), [step("numbers", 1, Some(0))]);
+    let added = trace("a.tlane:wide", 0, Some("y")).await.unwrap();
+    assert_eq!(
+        (added.traced.as_ref().unwrap().name.as_str(), steps(&added)),
+        ("y", vec![step("numbers", 0, None)])
+    );
+    for missing in [trace("a.tlane:b", 99, None).await, trace("a.tlane:none", 0, None).await] {
+        assert!(matches!(missing, Err(Error::NotFound(_))), "{missing:?}");
+    }
+
+    let mut scope = (*Scope::everything()).clone();
+    scope.tables = Some(["a.tlane:b".to_owned()].into());
+    let limited = Caller { scope: Arc::new(scope), ..caller() };
+    let blind = rig.engine.trace(&limited, "main", "a.tlane:b", 1, None).await.unwrap();
+    assert_eq!(steps(&blind), []);
+    let hidden = rig.engine.trace(&limited, "main", "a.tlane:a", 1, None).await;
+    assert!(matches!(hidden, Err(Error::PermissionDenied(_))), "{hidden:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_inspection_reads_one_block_of_one_version() {
+    let rig = Rig::new();
+    let source = compile(&rig.engine, SOURCE);
+    let rows = 70_000;
+    let old = rig.append(&target(&source, "numbers"), 0..rows).await;
+    let read = Inspection {
+        commit: old.clone(),
+        live: true,
+        block: None,
+        position: None,
+        trace: false,
+        trace_column: None,
+    };
+    let engine = &rig.engine;
+    let ask = |read: Inspection| async move {
+        let statement = "SELECT x FROM \"a.tlane:numbers\" ORDER BY _pos".into();
+        let query = Query { statement, parameters: Default::default() };
+        let (found, pages) = engine.inspect(&caller(), "main", &query, &read).await?;
+        let values = crate::rig::ints(&pages.try_collect::<Vec<_>>().await?);
+        Result::Ok((found.tables["a.tlane:numbers"].clone(), values))
+    };
+    let (whole, values) = ask(read.clone()).await.unwrap();
+    assert_eq!((whole.rows, whole.blocks, values.len()), (70_000, 2, 70_000));
+    for (block, position, expected) in
+        [(Some(0), None, 0..65_536), (Some(1), None, 65_536..rows), (None, Some(65_540), 65_536..rows)]
+    {
+        let (info, values) = ask(Inspection { block, position, ..read.clone() }).await.unwrap();
+        assert_eq!(info.block, u64::from(expected.start > 0));
+        assert!(values.into_iter().eq(expected), "{block:?} {position:?}");
+    }
+    let outside = ask(Inspection { position: Some(70_000), ..read.clone() }).await;
+    assert!(matches!(outside, Err(Error::NotFound(_))), "{outside:?}");
+    rig.append(&target(&source, "numbers"), [1]).await;
+    assert!(matches!(ask(read.clone()).await, Err(Error::PlanStale)));
+    assert_eq!(ask(Inspection { live: false, ..read }).await.unwrap().0.rows, 70_000);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trace_ends_where_a_table_has_other_values_by_now() {
+    let rig = Rig::new();
+    let source = compile(&rig.engine, SOURCE);
+    let numbers = target(&source, "numbers");
+    rig.append(&numbers, [2, 3]).await;
+    rig.run(&source).await;
+    let steps = async || {
+        let found = rig.engine.trace(&caller(), "main", "a.tlane:a", 0, None).await.unwrap();
+        found.lineage.unwrap().into_iter().map(|row| row.table).collect::<Vec<_>>()
+    };
+    assert_eq!(steps().await, ["a.tlane:numbers"]);
+    // The row stays in its place with its ID, but `a` was computed from another value.
+    let update = EditOp::UpsertId { rows: vec![0], batch: numbers_of([9]) };
+    rig.engine.edit(&caller(), "main", &integers(&numbers), &[update]).await.unwrap();
+    assert_eq!(steps().await, Vec::<String>::new());
+    rig.run(&source).await;
+    assert_eq!(steps().await, ["a.tlane:numbers"]);
 }

@@ -18,7 +18,7 @@ use tokio::sync::watch;
 use super::follow::align::{side_by_side, within};
 use super::follow::moves::Span;
 use crate::engine::LocalEngine;
-use crate::seams::{SecretGrants, UnitInput, UnitLogs, UnitRequest};
+use crate::seams::{EarlierResult, SecretGrants, UnitInput, UnitLogs, UnitRequest};
 
 /// Rows below which splitting costs more than it gains, and the most units of a stage.
 pub(crate) const UNIT_ROWS: u64 = 4096;
@@ -38,6 +38,8 @@ pub(crate) struct Assignment {
     /// What earlier runs left of the only call of the stage. See `follows`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emitted: Option<Emitted>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earlier: Option<EarlierResult>,
     /// Driving rows of each unit. Without any, the only unit reads its inputs whole.
     pub splits: Vec<Range<u64>>,
 }
@@ -173,6 +175,7 @@ impl Assignment {
             actor_state: self.actor_state.clone(),
             secrets: Arc::default(),
             logs: UnitLogs::default(),
+            earlier: self.earlier.clone(),
             evidence: self.emitted.clone().map(|emitted| Arc::new(Mutex::new(emitted))),
         }
     }

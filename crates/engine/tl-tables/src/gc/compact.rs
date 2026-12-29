@@ -109,7 +109,7 @@ impl Run<'_> {
         commit.created_ms = self.store.local().server_time_ms().await?.max(self.now);
         let read_set =
             ReadSet { branch: branch.to_owned(), expected_head: head.head.clone(), ..ReadSet::default() };
-        match self.store.publish(branch, state.token.as_ref(), &read_set, &commit).await? {
+        match self.store.publish(branch, state.token.as_ref(), &read_set, &commit, None).await? {
             CommitOutcome::Published(_) | CommitOutcome::Conflict { .. } => Ok(()),
         }
     }

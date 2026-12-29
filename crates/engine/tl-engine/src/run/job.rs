@@ -5,7 +5,8 @@ use std::sync::Arc;
 use tl_core::{Hash, Map, Result, digest, invalid};
 use tl_graph::{InputSpec, NodeId, OpKind, OpNode, PersistMode};
 use tl_types::{
-    AutoDropRecord, MaskSpec, RowFilter, SliceAction, StageWork, TableHandle, TargetKey, WorkKind, WorkVolume,
+    AutoDropRecord, MaskSpec, NodeResult, NodeState, RowFilter, SliceAction, StageWork, TableHandle,
+    TargetKey, WorkKind, WorkVolume,
 };
 
 use super::Run;
@@ -21,6 +22,28 @@ use crate::seams::UnitInput;
 /// An actor state is one line of its journal.
 fn last_state(journal: &[u8]) -> Option<Vec<u8>> {
     journal.split(|byte| *byte == b'\n').rfind(|line| !line.is_empty()).map(<[u8]>::to_vec)
+}
+
+/// What a stage does with an earlier result of its operation.
+enum Reuse<'a> {
+    /// Complete the rows that a failed run saved. Those in the map stay open.
+    Saved(&'a NodeState, Map<u64, String>),
+    /// No statement selects rows. The versions of the inputs tell which of them changed.
+    Unselected,
+    /// There is none that fits the inputs.
+    Nothing,
+    /// Compute all rows anew, and remember the earlier ones.
+    Replaced(&'a NodeState),
+    /// Change only the rows that these actions select.
+    Selected(&'a NodeState, &'a [SliceAction]),
+}
+
+impl Reuse<'_> {
+    /// Whether a stage only brings rows back. The store has all of them, so it needs no row of its inputs, and the
+    /// plan leaves temporary ones uncomputed.
+    fn restores(&self) -> bool {
+        matches!(self, Self::Selected(_, actions) if actions.iter().all(SliceAction::undo))
+    }
 }
 
 impl Run {
@@ -54,6 +77,42 @@ impl Run {
         Some(input(root.clone(), known.clone(), origins, persist))
     }
 
+    /// `Reuse::restores` for callers that do not need the decision itself.
+    pub(super) fn restores(&self, index: usize) -> bool {
+        self.reuse(index).is_ok_and(|reuse| reuse.restores())
+    }
+
+    /// The one decision about earlier rows, for the start of a stage as well as for what it then does.
+    fn reuse(&self, index: usize) -> Result<Reuse<'_>> {
+        let plan = &self.prepared.plan;
+        let stage = &plan.stages()[index];
+        if let Some((saved, omitted)) = self.saved(&stage.node_id)? {
+            return Ok(Reuse::Saved(saved, omitted));
+        }
+        let MaskSpec::PushdownSql(actions) = &stage.mask else { return Ok(Reuse::Unselected) };
+        let same = &plan.resolved().nodes[&stage.node_id].snapshot_hash;
+        let fits = |node: &&NodeState| node.result.proof.dependencies == *same && node.is_stored();
+        let Some(earlier) = self.results.get(&stage.node_id).filter(fits) else { return Ok(Reuse::Nothing) };
+        let outdated = |original: &NodeResult| original.proof.dependencies != *same;
+        if actions.iter().any(SliceAction::undo) && earlier.original.as_deref().is_some_and(outdated) {
+            // Rows from before an edit would come back under the proof of the new inputs.
+            return Ok(Reuse::Nothing);
+        }
+        let whole = matches!(actions.last(), Some(SliceAction::Whole { undo: false }));
+        Ok(match whole || plan.whole_call(index) {
+            true => Reuse::Replaced(earlier),
+            false => Reuse::Selected(earlier, actions),
+        })
+    }
+
+    /// Whether everything that a stage reads is there.
+    pub(super) fn supplied(&self, index: usize) -> bool {
+        let restores = self.restores(index);
+        let there =
+            |target: &TargetKey| self.table(target).is_some() || restores && self.sealed(&target.node);
+        sources(self.operation(index)).iter().all(there)
+    }
+
     pub(super) fn handle(&self, target: &TargetKey) -> Option<&TableHandle> {
         self.prepared.plan.resolved().nodes.get(&target.node)?.tables.get(&port(target))?.root.as_ref()
     }
@@ -67,7 +126,20 @@ impl Run {
         let resolved = plan.resolved().nodes[&id].clone();
         let parent = driver(&op).and_then(|target| self.handle(&target).cloned());
         let calls = parent.as_ref().map_or(0, |parent| parent.rows);
-        let mode = self.mode(index, &op, &mut work)?;
+        let reuse = self.reuse(index)?;
+        let restores = reuse.restores();
+        let mut mode = self.mode(index, reuse, &mut work)?;
+        let groups = self.earlier_groups(index);
+        if let (Some(_), Mode::Whole { original }) = (&groups, &mut mode) {
+            // Groups that stay can come from a REFRESH, which an UNREFRESH still has to find. It computes them again,
+            // so the rows from before belong to no inputs anymore, and nothing holds them.
+            *original = self.results[&id].original.as_ref().map(|before| {
+                let mut proof = before.proof.clone();
+                proof.dependencies = digest("outdated-v1", [&proof.dependencies]);
+                proof.execution = digest("outdated-v1", [&proof.execution]);
+                Box::new(NodeResult { proof, ..NodeResult::default() })
+            });
+        }
         bind(&mut work, &op, calls);
         let rows = op.inputs.iter().filter_map(|(slot, input)| {
             Some((slot.clone(), self.handle(&TargetKey::from(input.target()))?.rows))
@@ -75,7 +147,8 @@ impl Run {
         let rows = rows.collect();
         let key = plan.unit_key(index)?.map_or_else(|| resolved.snapshot_hash.clone(), |key| key.0);
         let splits = split(&op, &work, calls);
-        let mut job = self.job(index, work, key, splits, streamed)?;
+        let mut job = self.job(index, work, key, splits, streamed, restores)?;
+        job.assignment.earlier = groups;
         // The table lists the blocks of its units where they are. Rows that replace some of an earlier result
         // are merged with it, so that only their blobs and stored values stay.
         let blobs = op.outputs.values().flatten().any(|field| field.ty.contains_blob());
@@ -99,8 +172,9 @@ impl Run {
             rows,
             scope,
             journal,
-            questions: self.questions(&op)?,
-            filters: self.filters(&op)?,
+            // Without any call, nobody asks about the inputs.
+            questions: if restores { Vec::new() } else { self.questions(&op)? },
+            filters: if restores { Vec::new() } else { self.filters(&op)? },
             before: self.before.clone(),
             version,
             earlier,
@@ -109,7 +183,7 @@ impl Run {
         })
     }
 
-    /// The units of a stage that computes its rows anew.
+    /// The units of a stage that computes its rows anew. One that only `restores` rows can lack its inputs.
     pub(super) fn job(
         &self,
         index: usize,
@@ -117,6 +191,7 @@ impl Run {
         key: Hash,
         splits: Vec<Range<u64>>,
         streamed: Option<&NodeId>,
+        restores: bool,
     ) -> Result<Job> {
         let op = Arc::new(self.operation(index).clone());
         let durable = op.persist.durable();
@@ -126,8 +201,11 @@ impl Run {
         }
         let mut inputs = Map::new();
         for target in sources(&op).into_iter().filter(|target| Some(&target.node) != streamed) {
-            let table = self.table(&target);
-            inputs.insert(target, table.ok_or_else(|| invalid("a stage started without its inputs"))?);
+            match self.table(&target) {
+                Some(table) => drop(inputs.insert(target, table)),
+                None if restores => {}
+                None => return Err(invalid("a stage started without its inputs")),
+            }
         }
         let file_version = match &op.kind {
             OpKind::Input(InputSpec::External { uri, .. }) => {
@@ -158,6 +236,7 @@ impl Run {
                 file_version,
                 actor_state: None,
                 emitted,
+                earlier: None,
             },
             stop: self.stop.clone(),
         })
@@ -179,38 +258,32 @@ impl Run {
         Ok(self.results.get(&node).and_then(|node| node.result.journal.clone()))
     }
 
-    fn mode(&self, index: usize, op: &OpNode, work: &mut StageWork) -> Result<Mode> {
-        let plan = &self.prepared.plan;
+    fn mode(&self, index: usize, reuse: Reuse<'_>, work: &mut StageWork) -> Result<Mode> {
         // Units compute all of the rows that they get.
         work.mask = MaskSpec::None;
         let filter = std::mem::take(&mut work.row_filter);
-        let earlier = self.results.get(&op.id);
-        if let Some((saved, omitted)) = self.saved(&op.id)? {
-            if matches!(filter, RowFilter::Map(_)) {
-                work.row_filter = filter;
+        Ok(match reuse {
+            Reuse::Saved(saved, omitted) => {
+                if matches!(filter, RowFilter::Map(_)) {
+                    work.row_filter = filter;
+                }
+                Mode::Missing { saved: Box::new(saved.clone()), omitted }
             }
-            return Ok(Mode::Missing { saved: Box::new(saved.clone()), omitted });
-        }
-        match &plan.stages()[index].mask {
             // What the planner knows about changed rows is what the versions of the inputs tell too. A result
             // that does not fit them is computed as a whole.
-            MaskSpec::None | MaskSpec::Pages(_) => Ok(match self.patch(index) {
+            Reuse::Unselected => match self.patch(index) {
                 Some((base, calls, stay)) => Mode::Moved { base: Box::new(base.clone()), calls, stay },
                 None => Mode::Whole { original: None },
-            }),
-            MaskSpec::PushdownSql(actions) => {
-                let same = &plan.resolved().nodes[&op.id].snapshot_hash;
-                let earlier =
-                    earlier.filter(|node| node.result.proof.dependencies == *same && node.is_stored());
-                let Some(earlier) = earlier else { return Ok(Mode::Whole { original: None }) };
-                let whole = |action: &SliceAction| matches!(action, SliceAction::Whole { undo: false });
-                if plan.whole_call(index) || actions.last().is_some_and(whole) {
-                    let original = original(&self.engine.stores().tables(), earlier)?;
-                    return Ok(Mode::Whole { original: Some(Box::new(original)) });
-                }
-                Ok(Mode::Slices { base: Box::new(earlier.clone()), actions: actions.clone() })
+            },
+            Reuse::Nothing => Mode::Whole { original: None },
+            Reuse::Replaced(earlier) => {
+                let original = original(&self.engine.stores().tables(), earlier)?;
+                Mode::Whole { original: Some(Box::new(original)) }
             }
-        }
+            Reuse::Selected(earlier, actions) => {
+                Mode::Slices { base: Box::new(earlier.clone()), actions: actions.to_vec() }
+            }
+        })
     }
 }
 

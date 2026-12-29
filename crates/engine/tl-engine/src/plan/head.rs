@@ -1,11 +1,11 @@
 //! What a branch holds: its commit and what earlier runs proved about it.
-use tl_core::{Error, Hash, Map, Result, invalid};
+use tl_core::{Error, Hash, Map, Result, invalid, raw_hash};
 use tl_graph::{NodeId, PortId};
 use tl_plan::{BaseSnapshot, NodePlanState, ResolvedNode, ResolvedTable};
 use tl_refs::{RefKeys, RefState};
 use tl_run::{CommitId, GitRun};
 use tl_tables::{CommitRef, HeadRef, TableStore, Tables, decode_cbor};
-use tl_types::{Commit, CommitMeta, NodeState, TargetKey};
+use tl_types::{Commit, CommitMeta, NodeState, OriginId, TargetKey};
 
 use crate::access::Access;
 use crate::engine::LocalEngine;
@@ -19,9 +19,12 @@ const HISTORY: usize = 256;
 pub(crate) struct Head {
     pub id: Option<CommitId>,
     pub commit: Commit,
+    /// The ref of the branch that gets the next commit.
     pub state: RefState,
     /// What the commit says about its tables, with the proofs that still hold.
     pub meta: CommitMeta,
+    /// What that branch has, if this is another version, from which a run starts.
+    pub tip: Option<Box<Head>>,
 }
 
 /// What a reference names.
@@ -42,6 +45,24 @@ pub(crate) struct Base {
 
 pub(crate) fn key(node: &NodeId, port: &str) -> TargetKey {
     TargetKey { node: node.clone(), port: (!port.is_empty()).then(|| port.to_owned()) }
+}
+
+/// The ID of a store is the hash of its address, and never that of the local one.
+pub(crate) fn origin_of(url: &str) -> OriginId {
+    let hash = raw_hash(url.as_bytes());
+    OriginId::from_le_bytes(hash.first_chunk().copied().unwrap_or_default()).max(1)
+}
+
+/// Refuse a commit of the store `name` that reads further ones. Nobody here chose those addresses, which could be
+/// of anything that this process may open.
+pub(crate) fn self_contained(name: &str, commit: &Commit) -> Result<()> {
+    let stores = commit.origins.iter().flat_map(|(id, store)| [*id, store.id]);
+    if stores.chain(commit.origin_table.iter().copied()).any(|origin| origin != 0) {
+        return Err(Error::PermissionDenied(format!(
+            "this version of {name} reads data of further stores: pull it there first"
+        )));
+    }
+    Ok(())
 }
 
 /// Whether a reference names one version for good, instead of a branch or a tag.
@@ -102,7 +123,7 @@ impl Head {
     pub fn snapshot<'a>(&'a self, base: &'a Base) -> BaseSnapshot<'a> {
         BaseSnapshot {
             id: &base.id,
-            destination: self.id.as_ref(),
+            destination: self.latest().id.as_ref(),
             generation: self.state.generation,
             nodes: &base.nodes,
             ops: &base.ops,
@@ -119,7 +140,7 @@ impl LocalEngine {
         let Some(id) = id else { return Ok(Head { state, ..Head::default() }) };
         let commit = self.commit(&id).await?;
         let meta = self.meta(&commit).await?;
-        Ok(Head { id: Some(id), commit, state, meta })
+        Ok(Head { id: Some(id), commit, state, meta, tip: None })
     }
 
     /// A commit of this store, with the stores that it refers to mounted.
@@ -160,6 +181,9 @@ impl LocalEngine {
 
     async fn mount(&self, commit: &Commit) -> Result<()> {
         for store in commit.origins.values().filter(|store| store.id != 0) {
+            if store.id != origin_of(&store.url) {
+                return Err(invalid(format!("this commit gives the ID of another store to {}", store.url)));
+            }
             if self.stores().knows(store.id) {
                 continue;
             }
@@ -193,7 +217,7 @@ impl LocalEngine {
         if !access.heads_only() {
             return self.resolve(reference).await;
         }
-        self.resolve_head(reference.strip_prefix(REMOTE).unwrap_or(reference)).await
+        self.resolve_head(reference).await
     }
 
     /// The commit behind a branch, and nothing else of this name.
@@ -205,7 +229,6 @@ impl LocalEngine {
 
     /// The commit behind a branch, a tag or a commit ID.
     pub(crate) async fn resolve(&self, reference: &str) -> Result<Resolved> {
-        let reference = reference.strip_prefix(REMOTE).unwrap_or(reference);
         // A branch cannot shadow a commit, whose ID never changes its meaning.
         if is_commit_id(reference) {
             let commit = self.commit(reference).await?;

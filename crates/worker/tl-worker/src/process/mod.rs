@@ -25,11 +25,13 @@ use arrow_array::RecordBatch;
 use async_trait::async_trait;
 use tl_columns::has_blob_descriptors;
 use tl_core::{Error, Map, Result, invalid, runtime};
+use tl_exec::Feed;
 use tl_graph::{CallSpec, OpKind, OpNode, Runtime};
 use tl_types::WorkUnit;
 
 use self::child::{Child, Room};
 use self::pool::{Mode, Pool};
+use self::printer::explained;
 use self::seal::Cipher;
 use self::secret::Redactor;
 use crate::OpProcess;
@@ -172,6 +174,55 @@ impl SubprocessOp {
     }
 }
 
+impl SubprocessOp {
+    /// Call a method in a process of its own. Without a reply the caller keeps the state that it has.
+    async fn call_actor(
+        &self,
+        (actor, state): (&str, Option<&[u8]>),
+        (method, payload): (&str, &[u8]),
+        feed: Option<Feed>,
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        if self.runtime() != Runtime::Python {
+            return Err(invalid("only Python has actors"));
+        }
+        let cipher = self.cipher(actor)?;
+        let state = state.map(|state| seal::open(cipher.as_ref(), actor, state)).transpose()?;
+        let CallSpec { file, symbol, constructor, .. } = self.call()?.clone();
+        let call = CallSpec { file, symbol, constructor, ..CallSpec::default() };
+        let ProcessConfig { memory_bytes, scratch_bytes, .. } = self.config;
+        let room =
+            Room { memory_bytes, scratch_bytes, lease: None, mounts: false, logs: self.redactor.clone() };
+        let mut child = Child::start(&self.config.launch, "--service", room)?;
+        let request = service::Request { call: &call, state: state.as_deref(), method, payload, feed };
+        let Child { socket, outgrown, .. } = &mut child;
+        let result = tokio::select! {
+            biased;
+            result = service::invoke(socket, request, self.config.timeout) => result,
+            error = outgrown => Err(service::Failure::Actor(error)),
+        };
+        let printer = child.printer.clone();
+        child.stop().await;
+        let response = result.map_err(|failure| {
+            let error = match failure {
+                // It says nothing about the actor or its secrets.
+                service::Failure::Caller(error) => return error,
+                service::Failure::Actor(error) => error,
+            };
+            let written = printer.map(|printer| printer.finish(&UnitLogs::default())).unwrap_or_default();
+            self.conceal(explained(error, &written), "actor call with secret failed")
+        })?;
+        let state = match &cipher {
+            None => response.state,
+            Some(cipher) => {
+                let mut sealed = Vec::with_capacity(response.state.len() + 64);
+                cipher.seal(actor, &response.state, &mut sealed)?;
+                sealed
+            }
+        };
+        Ok((state, response.reply))
+    }
+}
+
 #[async_trait]
 impl OpProcess for SubprocessOp {
     fn runtime(&self) -> Runtime {
@@ -204,33 +255,17 @@ impl OpProcess for SubprocessOp {
         method: &str,
         payload: &[u8],
     ) -> Result<(Vec<u8>, Vec<u8>)> {
-        if self.runtime() != Runtime::Python {
-            return Err(invalid("only Python has actors"));
-        }
-        let cipher = self.cipher(actor)?;
-        let state = state.map(|state| seal::open(cipher.as_ref(), actor, state)).transpose()?;
-        let CallSpec { file, symbol, constructor, .. } = self.call()?.clone();
-        let call = CallSpec { file, symbol, constructor, ..CallSpec::default() };
-        let ProcessConfig { memory_bytes, scratch_bytes, .. } = self.config;
-        let room = Room { memory_bytes, scratch_bytes, lease: None, mounts: false, logs: None };
-        let mut child = Child::start(&self.config.launch, "--service", room)?;
-        let request = service::Request { call: &call, state: state.as_deref(), method, payload };
-        let Child { socket, outgrown, .. } = &mut child;
-        let result = tokio::select! {
-            biased;
-            result = service::invoke(socket, request, self.config.timeout) => result,
-            error = outgrown => Err(error),
-        };
-        child.stop().await;
-        let response = result.map_err(|error| self.conceal(error, "actor call with secret failed"))?;
-        let state = match &cipher {
-            None => response.state,
-            Some(cipher) => {
-                let mut sealed = Vec::with_capacity(response.state.len() + 64);
-                cipher.seal(actor, &response.state, &mut sealed)?;
-                sealed
-            }
-        };
-        Ok((state, response.reply))
+        self.call_actor((actor, state), (method, payload), None).await
+    }
+
+    async fn feed_actor(
+        &self,
+        actor: &str,
+        state: Option<&[u8]>,
+        method: &str,
+        payload: &[u8],
+        feed: Feed,
+    ) -> Result<(Vec<u8>, Vec<u8>)> {
+        self.call_actor((actor, state), (method, payload), Some(feed)).await
     }
 }

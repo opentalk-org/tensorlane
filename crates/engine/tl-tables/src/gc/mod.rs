@@ -23,6 +23,12 @@ const GIT_PACKS: &str = "git/packs/";
 /// Refs whose names are never used again, so that nobody can write one while it is deleted.
 const UNIQUE_REFS: [&str; 4] = ["refs/runs/", "refs/failed/", "refs/pins/", "refs/git/"];
 
+/// Whether commits refer to objects with such a key. They never change, and whoever may read all data of a store
+/// may read them.
+pub fn is_committed(key: &str) -> bool {
+    ["commits/", "manifests/", "packs/", "blobs/", GIT_PACKS].iter().any(|kind| key.starts_with(kind))
+}
+
 /// Keys of the Git pack with this hash and of its index.
 pub fn git_pack_keys(hash: &str) -> [String; 2] {
     ["pack", "idx"].map(|kind| format!("{GIT_PACKS}{hash}.{kind}"))
@@ -158,9 +164,6 @@ impl Marks {
         let reachable = |reach: &crate::walk::Reach| reach.objects.contains(key);
         if reachable(&self.pinned) || reachable(&self.tips) || self.objects.contains(key) {
             return true;
-        }
-        if let Some(name) = key.strip_prefix("blobs/").and_then(|key| key.rsplit('/').next()) {
-            return name.split_once('-').is_some_and(|(hash, _)| self.pending_blobs.contains(hash));
         }
         if let Some(name) = key.strip_prefix(GIT_PACKS) {
             return name.rsplit_once('.').is_some_and(|(pack, _)| self.git_packs.contains(pack));

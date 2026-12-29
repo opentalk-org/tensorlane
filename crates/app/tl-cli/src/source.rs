@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use tl_api::Target;
 use tl_columns::decode_literal;
 use tl_core::{Error, Map, Result, Set, invalid, repo_path, runtime};
-use tl_engine::{EditOp, EditSource};
+use tl_engine::{EditOp, EditSource, resolve_target};
 use tl_graph::{Compilation, Schema};
 use tl_lang::{Frontend, Manifest};
 use tl_repo::{Capture, Dependency, GitRepository, GitVfs, Repository, RunHistory};
@@ -112,20 +112,6 @@ impl Frozen {
         Ok(Self { repo, view, overridden: !overrides.is_empty(), manifest, compilation })
     }
 
-    /// A table by its full name, or every table of a file that keeps its rows.
-    fn resolve(&self, item: &str) -> Result<Vec<TargetKey>> {
-        let names = &self.compilation.names;
-        let file = format!("{item}:");
-        let tables = names.tables.iter().filter(|(name, table)| {
-            *name == item || name.starts_with(&file) && !table.ephemeral && !names.unresolved.contains(*name)
-        });
-        let found: Vec<_> = tables.map(|(_, table)| TargetKey::from(table.row.target())).collect();
-        if found.is_empty() {
-            return Err(Error::NotFound(format!("the source defines no {item}")));
-        }
-        Ok(found)
-    }
-
     pub fn select(&self, target: &Target, cache: Option<String>) -> Result<Selection> {
         let (mut items, mut branch, mut cache) = (target.items(), None, cache);
         if let Target::Preset(name) = target {
@@ -135,8 +121,9 @@ impl Frozen {
             branch.clone_from(&preset.branch);
             cache = cache.or_else(|| preset.cache.clone());
         }
-        let found = items.iter().map(|item| self.resolve(item)).collect::<Result<Vec<_>>>()?;
-        let targets: Set<_> = found.into_iter().flatten().collect();
+        let found = items.iter().map(|item| resolve_target(&self.compilation.names, item));
+        let found = found.collect::<Result<Vec<_>>>()?;
+        let targets: Set<_> = found.into_iter().flatten().map(|(_, target)| target).collect();
         Ok(Selection { targets: targets.into_iter().collect(), branch, cache })
     }
 

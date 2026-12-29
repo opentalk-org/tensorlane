@@ -124,7 +124,7 @@ impl LocalEngine {
     ) -> Result<()> {
         let tables = self.tables_of(&head.commit);
         for (id, node) in head.meta.nodes.iter().filter(|(id, _)| spec.nodes.contains(*id)) {
-            for (target, Read { table: before, index }) in &node.reads {
+            for (target, Read { table: before, index, .. }) in &node.reads {
                 let now = probe.sources.get(&target.node).filter(|now| {
                     now.content != before.content && now.rows > before.rows && now.blocks > before.blocks
                 });

@@ -3,9 +3,9 @@ use tl_core::Map;
 use tl_graph::LineageId;
 use tl_types::{
     Answers, AutoDropRecord, BlobExtent, BlobKey, BlobLocation, BlockMeta, ColumnMeta, Commit, CommitMeta,
-    CompletionProof, Extent, Gaps, Journal, LogLine, NodeResult, NodeState, PackReceipt, Read, RowOrigin,
-    RowSource, Stat, Stats, TableChanges, TableRoot, TargetKey, UnitDetails, WorkIndex, decode_cbor,
-    encode_cbor,
+    CompletionProof, Emitted, Extent, Gaps, Journal, LogLine, NodeResult, NodeState, PackReceipt, Read,
+    RowOrigin, RowSource, Stat, Stats, TableChanges, TableRoot, TargetKey, UnitDetails, WorkIndex,
+    decode_cbor, encode_cbor,
 };
 
 #[test]
@@ -60,6 +60,11 @@ fn receipts_and_commit_metadata_survive_the_store_format() {
         journal: Some(Journal::Inline(vec![0, 1])),
         blobs: Map::from([(BlobKey { blake3: [1; 32], gen_or_0: 0 }, blob)]),
         logs: vec![LogLine { line: "hello".into(), ..LogLine::default() }],
+        emitted: Some(Emitted {
+            positions: Map::from([("pos:0".into(), (3, false))]),
+            streams: Map::from([(String::new(), (2, "digest".into()))]),
+        }),
+        fatal: true,
     };
     let receipt = PackReceipt {
         run_id: "run".into(),
@@ -95,7 +100,7 @@ fn receipts_and_commit_metadata_survive_the_store_format() {
         original: Some(Box::new(result(3))),
         gaps: Some(Gaps { rows: vec![4], messages: vec!["m".into()], ..Gaps::default() }),
         origin: RowOrigin::Same(RowSource { node: LineageId("p".into()), rows: 7, index: Some(root(7)) }),
-        reads: Map::from([(key, Read { index: Some(root(8)), ..Read::default() })]),
+        reads: Map::from([(key, Read { index: Some(root(8)), root: Some(root(9)), ..Read::default() })]),
         ..NodeState::default()
     };
     let id = LineageId("n".into());
@@ -104,6 +109,6 @@ fn receipts_and_commit_metadata_survive_the_store_format() {
     assert_eq!(decode_cbor::<CommitMeta>(&data).unwrap(), meta);
     assert_eq!(
         meta.tables_mut().map(|root| root.rows).collect::<Vec<_>>(),
-        [1, 2, 11, 21, 3, 4, 13, 23, 7, 8]
+        [1, 2, 11, 21, 3, 4, 13, 23, 7, 8, 9]
     );
 }

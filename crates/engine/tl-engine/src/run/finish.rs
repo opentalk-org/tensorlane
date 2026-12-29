@@ -1,15 +1,15 @@
 //! The end of a run: a new commit, or a record from which a retry continues.
 use bytes::Bytes;
-use tl_core::{Error, Result, raw_hash, runtime};
+use tl_core::{Error, Map, Result, raw_hash, runtime};
 use tl_refs::RefKeys;
 use tl_run::CommitId;
 use tl_tables::{GitRef, encode_cbor, git_pack_keys, table_version};
 use tl_types::{Commit, Completion, FailedRunRecord, ReadSet, RunStatus};
 
-use super::Run;
 use super::compose::{Composed, same_data};
 use super::record::update_ref;
 use super::units::{cancelled, driver, sources};
+use super::{REPLACES, Run};
 use crate::RunOutcome;
 use crate::engine::now_ms;
 use crate::plan::{SCOPE, key};
@@ -85,7 +85,7 @@ impl Run {
                 return self.fail(loss).await;
             }
         };
-        let head = &self.prepared.head;
+        let head = self.prepared.head.latest();
         let unchanged = head.id.is_some()
             && composed.views.is_none()
             && composed.meta == head.meta
@@ -139,7 +139,12 @@ impl Run {
             read_set: self.read_set()?,
             pulse: Some(self.presence.pulse.clone()),
         };
-        self.engine.publish(candidate, self.prepared.head.state.token.clone()).await
+        let head = &self.prepared.head;
+        let token = head.state.token.clone();
+        match &head.tip {
+            Some(_) => self.engine.publish_seeded(candidate, token).await,
+            None => self.engine.publish(candidate, token).await,
+        }
     }
 
     /// Every table of the branch that the run read. None of them may change before the results are published,
@@ -155,6 +160,17 @@ impl Run {
             if let Some(root) = head.tables.get(&target) {
                 reads.inputs.insert(target, table_version(root)?);
             }
+        }
+        if let Some(tip) = self.prepared.head.tip.as_ref().filter(|tip| tip.id.is_some()) {
+            // The branch gets everything else that was read along with the results.
+            let mut shared = Map::new();
+            for (target, version) in std::mem::take(&mut reads.inputs) {
+                let there = tip.commit.tables.get(&target).map(table_version).transpose()?;
+                if there.as_ref() == Some(&version) {
+                    shared.insert(target, version);
+                }
+            }
+            reads.inputs = shared;
         }
         Ok(reads)
     }
@@ -264,6 +280,10 @@ impl Run {
         let (request, git) = (&self.request, &self.request.git);
         let mut options = request.options.clone();
         options.extend(request.cache.clone().map(|cache| ("cache".to_owned(), cache)));
+        options.extend(request.from.clone().map(|from| ("from".to_owned(), from)));
+        if request.replaces {
+            options.insert(REPLACES.into(), "true".into());
+        }
         options.insert("branch".into(), request.branch.clone());
         options.insert("principal".into(), request.caller.principal.clone());
         Ok(JobRow {

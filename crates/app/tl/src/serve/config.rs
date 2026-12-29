@@ -139,7 +139,7 @@ impl Config {
     /// Where the store of a project is.
     pub fn place(&self, name: &str, project: &ProjectConfig) -> Result<Place> {
         let bucket = project.bucket.as_ref().map(|bucket| self.bucket(bucket)).transpose()?;
-        Place::of(&self.root.join("projects").join(name).join("store"), bucket, name)
+        Place::of(&self.root.join("stores").join(name), bucket, name)
     }
 
     fn bucket(&self, name: &str) -> Result<Bucket> {

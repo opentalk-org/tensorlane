@@ -9,7 +9,9 @@ use support::{
 use tl_core::{Error, Map, digest};
 use tl_graph::{ComputeShape, InputSpec, OpKind, OpNode, PersistMode, Runtime};
 use tl_types::{ParentOffset, ValueMode, ValuePolicy, WorkKind};
-use tl_worker::{AdmissionBudget, InputSource, InputTable, StageSpec, Worker, WorkerConfig};
+use tl_worker::{
+    AdmissionBudget, EarlierResult, EarlierTable, InputSource, InputTable, StageSpec, Worker, WorkerConfig,
+};
 
 fn offsets(receipt: &tl_types::PackReceipt) -> Vec<(u64, u64, u64, bool)> {
     let tuple =
@@ -231,4 +233,26 @@ async fn waiting_units_prefetch_their_inputs_without_blocking_each_other() {
         assert_eq!(fixture.read(&done.unwrap().unwrap()).await, (2..5002).collect::<Vec<_>>());
     }
     assert_eq!(fixture.worker.admission().available(), ram);
+}
+
+#[tokio::test]
+async fn an_earlier_result_that_is_gone_only_costs_its_calls() {
+    let (fixture, other) = (fixture(config()), fixture(config()));
+    let root = write(&fixture.store, 0..5).await;
+    // This store has none of its packs.
+    let gone = write(&other.store, 0..5).await;
+    fixture.stages.add("total", move || {
+        let op = compute("total", "numbers", ComputeShape::Reduce, Runtime::Rust);
+        let work = work(&op, WorkKind::Bucketed, 5);
+        let mut spec = StageSpec::new(Arc::new(op), work, "main");
+        spec.inputs.insert(target("numbers"), table(&root, 0..5));
+        spec.earlier = Some(EarlierResult {
+            inputs: Map::from([(target("numbers"), table(&gone, 0..5))]),
+            ports: Map::from([(String::new(), EarlierTable { rows: table(&gone, 0..1), counts: None })]),
+        });
+        spec.operator = Some(tl_worker::Operator::Local(Arc::new(support::Sum)));
+        spec
+    });
+    let total = soon(fixture.worker.execute_unit(unit("run", "total", PersistMode::Stored))).await.unwrap();
+    assert_eq!(fixture.read(&total).await, [10]);
 }

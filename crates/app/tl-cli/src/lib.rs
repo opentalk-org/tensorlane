@@ -26,6 +26,8 @@ pub use discover::{Discovered, discover, neighbours};
 pub use dispatch::exit;
 pub use host::{LocalHost, LocalProject, Opened, Service};
 pub use screen::{Announced, announce};
+/// What `tl fmt` makes of a file, for editors behind a server.
+pub use tl_syntax::format as format_source;
 
 use tl_api::RunState;
 

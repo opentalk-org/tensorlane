@@ -4,6 +4,7 @@ use tl_graph::{ActorId, NodeId, PersistMode, PortId};
 use tl_run::{CommitId, GitRun, RunId};
 
 use crate::block::BlockMeta;
+use crate::meta::Emitted;
 use crate::proof::CompletionProof;
 use crate::storage::{BlobExtent, BlobKey, Extent, PackId, bytes};
 use crate::table::{AutoDropRecord, ReadSet, TableRoot, TargetKey};
@@ -112,6 +113,12 @@ pub struct UnitDetails {
     pub blobs: Map<BlobKey, BlobExtent>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub logs: Vec<LogLine>,
+    /// Only for a unit whose single call failed: what that took and delivered. `failures` tells why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emitted: Option<Emitted>,
+    /// Beside `emitted`: more than the call failed, as `Gaps::fatal` says.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fatal: bool,
 }
 
 impl UnitDetails {

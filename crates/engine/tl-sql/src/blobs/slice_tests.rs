@@ -185,3 +185,30 @@ fn a_choice_between_lists_gets_its_item_tag_back() -> Result<()> {
     }
     Ok(())
 }
+
+/// A block of nulls has the layout of inline values in a column of descriptors, and the other way round.
+#[test]
+fn a_block_of_nulls_takes_the_layout_of_its_column() -> Result<()> {
+    let ty = TypeSpec::Nullable(Box::new(TypeSpec::Blob));
+    let field = |inline: &Map<usize, u64>| -> Result<Field> {
+        let schema = InputSchema::stored(vec![tl_graph::Field::new("x", ty.clone())], 6, inline)?;
+        Ok(types::bound(&schema)?.field(0).clone())
+    };
+    let nulls: [ArrayRef; 2] = [
+        Arc::new(BinaryArray::new_null(3)),
+        Arc::new(
+            FixedSizeBinaryArray::try_from_sparse_iter_with_size(std::iter::repeat_n(None::<&[u8]>, 3), 52)
+                .unwrap(),
+        ),
+    ];
+    for inline in [Map::new(), Map::from([(0, 6)])] {
+        let target = field(&inline)?;
+        for values in &nulls {
+            let bound = mixed_column(values, &target)?.unwrap();
+            assert_eq!((bound.data_type(), bound.null_count()), (target.data_type(), 3));
+        }
+    }
+    let one: ArrayRef = Arc::new(BinaryArray::from_iter([None, Some(b"a")]));
+    assert!(mixed_column(&one, &field(&Map::new())?)?.is_none(), "a value keeps its layout");
+    Ok(())
+}

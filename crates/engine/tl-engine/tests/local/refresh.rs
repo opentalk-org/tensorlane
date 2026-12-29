@@ -1,6 +1,6 @@
 //! `KEEP`, `REFRESH` and `UNREFRESH`, and loops.
 use tl_engine::Engine;
-use tl_tables::EditOp;
+use tl_tables::{EditOp, Tables};
 use tl_types::RunStatus;
 
 use crate::rig::{OPS, Rig, caller, compile, compile_with, integers, target};
@@ -222,4 +222,64 @@ async fn a_query_that_computes_some_rows_leaves_the_others_in_place() {
     // The planner cannot tell which calls such a statement means.
     let refused = rig.submit(&source, Some("REFRESH a.tlane:a WHERE value = 6")).await.unwrap_err();
     assert!(refused.to_string().contains("REFRESH the whole table"), "{refused}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_undo_behind_a_temporary_table_needs_none_of_its_rows() {
+    let rig = Rig::new();
+    let source = "external numbers: { x: int }
+temp let live = picky(numbers.x)
+let a = double(live.value)
+";
+    let source = compile(&rig.engine, source);
+    rig.run(&source).await;
+    rig.append(&target(&source, "numbers"), [1, 2, 3]).await;
+    rig.run(&source).await;
+    rig.calls.set("double", |x| Ok(vec![x * 10]));
+    rig.submit(&source, Some("REFRESH a.tlane:a")).await.unwrap();
+    let values = "SELECT value FROM \"a.tlane:a\" ORDER BY _pos";
+    assert_eq!(rig.ints(values).await, [10, 20, 30]);
+    rig.calls.take("picky");
+    rig.calls.take("double");
+    for (undo, expected) in [
+        ("UNREFRESH a.tlane:a WHERE value = 20", [10, 4, 30]),
+        ("UNREFRESH a.tlane:a WHERE value > 1000", [10, 4, 30]),
+        ("UNREFRESH a.tlane:a WHERE _pos <> 1", [2, 4, 6]),
+    ] {
+        let outcome = rig.submit(&source, Some(undo)).await.unwrap();
+        assert_eq!(outcome.status, RunStatus::Succeeded, "{undo}");
+        assert_eq!(rig.ints(values).await, expected, "{undo}");
+    }
+    assert_eq!((rig.calls.take("picky"), rig.calls.take("double")), (vec![], vec![]));
+    // The rows of a REFRESH need their temporary input, which nobody computes for some of them only.
+    let head = rig.head().await;
+    for selected in
+        ["REFRESH a.tlane:a WHERE _pos = 0", "UNREFRESH a.tlane:a; REFRESH a.tlane:a WHERE _pos = 0"]
+    {
+        let refused = rig.submit(&source, Some(selected)).await.unwrap_err();
+        assert!(refused.to_string().contains("is temporary"), "{selected}: {refused}");
+    }
+    assert_eq!((rig.head().await, rig.calls.take("picky")), (head, vec![]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_undo_of_what_was_never_refreshed_changes_nothing() {
+    let rig = Rig::new();
+    let source = filled(&rig).await;
+    let undo = rig.submit(&source, Some("UNREFRESH a.tlane:a WHERE value = 4")).await.unwrap();
+    assert_eq!(undo.status, RunStatus::Succeeded);
+    let values = "SELECT value FROM \"a.tlane:a\" ORDER BY _pos";
+    assert_eq!(rig.ints(values).await, [2, 4, 6]);
+    let head = rig.head().await.unwrap();
+    let tables = rig.engine.stores().tables();
+    let commit = tables.read_commit(0, &head).await.unwrap().unwrap();
+    let meta = tables.commit_meta(&commit).await.unwrap().unwrap();
+    let node = &meta.nodes[&target(&source, "a").node];
+    assert!(node.original.is_none() && !node.result.proof.overrides);
+    // The rest still follows its input row by row.
+    rig.calls.take("double");
+    rig.append(&target(&source, "numbers"), [4]).await;
+    rig.run(&source).await;
+    assert_eq!(rig.calls.take("double"), [4]);
+    assert_eq!(rig.ints(values).await, [2, 4, 6, 8]);
 }

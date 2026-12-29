@@ -1,27 +1,27 @@
 //! A server on a port of its own, with two projects and everything that a host supplies.
 use std::collections::BTreeMap;
-use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures_util::{StreamExt, TryStreamExt, stream};
+use futures_util::StreamExt;
 use serde_json::Value;
 use tl_api::{Access, Operation, Permission, Source, Visitors};
 use tl_core::{Error, Map, Result, invalid};
-use tl_engine::{ActorOutcome, ActorTurn, LocalEngine, SecretGrants, UnitExecutor, UnitRequest};
+use tl_engine::{ActorOutcome, ActorTurn, Feed, LocalEngine, SecretGrants, UnitExecutor, UnitRequest};
 use tl_refs::ObjectRefs;
-use tl_run::{GcPolicy, GitRevision, GitRun, Preview, StoreId};
+use tl_run::{GitRevision, GitRun, Preview, StoreId};
 use tl_server::{
-    Admission, Assets, ControlStore, Dependency, Door, Frozen, Held, Kek, Method, ObjectBody, ObjectProxy,
-    Preset, Project, Registry, Server, ServerConfig, Sources, Stored, Tls, Vault,
+    Admission, Assets, ControlStore, Dependency, Door, Frozen, Held, Kek, Method, Preset, Project, Registry,
+    Server, ServerConfig, Sources, Stored, Tls, Vault,
 };
 use tl_types::PackReceipt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::rig::{OPS, Rig, compile_with, engine_config, objects, stores};
+use crate::shelf::{Rules, Shelf};
 use crate::spy::Spy;
 use crate::worker::{Calls, Worker};
 
@@ -69,18 +69,25 @@ impl ControlStore for Memory {
     }
 }
 
-/// The same code for every request, and the branches that were asked for.
-struct Code(Frozen, Arc<Mutex<Vec<String>>>);
+/// The same code for every request, and the branches that were asked for. Only in a tree that somebody sends does
+/// `quick` run something else.
+struct Code(Arc<Mutex<Frozen>>, Arc<Mutex<Vec<String>>>);
 
 #[async_trait]
 impl Sources for Code {
     async fn freeze(&self, branch: &str, source: &Source, _: &Map<String, Preview>) -> Result<Frozen> {
         self.1.lock().unwrap().push(branch.into());
+        let mut code = self.0.lock().unwrap().clone();
         match source {
+            Source::Tree(_) => {
+                code.edited = true;
+                code.presets.get_mut("quick").unwrap().targets = vec!["a.tlane:b".into()];
+                Ok(code)
+            }
             Source::Commit(commit) if *commit != GitRevision::parse(SHA)? => {
                 Err(Error::NotFound("the project has no such commit".into()))
             }
-            _ => Ok(self.0.clone()),
+            _ => Ok(code),
         }
     }
 }
@@ -91,37 +98,6 @@ struct Kept;
 impl Held for Kept {
     async fn keep(&self) -> Result<GitRun> {
         Ok(GitRun { git_sha: SHA.into(), ..GitRun::default() })
-    }
-}
-
-/// Objects by their key, and which of them somebody asked for.
-#[derive(Default)]
-pub struct Shelf {
-    pub objects: Mutex<BTreeMap<String, Bytes>>,
-    pub asked: Mutex<Vec<String>>,
-}
-
-#[async_trait]
-impl ObjectProxy for Shelf {
-    async fn get(&self, key: &str, range: Option<Range<u64>>) -> Result<Option<ObjectBody>> {
-        self.asked.lock().unwrap().push(key.into());
-        let Some(body) = self.objects.lock().unwrap().get(key).cloned() else { return Ok(None) };
-        let size = body.len() as u64;
-        let range = range.map_or(0..size, |range| range.start.min(size)..range.end.min(size));
-        let parts = [Ok(body.slice(range.start as usize..range.end as usize))];
-        Ok(Some(ObjectBody { size, data: stream::iter(parts).boxed() }))
-    }
-
-    async fn put(
-        &self,
-        key: &str,
-        _: Option<u64>,
-        body: stream::BoxStream<'static, Result<Bytes>>,
-    ) -> Result<()> {
-        self.asked.lock().unwrap().push(key.into());
-        let parts: Vec<Bytes> = body.try_collect().await?;
-        self.objects.lock().unwrap().insert(key.into(), parts.concat().into());
-        Ok(())
     }
 }
 
@@ -169,6 +145,19 @@ impl UnitExecutor for Actors {
         Ok(ActorOutcome { state: (before + by).to_string().into(), reply: reply.to_string().into() })
     }
 
+    /// Yields the sum so far for each value.
+    async fn feed_actor(&self, turn: ActorTurn, mut feed: Feed) -> Result<ActorOutcome> {
+        let bad = |error: serde_json::Error| invalid(error.to_string());
+        let mut sum: i64 = turn.state.as_deref().map_or(Ok(0), serde_json::from_slice).map_err(bad)?;
+        while let Some(value) = feed.values.next().await {
+            let value: i64 = serde_json::from_slice(&value?)
+                .map_err(|_| Error::Call(format!("TypeError: {} takes integers", feed.field)))?;
+            sum += value;
+            (feed.yields)(sum.to_string().into()).await?;
+        }
+        Ok(ActorOutcome { state: sum.to_string().into(), reply: "null".into() })
+    }
+
     async fn cancel_run(&self, run_id: &str) -> u64 {
         self.worker.cancel_run(run_id).await
     }
@@ -184,6 +173,7 @@ pub struct Options {
     pub admission: Option<Arc<dyn Admission>>,
     /// The address that clients use.
     pub url: Option<String>,
+    pub hosted: bool,
 }
 
 pub struct Host {
@@ -196,12 +186,14 @@ pub struct Host {
     pub shelf: Arc<Shelf>,
     /// Methods of the engine that requests reached.
     pub reached: Arc<Mutex<Vec<&'static str>>>,
+    /// The code of the project, which a test may change.
+    pub code: Arc<Mutex<Frozen>>,
     /// Branches whose code requests read.
     pub frozen: Arc<Mutex<Vec<String>>>,
     /// Values of secrets that code got.
     pub granted: Arc<Mutex<Vec<String>>>,
     options: Options,
-    _stop: tokio::sync::oneshot::Sender<()>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 pub fn demo() -> StoreId {
@@ -215,12 +207,14 @@ fn code(engine: &LocalEngine, more: &str) -> Frozen {
     let methods = Map::from([("add".into(), method(false)), ("up".into(), method(true))]);
     let actors = compilation.names.actors.keys().map(|name| (name.clone(), methods.clone())).collect();
     let preset = Preset { targets: vec!["a.tlane:a".into()], ..Preset::default() };
+    let nightly = Preset { branch: Some("exp/nightly".into()), ..preset.clone() };
     let shared = Dependency { alias: "lib".into(), project: Some("other".into()), ..Dependency::default() };
     Frozen {
         compilation,
         preview: Preview::Commit(GitRevision::parse(SHA).unwrap()),
+        edited: false,
         held: Arc::new(Kept),
-        presets: Map::from([("quick".into(), preset)]),
+        presets: Map::from([("quick".into(), preset), ("nightly".into(), nightly)]),
         apps: Vec::new(),
         actors,
         dependencies: vec![shared],
@@ -261,16 +255,19 @@ impl Host {
         let engine = LocalEngine::builder(engine_config(), stores, worker).build().unwrap();
         let rig = Rig { dir, calls, engine };
         let (shelf, reached) = (Arc::new(Shelf::default()), Arc::default());
+        let rules = Arc::new(Rules::default());
         let frozen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let code = Arc::new(Mutex::new(code(&rig.engine, options.source)));
         let host = |tokens: &Arc<Memory>, secrets: &Arc<Memory>| {
             let project = |name: &str, store: StoreId, secrets: Arc<Memory>| Project {
                 name: name.into(),
                 branch: "main".into(),
                 engine: Arc::new(Spy { engine: rig.engine.clone(), reached: Arc::clone(&reached) }),
-                sources: Arc::new(Code(code(&rig.engine, options.source), frozen.clone())),
+                sources: Arc::new(Code(code.clone(), frozen.clone())),
                 vault: Vault::new(secrets, Kek::new(&KEY), &store),
                 store,
-                retention: GcPolicy::default(),
+                retention: rules.clone(),
+                hosted: options.hosted,
                 extension: None,
                 objects: Some(shelf.clone()),
             };
@@ -299,10 +296,11 @@ impl Host {
             secrets,
             shelf,
             reached,
+            code,
             frozen,
             granted,
             options,
-            _stop: stop,
+            stop: Some(stop),
         }
     }
 
@@ -356,6 +354,11 @@ impl Host {
         socket.read_to_end(&mut answer).await.unwrap();
         let answer = String::from_utf8(answer).unwrap();
         (answer.split(' ').nth(1).unwrap().parse().unwrap(), answer)
+    }
+
+    /// Tell the server to end, as a signal does.
+    pub fn stop(&mut self) {
+        self.stop.take();
     }
 
     pub fn reached(&self) -> Vec<&'static str> {

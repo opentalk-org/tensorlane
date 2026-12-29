@@ -85,7 +85,7 @@ impl Prepared {
             plan_hash: plan.plan_hash().clone(),
             branch: branch.to_owned(),
             seed: self.head.id.clone(),
-            destination: self.head.id.clone(),
+            destination: self.head.latest().id.clone(),
             generation: self.head.state.generation,
             cached: report.cached,
             targets: targets.collect(),

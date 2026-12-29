@@ -20,6 +20,6 @@ for crate in "$@"; do
     cargo clippy --offline --locked --all-targets "${package[@]}" -- -D warnings
     cargo test --offline --locked "${package[@]}" --quiet
     if [[ $crate == tl-python ]]; then
-        uv run --project py --locked --extra worker python -m pytest -q py/tests --ignore=py/tests/test_sdk.py
+        uv run --project sdks/python --locked --extra worker python -m pytest -q sdks/python/tests --ignore=sdks/python/tests/test_sdk.py
     fi
 done

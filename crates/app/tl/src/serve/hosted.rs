@@ -19,21 +19,26 @@ use super::cluster::{
     Cluster, Clusters, Joined, Part, address, join, location, peer_id, renewal, shared_inputs,
 };
 use super::config::{Config, ProjectConfig};
-use super::{served, stopped};
+use super::{offer, stopped};
 use crate::extension::HostOperations;
 use crate::keys::{kek, registry};
 use crate::paths::{private_dir, private_file};
 use crate::project::{Project, Setup};
-use crate::store::open;
+use crate::store::{Remotes, open};
 
 /// The code of a project, in a repository of its own unless the configuration names one.
 fn source(config: &Config, name: &str, project: &ProjectConfig) -> Result<std::path::PathBuf> {
     if let Some(source) = &project.source {
-        GitRepository::open(source)
+        let repo = GitRepository::open(source)
             .map_err(|error| invalid(format!("project {name}: {error}: {}", source.display())))?;
+        // Requests get what is committed, and a commit has the files of the whole repository.
+        if !repo.prefix().is_empty() {
+            let message = "is only a directory of a Git repository, which a server cannot tell from the rest";
+            return Err(invalid(format!("project {name}: {} {message}", source.display())));
+        }
         return Ok(source.clone());
     }
-    let own = config.root.join("projects").join(name).join("source.git");
+    let own = config.root.join("repositories").join(name);
     if !own.exists() {
         GitRepository::init_sources(&own)?;
     }
@@ -127,7 +132,7 @@ async fn gateways(
     .ok_or_else(|| invalid("gateways serve one project, name it in TL_PROJECT"))?;
     let app = AppGateway {
         engine: Arc::new(project.engine.clone()),
-        telemetry: Arc::new(HostOperations(project.clone())),
+        telemetry: Arc::new(HostOperations { project: project.clone(), name: name.clone(), hosted: true }),
         project: name.clone(),
         caller: Caller::unlimited("gateway", project.store.id.clone()),
         token: token.to_owned(),
@@ -166,10 +171,11 @@ pub async fn serve(path: &Path, listen: Option<SocketAddr>, json: bool) -> Resul
             members.push(member);
             project
         } else {
-            Arc::new(Project::open(&root, store, Setup { inputs, compute: config.compute, member: None })?)
+            let setup = Setup { inputs, compute: config.compute, member: None, remotes: Remotes::Hosted };
+            Arc::new(Project::open(&root, store, setup)?)
         };
         let branch = entry.branch.clone().unwrap_or_else(|| "main".into());
-        offered.push(served(&project, name.clone(), branch.clone()).await?);
+        offered.push(offer(&project, name.clone(), branch.clone(), true)?);
         projects.insert(name.clone(), (project, branch));
     }
     let control = open(config.control()?).await?;

@@ -38,6 +38,15 @@ def strict(x: int) -> int:
     if str(x) in (here / 'refused').read_text().split(): raise ValueError(f'cannot take {x}')
     return x
 def total(items: Iterator[int]) -> int: return sum(items)
+def noted(items: list[int]) -> int:
+    from pathlib import Path
+    here = Path(__file__).parent
+    with (here / 'asked').open('a') as log: print(sum(items), file=log)
+    return int((here / 'turn').read_text())
+def tally(items: list[int]) -> int: return noted(items) + sum(items)
+def repeat(items: list[int]) -> list[int]:
+    turn = noted(items)
+    return [turn + x for x in items]
 ";
 
 pub fn objects(dir: &Path) -> Arc<dyn Objects> {
@@ -131,7 +140,12 @@ impl Rig {
         std::fs::write(self.dir.path().join("code/refused"), values).unwrap();
     }
 
-    /// Arguments of `strict` since the last question.
+    /// What `tally` and `repeat` add to their results from now on.
+    pub fn turn(&self, turn: i64) {
+        std::fs::write(self.dir.path().join("code/turn"), turn.to_string()).unwrap();
+    }
+
+    /// Arguments of `strict` since the last question, and the sums of those of `tally` and `repeat`.
     pub fn asked(&self) -> Vec<i64> {
         let log = self.dir.path().join("code/asked");
         let mut asked: Vec<_> =
@@ -230,7 +244,7 @@ pub fn compile_with(engine: &LocalEngine, source: &str, ops: &str) -> Compilatio
     vfs.add("ops.py", ops);
     vfs.add(
         "a.tlane",
-        format!("from \"ops.py\" import double, inc, picky, slow, strict, count_to, total\n{source}"),
+        format!("from \"ops.py\" import double, inc, picky, slow, strict, count_to, total, tally, repeat\n{source}"),
     );
     let id = "0123456789abcdef".repeat(4);
     let root = format!("[roots.\"a.tlane:numbers\"]\nid = \"{id}\"\nschema = \"{id}\"\n");

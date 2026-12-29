@@ -98,7 +98,7 @@ fn code_that_is_pushed_to_the_server_runs_there() {
     let refused = desk.tl("run q.tlane:big --store c:audio").failed();
     assert!(refused.contains("push"), "{refused}");
     desk.write("q.tlane", SQL);
-    let source = desk.folder().join("state/projects/audio/source.git");
+    let source = desk.folder().join("state/repositories/audio");
     desk.commit();
     desk.git(&["push", "-q", source.to_str().unwrap(), "HEAD:refs/heads/main"]);
     let refs = || desk.git(&["--git-dir", source.to_str().unwrap(), "for-each-ref", "--format=%(refname)"]);

@@ -1,8 +1,5 @@
 //! A project of this machine: its engine runs in this process, and nothing is serialized on the way.
-use std::{
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use arrow_array::RecordBatch;
 use async_trait::async_trait;
@@ -15,8 +12,7 @@ use tl_api::{
 };
 use tl_client::{Migrated, Shared, Transfer, Transferred};
 use tl_core::{Error, Result, invalid};
-use tl_engine::{PinKind, PinRef, RefsBackend, ShareRequest, TableDiff, TransferRequest};
-use tl_graph::Compilation;
+use tl_engine::{PinKind, PinRef, RefsBackend, ShareRequest, TableDiff, TransferOutcome, TransferRequest};
 use tl_run::{Caller, CommitId, GcPolicy};
 use tl_types::GcMode;
 use tokio::time::timeout_at;
@@ -39,9 +35,6 @@ const TAGS: usize = 1000;
 /// Failed operations of one page.
 const FAILURES: usize = 100;
 
-/// Source by its revision.
-type Compiled = (String, Arc<Compilation>);
-
 #[derive(Clone)]
 pub(crate) struct Local {
     host: Arc<dyn LocalHost>,
@@ -50,15 +43,13 @@ pub(crate) struct Local {
     opened: Opened,
     /// This account, which may do everything with its own store.
     caller: Caller,
-    /// The source that was inspected last, by its revision.
-    compiled: Arc<Mutex<Option<Compiled>>>,
 }
 
 impl Local {
     pub async fn open(host: Arc<dyn LocalHost>, project: LocalProject, branch: Branch) -> Result<Self> {
         let opened = host.open(&project).await?;
         let caller = Caller::unlimited("local", opened.store.clone());
-        Ok(Self { host, project, branch, opened, caller, compiled: Arc::default() })
+        Ok(Self { host, project, branch, opened, caller })
     }
 
     fn at(&self) -> String {
@@ -289,7 +280,8 @@ impl Place for Local {
             Transfer::Pull => engine.pull(&self.caller, request).await?,
             Transfer::Push => engine.push(&self.caller, request).await?,
         };
-        Ok(Transferred { origin: moved.origin, commit: moved.commit, objects_copied: moved.objects_copied })
+        let TransferOutcome { origin, commit, git, objects_copied } = moved;
+        Ok(Transferred { origin, commit, git, objects_copied })
     }
 
     async fn migrate_refs(&self, to: &str) -> Result<Migrated> {
@@ -305,11 +297,23 @@ impl Place for Local {
     }
 
     async fn gc(&self, gc: Gc) -> Result<Vec<Change>> {
-        if gc.drop.is_some() {
-            return Err(invalid("--drop is not available: the engine only collects what nothing refers to"));
-        }
         let (engine, policy) = (&self.opened.engine, &self.opened.retention);
         let stamp = engine.gc_stamp(&self.caller).await?;
+        if let Some(table) = gc.drop {
+            let left = engine.withdraw(&self.caller, &gc.branch, &table, gc.dry_run, policy).await?.candidate;
+            return Ok(vec![Change::Collection {
+                dry_run: gc.dry_run,
+                target: Some(table),
+                protected: left.protected,
+                retired_bytes: if gc.dry_run { 0 } else { left.bytes },
+                expired_failures: 0,
+                reclaimable_bytes: left.bytes,
+                deleted_bytes: 0,
+                selected: 1,
+                selected_bytes: left.bytes,
+                stamp,
+            }]);
+        }
         let done = engine.gc(&self.caller, GcMode::Manual, gc.dry_run, policy).await?;
         let bytes = |when: bool| if when { done.deleted_bytes } else { 0 };
         let mut changes = vec![Change::Collection {

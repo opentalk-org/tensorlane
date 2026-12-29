@@ -1,9 +1,11 @@
+use std::sync::Mutex;
+
 use tl_core::Map;
 use tl_graph::{PortId, TypeSpec};
 use tl_objects::{ObjectRouter, Objects, Payload};
 use tl_storage::Storage;
 use tl_tables::{BlobValue, EditOp, OverlayRequest, Replacement, Tables, WriteContext};
-use tl_types::LoopCheckpoint;
+use tl_types::{Commit, LoopCheckpoint};
 
 use crate::support::*;
 
@@ -110,4 +112,59 @@ async fn damaged_manifests_are_not_passed_on() {
     assert!(far.keys("manifests/").await.is_empty() && far.keys("commits/").await.is_empty());
     objects.put(&key, Payload::Bytes(good)).await.unwrap();
     assert_eq!(store.transfer_objects(0, 7, &id).await.unwrap(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_stops_at_the_history_that_is_there() {
+    let Fixture { dir, objects, .. } = &fixture(0);
+    let far = Counted::open(dir, "far");
+    let mut router = ObjectRouter::new(objects.clone());
+    router.register(7, far.clone());
+    let store = &tables(dir, &router, objects.clone(), 0);
+    let mut ids = Vec::new();
+    for run in ["r0", "r1", "r2", "r3"] {
+        ids.push(publish(store, objects, "main", commit([], run)).await);
+    }
+    let copy = async |id: &str| {
+        let vetted = Mutex::new(Vec::new());
+        let vet = |commit: &Commit| {
+            vetted.lock().unwrap().push(commit.git.run_id.clone());
+            Ok(())
+        };
+        let copied = store.transfer_vetted(0, 7, id, &vet).await.unwrap();
+        (copied, vetted.into_inner().unwrap())
+    };
+    let runs = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>();
+    assert_eq!(copy(&ids[2]).await, (3, runs(&["r2", "r1", "r0"])));
+    assert_eq!(copy(&ids[3]).await, (1, runs(&["r3", "r2"])));
+}
+
+/// Collection keeps a revision that compaction replaced as a link, without its data.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_that_is_there_without_its_data_gets_it_back() {
+    let Fixture { dir, objects, .. } = &fixture(0);
+    let far = Counted::open(dir, "far");
+    let mut router = ObjectRouter::new(objects.clone());
+    router.register(7, far.clone());
+    let store = &tables(dir, &router, objects.clone(), 0);
+    let mut ids = Vec::new();
+    for run in ["r0", "r1", "r2"] {
+        let table = store.write_table(write(&keyed(), vec![rows(0..70_000, run)])).await.unwrap();
+        ids.push(publish(store, objects, "main", commit([(target("t"), table)], run)).await);
+        if run == "r1" {
+            store.transfer_objects(0, 7, &ids[1]).await.unwrap();
+        }
+    }
+    let payloads = async |objects: &Counted| [objects.keys("packs/").await, objects.keys("manifests/").await];
+    for key in payloads(&far).await.concat() {
+        far.delete_batch(&[key]).await.unwrap();
+    }
+    store.transfer_objects(0, 7, &ids[2]).await.unwrap();
+    assert_eq!(payloads(&far).await, payloads(objects).await);
+    let there = store.with_origins(&[7]);
+    for (id, run) in ids.iter().zip(["r0", "r1", "r2"]) {
+        let copy = there.read_commit(7, id).await.unwrap().unwrap();
+        assert_eq!(pairs(&there, &copy.tables[&target("t")]).await[69_999].1, format!("{run}69999"));
+    }
+    assert_eq!(store.transfer_objects(0, 7, &ids[2]).await.unwrap(), 0);
 }

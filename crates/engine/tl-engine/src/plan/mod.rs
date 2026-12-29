@@ -1,6 +1,7 @@
 //! Planning: one read of the branch, one probe, and the pure planner in between.
 mod head;
 mod probe;
+mod seed;
 mod summary;
 mod targets;
 
@@ -13,9 +14,12 @@ use crate::PlanOutcome;
 use crate::access::Access;
 use crate::engine::LocalEngine;
 
-pub(crate) use head::{Head, REMOTE, Resolved, attach, is_commit_id, key, port, writable};
+pub(crate) use head::{
+    Head, REMOTE, Resolved, attach, is_commit_id, key, origin_of, port, self_contained, writable,
+};
 pub(crate) use probe::{EPOCH, Given, SCOPE};
-pub(crate) use targets::{label, name};
+pub use targets::resolve;
+pub(crate) use targets::{label, name, select};
 
 /// What to plan.
 #[derive(Clone, Copy)]
@@ -24,6 +28,10 @@ pub(crate) struct Order<'a> {
     pub access: &'a Access<'a>,
     pub compilation: &'a Compilation,
     pub branch: &'a str,
+    /// A version to start from instead of what the branch has. The caller may read it.
+    pub from: Option<&'a str>,
+    /// Whether the result takes the place of what the branch has.
+    pub replaces: bool,
     pub targets: &'a [TargetKey],
     pub cache: Option<&'a str>,
     pub expected: Option<&'a Hash>,
@@ -58,7 +66,7 @@ pub(crate) struct Prepared {
 
 impl LocalEngine {
     pub(crate) async fn prepare(&self, order: Order<'_>) -> Result<Prepared> {
-        let head = self.head(order.branch).await?;
+        let head = self.seeded(order.branch, order.from, order.replaces).await?;
         let base = head.base();
         let snapshot = head.snapshot(&base);
         let earlier = match (targets::compares(order.cache)?, &head.id) {
@@ -66,7 +74,8 @@ impl LocalEngine {
             _ => None,
         };
         // The caller names nodes of the source. Binding a version gives those that read it another ID.
-        let targets::Targets { paths, keys } = targets::select(&order.compilation.names, order.targets);
+        let targets::Targets { paths, keys } =
+            targets::select(&order.compilation.names, order.targets, order.access.limit());
         if !keys.is_empty() {
             order.access.unnamed()?;
         }
@@ -102,11 +111,13 @@ impl LocalEngine {
         let none = Map::new();
         let accepted = order.retry.map_or(&none, |retry| &retry.accepted);
         let (probe, given) = self.probe(&keys, &spec, &head, accepted).await?;
+        head.same_sources(&given)?;
         let retry_drops = order
             .retry
             .map(|retry| retry.drops.iter().map(|drop| (drop.node.clone(), drop.op_hash.clone())).collect());
         let pricing = Pricing { retry_drops, ..self.services().pricing.clone() };
         let plan = finalize_plan(keys, &probe, &Map::new(), &pricing)?;
+        plan.check_selections()?;
         Ok(Prepared { head, plan, names, paths, given })
     }
 

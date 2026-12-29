@@ -29,7 +29,7 @@ def venv() -> Path:
     site = Path(subprocess.check_output([str(python), "-c", "import sysconfig;print(sysconfig.get_paths()['purelib'])"], text=True).strip())
     package = site / "tensorlane"
     package.mkdir(exist_ok=True)
-    for source in (ROOT / "py/tensorlane").glob("*.py"):
+    for source in (ROOT / "sdks/python/tensorlane").glob("*.py"):
         shutil.copy2(source, package / source.name)
     shutil.copy2(NATIVE, site / "tensorlane_native.so")
     subprocess.run([str(python), "-IB", "-c", "import tensorlane, tensorlane_native, pyarrow, numpy"], check=True)

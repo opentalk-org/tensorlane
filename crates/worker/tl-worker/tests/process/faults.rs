@@ -1,9 +1,10 @@
 //! Processes that stall, die or grow, and what the host still promises then.
 use std::time::Instant;
 
+use tl_core::Map;
 use tl_graph::{Arg, Delivery, OpKind, OpNode, Runtime};
 use tl_types::WorkUnit;
-use tl_worker::{AdmissionBudget, FrameMode, ProcessConfig, SubprocessOp, Worker, WorkerConfig};
+use tl_worker::{AdmissionBudget, FrameMode, ProcessConfig, Secret, SubprocessOp, Worker, WorkerConfig};
 
 use crate::peer;
 use crate::support::{Fixture, LIMIT, budget, config, fixture, soon};
@@ -35,6 +36,41 @@ pub async fn a_stall_inside_the_terminal_record_times_out() {
     times_out("stall", 1).await;
 }
 
+pub async fn a_worker_that_dies_at_its_start_tells_why() {
+    let fixture = fixture(config());
+    let mut confidential = op("secret");
+    let OpKind::Compute { call, .. } = &mut confidential.kind else { unreachable!() };
+    call.args.insert("pos:1".into(), Arg::Secret("key".into()));
+    for (op, shown) in [(op("twice"), true), (confidential, false)] {
+        let process = process(op.clone(), |config| {
+            config.launch.env = peer::env("broken");
+            config.logs = true;
+            config.secrets = Map::from([("key".to_owned(), Secret::new("hunter2"))]);
+        });
+        let unit = stage(&fixture, op, 1, process).await;
+        let error = soon(fixture.worker.execute_unit(unit)).await.unwrap_err().to_string();
+        assert_eq!(error.contains("No module named 'probe' ([secret])"), shown, "{error}");
+        assert_eq!(error.contains("secret failed"), !shown, "{error}");
+        assert!(!error.contains("hunter2"), "{error}");
+        assert_eq!(children(), [""; 0]);
+    }
+}
+
+pub async fn a_worker_without_logs_tells_nothing_that_it_wrote() {
+    let fixture = fixture(config());
+    // `TL_WORKER_LOGS=nosecrets` turns the logs of an operation with secrets off.
+    let process = process(op("twice"), |config| {
+        config.launch.env = peer::env("broken");
+        config.secrets = Map::from([("key".to_owned(), Secret::new("hunter2"))]);
+    });
+    let unit = stage(&fixture, op("twice"), 1, process).await;
+    let error = soon(fixture.worker.execute_unit(unit)).await.unwrap_err().to_string();
+    for written in ["ModuleNotFoundError", "probe", "it wrote", "hunter2", "[secret]"] {
+        assert!(!error.contains(written), "{error}");
+    }
+    assert_eq!(children(), [""; 0]);
+}
+
 pub async fn a_worker_that_never_reads_its_input_times_out() {
     let fixture = fixture(config());
     // Without a limit on the operation, the call gets all rows at once, which no socket buffers.
@@ -61,6 +97,22 @@ pub async fn memory_is_watched_before_the_first_answer() {
     let error = soon(fixture.worker.execute_unit(unit)).await.unwrap_err();
     assert!(error.to_string().contains("out of memory"), "{error}");
     assert_eq!(children(), [""; 0]);
+}
+
+pub async fn a_worker_that_starts_without_memory_gets_smaller_calls() {
+    let fixture = fixture(config());
+    let dir = tempfile::tempdir().unwrap();
+    let process = process(op("twice"), |config| {
+        config.launch.env = peer::env("starved");
+        config.launch.env.insert(peer::SIGNAL.into(), dir.path().join("signal").display().to_string());
+        config.frames = FrameMode::Inline;
+        config.logs = true;
+    });
+    // The operation has a single attempt.
+    let unit = stage(&fixture, op("twice"), 6, process).await;
+    let receipt = soon(fixture.worker.execute_unit(unit)).await.unwrap();
+    assert_eq!(fixture.read(&receipt).await, [1; 6]);
+    assert_eq!(fixture.worker.metrics().call_errors, 1);
 }
 
 pub async fn a_process_without_memory_is_refused() {
@@ -151,6 +203,31 @@ pub async fn replicas_share_the_calls_and_keep_their_order() {
         }
     }
     assert_eq!(fixture.worker.metrics().call_errors, 0);
+}
+
+pub async fn an_interrupted_replica_is_not_used_again() {
+    let fixture = fixture(config());
+    let mut op = op("repeat");
+    op.hints.insert("replicas".into(), "2".into());
+    let dir = tempfile::tempdir().unwrap();
+    let process = process(op.clone(), |config| {
+        config.launch.env = peer::env("halves");
+        config.launch.env.insert(peer::SIGNAL.into(), dir.path().join("signal").display().to_string());
+        config.frames = FrameMode::Inline;
+        config.memory_bytes = 128 * MIB;
+    });
+    let unit = stage(&fixture, op, 6, process).await;
+    // One replica fails while the other one is in the middle of its call.
+    let report = soon(fixture.worker.run_unit(unit.clone())).await.unwrap();
+    let done = report.receipt.parent_offsets.iter().filter(|offset| offset.completed).count();
+    assert!((1..3).contains(&done), "{:?}", report.receipt.parent_offsets);
+    assert_eq!(report.failures.len(), 1);
+    assert!(report.failures[0].1.contains("the second half failed"), "{:?}", report.failures);
+    assert_eq!(children(), [""; 0], "a process that still answers a call must not wait for the next unit");
+
+    let receipt = soon(fixture.worker.execute_unit(unit)).await.unwrap();
+    assert_eq!(fixture.read(&receipt).await, (0..6).collect::<Vec<_>>());
+    assert_eq!(children().len(), 1, "a complete unit leaves its process");
 }
 
 pub async fn idle_processes_count_and_make_room() {

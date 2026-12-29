@@ -110,7 +110,7 @@ impl Run {
                         ..self.prepared.plan.stages()[index].clone()
                     };
                     let key = digest("fused-v1", [previous.key.as_str(), &self.operation(index).id.0]);
-                    self.job(index, work, key, Vec::new(), Some(&before))?
+                    self.job(index, work, key, Vec::new(), Some(&before), self.restores(index))?
                 }
             };
             if place + 1 < stages.len() {

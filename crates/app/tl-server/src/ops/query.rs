@@ -1,14 +1,29 @@
 //! Queries and the schema of a branch.
-use futures::StreamExt;
-use tl_api::{ProjectSchema, Query, Reply, SchemaActor, SchemaColumn, SchemaTable, Source};
-use tl_core::{Map, Result};
+use futures::{StreamExt, stream};
+use tl_api::{Inspection, ProjectSchema, Query, Reply, SchemaActor, SchemaColumn, SchemaTable, Source};
+use tl_core::{Error, Map, Result};
+use tl_engine::BatchStream;
 use tl_graph::TypeSpec;
 use tl_run::{Caller, CommitId, Scope};
 
 use super::{Task, unavailable};
-use crate::http::Answer;
+use crate::http::{Answer, record};
 
 impl Task {
+    /// The version behind a name that is no branch. A branch that nobody wrote to yet has none.
+    async fn tagged(&self, caller: &Caller, name: &str) -> Result<Option<CommitId>> {
+        let engine = &self.entry.project.engine;
+        if engine.branches(caller).await?.iter().any(|head| head.name == name) {
+            return Ok(None);
+        }
+        // Whoever sees only some tables gets the last version that changed one of them, which has the same rows.
+        match engine.log(caller, name, 1).await {
+            Ok(entries) => Ok(entries.into_iter().next().map(|entry| entry.commit)),
+            Err(Error::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     pub(super) async fn sql(
         &self,
         caller: &Caller,
@@ -23,6 +38,26 @@ impl Task {
             Some((Some(_), _)) => return Err(unavailable("a query over another store")),
         };
         let batches = self.entry.project.engine.sql(caller, &reference, query).await?;
+        Ok(self.rows(caller, batches, arrow))
+    }
+
+    /// What is known about one version, and the rows of a query over it.
+    pub(super) async fn inspect(
+        &self,
+        caller: &Caller,
+        branch: &str,
+        query: &Query,
+        read: &Inspection,
+    ) -> Result<Answer> {
+        let (snapshot, batches) = self.entry.project.engine.inspect(caller, branch, query, read).await?;
+        let snapshot = record("Snapshot", &snapshot)?.into();
+        Ok(match self.rows(caller, batches, false) {
+            Answer::Lines(rows) => Answer::Lines(stream::iter([Ok(snapshot)]).chain(rows).boxed()),
+            other => other,
+        })
+    }
+
+    fn rows(&self, caller: &Caller, batches: BatchStream, arrow: bool) -> Answer {
         let open = self.server.queries.get(&self.entry.project.name).cloned();
         let limits = caller.scope.limits;
         // The count of open queries is that of these references.
@@ -30,7 +65,7 @@ impl Task {
             let _open = &open;
             batch
         });
-        Ok(Answer::rows(Box::pin(batches), (limits.rows, limits.bytes), arrow))
+        Answer::rows(Box::pin(batches), (limits.rows, limits.bytes), arrow)
     }
 
     pub(super) async fn schema(
@@ -40,6 +75,14 @@ impl Task {
         commit: Option<CommitId>,
     ) -> Result<Answer> {
         let project = &self.entry.project;
+        let commit = match commit {
+            Some(commit) => {
+                self.check_source(caller, &Source::Recorded(commit.clone())).await?;
+                Some(commit)
+            }
+            None => self.tagged(caller, &branch).await?,
+        };
+        caller.scope.branch(&branch)?;
         let source = commit.clone().map_or(Source::Current, Source::Recorded);
         let no_previews = Map::new();
         let (frozen, heads) = tokio::try_join!(

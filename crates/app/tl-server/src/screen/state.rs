@@ -8,23 +8,24 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tl_core::{Error, Result, Set, invalid};
+use tl_run::StoreId;
 use tokio::sync::{Notify, oneshot};
 use tokio::time::{Instant, timeout_at};
 
-use crate::registry::now_s;
+use super::pages::{Page, Pages};
+use crate::registry::{Credential, now_s};
 use crate::sealing::random;
 
 const LONGEST_ASK: Duration = Duration::from_secs(45);
 /// A client that does not poll for this long is gone. Reloading a page takes less.
 const GONE: Duration = Duration::from_secs(8);
+/// Of one project.
 const CLIENTS: usize = 128;
 const TABS: usize = 64;
 /// Of all that a client says about itself.
 const CLIENT_BYTES: usize = 256 << 10;
 const QUEUE: usize = 64;
 const QUEUE_BYTES: usize = 256 << 10;
-const PAGES: usize = 16;
-const PAGE_BYTES: usize = 32 << 20;
 
 /// What a tab last said about itself, and how long before that it had the focus.
 #[derive(Clone, Deserialize)]
@@ -68,6 +69,10 @@ struct Command {
 struct Client {
     /// Who it belongs to. Nobody else speaks for it.
     principal: String,
+    /// The project of its token, whose clients share limits. The operator's has none.
+    tenant: Option<StoreId>,
+    /// The address that this browser uses.
+    host: Option<String>,
     browser: String,
     name: Option<String>,
     label: String,
@@ -101,22 +106,10 @@ impl Client {
     }
 }
 
-/// A page that the command line wants a tab to show.
-struct Page {
-    id: u64,
-    html: String,
-    /// Who made it.
-    principal: String,
-    /// The projects whose readers may see it: that of its maker, or those of the tabs that show it.
-    projects: Set<String>,
-}
-
 #[derive(Default)]
 struct Open {
     clients: BTreeMap<String, Client>,
-    pages: VecDeque<Page>,
-    /// The address that browsers use.
-    host: Option<String>,
+    pages: Pages,
     serial: u64,
 }
 
@@ -169,7 +162,7 @@ impl Screen {
     pub(super) fn report(
         &self,
         report: Report,
-        principal: String,
+        sender: &Credential,
         projects: &Set<String>,
         host: Option<String>,
     ) -> Result<Value> {
@@ -185,22 +178,24 @@ impl Screen {
         let mut open = self.open();
         open.prune(now);
         let known = open.clients.get(&report.client);
-        if known.is_some_and(|client| client.principal != principal) {
+        if known.is_some_and(|client| client.principal != sender.principal) {
             return Err(invalid("this client belongs to somebody else"));
         }
-        if report.tabs.len() > TABS || known.is_none() && open.clients.len() >= CLIENTS {
+        let own = open.clients.values().filter(|client| client.tenant == sender.project).count();
+        if report.tabs.len() > TABS || known.is_none() && own >= CLIENTS {
             return Err(Error::RateLimited(1000));
         }
-        open.host = host.or(open.host.take());
         // A tab that opened another project may come back through another worker.
         for (_, client) in open.clients.iter_mut().filter(|(id, _)| **id != report.client) {
-            if client.principal == principal {
+            if client.principal == sender.principal {
                 client.tabs.retain(|(tab, _)| report.tabs.iter().all(|new| new.id != tab.id));
                 client.tidy();
             }
         }
         let client = open.clients.entry(report.client).or_default();
-        client.principal = principal;
+        client.principal.clone_from(&sender.principal);
+        client.tenant.clone_from(&sender.project);
+        client.host = host.or(client.host.take());
         client.tabs = report.tabs.into_iter().map(|tab| (tab, Some(now))).collect();
         client.browser = report.browser;
         client.name = report.name.map(|name| name.trim().to_owned()).filter(|name| !name.is_empty());
@@ -230,7 +225,7 @@ impl Screen {
         let deadline = Instant::now() + wait;
         let mut mine = None;
         loop {
-            let wake = {
+            let mut wake = {
                 let mut open = self.open();
                 let client =
                     open.clients.get_mut(&poll.client).filter(|client| client.principal == principal);
@@ -256,16 +251,20 @@ impl Screen {
                 if !client.polling {
                     return json!({ "commands": commands });
                 }
-                client.wake.clone().notified_owned()
+                // It counts from here on, while nobody else can queue a command yet.
+                let mut wake = Box::pin(client.wake.clone().notified_owned());
+                wake.as_mut().enable();
+                wake
             };
             // A poll whose connection is gone must not count as one.
             let polling = Polling { screen: self, client: &poll.client, turn: mine.unwrap_or_default() };
-            let _woken = timeout_at(deadline, wake).await;
+            let _woken = timeout_at(deadline, &mut wake).await;
             drop(polling);
         }
     }
 
-    pub(super) fn tabs(&self, projects: &Set<String>) -> Value {
+    /// The address is one that a browser of the same project uses. Others could name any.
+    pub(super) fn tabs(&self, asker: &Credential, projects: &Set<String>) -> Value {
         let now = Instant::now();
         let mut open = self.open();
         open.prune(now);
@@ -283,7 +282,10 @@ impl Screen {
                 tabs.push(about);
             }
         }
-        json!({ "host": open.host, "tabs": tabs })
+        let own =
+            open.clients.values().filter(|client| client.tenant == asker.project && client.host.is_some());
+        let host = own.max_by_key(|client| client.seen).and_then(|client| client.host.as_ref());
+        json!({ "host": host, "tabs": tabs })
     }
 
     /// Ask each tab the same, and gather the answers that come in time.
@@ -313,25 +315,21 @@ impl Screen {
 
     /// Keep a page for tabs of these projects. With several nobody can tell yet which one it is for, so it is
     /// for none until a tab is asked to show it.
-    pub(super) fn keep(&self, html: String, principal: String, mut projects: Set<String>) -> Result<u64> {
+    pub(super) fn keep(&self, html: String, maker: &Credential, mut projects: Set<String>) -> Result<u64> {
         if projects.len() > 1 {
             projects.clear();
         }
         // Nobody may guess it either. Browsers hold integers of 53 bits.
         let id = u64::from_le_bytes(random()?) >> 11;
-        let mut open = self.open();
-        open.pages.push_back(Page { id, html, principal, projects });
-        let bytes = |pages: &VecDeque<Page>| pages.iter().map(|page| page.html.len()).sum::<usize>();
-        while open.pages.len() > PAGES || bytes(&open.pages) > PAGE_BYTES {
-            open.pages.pop_front();
-        }
+        let (principal, tenant) = (maker.principal.clone(), maker.project.clone());
+        self.open().pages.keep(Page { id, html, principal, tenant, projects });
         Ok(id)
     }
 
     /// A page for its maker, and for whoever may read one of its projects.
     pub(super) fn page(&self, id: u64, principal: &str, projects: &Set<String>) -> Option<String> {
         let open = self.open();
-        let page = open.pages.iter().find(|page| page.id == id)?;
+        let page = open.pages.find(id)?;
         let shown = page.principal == principal || !page.projects.is_disjoint(projects);
         shown.then(|| page.html.clone())
     }
@@ -381,9 +379,8 @@ impl Open {
         if !client.has_room(bytes) {
             return None;
         }
-        let html = ask.get("html").and_then(Value::as_u64);
-        let own = |page: &&mut Page| Some(page.id) == html && page.principal == principal;
-        if let Some(page) = self.pages.iter_mut().find(own) {
+        let page = ask.get("html").and_then(Value::as_u64).and_then(|id| self.pages.find_mut(id));
+        if let Some(page) = page.filter(|page| page.principal == principal) {
             page.projects.insert(project.clone());
         }
         let (answer, receive) = oneshot::channel();

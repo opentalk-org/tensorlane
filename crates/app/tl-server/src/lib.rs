@@ -5,6 +5,7 @@
 mod app;
 mod auth;
 mod control;
+mod files;
 mod http;
 mod listen;
 mod neighbours;
@@ -28,7 +29,8 @@ pub use sealing::{Kek, Wiped, random_token};
 pub use secrets::Vault;
 pub use server::{Server, ServerConfig};
 pub use source::{
-    Admission, Dependency, Extension, Frozen, Held, Method, ObjectBody, ObjectProxy, Preset, Project, Sources,
+    Admission, Dependency, Extension, Frozen, Held, Method, ObjectBody, ObjectProxy, Preset, Project,
+    Retention, Sources,
 };
 // What `Vault` gives out.
 pub use tl_engine::{CheckpointKey, SecretGrant, SecretGrants};

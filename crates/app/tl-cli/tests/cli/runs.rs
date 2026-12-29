@@ -34,9 +34,31 @@ fn a_run_follows_its_plan_and_the_next_one_is_cached() {
     assert!(schema["tables"].as_array().unwrap().iter().any(|table| table["target"] == "a.tlane:late"));
     assert!(desk.tl("run a.tlane:nothing").failed().contains("a.tlane:nothing"));
     assert!(desk.tl("run missing").failed().contains("[run.missing]"));
-    for option in ["--try 5", "--from main", "--continuous"] {
-        assert!(desk.tl(&format!("run a.tlane:b {option}")).failed().contains("not available"), "{option}");
+    assert!(desk.tl("run a.tlane:b --continuous").failed().contains("not available"));
+    assert!(desk.tl("plan a.tlane:b --from main").failed().contains("not available"));
+}
+
+#[test]
+fn a_run_tries_a_few_rows_or_starts_from_another_version() {
+    let desk = Desk::started();
+    desk.append(&[("a", 1), ("b", 2)]);
+    let first = desk.tl("--json run a.tlane:a").json()["commit"].as_str().unwrap().to_owned();
+    desk.append(&[("c", 3)]);
+    let count = |branch: &str| desk.sql(&format!("SELECT count(*) AS n FROM \"{branch}\".\"a.tlane:a\""));
+
+    let tried = desk.tl("--json run a.tlane:a --try 1").json();
+    assert_eq!((&tried["branch"], &tried["status"]), (&json!("try/main"), &json!("succeeded")));
+    assert_eq!(count("main"), json!([{"n": 2}]), "it leaves its own branch alone");
+    let named = desk.tl("--json --branch try/other run a.tlane:a --try 1").json();
+    assert_eq!(named["branch"], "try/other");
+    assert!(desk.tl("--branch other run a.tlane:a --try 1").failed().contains("try/ branch"));
+    for target in ["quick", "a.tlane"] {
+        assert!(desk.tl(&format!("run {target} --try 1")).failed().contains("--try needs"), "{target}");
     }
+
+    let from = desk.tl(&format!("--json --branch copy run a.tlane:a --from {first}")).json();
+    assert_eq!((&from["branch"], &from["status"]), (&json!("copy"), &json!("succeeded")));
+    assert_eq!(count("copy"), json!([{"n": 2}]), "without the row that came later");
 }
 
 #[test]

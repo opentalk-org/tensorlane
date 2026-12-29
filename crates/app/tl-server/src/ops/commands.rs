@@ -66,6 +66,17 @@ fn parse<T: DeserializeOwned>(command: &str, body: &[u8]) -> Result<T> {
     serde_json::from_slice(body).map_err(|error| invalid(format!("{command}: {error}")))
 }
 
+/// The files and bucket keys of a server belong to whoever runs it. An address that only they open could be the
+/// store of a project that the sender may not read, so others name addresses that are open by themselves.
+fn reachable(hosted: bool, url: &str) -> Result<()> {
+    let https = url.get(..8).is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"));
+    if hosted && !https {
+        let message = "a hosted project has no login for other stores, fetch into a local store instead";
+        return Err(Error::PermissionDenied(message.into()));
+    }
+    Ok(())
+}
+
 async fn transfer(
     engine: &dyn Engine,
     caller: &Caller,
@@ -127,15 +138,32 @@ impl Task {
                 self.change(&by, work).await
             }
             _ => {
-                let (ask, command) = (parse(command, body)?, command.to_owned());
+                let (ask, command) = (parse::<Transfer>(command, body)?, command.to_owned());
+                reachable(project.hosted, &ask.url)?;
                 let work = async move {
                     let moved = transfer(&*project.engine, &caller, &command, ask).await?;
-                    let value = json!({"origin": moved.origin, "commit": moved.commit,
+                    let value = json!({"origin": moved.origin, "commit": moved.commit, "git": moved.git,
                         "objects_copied": moved.objects_copied});
                     done("Transferred", value)
                 };
                 self.change(&by, work).await
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hosted_project_opens_no_store_with_the_logins_of_its_server() {
+        for url in
+            ["file:///srv/other", "s3://b/p", "r2://b/p", "gs://b", "http://a", " https://a", "/srv", ""]
+        {
+            assert!(matches!(reachable(true, url), Err(Error::PermissionDenied(_))), "{url}");
+            assert!(reachable(false, url).is_ok(), "{url}");
+        }
+        assert!(reachable(true, "HTTPS://a/v1/b").is_ok());
     }
 }

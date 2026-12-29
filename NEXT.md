@@ -19,7 +19,8 @@ crates/
 ├── kernel/      tl-objects, tl-refs, tl-storage
 ├── engine/      tl-tables, tl-plan, tl-sql, tl-exec, tl-mesh, tl-engine
 ├── worker/      tl-worker, tl-python (standalone workspace), rs-worker, rs-worker-derive
-└── app/         tl-client, tl-app, tl-cli, tl-server, tl-gateway, tl
+└── app/         tl-app, tl-cli, tl-server, tl-gateway, tl
+sdks/rust/       tl-client (layer app/)
 
 old/             Excluded from Cargo.toml; read-only reference during rewrite, deleted after cutover.
 ```
@@ -35,7 +36,7 @@ old/             Excluded from Cargo.toml; read-only reference during rewrite, d
 
 | Action | Crates | Notes |
 | --- | --- | --- |
-| **Keep untouched (15)** | `tl-core`, `tl-source`, `tl-run`, `tl-graph`, `tl-api`, `tl-repo`, `tl-syntax`, `tl-leaf`, `tl-lang`, `tl-lsp`, `tl-client`, `tl-app`, `tl-python`, `rs-worker`, `rs-worker-derive` | Move into target subfolders. `ui/` and `py/` stay untouched (except `py/pyproject.toml` + `py/uv.lock` path for `tl-python`). |
+| **Keep untouched (15)** | `tl-core`, `tl-source`, `tl-run`, `tl-graph`, `tl-api`, `tl-repo`, `tl-syntax`, `tl-leaf`, `tl-lang`, `tl-lsp`, `tl-client`, `tl-app`, `tl-python`, `rs-worker`, `rs-worker-derive` | Move into target subfolders. `ui/` and `sdks/python/` stay untouched (except `sdks/python/pyproject.toml` + `sdks/python/uv.lock` path for `tl-python`). |
 | **Keep with edits (2)** | `tl-columns`, `tl-cli` | `tl-columns`: Lance v2.1 + raw float tensors + direct BLAKE3 preserving `-0.0`/timezone/null semantics. `tl-cli`: exclude from `Cargo.toml` in Step 1 (depends heavily on `tl-net` and `tl-sql::validate_view`); reconnect in Step 5. |
 | **Move to `old/` & port core (3)** | `tl-plan`, `tl-sql`, `tl-exec` | Strip old storage/grant coupling; port pure logic (`KEEP`/`REFRESH`/`UNREFRESH`, loops, DataFusion untagged/blob-widening, `cogroup` independent iterators, `@key`, OOM splitting) onto new traits. |
 | **Move to `old/` & rewrite (20)** | `tl-storage`, `tl-db`, `tl-gc`, `tl-pack`, `tl-owner`, `tl-table`, `tl-history`, `tl-collect`, `tl-store`, `tl-assign`, `tl-stream`, `tl-coord`, `tl-node`, `tl-net`, `tl-server`, `tl-gateway`, `tl`, `tl-catalog`, `tl-work`, `tl-job` | Replaced by `kernel/`, `tl-tables`, `tl-mesh`, `tl-worker`, `tl-engine`, `tl-types`, and thin `tl-server`/`tl-gateway`/`tl`. Delete dead `tl-node/src/serving/{pool,shadow}.rs` (721 LOC); keep runtime counters (`metrics.rs`, 195 LOC). |
@@ -70,7 +71,7 @@ Full on-disk/R2 layout, 52-byte descriptor spec, CoW B+Tree manifests, slab cach
 See [docs/storage.md](docs/storage.md#layout) for the full bucket tree, 52-byte descriptor encoding, and manifest structure. Key invariants:
 
 - **Columnar CoW B+Tree manifests (0 levels inline `<= 4 KiB`; 1–3 levels up to 50B+ rows):** `row_tree` (~1,500–2,000 blocks/leaf) + per-column `col_tree` (~750–900 blocks/leaf) + `blob_refs` + optional `key_tree`.
-- **Encoding & blobs:** Lance v2.1 everywhere, raw dense float tensors (zero-copy `Bytes` decode), direct Arrow-buffer BLAKE3, 65,536-row blocks (`<= 16 MiB` uncompressed), and 52-byte descriptors (`blake3[0..32] + tagged_hint[32..44] + length[44..52]`, 100% compatible with `py/` and `rs-worker`). Standalone `> 4 MiB` blobs carry `gen: u48`.
+- **Encoding & blobs:** Lance v2.1 everywhere, raw dense float tensors (zero-copy `Bytes` decode), direct Arrow-buffer BLAKE3, 65,536-row blocks (`<= 16 MiB` uncompressed), and 52-byte descriptors (`blake3[0..32] + tagged_hint[32..44] + length[44..52]`, 100% compatible with `sdks/python/` and `rs-worker`). Standalone `> 4 MiB` blobs carry `gen: u48`.
 - **Unified storage:** Edits (`data_only`, coalesced batches), actor checkpoints/service logs, `_sys/*` persisted tables (`jobs`, `calls`, `errors`, `logs`), `WorkIndex`, and `ChangeObserver` deltas all store in `Tables` + `Storage` + `Refs`; the remaining 9 SQL system tables expose virtual views over `Refs`, `Commit`, and peer heartbeats.
 - **Zero-copy views, overlays & value reuse:** `pick`/`omit`/`extend`/spreads compose `col_tree`s; deletes use 1-bit bitmaps (`>= 5%` live) or sorted `u16` lists; `KEEP`/`REFRESH`/`UNREFRESH` use flat slice descriptors over retained `refresh_base`; value reuse uses 256 hash buckets with 4 KiB fence pointers + XOR/Ribbon filters piggybacked in `.pk` packs.
 
@@ -99,7 +100,7 @@ See [docs/storage.md](docs/storage.md#layout) for the full bucket tree, 52-byte 
 
 ## Execution Order
 
-1. **Workspace split:** Move the 23 crates into `old/`. Reorganize kept crates into `crates/{base,lang,worker,app}/`. Set `exclude = ["old", "crates/worker/tl-python", "crates/app/tl-cli"]` in `Cargo.toml`. Update hardcoded paths in `scripts/dag.py`, `scripts/api.py`, `scripts/gate.sh`, `py/pyproject.toml`, and `py/uv.lock`. Verify all 15 kept workspace crates (plus standalone `tl-python`, 16 total; `tl-cli` deferred to Step 5) compile and pass tests.
+1. **Workspace split:** Move the 23 crates into `old/`. Reorganize kept crates into `crates/{base,lang,worker,app}/`. Set `exclude = ["old", "crates/worker/tl-python", "crates/app/tl-cli"]` in `Cargo.toml`. Update hardcoded paths in `scripts/dag.py`, `scripts/api.py`, `scripts/gate.sh`, `sdks/python/pyproject.toml`, and `sdks/python/uv.lock`. Verify all 15 kept workspace crates (plus standalone `tl-python`, 16 total; `tl-cli` deferred to Step 5) compile and pass tests.
 2. **Boundary stubs:** Write compiling `lib.rs` interfaces for `tl-types`, `kernel/` (`tl-objects`, `tl-refs`, `tl-storage`), `engine/` (`tl-tables`, `tl-mesh`, `tl-engine`), and `tl-worker`. Walk `run.warm`, `run.cold`, `edit`, `KEEP`/`REFRESH`/`UNREFRESH`, `1->N` partial retry, `loop`, `actor`, `share`, `fetch`/`pull`/`push`, `gc`, and peer crash through them before writing bodies.
 3. **Kernel & tables:** Implement `kernel/`, `tl-tables`, and the `tl-columns` upgrade. Benchmark against hand-written Python on disk and R2.
 4. **Engine & worker:** Port pure cores of `tl-plan`, `tl-sql`, `tl-exec`; build `tl-worker`, `tl-mesh`, `tl-engine`.

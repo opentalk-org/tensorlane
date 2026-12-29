@@ -12,6 +12,7 @@ mod gc;
 mod layers;
 mod manifest;
 mod meta;
+mod pending;
 mod reuse;
 mod scan;
 mod share;
@@ -36,13 +37,15 @@ use tl_types::{
 };
 
 pub use adopt::{AdoptRequest, StoredBlocks};
-pub use blobs::{BlobRefs, BlobValue};
+pub use blobs::{BlobRefs, BlobValue, blob_len};
 pub use blocks::{Chunk, encode_chunk};
 pub use commit::{CommitRef, HeadRef, PinKind, PinRef, table_version, unchanged};
 pub use edit::overlay::Replacement;
-pub use gc::{GitRef, git_pack_keys};
+pub use gc::{GitRef, git_pack_keys, is_committed};
 pub use manifest::entry::{is_metadata, pack_scope};
 pub use manifest::rows::{BlockRows, RowIndex, RowRun, column_roots};
+pub use manifest::spans::BlockPage;
+pub use pending::PendingBlob;
 pub use reuse::{CacheRef, ReuseSegment, reuse_segments};
 pub use share::ShareRef;
 pub use store::TableStore;
@@ -83,6 +86,15 @@ pub enum EditOp {
     DeleteKeys {
         key_col: String,
         keys: Vec<String>,
+    },
+    /// Rows that replace those with these row IDs, which all have to be there. Primary keys stay as they are.
+    UpsertId {
+        rows: Vec<u64>,
+        batch: RecordBatch,
+    },
+    /// Delete rows by their row IDs. Rows that are gone already stay so.
+    DeleteId {
+        rows: Vec<u64>,
     },
 }
 

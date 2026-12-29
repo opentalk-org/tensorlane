@@ -26,7 +26,7 @@ interface JSON {
   parse(text: string, reviver?: (this: any, key: string, value: any, context?: { source?: string }) => any): any
 }
 
-/** The JavaScript SDK (js/), which the owner serves beside the Workbench. */
+/** The JavaScript SDK (sdks/js/), which the owner serves beside the Workbench. */
 declare module '*/sdk/index.js' {
   export const Project: any, Server: any, Wire: any, FileRef: any, connect: any, server: any
   export const NotFound: any, PlanStale: any, PermissionDenied: any, TensorlaneError: any, ConnectionLost: any, VersionGone: any

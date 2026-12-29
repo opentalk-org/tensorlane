@@ -104,7 +104,8 @@ impl Run {
             }
         }
         let width = view.columns.len();
-        let stored = StoredView { tables: tables.clone(), view, roots, labels: None };
+        let rows = 0..roots[&view.row].0.rows;
+        let stored = StoredView { tables: tables.clone(), view, roots, rows, labels: None };
         let mut pages = Relation::Stored(stored.into()).read((0..width).collect());
         while let Some(page) = futures_util::TryStreamExt::try_next(&mut pages).await? {
             writer.push(page).await?;

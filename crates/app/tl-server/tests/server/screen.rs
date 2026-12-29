@@ -139,3 +139,28 @@ async fn a_tab_that_opens_another_project_forgets_what_it_was_asked() {
     let commands = send(&host, OPERATOR, "poll", &poll).await["commands"].clone();
     assert_eq!((commands.as_array().unwrap().len(), &commands[0]["ask"]["target"]), (1, &json!("new")));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_project_takes_no_room_and_no_address_from_another() {
+    let host = Host::new().await;
+    let access = || may(&[tl_api::Permission::Read, tl_api::Permission::Screen]);
+    let ours = host.token(access()).await;
+    let other = tl_run::StoreId("other".into());
+    let theirs = host.server.registry().create(&other, "x", access()).await.unwrap().1;
+    let say = async |token: &str, client: &str, address: &str| {
+        let request = reqwest::Client::new().post(format!("{}/screen/report", host.address));
+        let body = json!({"client": client, "browser": "", "tabs": []}).to_string();
+        let answer = request.bearer_auth(token).header("host", address).body(body).send().await.unwrap();
+        answer.status().as_u16()
+    };
+    assert_eq!(say(&ours, "mine", "ours.example").await, 200);
+    assert_eq!(say(&theirs, "t0", "evil.example").await, 200);
+    assert_eq!(send(&host, &ours, "tabs", &json!({})).await["host"], "ours.example");
+    assert_eq!(send(&host, &theirs, "tabs", &json!({})).await["host"], "evil.example");
+    assert_eq!(send(&host, OPERATOR, "tabs", &json!({})).await["host"], Value::Null);
+    for client in 1..128 {
+        assert_eq!(say(&theirs, &format!("t{client}"), "evil.example").await, 200);
+    }
+    assert_eq!(say(&theirs, "t128", "evil.example").await, 429);
+    assert_eq!(say(&ours, "another", "ours.example").await, 200);
+}

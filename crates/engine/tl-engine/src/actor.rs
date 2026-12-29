@@ -7,6 +7,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tl_api::Permission;
 use tl_core::{Error, Hash, Map, Result, invalid, raw_hash, runtime};
+use tl_exec::Feed;
 use tl_refs::RefKeys;
 use tl_run::Caller;
 use tl_storage::Storage;
@@ -95,9 +96,12 @@ impl Journal {
         self.calls.push(call);
     }
 
-    /// Whether it ends with the call that made a checkpoint, without a hole.
+    /// Whether it ends with the call that made a checkpoint, without a hole, or starts after that one.
     fn fits(&self, checkpoint: &ActorCheckpoint) -> bool {
-        let last = self.calls.last().is_some_and(|call| call.seq == checkpoint.seq);
+        let last = match self.calls.last() {
+            Some(call) => call.seq == checkpoint.seq,
+            None => self.base.is_some(),
+        };
         last && self.calls.windows(2).all(|pair| pair[0].seq + 1 == pair[1].seq)
     }
 }
@@ -152,7 +156,13 @@ struct Tip {
 }
 
 impl LocalEngine {
-    pub(crate) async fn invoke_actor(&self, caller: &Caller, req: ActorInvoke) -> Result<ActorReply> {
+    /// Call a method. The values of a feed are in no journal, so the next one starts from the state after them.
+    pub(crate) async fn call_actor(
+        &self,
+        caller: &Caller,
+        req: ActorInvoke,
+        feed: Option<Feed>,
+    ) -> Result<ActorReply> {
         access::enter(&self.config().store_id, caller, Permission::Call)?.call(&req.actor)?;
         if req.lifetime.is_empty()
             || req.lifetime.split('/').any(|part| part.is_empty() || part.starts_with('.'))
@@ -195,11 +205,21 @@ impl LocalEngine {
             payload: req.payload.clone(),
             secrets: Arc::new(req.secrets),
         };
-        let outcome = self.services().executor.invoke_actor(turn).await?;
+        let fed = feed.is_some();
+        let executor = &self.services().executor;
+        let outcome = match feed {
+            None => executor.invoke_actor(turn).await?,
+            Some(feed) => executor.feed_actor(turn, feed).await?,
+        };
         let payload = Payload(if confidential { Bytes::new() } else { req.payload.into() });
         let call = Call { epoch: next.epoch, seq: next.seq, method: req.method, payload };
-        journal.push(call, state.as_ref());
+        let before = state;
         let state = Bytes::from(outcome.state);
+        if fed {
+            journal = Journal::new(Some(&state), journal.key);
+        } else {
+            journal.push(call, before.as_ref());
+        }
         let calls = Bytes::from(encode_cbor(&journal)?);
         let mut pack = self.stores().storage().pack(SCOPE);
         next.state_extent = pack.push(state.clone(), raw_hash(&state))?;

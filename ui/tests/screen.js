@@ -10,7 +10,7 @@ import { networkInterfaces, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { locateChromium, until } from './workbench.js'
-import { server } from '../../js/index.js'
+import { server } from '../../sdks/js/index.js'
 
 const binary = resolve(process.env.TL_BIN || 'target/debug/tl')
 const root = mkdtempSync(join(tmpdir(), 'tl-screen-')), orchard = join(root, 'orchard'), meadow = join(root, 'plots/meadow')

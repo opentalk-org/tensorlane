@@ -1,5 +1,6 @@
 //! Moving a branch to a new commit, also while others do the same.
 use tl_core::{Error, Map, Result, raw_hash, runtime};
+use tl_graph::NodeId;
 use tl_mesh::{BatchCommitRequest, BatchCommitResult, Mesh};
 use tl_run::CommitId;
 use tl_storage::Storage;
@@ -45,7 +46,7 @@ fn stores(table: &[OriginId]) -> &[OriginId] {
 }
 
 /// Whether tables that were written under `ours` are the same ones under `theirs`.
-fn continues(theirs: &[OriginId], ours: &[OriginId]) -> bool {
+pub(crate) fn continues(theirs: &[OriginId], ours: &[OriginId]) -> bool {
     stores(theirs).starts_with(stores(ours))
 }
 
@@ -92,6 +93,31 @@ impl LocalEngine {
                 Err(runtime(format!("the commit waits in the inbox of {branch}")))
             }
         }
+    }
+
+    /// Publish what a run made from another version than the branch has. Its plan knew this one state of the
+    /// branch, so a change of any other writer in the meantime is a conflict.
+    pub(crate) async fn publish_seeded(
+        &self,
+        candidate: Candidate,
+        token: Option<CasToken>,
+    ) -> Result<CommitId> {
+        let Candidate { branch, commit, read_set, pulse } = &candidate;
+        let outcome = match (&read_set.expected_head, &commit.parent) {
+            (None, Some(seed)) => {
+                if let Some(pulse) = pulse {
+                    pulse.check()?;
+                }
+                let tables = self.stores().tables();
+                tables.start_branch(branch, token.as_ref(), read_set, commit, seed).await?
+            }
+            _ => self.swap(&candidate, token.as_ref()).await?,
+        };
+        let CommitOutcome::Published(id) = outcome else { return Err(Error::PlanStale) };
+        if self.services().cluster.is_some() {
+            let _later = self.fold(&candidate.branch).await;
+        }
+        Ok(id)
     }
 
     /// Move the branch, unless the run behind the candidate has to stop.
@@ -193,8 +219,9 @@ impl LocalEngine {
         let (base, ours) = (self.meta(base).await?, self.meta(ours).await?);
         let mut nodes = merge(&base.nodes, &ours.nodes, &theirs.nodes);
         attach(commit, &mut nodes);
-        let stored = |id: &&tl_graph::NodeId| commit.tables.keys().any(|target| target.node == **id);
-        let computed = ours.computed.union(&theirs.computed).filter(stored).cloned().collect();
+        let known =
+            |id: &&NodeId| nodes.contains_key(*id) || commit.tables.keys().any(|target| target.node == **id);
+        let computed = ours.computed.union(&theirs.computed).filter(known).cloned().collect();
         Ok(CommitMeta { nodes, computed })
     }
 

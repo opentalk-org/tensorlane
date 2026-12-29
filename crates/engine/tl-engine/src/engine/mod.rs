@@ -2,6 +2,7 @@
 mod door;
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -33,6 +34,7 @@ pub(crate) struct Services {
     pub remotes: Option<Arc<dyn RemoteOpener>>,
     pub refs_opener: Option<Arc<dyn RefsOpener>>,
     pub archive: Option<Arc<dyn RunArchive>>,
+    pub mirrors: Option<PathBuf>,
     pub pricing: Pricing,
     /// Units that run in this process at once.
     pub slots: Arc<Semaphore>,
@@ -87,6 +89,7 @@ pub struct EngineBuilder {
     remotes: Option<Arc<dyn RemoteOpener>>,
     refs_opener: Option<Arc<dyn RefsOpener>>,
     archive: Option<Arc<dyn RunArchive>>,
+    mirrors: Option<PathBuf>,
     pricing: Pricing,
     heartbeat: Duration,
     limits: Limits,
@@ -114,6 +117,12 @@ impl EngineBuilder {
     /// Keep the sources of runs, and compile them again.
     pub fn archive(mut self, archive: Arc<dyn RunArchive>) -> Self {
         self.archive = Some(archive);
+        self
+    }
+
+    /// Keep the sources of fetched versions in this directory, one bare repository for each other store.
+    pub fn mirrors(mut self, dir: PathBuf) -> Self {
+        self.mirrors = Some(dir);
         self
     }
 
@@ -153,6 +162,7 @@ impl EngineBuilder {
             remotes: self.remotes,
             refs_opener: self.refs_opener,
             archive: self.archive,
+            mirrors: self.mirrors,
             pricing: self.pricing,
             slots: Arc::new(Semaphore::new(self.limits.parallelism)),
             actors: Actors::default(),
@@ -182,6 +192,7 @@ impl LocalEngine {
             remotes: None,
             refs_opener: None,
             archive: None,
+            mirrors: None,
             pricing: Pricing::default(),
             heartbeat: HEARTBEAT,
             limits: Limits { parallelism: cores * 2, sql_memory: 512 << 20 },

@@ -1,7 +1,7 @@
 //! What a commit knows about its tables besides their data: who computed them, and from what.
 use serde::{Deserialize, Serialize};
 use tl_core::{Hash, Map, Set};
-use tl_graph::{NodeId, PortId};
+use tl_graph::{NodeId, PortId, Schema};
 
 use crate::handle::TableHandle;
 use crate::proof::CompletionProof;
@@ -97,6 +97,12 @@ pub struct Read {
     /// The row index alone, for a source, whose next version is an edit of this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<TableRoot>,
+    /// All of it, for a grouped or windowed call, which the next run compares with what it reads then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<TableRoot>,
+    /// The columns of `root`, which finds them by their number.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub schema: Schema,
 }
 
 /// How the rows of a result follow from those that its calls got.
@@ -166,7 +172,7 @@ impl NodeState {
     pub fn tables_mut(&mut self) -> impl Iterator<Item = &mut TableRoot> {
         let results = std::iter::once(&mut self.result).chain(self.original.as_deref_mut());
         let origins = self.origin.sources_mut().iter_mut().filter_map(|source| source.index.as_mut());
-        let reads = self.reads.values_mut().filter_map(|read| read.index.as_mut());
+        let reads = self.reads.values_mut().flat_map(|read| read.index.iter_mut().chain(&mut read.root));
         results.flat_map(NodeResult::tables_mut).chain(origins).chain(reads)
     }
 }

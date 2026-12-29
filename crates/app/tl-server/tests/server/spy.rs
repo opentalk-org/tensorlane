@@ -1,8 +1,13 @@
 //! An engine that notes what reached it, and does it.
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use tl_api::{BranchChange, BranchHead, BranchSummary, FailurePage, HistoryEntry, Query, TagChange, TagPage};
+use bytes::Bytes;
+use tl_api::{
+    BranchChange, BranchHead, BranchSummary, FailurePage, HistoryEntry, Inspection, Query, Snapshot,
+    TagChange, TagPage,
+};
 use tl_core::{Map, Result};
 use tl_engine::*;
 use tl_graph::Compilation;
@@ -29,6 +34,7 @@ macro_rules! pass {
 pass! {
     plan(by: &Caller, code: &Compilation, branch: &str, targets: &[TargetKey], cache: Option<&str>) -> PlanOutcome;
     run(run: RunSubmission, code: &Compilation) -> RunOutcome;
+    run_with(run: RunSubmission, options: RunOptions, code: &Compilation) -> RunOutcome;
     retry(retry: RetryRequest, code: &Compilation) -> RunOutcome;
     ran(by: &Caller, branch: &str, git: &GitRun, commit: Option<&str>) -> bool;
     cancel(by: &Caller, run: &str) -> bool;
@@ -45,8 +51,12 @@ pass! {
     gc_stamp(by: &Caller) -> u64;
     leftovers(by: &Caller, branch: &str, policy: &GcPolicy) -> Vec<GcCandidate>;
     edit(by: &Caller, branch: &str, source: &EditSource, ops: &[EditOp]) -> CommitId;
+    inspect(by: &Caller, branch: &str, query: &Query, read: &Inspection) -> (Snapshot, BatchStream);
+    put_blob(by: &Caller, data: Bytes, ttl_s: u64) -> [u8; 52];
+    read_blob(by: &Caller, reference: &str, descriptor: &[u8; 52], range: Option<Range<u64>>) -> ByteStream;
     sql(by: &Caller, reference: &str, query: &Query) -> BatchStream;
     invoke_actor(by: &Caller, call: ActorInvoke) -> ActorReply;
+    feed_actor(by: &Caller, call: ActorInvoke, feed: Feed) -> ActorReply;
     share(by: &Caller, share: ShareRequest) -> ShareSpec;
     revoke_share(by: &Caller, share: &str) -> bool;
     pin(by: &Caller, reference: &str, table: Option<&str>) -> (String, PinRef);
@@ -58,6 +68,7 @@ pass! {
     fetch(by: &Caller, transfer: TransferRequest) -> TransferOutcome;
     pull(by: &Caller, transfer: TransferRequest) -> TransferOutcome;
     push(by: &Caller, transfer: TransferRequest) -> TransferOutcome;
+    withdraw(by: &Caller, branch: &str, table: &str, dry_run: bool, policy: &GcPolicy) -> Withdrawn;
     gc(by: &Caller, mode: GcMode, dry_run: bool, policy: &GcPolicy) -> GcReport;
     migrate_refs(by: &Caller, target: RefsBackend) -> MigrateRefsResult;
     handle_peer_crash(peer: &str) -> Vec<WorkUnit>;

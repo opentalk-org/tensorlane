@@ -20,6 +20,7 @@ use tl_types::OriginId;
 
 use crate::access;
 use crate::engine::LocalEngine;
+use crate::plan::REMOTE;
 
 /// Reads that go on at once.
 const PARALLEL: usize = 8;
@@ -55,7 +56,9 @@ impl LocalEngine {
         change: &BranchChange,
     ) -> Result<Option<CommitId>> {
         let access = access::enter(&self.config().store_id, caller, Permission::Branches)?;
-        access.writes(branch)?;
+        // What was fetched can only be dropped.
+        let fetched = branch.strip_prefix(REMOTE).filter(|_| matches!(change, BranchChange::Delete));
+        access.writes(fetched.unwrap_or(branch))?.branch(branch)?;
         let to = match change {
             BranchChange::Delete => None,
             BranchChange::Reset(to) | BranchChange::FastForward(to) => {
@@ -103,7 +106,8 @@ impl LocalEngine {
     }
 }
 
-fn forbid(branch: &str, rules: &HeadRef) -> Result<()> {
+/// Refuse to drop versions of a protected branch.
+pub(crate) fn forbid(branch: &str, rules: &HeadRef) -> Result<()> {
     if rules.protected {
         return Err(Error::PermissionDenied(format!("branch {branch} is protected")));
     }

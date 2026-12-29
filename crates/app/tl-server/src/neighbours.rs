@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use async_trait::async_trait;
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
-use hyper::header::{ACCEPT, AUTHORIZATION, CONNECTION, CONTENT_TYPE, HOST, TRANSFER_ENCODING};
+use hyper::header::{ACCEPT, AUTHORIZATION, CONNECTION, CONTENT_TYPE, HOST, RANGE, TRANSFER_ENCODING};
 use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use tl_api::{Access, Permission};
@@ -160,7 +160,7 @@ pub(crate) async fn forward(
     let path = format!("/v1/{}/{route}", encode(&owner.project));
     let mut onward = Request::builder().method(parts.method).uri(path).header(HOST, "localhost");
     onward = onward.header(AUTHORIZATION, format!("Bearer {}", owner.token));
-    for name in [ACCEPT, CONTENT_TYPE, "idempotency-key".parse().map_err(runtime)?] {
+    for name in [ACCEPT, CONTENT_TYPE, RANGE, "idempotency-key".parse().map_err(runtime)?] {
         if let Some(value) = parts.headers.get(&name) {
             onward = onward.header(name, value);
         }
@@ -183,8 +183,8 @@ pub(crate) fn slots(projects: Vec<Project>, listed: Vec<Listed>) -> Result<Map<S
     let (mut named, mut stores) = (Map::new(), Set::new());
     for slot in open.chain(listed.into_iter().map(|listed| Slot::Listed(Arc::new(listed)))) {
         let name = slot.name().to_owned();
-        // The list of projects has this route.
-        if name.is_empty() || name == "projects" {
+        // The list of projects has one of these routes, and clients resolve the others to something else.
+        if name.is_empty() || matches!(name.as_str(), "projects" | "." | "..") {
             return Err(invalid(format!("{name:?} cannot name a project")));
         }
         if !stores.insert(slot.store().clone()) {

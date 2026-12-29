@@ -5,8 +5,8 @@ use std::sync::Arc;
 use arrow_array::RecordBatch;
 use async_trait::async_trait;
 use tl_core::{Map, Result, invalid};
-use tl_exec::{AssignedUnit, BucketKey, CheckpointRef, Earlier, UnitRef};
-use tl_graph::{CallSpec, InvocationScope, NodeId, OpKind, OpNode, PersistMode, Schema};
+use tl_exec::{AssignedUnit, BucketKey, CheckpointRef, UnitRef};
+use tl_graph::{CallSpec, InvocationScope, NodeId, OpKind, OpNode, PersistMode, PortId, Schema};
 use tl_sql::RowProvenance;
 use tl_types::{
     BlobKey, CasToken, Extent, OriginId, RowFilter, StageId, StageWork, TableRoot, TargetKey, WorkKind,
@@ -86,6 +86,21 @@ impl InputTable {
     }
 }
 
+/// What a grouped stage replaces, and the versions of its inputs that this was computed from. The caller has to
+/// know that all inputs whose rows are not grouped are still the same.
+#[derive(Clone, Debug)]
+pub struct EarlierResult {
+    pub inputs: Map<TargetKey, InputTable>,
+    pub ports: Map<PortId, EarlierTable>,
+}
+
+#[derive(Clone, Debug)]
+pub struct EarlierTable {
+    pub rows: InputTable,
+    /// A single column with the number of rows of each group, unless each has one.
+    pub counts: Option<InputTable>,
+}
+
 /// Send the output to other peers by key. Every peer has at most one producing unit per stage.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShuffleOutput {
@@ -129,7 +144,7 @@ pub struct StageSpec {
     pub delivery: Map<String, Vec<u32>>,
     pub shuffle: Option<ShuffleOutput>,
     /// The earlier result of a grouped stage, of which unchanged groups are kept.
-    pub earlier: Option<Earlier>,
+    pub earlier: Option<EarlierResult>,
     /// Gets what the worker processes of the stage write to stdout and stderr.
     pub logs: UnitLogs,
     /// What earlier runs left of the only call of the unit, which has to repeat it. Gets its own if it fails.

@@ -109,7 +109,7 @@ impl Tables for TableStore {
         read_set: &ReadSet,
         commit: &Commit,
     ) -> Result<CommitOutcome> {
-        self.publish(branch, expected, read_set, commit).await
+        self.publish(branch, expected, read_set, commit, None).await
     }
 
     async fn scan(&self, req: ScanRequest) -> Result<BatchStream> {
@@ -149,7 +149,7 @@ impl Tables for TableStore {
     }
 
     async fn transfer_objects(&self, src: OriginId, dst: OriginId, commit_id: &str) -> Result<u64> {
-        self.transfer(src, dst, commit_id).await
+        self.transfer_vetted(src, dst, commit_id, &|_| Ok(())).await
     }
 
     async fn gc(&self, mode: GcMode, dry_run: bool, policy: &GcPolicy) -> Result<GcReport> {

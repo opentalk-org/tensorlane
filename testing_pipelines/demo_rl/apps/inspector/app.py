@@ -13,8 +13,8 @@ from pathlib import Path
 import sys
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
-if str(REPO_ROOT / "py") not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT / "py"))
+if str(REPO_ROOT / "sdks/python") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "sdks/python"))
 
 import tensorlane as tl
 

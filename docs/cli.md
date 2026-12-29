@@ -8,7 +8,7 @@ From the Tensorlane checkout on Linux, put the launcher on your path and prepare
 cargo build --locked -p tl
 export PATH="$PWD/target/debug:$PATH"
 worker="$(mktemp -d)/env"
-UV_PROJECT_ENVIRONMENT="$worker" uv sync --locked --project py --no-dev --extra worker --no-editable
+UV_PROJECT_ENVIRONMENT="$worker" uv sync --locked --project sdks/python --no-dev --extra worker --no-editable
 export TL_WORKER_PYTHON="$worker/bin/python"
 ```
 
@@ -177,7 +177,7 @@ Protect valuable results with `tl pin pipeline.tlane:samples --ref main`. Inspec
 
 ### SDK
 
-Open a project or table with [`tl.open`](../py/tensorlane/__init__.py). Use `iter_sql` to stream large results. Edit only external tables. Read `_id` before updating a row and supply every declared field. For blobs supply bytes or a `pathlib.Path`. Hosted edits require an authorized owner, an unprotected branch and a trusted node.
+Open a project or table with [`tl.open`](../sdks/python/tensorlane/__init__.py). Use `iter_sql` to stream large results. Edit only external tables. Read `_id` before updating a row and supply every declared field. For blobs supply bytes or a `pathlib.Path`. Hosted edits require an authorized owner, an unprotected branch and a trusted node.
 
 Actor methods return futures in submission order. Awaiting a reply with a timeout leaves the call active. See [actors](language.md#reusable-subgraphs-ops-and-actors).
 

@@ -1,12 +1,13 @@
 //! Collection, pins, comparisons, secrets and tokens.
 use tl_api::{Change, Gc, Maintenance, Reply, Secrets, Tokens};
-use tl_core::{Error, Result, invalid};
+use tl_core::{Error, Result, invalid, runtime};
 use tl_engine::{PinKind, PinRef, TableDiff};
 use tl_run::{Caller, GcPolicy};
 use tl_types::GcMode;
 
-use super::{Task, unavailable};
+use super::Task;
 use crate::http::{Answer, complete, lines};
+use crate::server::Server;
 use crate::source::Project;
 
 fn change(change: Change) -> Reply {
@@ -49,20 +50,44 @@ async fn diff(project: &Project, caller: &Caller, range: &str) -> Result<Vec<Rep
     Ok(tables.map(output).collect())
 }
 
-async fn collect(project: &Project, caller: &Caller, gc: Gc) -> Result<Vec<Reply>> {
-    if gc.drop.is_some() {
-        return Err(unavailable("withdrawing one table"));
-    }
+fn policy(text: &str) -> Result<GcPolicy> {
+    serde_json::from_str(text).map_err(|error| invalid(format!("policy: {error}")))
+}
+
+/// One collection of a project at a time runs here, so that none of them changes what another one has checked.
+async fn collect(server: &Server, project: &Project, caller: &Caller, gc: Gc) -> Result<Vec<Reply>> {
     if gc.policy.is_some() && !gc.dry_run {
         return Err(invalid("only a dry run takes another policy"));
     }
-    let own = gc.policy.as_deref().map(serde_json::from_str::<GcPolicy>).transpose();
-    let own = own.map_err(|error| invalid(format!("policy: {error}")))?;
+    let own = gc.policy.as_deref().map(policy).transpose()?;
+    let policy = match own {
+        Some(own) => own,
+        None => project.retention.policy().await?,
+    };
+    let policy = &policy;
+    let turn = server.collections.get(&project.name).ok_or_else(|| runtime("a project without a turn"))?;
+    let _turn = turn.lock().await;
+    // The engine takes no stamp. This is the last thing before it starts, but a branch, tag or pin that changes
+    // right after it, or on another replica, goes unnoticed. The engine itself never deletes what those need.
     let state = project.engine.gc_stamp(caller).await?;
     if gc.stamp.is_some_and(|seen| seen != state) {
         return Err(Error::PlanStale);
     }
-    let policy = own.as_ref().unwrap_or(&project.retention);
+    if let Some(table) = gc.drop {
+        let left = project.engine.withdraw(caller, &gc.branch, &table, gc.dry_run, policy).await?.candidate;
+        return Ok(vec![change(Change::Collection {
+            dry_run: gc.dry_run,
+            target: Some(table),
+            protected: left.protected,
+            retired_bytes: if gc.dry_run { 0 } else { left.bytes },
+            expired_failures: 0,
+            reclaimable_bytes: left.bytes,
+            deleted_bytes: 0,
+            selected: 1,
+            selected_bytes: left.bytes,
+            stamp: state,
+        })]);
+    }
     let done = project.engine.gc(caller, GcMode::Manual, gc.dry_run, policy).await?;
     let bytes = |when: bool| if when { done.deleted_bytes } else { 0 };
     let mut changes = vec![change(Change::Collection {
@@ -88,13 +113,23 @@ impl Task {
     pub(super) async fn maintain(&self, caller: Caller, work: Maintenance) -> Result<Answer> {
         let (project, by) = (self.entry.project.clone(), caller.clone());
         match work {
-            Maintenance::Policy(None) => Answer::one(change(Change::Policy(project.retention.clone()))),
-            // The host configures it, for all replicas.
-            Maintenance::Policy(Some(_)) => Err(unavailable("another policy")),
+            Maintenance::Policy(None) => {
+                Answer::one(change(Change::Policy(project.retention.policy().await?)))
+            }
+            Maintenance::Policy(Some(text)) => {
+                let policy = policy(&text)?;
+                policy.validate()?;
+                let work = async move {
+                    project.retention.change(&policy).await?;
+                    lines(&[change(Change::Policy(policy))])
+                };
+                self.change(&by, work).await
+            }
             Maintenance::Diff { range } => Answer::many(diff(&project, &caller, &range).await?),
             Maintenance::Pins => Answer::many(project.engine.pins(&caller).await?.into_iter().map(pinned)),
             Maintenance::Gc(gc) => {
-                let work = async move { lines(&collect(&project, &caller, gc).await?) };
+                let server = self.server.clone();
+                let work = async move { lines(&collect(&server, &project, &caller, gc).await?) };
                 self.change(&by, work).await
             }
             Maintenance::Pin { target, reference } => {

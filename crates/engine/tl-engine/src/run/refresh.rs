@@ -171,10 +171,15 @@ pub(crate) fn can_overlay(op: &OpNode, choice: &[usize]) -> bool {
     aligned(op) && op.outputs.len() == 1 && op.outputs.values().all(plain) && !choice.contains(&RESTORE)
 }
 
-/// The result before the first active REFRESH. Tables with an overlay still hold it.
+/// The result before the first active REFRESH. Tables with an overlay still hold it. One that an edit has outdated
+/// has no rows anywhere, and only says that there was a REFRESH.
 pub(crate) fn original(tables: &TableStore, node: &NodeState) -> Result<NodeResult> {
-    let mut result = node.original.as_deref().unwrap_or(&node.result).clone();
-    for (port, table) in node.result.tables.iter().filter(|_| node.original.is_some()) {
+    let Some(before) = node.original.as_deref() else { return Ok(node.result.clone()) };
+    let mut result = before.clone();
+    if before.proof.dependencies != node.result.proof.dependencies {
+        return Ok(result);
+    }
+    for (port, table) in &node.result.tables {
         if !result.tables.contains_key(port) {
             result.tables.insert(port.clone(), tables.rollback_overlay(table)?);
         }

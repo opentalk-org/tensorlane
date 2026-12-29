@@ -47,6 +47,7 @@ fn an_editor_reads_a_project_over_one_process() {
     let sql = "SELECT _pos, _id, * FROM \"a.tlane:b\" ORDER BY _pos LIMIT 251";
     let read = json!({"commit": commit, "live": false, "block": 0});
     let trace = json!({"commit": commit, "live": false, "block": 0, "trace": true});
+    let traced = json!({"commit": commit, "live": false, "block": 0, "position": 1, "trace": true});
     let answers = editor(
         &desk,
         &[
@@ -63,6 +64,7 @@ fn an_editor_reads_a_project_over_one_process() {
             json!({"method": "inspect", "statement": sql, "read": trace}),
             json!({"method": "source", "run": run, "file": "tl.toml"}),
             json!({"method": "status", "run": "nothing"}),
+            json!({"method": "inspect", "statement": sql, "read": traced}),
         ],
     );
     let of = |at: usize| {
@@ -90,6 +92,14 @@ fn an_editor_reads_a_project_over_one_process() {
     assert_eq!(page["rows"].as_array().unwrap().iter().map(|row| &row["value"]).collect::<Vec<_>>(), [3, 5]);
     assert_eq!(page["columns"][0]["name"], "_pos");
     assert!(table["columns"]["value"]["display_type"].as_str().unwrap().starts_with("int"), "{table}");
+
+    let lineage = &of(13)["snapshot"]["lineage"];
+    assert_eq!(
+        (&lineage[0]["table"], &lineage[0]["position"]),
+        (&json!("a.tlane:a"), &json!(1)),
+        "{lineage}"
+    );
+    assert_eq!((&lineage[1]["table"], &lineage[1]["id"].is_string()), (&json!("a.tlane:numbers"), &true));
 
     for refused in [10, 11, 12] {
         assert!(answers[refused]["error"].is_string(), "{refused}");

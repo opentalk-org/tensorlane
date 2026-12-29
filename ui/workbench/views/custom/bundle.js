@@ -1,4 +1,4 @@
-// The SDK (js/) as one classic script. A view has an opaque origin and can
+// The SDK (sdks/js/) as one classic script. A view has an opaque origin and can
 // import nothing, and its next script expects `tl` at once.
 const MODULES = ['errors', 'values', 'wire', 'watch', 'actor', 'runs', 'data', 'index']
 let sources = null

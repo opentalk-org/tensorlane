@@ -2,6 +2,7 @@
 pub(crate) mod diff;
 pub(crate) mod entry;
 pub(crate) mod rows;
+pub(crate) mod spans;
 pub(crate) mod visible;
 
 use std::ops::Range;

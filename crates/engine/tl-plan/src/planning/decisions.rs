@@ -164,14 +164,11 @@ impl<'a> Facts<'a> {
         }
         let refresh = !matches!(step.mask, MaskSpec::None);
         // Without earlier overrides a whole refresh never reads the view.
-        if refresh
-            && (conditional || overrides)
-            && !blocked
-            && !step.pending
-            && step.reuse.is_none_or(|p| p.dependencies != step.snapshot)
-        {
-            // No starting view for these inputs: every parent executes, so
-            // the selection adds nothing (see versions::rebase).
+        let outdated = undone.is_some() && current.is_none() && !blocked;
+        let unseen = (conditional || overrides) && step.reuse.is_none_or(|p| p.dependencies != step.snapshot);
+        if refresh && !blocked && !step.pending && (outdated || unseen) {
+            // No starting view for these inputs, or none to go back to: every
+            // parent executes, so the selection adds nothing (see versions::rebase).
             step.mask = MaskSpec::None;
             step.reuse = None;
         }
@@ -208,7 +205,6 @@ impl<'a> Facts<'a> {
         if step.whole_refresh && !versions::undone_by_rows(node) {
             step.replaces = old.and_then(|o| o.execution.as_ref());
         }
-        let outdated = undone.is_some() && current.is_none() && !blocked;
         step.forced = volatile || failed || refresh || outdated;
         step.seal = proof.filter(|c| {
             !step.forced

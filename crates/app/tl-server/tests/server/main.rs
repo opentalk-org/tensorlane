@@ -4,18 +4,23 @@ mod actors;
 mod app;
 mod assets;
 mod client;
+mod files;
 mod host;
 mod join;
 mod least;
 mod neighbours;
+mod project;
 mod proxy;
 #[allow(dead_code, reason = "the tests of the engine use the rest")]
 #[path = "../../../../engine/tl-engine/tests/support/rig.rs"]
 mod rig;
 mod runs;
+mod scopes;
 mod screen;
 mod secrets;
+mod shelf;
 mod spy;
+mod watch;
 #[allow(dead_code, reason = "the tests of the engine use the rest")]
 #[path = "../../../../engine/tl-engine/tests/support/worker.rs"]
 mod worker;

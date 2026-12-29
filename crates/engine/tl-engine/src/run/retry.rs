@@ -8,7 +8,7 @@ use tl_run::GitRun;
 use tl_tables::{Tables, decode_cbor};
 use tl_types::{Emitted, FailedRunRecord, Gaps, NodeState, RowOrigin};
 
-use super::{Request, Run};
+use super::{REPLACES, Request, Run};
 use crate::engine::LocalEngine;
 use crate::plan::{Prepared, Retry, label};
 use crate::publish::same_stores;
@@ -144,6 +144,10 @@ impl LocalEngine {
         }
         let gone = || invalid("the failed run did not leave a description of itself");
         let job = self.job_record(&commit).await?.ok_or_else(gone)?;
+        let replaces = job.options.contains_key(REPLACES);
+        if replaces {
+            access::enter(&self.config().store_id, &req.caller, Permission::Branches)?;
+        }
         let mut options = Map::from([("only_errors".to_owned(), req.only_errors.to_string())]);
         options.extend(req.filter.clone().map(|filter| ("filter".to_owned(), filter)));
         let request = Request {
@@ -152,6 +156,9 @@ impl LocalEngine {
             secrets: req.secrets,
             targets: job.targets,
             git: GitRun { run_id: req.new_run.unwrap_or_default(), ..commit.git },
+            // Whoever started the failed run was allowed to read this version.
+            from: job.options.get("from").cloned(),
+            replaces,
             cache: job.options.get("cache").cloned(),
             expected: None,
             detach: false,

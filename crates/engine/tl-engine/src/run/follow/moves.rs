@@ -8,6 +8,7 @@ use tl_graph::{OpKind, OpNode, PersistMode, PortId, is_actor_slot};
 use tl_tables::RowIndex;
 use tl_types::{NodeResult, Read, RowFilter, RowOrigin, RowSource, TargetKey};
 
+use super::groups;
 use crate::plan::key;
 use crate::run::Run;
 use crate::run::merge::{Step, aligned};
@@ -180,13 +181,23 @@ impl Run {
 
     /// What the calls of an operation read, for the next run that has to decide which of them to repeat.
     pub(crate) fn reads(&self, op: &OpNode) -> Map<TargetKey, Read> {
-        if driver(op).is_none() || op.selection_slot().is_none() {
+        let (by_row, by_group) = (driver(op).is_some() && op.selection_slot().is_some(), op.keeps_scopes());
+        if !by_row && !by_group {
             return Map::new();
         }
+        let given = &self.prepared.given;
         let read = |target: TargetKey| {
-            let index = self.prepared.given.sources.get(&target.node);
-            let index = index.and_then(|_| self.prepared.given.rows.get(&target.node)?.index.clone());
-            Some((target.clone(), Read { table: self.handle(&target)?.clone(), index }))
+            let index = given.sources.get(&target.node).filter(|_| by_row);
+            let index = index.and_then(|_| given.rows.get(&target.node)?.index.clone());
+            // Another store may give up its table, and nobody keeps a temporary one.
+            let own = by_group && !given.pinned.contains_key(&target.node);
+            // What is too large to be compared would only keep the collector from it.
+            let read = self.table(&target);
+            let read =
+                read.filter(|read| own && read.persist.durable() && read.root.rows <= groups::MAX_ROWS);
+            let (root, schema) = read.map(|read| (read.root, read.schema)).unzip();
+            let (table, schema) = (self.handle(&target)?.clone(), schema.unwrap_or_default());
+            Some((target.clone(), Read { table, index, root, schema }))
         };
         crate::run::units::sources(op).into_iter().filter_map(read).collect()
     }

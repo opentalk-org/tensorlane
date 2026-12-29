@@ -1,23 +1,35 @@
 //! Edits of the rows of a source.
-use arrow_schema::SchemaRef;
+use std::sync::Arc;
+
+use arrow_array::{RecordBatch, UInt64Array};
+use arrow_schema::{DataType, Field, Schema as ArrowSchema, SchemaRef};
 use bytes::Bytes;
 use serde_json::Value;
 use tl_api::{EditAction, EditRequest, Permission, Reply, Source};
 use tl_columns::{decode_json_batch, decode_literal};
-use tl_core::{Error, Map, Result, invalid};
-use tl_engine::{EditOp, EditSource};
+use tl_core::{Map, Result, invalid, runtime};
+use tl_engine::{EditOp, EditSource, with_files};
 use tl_graph::Schema;
 use tl_run::{Caller, Scope};
 
-use super::{Task, unavailable};
+use super::Task;
 use crate::http::{Answer, complete};
 
 /// Rows that are decoded together.
 const PAGE: usize = 1024;
 
-/// The types that Arrow has for a declared schema.
+/// The types that Arrow has for a declared schema. Only a column that says so can name a stored file.
 fn arrow(schema: &Schema) -> Result<SchemaRef> {
-    Ok(decode_literal(schema, &[])?.schema())
+    let types = decode_literal(schema, &[])?.schema();
+    let tagged = types.fields().iter().zip(schema).map(|(field, declared)| {
+        let mut field = Field::clone(field);
+        if declared.ty.contains_blob() {
+            let ty = serde_json::to_string(&declared.ty).map_err(runtime)?;
+            field.metadata_mut().insert("tensorlane.type".into(), ty);
+        }
+        Ok(field)
+    });
+    Ok(Arc::new(ArrowSchema::new(tagged.collect::<Result<Vec<_>>>()?)))
 }
 
 /// The only column that names a row, as edits by key need it.
@@ -60,28 +72,41 @@ fn keys(rows: &[u8], column: &str) -> Result<Vec<String>> {
     lines.enumerate().map(key).collect()
 }
 
+/// Decode rows page by page. The engine checks the files that they name.
+fn decoded(types: &SchemaRef, rows: &[u8]) -> Result<Vec<RecordBatch>> {
+    let page = |page| {
+        let (batch, files) = decode_json_batch(types.clone(), page)?;
+        if files.is_empty() { Ok(vec![batch]) } else { with_files(&batch, &files) }
+    };
+    Ok(pages(rows).into_iter().map(page).collect::<Result<Vec<_>>>()?.concat())
+}
+
+/// The same types and before them the ID of the row.
+fn with_id(types: &SchemaRef) -> SchemaRef {
+    let id = Arc::new(Field::new("_id", DataType::UInt64, false));
+    let fields: Vec<_> = std::iter::once(id).chain(types.fields().iter().cloned()).collect();
+    Arc::new(ArrowSchema::new_with_metadata(fields, types.metadata().clone()))
+}
+
+/// Take the IDs out of rows that `with_id` decoded.
+fn split_ids(mut batch: RecordBatch) -> Result<(Vec<u64>, RecordBatch)> {
+    let ids = batch.remove_column(0);
+    let ids = ids.as_any().downcast_ref::<UInt64Array>().ok_or_else(|| runtime("row IDs of another type"))?;
+    Ok((ids.values().to_vec(), batch))
+}
+
 /// What an edit does, and how many rows it names.
 fn decode(schema: &Schema, action: EditAction, rows: &[u8]) -> Result<(Vec<EditOp>, u64)> {
-    let batches = || {
-        let types = arrow(schema)?;
-        let page = |page: &[u8]| {
-            let (batch, files) = decode_json_batch(types.clone(), page)?;
-            if !files.is_empty() {
-                return Err(unavailable("an edit that refers to stored files"));
-            }
-            Ok(batch)
-        };
-        let batches = pages(rows).into_iter().map(page).collect::<Result<Vec<_>>>()?;
-        let count = batches.iter().map(|batch| batch.num_rows() as u64).sum();
-        Ok::<_, Error>((batches, count))
-    };
+    let count = |batches: &[RecordBatch]| batches.iter().map(|batch| batch.num_rows() as u64).sum();
     match action {
         EditAction::Append => {
-            let (batches, count) = batches()?;
+            let batches = decoded(&arrow(schema)?, rows)?;
+            let count = count(&batches);
             Ok((batches.into_iter().map(EditOp::Append).collect(), count))
         }
         EditAction::Upsert => {
-            let (key_col, (batches, count)) = (key(schema)?, batches()?);
+            let (key_col, batches) = (key(schema)?, decoded(&arrow(schema)?, rows)?);
+            let count = count(&batches);
             let upsert = |batch| EditOp::Upsert { key_col: key_col.clone(), batch };
             Ok((batches.into_iter().map(upsert).collect(), count))
         }
@@ -91,7 +116,18 @@ fn decode(schema: &Schema, action: EditAction, rows: &[u8]) -> Result<(Vec<EditO
             let count = keys.len() as u64;
             Ok((vec![EditOp::DeleteKeys { key_col, keys }], count))
         }
-        EditAction::UpsertId | EditAction::DeleteId => Err(unavailable("an edit by row ID")),
+        EditAction::UpsertId => {
+            let batches = decoded(&with_id(&arrow(schema)?), rows)?;
+            let count = count(&batches);
+            let upsert = |batch| split_ids(batch).map(|(rows, batch)| EditOp::UpsertId { rows, batch });
+            Ok((batches.into_iter().map(upsert).collect::<Result<_>>()?, count))
+        }
+        EditAction::DeleteId => {
+            let batches = decoded(&with_id(&Arc::new(ArrowSchema::empty())), rows)?;
+            let count = count(&batches);
+            let ids = batches.into_iter().map(|batch| Ok(split_ids(batch)?.0));
+            Ok((vec![EditOp::DeleteId { rows: ids.collect::<Result<Vec<_>>>()?.concat() }], count))
+        }
     }
 }
 
@@ -104,9 +140,14 @@ impl Task {
     ) -> Result<Answer> {
         let project = self.entry.project.clone();
         let branch = edit.branch.or(edit.local_branch).unwrap_or_else(|| project.branch.clone());
+        caller.scope.branch(&branch)?;
+        self.check_source(&caller, &edit.source).await?;
         let frozen = project.sources.freeze(&branch, &edit.source, &Map::new()).await?;
         let source = EditSource::find(&frozen.compilation.names, &format!("{}:{}", edit.path, edit.name))?;
-        let (ops, count) = decode(&source.schema, edit.action, &rows)?;
+        let (schema, action) = (source.schema.clone(), edit.action);
+        // Many rows take a while, and other requests need this thread.
+        let decoding = tokio::task::spawn_blocking(move || decode(&schema, action, &rows));
+        let (ops, count) = decoding.await.map_err(runtime)??;
         // The engine checks the edit against these, whatever else the token may read.
         let editable = self.entry.access.allow.get(&Permission::Edit).cloned();
         let scope = Scope {
@@ -122,14 +163,14 @@ impl Task {
 
 #[cfg(test)]
 mod tests {
-    use tl_graph::{Field, TypeSpec};
+    use tl_graph::TypeSpec;
 
     use super::*;
 
     fn schema() -> Schema {
         vec![
-            Field { key: true, ..Field::new("id", TypeSpec::Int) },
-            Field::new("name", TypeSpec::Nullable(Box::new(TypeSpec::Str))),
+            tl_graph::Field { key: true, ..tl_graph::Field::new("id", TypeSpec::Int) },
+            tl_graph::Field::new("name", TypeSpec::Nullable(Box::new(TypeSpec::Str))),
         ]
     }
 
@@ -149,10 +190,38 @@ mod tests {
             (EditAction::Delete, "{\"id\":1,\"name\":\"a\"}"),
             (EditAction::Append, "{\"id\":1}"),
             (EditAction::Append, "{\"id\":\"x\",\"name\":null}"),
-            (EditAction::UpsertId, ""),
+            (EditAction::UpsertId, "{\"id\":1,\"name\":null}"),
+            (EditAction::DeleteId, "{\"_id\":1,\"id\":1}"),
+            (EditAction::DeleteId, "{\"_id\":-1}"),
         ] {
             assert!(decode(&schema(), action, bad.as_bytes()).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn rows_are_named_by_their_id() {
+        let most = u64::MAX;
+        let rows =
+            format!("{{\"_id\":\"{most}\",\"id\":1,\"name\":\"a\"}}\n{{\"name\":null,\"id\":2,\"_id\":7}}\n");
+        let (ops, count) = decode(&schema(), EditAction::UpsertId, rows.as_bytes()).unwrap();
+        let [EditOp::UpsertId { rows, batch }] = &ops[..] else { panic!("{ops:?}") };
+        assert_eq!((&rows[..], batch.schema(), count), (&[most, 7][..], arrow(&schema()).unwrap(), 2));
+        let (ops, count) = decode(&schema(), EditAction::DeleteId, b"{\"_id\":3}\n{\"_id\":4}").unwrap();
+        assert!(matches!(&ops[..], [EditOp::DeleteId { rows }] if rows == &[3, 4]));
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn a_row_names_a_stored_file() {
+        let blob = TypeSpec::Nullable(Box::new(TypeSpec::Blob));
+        let schema = vec![tl_graph::Field::new("sound", blob)];
+        let file = [3; 52];
+        let rows = format!("{{\"sound\":null}}\n{{\"sound\":{{\"file\":\"{}\"}}}}\n", "03".repeat(52));
+        let (ops, count) = decode(&schema, EditAction::Append, rows.as_bytes()).unwrap();
+        let [EditOp::Append(inline), EditOp::Append(stored)] = &ops[..] else { panic!("{ops:?}") };
+        assert_eq!((inline.num_rows(), stored.num_rows(), count), (1, 1, 2));
+        let stored = stored.column(0).as_any().downcast_ref::<arrow_array::FixedSizeBinaryArray>().unwrap();
+        assert_eq!(stored.value(0), file);
     }
 
     #[test]

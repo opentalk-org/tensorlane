@@ -94,7 +94,12 @@ async fn commits_continue_the_head_they_were_read_at() {
     let orphan = Commit { parent: Some(first.clone()), ..commit([], "run-2") };
     let new = ReadSet { branch: "new".into(), ..ReadSet::default() };
     assert!(store.commit_cas("new", None, &new, &orphan).await.is_err());
-    assert_eq!(store.resolve_head("main").await.unwrap().0, Some(first));
+    assert_eq!(store.resolve_head("main").await.unwrap().0, Some(first.clone()));
+    // Whoever starts a branch from a version says so.
+    assert!(store.start_branch("new", None, &new, &orphan, &"0".repeat(64)).await.is_err());
+    let started = store.start_branch("new", None, &new, &orphan, &first).await.unwrap();
+    let CommitOutcome::Published(id) = started else { panic!("{started:?}") };
+    assert_eq!(store.resolve_head("new").await.unwrap().0, Some(id));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -156,4 +161,21 @@ async fn a_node_reads_no_commit_that_it_knows() {
         store.read_commit(0, &id).await.unwrap().unwrap();
         assert_eq!(objects.take().gets, gets);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_over_replaces_exactly_the_head_it_knew() {
+    let Fixture { objects, store, .. } = &fixture(0);
+    let seed = publish(store, objects, "main", commit([], "seed")).await;
+    publish(store, objects, "try", commit([], "old")).await;
+    let known = store.resolve_head("try").await.unwrap().1.token;
+    let newer = publish(store, objects, "try", commit([], "newer")).await;
+    let read_set = ReadSet { branch: "try".into(), ..ReadSet::default() };
+    let next = Commit { parent: Some(seed.clone()), ..commit([], "next") };
+    let late = store.start_branch("try", known.as_ref(), &read_set, &next, &seed).await.unwrap();
+    assert_eq!(late, CommitOutcome::Conflict { current_head: Some(newer) });
+    let known = store.resolve_head("try").await.unwrap().1.token;
+    let done = store.start_branch("try", known.as_ref(), &read_set, &next, &seed).await.unwrap();
+    let CommitOutcome::Published(id) = done else { panic!("{done:?}") };
+    assert_eq!(store.resolve_head("try").await.unwrap().0, Some(id));
 }

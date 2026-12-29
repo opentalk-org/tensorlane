@@ -19,7 +19,7 @@ python3 editors/tests/protocol.py target/debug/tl
 npm test --prefix editors/vscode
 node ui/tests/grammar.js
 node ui/tests/actions.js
-TL_BIN="$PWD/target/debug/tl" py/.venv/bin/python -m pytest -q py/tests/test_sdk.py
+TL_BIN="$PWD/target/debug/tl" sdks/python/.venv/bin/python -m pytest -q sdks/python/tests/test_sdk.py
 TL_SPEED_OUT=target/speed/candidate.jsonl uv run --python 3.13 --script benches/speed/reference.py -q
 ```
 

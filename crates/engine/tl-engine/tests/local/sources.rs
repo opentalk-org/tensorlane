@@ -4,10 +4,11 @@ use std::process::Command;
 use std::sync::Arc;
 
 use tl_engine::{Engine, GitArchive, RunArchive, RunSubmission};
+use tl_objects::Payload;
 use tl_refs::RefKeys;
 use tl_repo::{Capture, GitRepository, Repository, RunHistory};
 use tl_run::{GitRevision, GitRun};
-use tl_tables::{GitRef, decode_cbor, git_pack_keys};
+use tl_tables::{GitRef, decode_cbor, encode_cbor, git_pack_keys};
 use tl_types::RunStatus;
 
 use crate::rig::{OPS, Rig, caller, objects, submission};
@@ -82,6 +83,46 @@ async fn a_run_leaves_its_source_in_the_store() {
     for key in &keys {
         assert!(objects(up.dir.path()).head(key).await.unwrap().is_some(), "{key}");
     }
+
+    // A run has one source for good, whatever another store says.
+    let other = Rig::new();
+    let known = Stores([("store://up".to_owned(), other.dir.path().to_owned())].into());
+    let there = Rig::reopen(dir.clone(), Calls::usual(), |builder| builder.remotes(Arc::new(known)));
+    let refs = other.engine.stores().refs();
+    let wrong = GitRef { git_sha: "0".repeat(40), pack_hashes: vec!["0".repeat(64)] };
+    let wrong = bytes::Bytes::from(encode_cbor(&wrong).unwrap());
+    assert!(refs.cas(&RefKeys::git(&id), None, Some(wrong.clone())).await.unwrap());
+    let refused = there.engine.push(&caller(), request(None)).await.unwrap_err();
+    assert!(refused.to_string().contains("another source of the run"), "{refused}");
+    assert_eq!(refs.get(&RefKeys::git(&id)).await.unwrap().body, Some(wrong.clone()));
+    assert_eq!(other.head().await, None);
+    // Neither store may have another source than the commit names, even if the other store has none at all.
+    let ours = here.engine.stores().refs();
+    let good = ours.get(&RefKeys::git(&id)).await.unwrap();
+    assert!(ours.cas(&RefKeys::git(&id), good.token.as_ref(), None).await.unwrap());
+    let refused = there.engine.push(&caller(), request(None)).await.unwrap_err();
+    assert!(refused.to_string().contains("another source of the run"), "{refused}");
+    for (refs, body) in [(refs, None), (ours, Some(wrong))] {
+        let now = refs.get(&RefKeys::git(&id)).await.unwrap().token;
+        assert!(refs.cas(&RefKeys::git(&id), now.as_ref(), body).await.unwrap());
+    }
+    let refused = there.engine.push(&caller(), request(None)).await.unwrap_err();
+    assert!(refused.to_string().contains("this store already has another source of the run"), "{refused}");
+    let now = ours.get(&RefKeys::git(&id)).await.unwrap().token;
+    assert!(ours.cas(&RefKeys::git(&id), now.as_ref(), good.body).await.unwrap());
+
+    // A damaged pack is not passed on.
+    let third = Rig::new();
+    let known = Stores([("store://up".to_owned(), third.dir.path().to_owned())].into());
+    let there = Rig::reopen(dir.clone(), Calls::usual(), |builder| builder.remotes(Arc::new(known)));
+    let store = objects(dir.path());
+    let (good, _) = store.get(&keys[0]).await.unwrap().unwrap();
+    let mut bad = good.to_vec();
+    bad[20] ^= 1;
+    store.put(&keys[0], Payload::Bytes(bad.into())).await.unwrap();
+    assert!(there.engine.push(&caller(), request(None)).await.is_err());
+    assert!(objects(third.dir.path()).head(&keys[0]).await.unwrap().is_none());
+    store.put(&keys[0], Payload::Bytes(good)).await.unwrap();
 
     // Another process knows the old code from the repository alone.
     let next = uuid::Uuid::now_v7().simple().to_string();

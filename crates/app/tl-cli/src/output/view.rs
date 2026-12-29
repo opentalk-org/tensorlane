@@ -103,6 +103,10 @@ pub(crate) fn change(change: &Change) -> String {
             format!("{port}  {} -> {}", short(before), short(after))
         }
         Change::Pin { kind, id, path, commit, .. } => format!("{id}  {kind}  {commit}  {path}"),
+        Change::Collection { target: Some(table), dry_run, reclaimable_bytes, .. } => {
+            let done = if *dry_run { "Would withdraw" } else { "Withdrew" };
+            format!("{done} {table}, {reclaimable_bytes} bytes")
+        }
         Change::Collection { dry_run: true, selected, reclaimable_bytes, .. } => {
             format!("Would delete {selected} objects, {reclaimable_bytes} bytes")
         }

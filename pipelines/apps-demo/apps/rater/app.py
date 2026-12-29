@@ -20,7 +20,7 @@ try:
     import tensorlane as tl
 except ModuleNotFoundError:
     for parent in Path(__file__).resolve().parents:
-        candidate = parent / "py"
+        candidate = parent / "sdks/python"
         if (candidate / "tensorlane").is_dir():
             sys.path.insert(0, str(candidate))
             break

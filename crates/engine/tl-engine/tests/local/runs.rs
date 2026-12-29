@@ -1,9 +1,12 @@
 //! Cold and warm runs, edits, loops and dropped results.
+use futures_util::TryStreamExt;
+use tl_api::{Query, Trial};
 use tl_core::Error;
-use tl_engine::{Engine, RunSubmission, SecretGrant};
+use tl_engine::{Engine, RunOptions, RunSubmission, SecretGrant, resolve_target};
+use tl_tables::Tables;
 use tl_types::RunStatus;
 
-use crate::rig::{OPS, Rig, caller, compile, compile_with, submission, target};
+use crate::rig::{OPS, Rig, caller, compile, compile_with, ints, submission, target};
 
 const PIPELINE: &str = "let first = [1, 2, 3]
 let a = double(first.value)
@@ -141,4 +144,219 @@ async fn names_can_show_and_extend_tables_of_older_versions() {
     // The older table leaves the branch with its last name.
     rig.run(&compile(&rig.engine, base)).await;
     assert!(rig.try_sql("SELECT value FROM \"a.tlane:old\"").await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_target_can_name_a_column() {
+    let rig = Rig::new();
+    let text = "let first = [1, 2]
+let wide = first extend { y = double(first.value) z = inc(first.value) }
+let other = inc(first.value)
+";
+    let source = compile(&rig.engine, text);
+    let resolve = |item: &str| resolve_target(&source.names, item);
+    let found = resolve("a.tlane:wide.y").unwrap();
+    let column = source.names.tables["a.tlane:wide"].columns["y"].target();
+    assert_eq!(found, [("a.tlane:wide.y".to_owned(), column.into())]);
+    // A column that was there before belongs to its first table.
+    assert_eq!(resolve("a.tlane:wide.value").unwrap()[0].1, target(&source, "first"));
+    // Each table with all that is behind it.
+    let file: Vec<_> = resolve("a.tlane").unwrap().into_iter().map(|(name, _)| name).collect();
+    assert_eq!(file, ["first", "other", "wide", "wide", "wide"].map(|name| format!("a.tlane:{name}")));
+    assert!(matches!(resolve("a.tlane:wide.none"), Err(Error::NotFound(_))));
+
+    let targets = found.into_iter().map(|(_, target)| target).collect();
+    let done = rig.engine.run(RunSubmission { targets, ..submission(None) }, &source).await.unwrap();
+    assert_eq!(done.status, RunStatus::Succeeded);
+    assert_eq!(rig.calls.take("double"), [1, 2]);
+    assert_eq!(rig.calls.take("inc"), [0; 0], "nobody asked for the others");
+
+    let commit = done.commit.unwrap();
+    let old = format!("{text}let old = other@\"{commit}\"\nlet before = wide@\"{commit}\"\n");
+    let source = compile(&rig.engine, &old);
+    assert!(resolve_target(&source.names, "a.tlane:old").is_ok());
+    assert!(resolve_target(&source.names, "a.tlane:before.y").is_ok());
+    let error = resolve_target(&source.names, "a.tlane:old.value").unwrap_err();
+    assert!(error.to_string().contains("older version"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_target_with_added_columns_computes_all_of_them() {
+    // Whichever of the two names is the shorter one.
+    for (base, lab) in [("base", "lab"), ("base", "lab_draws")] {
+        for item in [format!("a.tlane:{lab}"), "a.tlane".into()] {
+            let rig = Rig::new();
+            let text = format!(
+                "let {base} = [{{ x: 1 }}, {{ x: 2 }}]\nlet {lab} = {base} extend {{ extra = double({base}.x) }}\n"
+            );
+            let source = compile(&rig.engine, &text);
+            let found = resolve_target(&source.names, &item).unwrap();
+            let targets = found.into_iter().map(|(_, target)| target).collect();
+            let done = rig.engine.run(RunSubmission { targets, ..submission(None) }, &source).await.unwrap();
+            assert_eq!(done.status, RunStatus::Succeeded);
+            assert_eq!(rig.calls.take("double"), [1, 2], "{item}");
+            let pages = rig.sql(&format!("SELECT * FROM \"a.tlane:{lab}\" ORDER BY _pos")).await;
+            let schema = pages[0].schema();
+            let columns: Vec<_> = schema.fields().iter().map(|field| field.name().as_str()).collect();
+            assert_eq!(columns, ["x", "extra"]);
+            assert_eq!(rig.ints(&format!("SELECT x FROM \"a.tlane:{lab}\" ORDER BY _pos")).await, [1, 2]);
+            assert_eq!(rig.ints(&format!("SELECT extra FROM \"a.tlane:{lab}\" ORDER BY _pos")).await, [2, 4]);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_target_does_not_compute_what_others_add_to_it() {
+    let rig = Rig::new();
+    let source =
+        compile(&rig.engine, "let base = [1, 2]\nlet lab = base extend { extra = double(base.value) }\n");
+    let targets = resolve_target(&source.names, "a.tlane:base").unwrap();
+    let targets = targets.into_iter().map(|(_, target)| target).collect();
+    let done = rig.engine.run(RunSubmission { targets, ..submission(None) }, &source).await.unwrap();
+    assert_eq!(done.status, RunStatus::Succeeded);
+    assert_eq!(rig.calls.take("double"), [0; 0]);
+    assert_eq!(rig.ints("SELECT value FROM \"a.tlane:base\" ORDER BY _pos").await, [1, 2]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_has_the_kept_columns_of_temporary_rows() {
+    let rig = Rig::new();
+    let text = "let base = [1, 2]\ntemp let live = inc(base.value)\n\
+        temp let lab = live extend { store extra = double(live.value) temp gone = inc(live.value) }\n";
+    let source = compile(&rig.engine, text);
+    let found = resolve_target(&source.names, "a.tlane").unwrap();
+    let named: Vec<_> = found.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(named, ["a.tlane:base", "a.tlane:lab.extra"]);
+    let targets = found.into_iter().map(|(_, target)| target).collect();
+    let done = rig.engine.run(RunSubmission { targets, ..submission(None) }, &source).await.unwrap();
+    assert_eq!(done.status, RunStatus::Succeeded);
+    assert_eq!(rig.calls.take("double"), [2, 3]);
+    // The key of a column means that column, also when it comes twice, and never the temporary table around it.
+    let extra = resolve_target(&source.names, "a.tlane:lab.extra").unwrap().remove(0).1;
+    let targets = vec![extra.clone(), extra];
+    let again = rig.engine.run(RunSubmission { targets, ..submission(None) }, &source).await.unwrap();
+    assert_eq!((again.status, again.dispatched_units), (RunStatus::Succeeded, 0));
+    // Without targets a run means the same.
+    let whole = rig.run(&source).await;
+    assert_eq!((whole.status, whole.dispatched_units), (RunStatus::Succeeded, 0));
+    let fresh = Rig::new();
+    assert_eq!(fresh.run(&compile(&fresh.engine, text)).await.status, RunStatus::Succeeded);
+    assert_eq!(fresh.calls.take("double"), [2, 3]);
+}
+
+async fn on(rig: &Rig, branch: &str, statement: &str) -> Vec<i64> {
+    let query = Query { statement: statement.into(), parameters: Default::default() };
+    let pages = rig.engine.sql(&caller(), branch, &query).await.unwrap();
+    ints(&pages.try_collect::<Vec<_>>().await.unwrap())
+}
+
+const DOUBLED: &str = "external numbers: { x: int }\nlet a = double(numbers.x)\n";
+const VALUES: &str = "SELECT value FROM \"a.tlane:a\" ORDER BY _pos";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_can_start_from_a_version_of_another_branch() {
+    let rig = Rig::new();
+    let source = compile(&rig.engine, DOUBLED);
+    let numbers = target(&source, "numbers");
+    rig.append(&numbers, [1, 2]).await;
+    let first = rig.run(&source).await.commit.unwrap();
+    rig.append(&numbers, [3]).await;
+    let second = rig.run(&source).await.commit.unwrap();
+    rig.calls.take("double");
+    let copy = |from: &str, branch: &str| {
+        let options = RunOptions { from: Some(from.into()), trial: None };
+        rig.engine.run_with(RunSubmission { branch: branch.into(), ..submission(None) }, options, &source)
+    };
+    // A new branch continues the version, whose results it has already.
+    let made = copy(&first, "exp/copy").await.unwrap();
+    assert_eq!((made.status, rig.calls.take("double")), (RunStatus::Succeeded, vec![]));
+    assert_eq!(on(&rig, "exp/copy", VALUES).await, [2, 4]);
+    let log = rig.engine.log(&caller(), "exp/copy", 2).await.unwrap();
+    assert_eq!((&log[0].commit, &log[1].commit), (made.commit.as_ref().unwrap(), &first));
+    assert_eq!(rig.head().await, Some(second.clone()));
+    // Its rows are not the ones that the results of `main` belong to.
+    assert_eq!(copy("main", "exp/copy").await.unwrap_err(), Error::PlanStale);
+    assert_eq!(on(&rig, "exp/copy", VALUES).await, [2, 4]);
+    // A tie of the version that a branch has and the one it starts from is an ordinary run.
+    let same = copy("exp/copy", "exp/copy").await.unwrap();
+    assert_eq!((same.commit, same.dispatched_units), (made.commit, 0));
+    let missing = copy("nowhere", "exp/copy").await;
+    assert!(matches!(missing, Err(Error::NotFound(_))), "{missing:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn results_of_a_seed_join_what_an_existing_branch_has() {
+    let rig = Rig::new();
+    let both = "let one = [1]\nlet a = double(one.value)\nlet two = [2]\nlet b = inc(two.value)\n";
+    let source = compile(&rig.engine, both);
+    let run = |branch: &str, table: &str, from: Option<&str>| {
+        let targets = vec![target(&source, table)];
+        let options = RunOptions { from: from.map(str::to_owned), trial: None };
+        rig.engine.run_with(
+            RunSubmission { branch: branch.into(), targets, ..submission(None) },
+            options,
+            &source,
+        )
+    };
+    run("main", "a", None).await.unwrap();
+    let other = run("other", "b", None).await.unwrap().commit.unwrap();
+    rig.calls.take("double");
+    run("other", "a", Some("main")).await.unwrap();
+    assert_eq!(on(&rig, "other", VALUES).await, [2]);
+    assert_eq!(on(&rig, "other", "SELECT value FROM \"a.tlane:b\"").await, [3]);
+    let log = rig.engine.log(&caller(), "other", 2).await.unwrap();
+    assert_eq!((&log[1].commit, rig.calls.take("double")), (&other, vec![]));
+    assert_eq!(on(&rig, "main", "SELECT count(*) FROM \"a.tlane:a\"").await, [1]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_try_runs_the_first_rows_on_a_branch_of_its_own() {
+    let rig = Rig::new();
+    let source = compile(&rig.engine, DOUBLED);
+    let numbers = target(&source, "numbers");
+    let tried = |rows: u64, into: Option<&str>, targets| {
+        let trial = Trial { rows: rows.try_into().unwrap(), into: into.map(str::to_owned) };
+        let options = RunOptions { from: None, trial: Some(trial) };
+        rig.engine.run_with(RunSubmission { targets, ..submission(None) }, options, &source)
+    };
+    let a = || vec![target(&source, "a")];
+    let early = tried(1, None, a()).await.unwrap_err();
+    assert!(early.to_string().contains("no commit yet"), "{early}");
+    rig.append(&numbers, [1, 2, 3]).await;
+    let head = rig.run(&source).await.commit;
+    rig.calls.take("double");
+    rig.calls.set("double", |x| Ok(vec![x * 10]));
+    for (rows, expected) in [(2, [10, 20, 6]), (1, [10, 4, 6])] {
+        assert_eq!(tried(rows, None, a()).await.unwrap().status, RunStatus::Succeeded);
+        assert_eq!(rig.calls.take("double").len() as u64, rows);
+        assert_eq!(on(&rig, "try/main", VALUES).await, expected);
+    }
+    assert_eq!((rig.head().await, on(&rig, "main", VALUES).await), (head, vec![2, 4, 6]));
+    // What is refused leaves the previous try.
+    for (into, targets) in [(Some("main"), a()), (Some("exp/a"), a()), (None, vec![])] {
+        assert!(tried(1, into, targets).await.is_err(), "{into:?}");
+    }
+    assert_eq!(on(&rig, "try/main", VALUES).await, [10, 4, 6]);
+    tried(1, Some("try/mine"), a()).await.unwrap();
+    assert_eq!(on(&rig, "try/mine", VALUES).await, [10, 4, 6]);
+
+    // A try that fails or never starts leaves the previous one too.
+    let before = rig.engine.stores().tables().resolve_head("try/main").await.unwrap().0;
+    rig.calls.set("double", |_| Err(tl_core::runtime("no")));
+    assert_eq!(tried(1, None, a()).await.unwrap().status, RunStatus::Failed);
+    rig.calls.set("double", |x| Ok(vec![x * 100]));
+    let bad = RunSubmission { targets: a(), ..submission(None) };
+    let bad = RunSubmission { git: tl_run::GitRun { run_id: "../x".into(), ..bad.git.clone() }, ..bad };
+    let trial = Trial { rows: 1.try_into().unwrap(), into: None };
+    let options = RunOptions { from: None, trial: Some(trial) };
+    assert!(rig.engine.run_with(bad, options, &source).await.is_err());
+    assert_eq!(rig.engine.stores().tables().resolve_head("try/main").await.unwrap().0, before);
+    assert_eq!(on(&rig, "try/main", VALUES).await, [10, 4, 6]);
+    tried(1, None, a()).await.unwrap();
+    assert_eq!(on(&rig, "try/main", VALUES).await, [100, 4, 6]);
+    // It starts from the head of the branch, and not from the try that it replaces.
+    let log = rig.engine.log(&caller(), "try/main", 2).await.unwrap();
+    assert_eq!(Some(&log[1].commit), rig.head().await.as_ref());
+    crate::access::protect(&rig, "try/main").await;
+    assert!(matches!(tried(1, None, a()).await, Err(Error::PermissionDenied(_))));
 }

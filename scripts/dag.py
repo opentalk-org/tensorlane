@@ -98,6 +98,8 @@ physical_owners = {"tl-objects", "tl-refs", "tl-storage", "tl-tables", "tl-mesh"
 io = re.compile(r"std::(?:fs|net|process|time|env|thread|io)\b|\btokio::|\b(?:tl_objects|tl_refs|tl_storage|tl_mesh|tl_repo)::"
                 r"|\b(?:SystemTime|Instant)::now\(|\basync fn\b|\.objects\.")
 layers = {name: Path(pkg["manifest_path"]).parent.parent.name for name, pkg in packages.items()}
+if "tl-client" in layers:  # it is in sdks/rust, beside the clients in other languages
+    layers["tl-client"] = "app"
 for crate, package in packages.items():
     direct = {d["name"] for d in package["dependencies"] if d["kind"] != "dev"}
     internal = {d for d in direct if d in packages or d.startswith(("tl-", "rs-worker"))}

@@ -8,18 +8,21 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
 use arrow_array::{ArrayRef, Int64Array, RecordBatch};
 use async_trait::async_trait;
+use futures_util::StreamExt;
 use tl_core::{Error, Map, Result, invalid};
-use tl_engine::{ActorOutcome, ActorTurn, EngineStores, RowLabels, UnitExecutor, UnitRequest};
+use tl_engine::{
+    ActorOutcome, ActorTurn, EarlierPort, EngineStores, Feed, RowLabels, UnitExecutor, UnitInput, UnitRequest,
+};
 use tl_graph::{OpKind, Runtime};
 use tl_types::{PackReceipt, WorkUnit};
 use tl_worker::{
-    AdmissionBudget, FrameMode, FusedStage, InputProvenance, InputSource, InputTable, Launch, LocalWorker,
-    OpProcess, Operator, ProcessConfig, RowIdentities, StageResolver, StageSpec, SubprocessOp, UnitReport,
-    WorkerConfig,
+    AdmissionBudget, EarlierResult, EarlierTable, FrameMode, FusedStage, InputProvenance, InputSource,
+    InputTable, Launch, LocalWorker, OpProcess, Operator, ProcessConfig, RowIdentities, StageResolver,
+    StageSpec, SubprocessOp, UnitReport, WorkerConfig,
 };
 
 /// The environment of the SDK, whose worker runs `strict`. Only a worker process can name the rows that failed.
-const PYTHON: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../py/.venv/bin/python");
+const PYTHON: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../sdks/python/.venv/bin/python");
 
 pub fn has_python() -> bool {
     let found = Path::new(PYTHON).exists();
@@ -135,6 +138,22 @@ impl RowIdentities for Labels {
     }
 }
 
+fn table(input: UnitInput) -> InputTable {
+    let root = Box::new(input.root);
+    let (rows, origins, persist) = (input.rows, input.origins, input.persist);
+    let mut table = InputTable::new(input.schema, InputSource::Table { root, rows, origins, persist });
+    table.picked = input.picked;
+    table.provenance = input.labels.map(|labels| InputProvenance {
+        rows: labels.provenance.clone(),
+        identities: Arc::new(Labels(labels)),
+    });
+    table
+}
+
+fn stored(port: EarlierPort) -> EarlierTable {
+    EarlierTable { rows: table(port.rows), counts: port.counts.map(table) }
+}
+
 type UnitName = (String, String, u32, u32);
 
 fn name(unit: &WorkUnit) -> UnitName {
@@ -157,22 +176,17 @@ impl StageResolver for Requests {
         let request = request.ok_or_else(|| invalid("unknown unit"))?;
         let mut spec = StageSpec::new(request.operation.clone(), request.work, request.scope);
         for (target, input) in request.inputs {
-            let root = Box::new(input.root);
-            let (rows, origins, persist) = (input.rows, input.origins, input.persist);
-            let source = InputSource::Table { root, rows, origins, persist };
-            let mut table = InputTable::new(input.schema, source);
-            table.provenance = input.labels.map(|labels| InputProvenance {
-                rows: labels.provenance.clone(),
-                identities: Arc::new(Labels(labels)),
-            });
-            table.picked = input.picked;
-            spec.inputs.insert(target, table);
+            spec.inputs.insert(target, table(input));
         }
+        spec.earlier = request.earlier.map(|earlier| EarlierResult {
+            inputs: earlier.inputs.into_iter().map(|(target, input)| (target, table(input))).collect(),
+            ports: earlier.ports.into_iter().map(|(name, port)| (name, stored(port))).collect(),
+        });
         spec.file_version = request.file_version;
         spec.actor_state = request.actor_state;
         spec.resources = AdmissionBudget { cpu_millis: 100, ram_bytes: 1 << 20, ..Default::default() };
         if let OpKind::Compute { call, .. } = &request.operation.kind {
-            spec.operator = Some(if call.symbol == "strict" {
+            spec.operator = Some(if matches!(call.symbol.as_str(), "strict" | "tally" | "repeat") {
                 Operator::Process(Arc::new(SubprocessOp::new(ProcessConfig {
                     launch: Launch::python(PYTHON, &self.code),
                     operation: request.operation.clone(),
@@ -258,6 +272,17 @@ impl UnitExecutor for Worker {
         let step = number(&turn.payload).ok_or_else(|| Error::Call("not a number".into()))?;
         let next = (state + step).to_string().into_bytes();
         Ok(ActorOutcome { state: next.clone(), reply: next })
+    }
+
+    /// The same counter, which adds each value and yields its new state.
+    async fn feed_actor(&self, turn: ActorTurn, mut feed: Feed) -> Result<ActorOutcome> {
+        let mut last = self.invoke_actor(turn.clone()).await?;
+        while let Some(value) = feed.values.next().await {
+            let turn = ActorTurn { state: Some(last.state.into()), payload: value?, ..turn.clone() };
+            last = self.invoke_actor(turn).await?;
+            (feed.yields)(last.reply.clone()).await?;
+        }
+        Ok(last)
     }
 
     async fn cancel_run(&self, run_id: &str) -> u64 {

@@ -184,6 +184,7 @@ impl Run {
             file_version: None,
             actor_state: None,
             emitted: None,
+            earlier: None,
             splits: Vec::new(),
         };
         Ok(Some((assignment, self.questions(op)?)))

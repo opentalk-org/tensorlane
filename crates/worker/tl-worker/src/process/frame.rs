@@ -16,7 +16,7 @@ use rustix::net::{
 };
 use tl_core::{Result, invalid, runtime};
 use tl_mesh::{Bounded, SealedMemfd};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest};
 use tokio::net::UnixStream;
 
 /// Largest batch in either direction.
@@ -175,20 +175,20 @@ pub(super) async fn receive(socket: &mut UnixStream) -> Result<Received> {
 }
 
 /// Send `data` behind its length.
-pub(super) async fn send_record(socket: &mut UnixStream, data: &[u8]) -> Result<()> {
+pub(super) async fn send_record(socket: &mut (impl AsyncWrite + Unpin), data: &[u8]) -> Result<()> {
     let len = u32::try_from(data.len()).map_err(runtime)?;
     socket.write_u32(len).await.map_err(runtime)?;
     socket.write_all(data).await.map_err(runtime)
 }
 
 /// Receive a length and that many bytes, at most `limit` and at least one.
-pub(super) async fn receive_record(socket: &mut UnixStream, limit: usize) -> Result<Vec<u8>> {
+pub(super) async fn receive_record(socket: &mut (impl AsyncRead + Unpin), limit: usize) -> Result<Vec<u8>> {
     let data = receive_data(socket, limit).await?;
     if data.is_empty() { Err(invalid("a worker record is empty")) } else { Ok(data) }
 }
 
 /// `receive_record` for content that may be empty.
-pub(super) async fn receive_data(socket: &mut UnixStream, limit: usize) -> Result<Vec<u8>> {
+pub(super) async fn receive_data(socket: &mut (impl AsyncRead + Unpin), limit: usize) -> Result<Vec<u8>> {
     let len = socket.read_u32().await.map_err(runtime)? as usize;
     if len > limit {
         return Err(invalid(format!("a worker record has {len} bytes, and {limit} are allowed")));

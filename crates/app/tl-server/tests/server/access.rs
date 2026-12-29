@@ -169,6 +169,13 @@ async fn pages_of_other_sites_need_a_token_that_names_them() {
     assert_eq!(send(&[("origin", "https://evil.example")]).await, 401);
     // A site can point its own name here.
     assert_eq!(send(&[("host", "evil.example")]).await, 401);
+    // An image or a link has no origin, but the browser says where it is.
+    assert_eq!(send(&[("sec-fetch-site", "cross-site")]).await, 401);
+    assert_eq!(send(&[("sec-fetch-site", "none")]).await, 200);
+    // The same name without TLS is another site.
+    let own = host.address.trim_start_matches("http://");
+    assert_eq!(send(&[("origin", &format!("http://{own}"))]).await, 200);
+    assert_eq!(send(&[("origin", &format!("https://{own}"))]).await, 401);
     let origins = [("https://good.example".to_owned())].into();
     let token = host.token(Access { origins, ..may(&[Permission::Read]) }).await;
     let bearer = format!("Bearer {token}");

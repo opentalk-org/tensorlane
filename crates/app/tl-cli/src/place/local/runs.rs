@@ -2,31 +2,28 @@
 use std::time::Duration;
 
 use futures_util::{StreamExt, stream, stream::BoxStream};
-use tl_api::{PlanSummary, RunInfo};
+use tl_api::{PlanSummary, RunInfo, Target, Trial};
 use tl_core::{Error, Result, invalid};
-use tl_engine::{EditOp, EditSource, RetryRequest, RunDetails, RunOutcome, RunSubmission};
+use tl_engine::{EditOp, EditSource, RetryRequest, RunDetails, RunOptions, RunOutcome, RunSubmission};
 use tl_types::RunStatus;
 use tokio::time::sleep;
 
 use super::Local;
 use crate::{
     place::{Again, Order},
+    settings::Branch,
     source::{Captured, Frozen, Selection, blocking},
 };
 
 /// Pauses between two looks at a run of another process.
 const PAUSES: (Duration, Duration) = (Duration::from_millis(50), Duration::from_secs(2));
 
-/// Other starting data than the branch has needs a new branch with a seed, which the engine cannot make.
-fn plain(order: &Order) -> Result<()> {
-    let option = match (&order.from, &order.try_rows) {
-        (Some(_), _) => "--from",
-        (_, Some(_)) => "--try",
-        _ => return Ok(()),
-    };
-    Err(invalid(format!(
-        "{option} is not available: the engine starts every run from the data of its branch"
-    )))
+/// What to run, and how to call it.
+struct Asked {
+    selection: Selection,
+    options: RunOptions,
+    message: String,
+    expected_plan_hash: Option<String>,
 }
 
 impl Local {
@@ -36,7 +33,11 @@ impl Local {
     }
 
     pub(super) async fn plan(&self, order: Order) -> Result<PlanSummary> {
-        plain(&order)?;
+        if order.from.is_some() {
+            return Err(invalid(
+                "--from is not available for a plan: the engine plans only from the head of a branch",
+            ));
+        }
         let frozen = self.checkout(order.locked).await?;
         let Selection { targets, branch, cache } = frozen.select(&order.target, order.cache)?;
         let branch = self.branch.or(branch.as_deref());
@@ -62,10 +63,16 @@ impl Local {
     }
 
     pub(super) async fn run(&self, order: Order, detach: bool) -> Result<RunInfo> {
-        plain(&order)?;
-        let frozen = self.checkout(order.locked).await?;
-        let selection = frozen.select(&order.target, order.cache)?;
-        self.submit(frozen, selection, order.message, order.expected_plan_hash, detach).await
+        let Order { target, cache, from, try_rows, message, expected_plan_hash, locked, .. } = order;
+        // A try is not for these, whose tables somebody may not have in mind.
+        if try_rows.is_some() && !matches!(&target, Target::File { names, .. } if !names.is_empty()) {
+            return Err(invalid("--try needs file.tlane:table targets"));
+        }
+        let trial = try_rows.map(|rows| Trial { rows, into: self.branch.named.clone() });
+        let frozen = self.checkout(locked).await?;
+        let selection = frozen.select(&target, cache)?;
+        let options = RunOptions { from, trial };
+        self.submit(frozen, Asked { selection, options, message, expected_plan_hash }, detach).await
     }
 
     /// Fill tables of a new store.
@@ -76,23 +83,28 @@ impl Local {
         Ok(())
     }
 
-    async fn submit(
-        &self,
-        frozen: Frozen,
-        selection: Selection,
-        message: String,
-        expected_plan_hash: Option<String>,
-        detach: bool,
-    ) -> Result<RunInfo> {
+    async fn submit(&self, frozen: Frozen, asked: Asked, detach: bool) -> Result<RunInfo> {
+        let Asked { selection, options, message, expected_plan_hash } = asked;
         let Selection { targets, branch, cache } = selection;
-        let branch = self.branch.or(branch.as_deref());
+        // The branch that is named with a try is where its results go, not what it tries.
+        let (branch, into) = match &options.trial {
+            Some(trial) => {
+                let tried = Branch { named: None, ..self.branch.clone() }.or(None);
+                let into = trial.into.clone().unwrap_or_else(|| Trial::branch(&tried));
+                (tried, into)
+            }
+            None => {
+                let branch = self.branch.or(branch.as_deref());
+                (branch.clone(), branch)
+            }
+        };
         let secrets = self.host.grants(&self.project, frozen.secrets()).await?;
         let run = uuid::Uuid::now_v7().simple().to_string();
         let id = run.clone();
         let (source, compilation) = blocking(move || frozen.capture(id, message)).await?;
         let submission = RunSubmission {
             caller: self.caller.clone(),
-            branch: branch.clone(),
+            branch,
             targets,
             git: source.git.clone(),
             cache,
@@ -101,12 +113,12 @@ impl Local {
             force_commit_on_hit: false,
             secrets,
         };
-        let work = self.opened.engine.run(submission, &compilation);
+        let work = self.opened.engine.run_with(submission, options, &compilation);
         match self.interruptible(&run, work).await {
-            Ok(outcome) => self.outcome(outcome, &branch, expected_plan_hash).await,
+            Ok(outcome) => self.outcome(outcome, &into, expected_plan_hash).await,
             Err(error) => {
                 // What the run failed with is what matters. The source only takes space.
-                if let Err(kept) = self.forget(&run, &branch, source).await {
+                if let Err(kept) = self.forget(&run, &into, source).await {
                     eprintln!("warning: the source of run {run} stays: {kept}");
                 }
                 Err(error)

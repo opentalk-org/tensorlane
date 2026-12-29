@@ -30,7 +30,7 @@ tl-storage.workspace = true
 tl-tables.workspace = true
 tl-types.workspace = true
 toml.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt", "sync", "time"] }
 uuid = { version = "1", features = ["v7"] }
 
 [dev-dependencies]

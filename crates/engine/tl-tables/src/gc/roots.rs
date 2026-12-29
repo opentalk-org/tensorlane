@@ -13,6 +13,8 @@ use tl_types::{
 
 use super::{PAGE, Run, unknown_ref};
 use crate::commit::{CommitRef, HeadRef, PinRef};
+use crate::manifest::entry::blob_extent;
+use crate::pending::PendingBlob;
 use crate::share::{ShareRef, share_prefix};
 use crate::walk::{Reach, commit_id, commit_key, missing_commit};
 
@@ -36,7 +38,6 @@ pub(super) struct Marks {
     pub branches: Map<String, CommitId>,
     /// Inbox entries and commits kept without their data.
     pub objects: HashSet<String>,
-    pub pending_blobs: Set<String>,
     pub git_packs: Set<String>,
     /// Runs behind live commits.
     runs: Set<RunId>,
@@ -102,9 +103,10 @@ impl Run<'_> {
                     self.marks.pinned.add(actor.state_extent);
                     actor.journal_extent.into_iter().for_each(|extent| self.marks.pinned.add(extent));
                 }
-                Some(("pending-blob", hash)) => {
-                    if !(self.old(entry.modified_ms) && self.delete_ref(&entry).await?) {
-                        self.marks.pending_blobs.insert(hash.to_owned());
+                Some(("pending-blob", _)) => {
+                    let pending: PendingBlob = decode(&entry)?;
+                    if !(self.old(pending.expires_ms) && self.delete_ref(&entry).await?) {
+                        self.marks.pinned.add(blob_extent(&pending.key, &pending.blob, &[0])?);
                     }
                 }
                 Some(("cache", "units")) => cache = Some(entry),

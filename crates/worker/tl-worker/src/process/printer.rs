@@ -5,7 +5,7 @@ use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tl_core::{Result, runtime};
+use tl_core::{Error, Result, runtime};
 use tl_types::LogLine;
 use tokio::net::unix::pipe::Receiver;
 
@@ -18,6 +18,8 @@ const LINE_BYTES: usize = 4096;
 /// Bytes of one stream that wait for the end of a call.
 const PENDING: usize = 1 << 20;
 const BUFFER: usize = 1 << 14;
+/// Lines of stderr that tell why a process ended.
+const LAST: usize = 5;
 /// Reads before a listener lets other tasks run.
 const TURN: usize = 4;
 /// Reads at the end of a call. No pipe holds more than this, so all that the call wrote is among it, and a
@@ -32,6 +34,36 @@ struct Pending {
     data: Vec<u8>,
     /// More was written than fits.
     cut: bool,
+    /// Then the last bytes of all that was written, if the pipe keeps them.
+    end: Vec<u8>,
+}
+
+impl Pending {
+    /// Add what was read, up to `limit` bytes in all, and beyond that keep only the last `kept`.
+    fn add(&mut self, read: &[u8], limit: usize, kept: usize) {
+        let (fits, over) = read.split_at(read.len().min(limit - self.data.len()));
+        self.data.extend(fits);
+        if over.is_empty() {
+            return;
+        }
+        if !self.cut {
+            self.end = last(&self.data, kept).to_vec();
+        }
+        self.cut = true;
+        self.end.extend(last(over, kept));
+        self.end.drain(..self.end.len().saturating_sub(kept));
+    }
+}
+
+fn last(data: &[u8], len: usize) -> &[u8] {
+    &data[data.len().saturating_sub(len)..]
+}
+
+/// The last lines of a text, newest first.
+fn newest(text: &[u8]) -> String {
+    let text = String::from_utf8_lossy(text);
+    let lines = text.lines().rev().map(str::trim).filter(|line| !line.is_empty()).take(LAST);
+    lines.map(|line| &line[..line.floor_char_boundary(LINE_BYTES)]).collect::<Vec<_>>().join("; ")
 }
 
 struct Pipe {
@@ -39,6 +71,8 @@ struct Pipe {
     name: &'static str,
     /// Bytes to keep. The part beyond `PENDING` only shows whether a secret goes on there.
     limit: usize,
+    /// Bytes to keep of the end if there are more.
+    kept: usize,
     pending: Mutex<Pending>,
 }
 
@@ -51,11 +85,7 @@ impl Pipe {
         for _ in 0..reads {
             match read(&mut buffer) {
                 Ok(0) => return false,
-                Ok(read) => {
-                    let room = read.min(self.limit - pending.data.len());
-                    pending.data.extend(&buffer[..room]);
-                    pending.cut |= room < read;
-                }
+                Ok(read) => pending.add(&buffer[..read], self.limit, self.kept),
                 Err(error) if error.kind() == ErrorKind::Interrupted => {}
                 Err(error) => return error.kind() == ErrorKind::WouldBlock,
             }
@@ -80,6 +110,15 @@ impl Pipe {
     }
 }
 
+/// The error of a process that ended too early, with what it wrote to stderr. An import that fails shows only there.
+/// Messages end at the first line break or absolute path, and the last line says the most, so it comes first.
+pub(super) fn explained(error: Error, written: &str) -> Error {
+    if written.is_empty() {
+        return error;
+    }
+    error.context(&format!("the worker ended after it wrote (last line first): {written}"))
+}
+
 /// Both streams of one process. What it wrote can still be read after its end.
 #[derive(Clone)]
 pub(super) struct Printer {
@@ -93,11 +132,13 @@ impl Printer {
     /// Needs a tokio runtime.
     pub fn new(process: String, stdout: OwnedFd, stderr: OwnedFd, redactor: Arc<Redactor>) -> Result<Self> {
         let limit = PENDING + redactor.longest();
-        let pipe = |fd, name| {
+        // Only stderr tells why a process ended. A value that is cut at the start does not count.
+        let end = LAST * LINE_BYTES + redactor.longest();
+        let pipe = |fd, name, kept| {
             let reader = Receiver::from_owned_fd(fd).map_err(runtime)?;
-            Ok::<_, tl_core::Error>(Arc::new(Pipe { reader, name, limit, pending: Mutex::default() }))
+            Ok::<_, tl_core::Error>(Arc::new(Pipe { reader, name, limit, kept, pending: Mutex::default() }))
         };
-        let pipes = [pipe(stdout, "stdout")?, pipe(stderr, "stderr")?];
+        let pipes = [pipe(stdout, "stdout", 0)?, pipe(stderr, "stderr", end)?];
         let listeners = pipes.each_ref().map(|pipe| Background::spawn(pipe.clone().listen()));
         Ok(Self { process, pipes, redactor, _listeners: Arc::new(listeners) })
     }
@@ -107,29 +148,42 @@ impl Printer {
         self.pipes.iter().for_each(|pipe| drop(pipe.take()));
     }
 
-    /// Add what was written since the last time to `logs`. Secrets are replaced in each stream as a whole, since
-    /// one can have several lines, and before anything is cut off.
+    /// Add what was written since the last time to `logs`.
     pub fn flush(&self, logs: &UnitLogs) {
+        self.pipes.iter().for_each(|pipe| drop(self.log(pipe, logs)));
+    }
+
+    /// The same for a process that ended. Returns the last lines of its stderr, newest first.
+    pub fn finish(&self, logs: &UnitLogs) -> String {
+        let [stdout, stderr] = &self.pipes;
+        self.log(stdout, logs);
+        let (text, rest) = self.log(stderr, logs);
+        newest(&rest.map_or(text, |rest| self.redactor.redact_end(&rest)))
+    }
+
+    /// Log what one stream has. Secrets are replaced in it as a whole, since one can have several lines, and before
+    /// anything is cut off. Returns the logged text, and unless that is all, the last bytes with their secrets.
+    fn log(&self, pipe: &Pipe, logs: &UnitLogs) -> (Vec<u8>, Option<Vec<u8>>) {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
         let time_ms = u64::try_from(now).unwrap_or(u64::MAX);
+        let Pending { data, cut, end } = pipe.take();
+        let (text, whole) = self.redactor.redact(&data, PENDING);
         let mut logs = logs.lock().unwrap_or_else(PoisonError::into_inner);
-        for pipe in &self.pipes {
-            let Pending { data, cut } = pipe.take();
-            let (text, whole) = self.redactor.redact(&data, PENDING);
-            let mut add = |line: &str| {
-                let line = match logs.len() {
-                    LINES.. => return,
-                    count if count + 1 == LINES => "further output of this unit is left out",
-                    _ => &line[..line.floor_char_boundary(LINE_BYTES)],
-                };
-                let (process, stream) = (self.process.clone(), pipe.name.to_owned());
-                logs.push(LogLine { process, stream, line: line.to_owned(), time_ms });
+        let mut add = |line: &str| {
+            let line = match logs.len() {
+                LINES.. => return,
+                count if count + 1 == LINES => "further output of this unit is left out",
+                _ => &line[..line.floor_char_boundary(LINE_BYTES)],
             };
-            String::from_utf8_lossy(&text).lines().for_each(&mut add);
-            if cut || !whole {
-                add("further output of this call is left out");
-            }
+            let (process, stream) = (self.process.clone(), pipe.name.to_owned());
+            logs.push(LogLine { process, stream, line: line.to_owned(), time_ms });
+        };
+        String::from_utf8_lossy(&text).lines().for_each(&mut add);
+        if !cut && whole {
+            return (text, None);
         }
+        add("further output of this call is left out");
+        (text, Some(if cut { end } else { last(&data, pipe.kept).to_vec() }))
     }
 }
 
@@ -207,6 +261,37 @@ mod tests {
             printer.flush(&logs);
             let found: Vec<_> = lines(&logs).into_iter().skip(1).map(|(_, line)| line).collect();
             assert_eq!(found, ["[secret]", "further output of this call is left out"], "{before}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_last_lines_of_a_long_stderr_are_known() {
+        const SECRET: &str = "correct horse battery";
+        for noise in [0, PENDING - 10, PENDING + 10, 3 * PENDING] {
+            let (printer, [out, err]) = printer(&[SECRET]);
+            let mut text = b"warning\n".repeat(noise / 8);
+            text.extend(format!("one\n\ntwo\n three\nfour\nfailed with {SECRET}\n").as_bytes());
+            let written = tokio::task::spawn_blocking(move || {
+                write(&out, b"not this");
+                write(&err, &text);
+            });
+            written.await.unwrap();
+            let found = printer.finish(&UnitLogs::default());
+            assert_eq!(found, "failed with [secret]; four; three; two; one", "{noise}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_last_lines_start_with_no_part_of_a_secret() {
+        const SECRET: &str = "correct horse battery";
+        // One long line, so that the end is cut somewhere within one of the many values.
+        for shift in 0..SECRET.len() {
+            let (printer, [_out, err]) = printer(&[SECRET]);
+            let mut text = SECRET.repeat(2 * PENDING / SECRET.len()).into_bytes();
+            text.extend(b"x".repeat(shift));
+            tokio::task::spawn_blocking(move || write(&err, &text)).await.unwrap();
+            let found = printer.finish(&UnitLogs::default());
+            assert_eq!(found.replace("[secret]", "").trim_end_matches('x'), "", "{shift}");
         }
     }
 }

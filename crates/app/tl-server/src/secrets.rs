@@ -62,6 +62,15 @@ impl Vault {
         self.values.update(|values| values.remove(name).map(drop).ok_or_else(|| missing(name))).await
     }
 
+    /// Fail if one of these secrets is not there. This decrypts no value.
+    pub(crate) async fn require(&self, names: &Set<String>) -> Result<()> {
+        if names.is_empty() {
+            return Ok(());
+        }
+        let values = self.values.read().await?;
+        names.iter().try_for_each(|name| values.get(name).map(drop).ok_or_else(|| missing(name)))
+    }
+
     /// What an actor gets that declares these secrets.
     pub async fn grants(&self, names: &Set<String>) -> Result<SecretGrants> {
         if names.is_empty() {

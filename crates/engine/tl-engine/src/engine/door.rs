@@ -1,7 +1,11 @@
 //! The methods of `Engine` for `LocalEngine`.
+use std::ops::Range;
+
 use async_trait::async_trait;
+use bytes::Bytes;
 use tl_api::{
-    BranchChange, BranchHead, BranchSummary, FailurePage, HistoryEntry, Permission, Query, TagChange, TagPage,
+    BranchChange, BranchHead, BranchSummary, FailurePage, HistoryEntry, Inspection, Permission, Query,
+    Snapshot, TagChange, TagPage,
 };
 use tl_core::{Map, Result};
 use tl_graph::Compilation;
@@ -14,8 +18,9 @@ use tl_types::{GcMode, GcReport, ShareSpec, TargetKey, WorkUnit};
 use super::LocalEngine;
 use crate::plan::Order;
 use crate::{
-    ActiveRun, ActorInvoke, ActorReply, EditSource, Engine, MigrateRefsResult, PlanOutcome, RetryRequest,
-    RunDetails, RunOutcome, RunSubmission, ShareRequest, TableDiff, TransferOutcome, TransferRequest, access,
+    ActiveRun, ActorInvoke, ActorReply, ByteStream, EditSource, Engine, Feed, MigrateRefsResult, PlanOutcome,
+    RetryRequest, RunDetails, RunOptions, RunOutcome, RunSubmission, ShareRequest, TableDiff,
+    TransferOutcome, TransferRequest, Withdrawn, access,
 };
 
 /// The work of an operation is in the module that it belongs to, under the same name.
@@ -31,8 +36,17 @@ impl Engine for LocalEngine {
     ) -> Result<PlanOutcome> {
         let access = access::enter(&self.config().store_id, caller, Permission::Read)?;
         access.branch(branch)?;
-        let order =
-            Order { access: &access, compilation, branch, targets, cache, expected: None, retry: None };
+        let order = Order {
+            access: &access,
+            compilation,
+            branch,
+            targets,
+            cache,
+            from: None,
+            replaces: false,
+            expected: None,
+            retry: None,
+        };
         let prepared = self.prepare(order).await?;
         // A caller limited to some tables plans only those. A whole file is more than that.
         access.selects(&prepared.paths)?;
@@ -40,7 +54,16 @@ impl Engine for LocalEngine {
     }
 
     async fn run(&self, sub: RunSubmission, compilation: &Compilation) -> Result<RunOutcome> {
-        Self::run(self, sub, compilation).await
+        Self::run_with(self, sub, RunOptions::default(), compilation).await
+    }
+
+    async fn run_with(
+        &self,
+        sub: RunSubmission,
+        options: RunOptions,
+        compilation: &Compilation,
+    ) -> Result<RunOutcome> {
+        Self::run_with(self, sub, options, compilation).await
     }
 
     async fn retry(&self, req: RetryRequest, compilation: &Compilation) -> Result<RunOutcome> {
@@ -95,7 +118,46 @@ impl Engine for LocalEngine {
     }
 
     async fn invoke_actor(&self, caller: &Caller, req: ActorInvoke) -> Result<ActorReply> {
-        Self::invoke_actor(self, caller, req).await
+        self.call_actor(caller, req, None).await
+    }
+
+    async fn feed_actor(&self, caller: &Caller, req: ActorInvoke, feed: Feed) -> Result<ActorReply> {
+        self.call_actor(caller, req, Some(feed)).await
+    }
+
+    async fn inspect(
+        &self,
+        caller: &Caller,
+        branch: &str,
+        query: &Query,
+        read: &Inspection,
+    ) -> Result<(Snapshot, BatchStream)> {
+        Self::inspect(self, caller, branch, query, read).await
+    }
+
+    async fn trace(
+        &self,
+        caller: &Caller,
+        reference: &str,
+        table: &str,
+        position: u64,
+        column: Option<&str>,
+    ) -> Result<Snapshot> {
+        Self::trace_row(self, caller, reference, table, position, column).await
+    }
+
+    async fn put_blob(&self, caller: &Caller, data: Bytes, ttl_s: u64) -> Result<[u8; 52]> {
+        Self::put_blob(self, caller, data, ttl_s).await
+    }
+
+    async fn read_blob(
+        &self,
+        caller: &Caller,
+        reference: &str,
+        descriptor: &[u8; 52],
+        range: Option<Range<u64>>,
+    ) -> Result<ByteStream> {
+        Self::read_blob(self, caller, reference, descriptor, range).await
     }
 
     async fn share(&self, caller: &Caller, req: ShareRequest) -> Result<ShareSpec> {
@@ -187,6 +249,17 @@ impl Engine for LocalEngine {
 
     async fn gc(&self, caller: &Caller, mode: GcMode, dry_run: bool, policy: &GcPolicy) -> Result<GcReport> {
         Self::gc(self, caller, mode, dry_run, policy).await
+    }
+
+    async fn withdraw(
+        &self,
+        caller: &Caller,
+        branch: &str,
+        table: &str,
+        dry_run: bool,
+        policy: &GcPolicy,
+    ) -> Result<Withdrawn> {
+        Self::withdraw(self, caller, branch, table, dry_run, policy).await
     }
 
     async fn migrate_refs(&self, caller: &Caller, target: RefsBackend) -> Result<MigrateRefsResult> {

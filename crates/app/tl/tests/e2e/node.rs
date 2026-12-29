@@ -1,4 +1,6 @@
 //! A worker that joins a server, takes work over the mesh, and leaves.
+use std::time::Duration;
+
 use serde_json::json;
 
 use crate::desk::{Desk, LEAF, python};
@@ -77,5 +79,32 @@ fn a_node_that_nobody_can_reach_works_through_the_relay_of_a_tls_server() {
     let calls = desk.sql("SELECT DISTINCT worker FROM calls", &["--store", "c:audio"]);
     assert_eq!(calls, json!([{ "worker": peer }]));
     assert_eq!(node.stop(), Some(0));
+    assert_eq!(server.stop(), Some(0));
+}
+
+#[test]
+fn a_node_leaves_at_once_when_it_is_terminated() {
+    if python().is_none() {
+        return;
+    }
+    let desk = Desk::new();
+    desk.commit();
+    let config = format!("{CONFIG}[worker.preview]\n");
+    let server = hosted(&desk, &config, &[]);
+    let made = desk.tl("--json auth --name c token create --role node --store c:audio").ok();
+    let credential = desk.folder().join("node.token");
+    std::fs::write(&credential, made).unwrap();
+    // The second one finds nothing in its way that the first one left.
+    for _ in 0..2 {
+        let mut command = desk.command("--json node --join-token-file");
+        command.arg(&credential);
+        let node = desk.serve(command);
+        let peer = node.said["peer"].as_str().unwrap().to_owned();
+        let members = || desk.sql("SELECT id FROM workers", &["--store", "c:audio"]).to_string();
+        assert!(members().contains(&peer));
+        // Idle, it has no reason to use up the time that running work would get.
+        assert_eq!(node.stop_within(Duration::from_secs(5)), Some(0));
+        assert!(!members().contains(&peer), "it is no member any more");
+    }
     assert_eq!(server.stop(), Some(0));
 }

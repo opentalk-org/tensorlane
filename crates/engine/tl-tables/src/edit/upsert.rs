@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use arrow_array::{ArrayRef, RecordBatch, new_null_array};
-use tl_columns::{has_blob_descriptors, take_rows};
+use tl_columns::take_rows;
 use tl_core::{Map, Result, Set, invalid, runtime};
 use tl_types::{OverlaySlice, RawHash};
 
@@ -21,7 +21,7 @@ use crate::manifest::{Edits, Index, put};
 const MAX_ENTRY: usize = 32 << 10;
 
 /// Rows by block: their place there, and the row of the batch that replaces them.
-type Known = Map<u64, Vec<(u64, u64)>>;
+pub(super) type Known = Map<u64, Vec<(u64, u64)>>;
 
 /// Rows that earlier steps of an edit drew over, with the batch and the row that they show now.
 #[derive(Default)]
@@ -31,7 +31,7 @@ pub(super) struct Drawn {
 }
 
 impl Drawn {
-    fn add(&mut self, batch: &RecordBatch, known: &Known) {
+    pub fn add(&mut self, batch: &RecordBatch, known: &Known) {
         let number = self.batches.len();
         self.batches.push(batch.clone());
         for (&block, rows) in known {
@@ -106,7 +106,7 @@ impl Editor<'_> {
             if self.indexed.is_none() {
                 self.drawn.add(&batch, &known);
             }
-            self.draw(column, &batch, known).await?;
+            self.draw(Some(column), &batch, known).await?;
             if unknown.len() == batch.num_rows() {
                 new.push(batch);
             } else if !unknown.is_empty() {
@@ -134,22 +134,16 @@ impl Editor<'_> {
         Ok((first, repeated))
     }
 
-    /// Lay the values of `batch` over the rows that they replace, in all columns but the key.
-    async fn draw(&mut self, key: usize, batch: &RecordBatch, known: Known) -> Result<()> {
-        let columns: Vec<_> = (0..self.schema.len()).filter(|&column| column != key).collect();
+    /// Lay the values of `batch` over the rows that they replace, in all columns but the key and stored
+    /// blobs, which are the same there.
+    pub(super) async fn draw(&mut self, key: Option<usize>, batch: &RecordBatch, known: Known) -> Result<()> {
+        let columns: Vec<_> = (0..self.schema.len()).filter(|&column| Some(column) != key).collect();
         if columns.is_empty() || known.is_empty() {
             return Ok(());
         }
-        for &column in &columns {
-            let index = Index::Blobs(column);
-            let stored = self.manifest.contains(index) || self.pending.contains_key(&index);
-            if stored || has_blob_descriptors(batch.column(column).data_type()) {
-                // A chunk holds all of its blobs inline or none, and only its data tells which.
-                let name = &self.schema[column].name;
-                return Err(invalid(format!(
-                    "an upsert cannot replace values of {name}, which are stored blobs"
-                )));
-            }
+        let columns = self.without_stored(columns, batch, &known).await?;
+        if columns.is_empty() {
+            return Ok(());
         }
         let lookups = known.keys().flat_map(|&block| {
             let indexes =

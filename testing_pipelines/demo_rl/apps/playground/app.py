@@ -10,7 +10,7 @@ from pathlib import Path
 import sys
 
 HERE = Path(__file__).resolve().parent
-sys.path[:0] = [str(HERE.parents[1]), str(HERE.parents[3] / "py")]
+sys.path[:0] = [str(HERE.parents[1]), str(HERE.parents[3] / "sdks/python")]
 
 import tensorlane as tl
 from ops.train import RewardScorer

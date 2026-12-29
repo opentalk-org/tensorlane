@@ -11,7 +11,7 @@ use super::Run;
 use super::follow::moves::Span;
 use super::fuse::{ChainEnd, End};
 use super::stage::StageEnd;
-use super::units::{UnitRun, cancelled, driver, fatal, sources, stopped};
+use super::units::{UnitRun, cancelled, driver, fatal, stopped};
 use crate::sql::RowIds;
 
 impl Run {
@@ -154,8 +154,7 @@ impl Run {
             return plan.loop_exports(id).is_ok();
         }
         let actors = op.inputs.iter().filter(|(slot, _)| tl_graph::is_actor_slot(slot));
-        actors.into_iter().all(|(_, input)| self.sealed(&input.node))
-            && sources(op).iter().all(|target| self.table(target).is_some())
+        actors.into_iter().all(|(_, input)| self.sealed(&input.node)) && self.supplied(index)
     }
 
     /// Results of these stages that some run stored under the same key.

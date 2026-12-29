@@ -5,22 +5,21 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures::FutureExt;
-use futures::future::{BoxFuture, Shared};
 use tl_core::{Error, Hash, Map, Result, invalid, runtime};
 use tl_run::Once;
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 const KEPT: usize = 1024;
 const KEPT_BYTES: usize = 16 << 20;
 const KEPT_FOR: Duration = Duration::from_secs(600);
 
-type Outcome = Shared<BoxFuture<'static, Result<Bytes>>>;
+/// When a change ended, and how. The change says so itself, also when nobody waits for it any more.
+type Outcome = Option<(Instant, Result<Bytes>)>;
 
 struct Answered {
     request: Hash,
-    asked: Instant,
-    outcome: Outcome,
+    outcome: watch::Receiver<Outcome>,
 }
 
 #[derive(Default)]
@@ -47,36 +46,37 @@ impl Repeats {
         work: impl Future<Output = Result<Bytes>> + Send + 'static,
     ) -> Result<Bytes> {
         let Some(once) = once else { return complete(work).await };
-        let outcome = {
+        let mut outcome = {
             let mut known = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            known.forget(KEPT);
+            known.forget(KEPT, Instant::now());
             match known.answers.get(&once.id) {
                 Some(first) if first.request != once.request => {
                     return Err(invalid("this idempotency key belongs to another request"));
                 }
                 // A failed change did nothing, so it may be tried again.
-                Some(first) if !matches!(first.outcome.peek(), Some(Err(_))) => first.outcome.clone(),
+                Some(first) if !matches!(*first.outcome.borrow(), Some((_, Err(_)))) => first.outcome.clone(),
                 _ => {
                     known.remove(&once.id);
-                    known.forget(KEPT - 1);
+                    known.forget(KEPT - 1, Instant::now());
                     if known.order.len() >= KEPT {
                         return Err(Error::RateLimited(1000));
                     }
-                    let outcome = tokio::spawn(work);
-                    let outcome = async { outcome.await.map_err(|_| runtime("the operation broke"))? };
-                    let outcome = outcome.boxed().shared();
-                    let (request, asked) = (once.request.clone(), Instant::now());
+                    let (say, outcome) = watch::channel(None);
+                    tokio::spawn(async move {
+                        let answer = complete(work).await;
+                        say.send_replace(Some((Instant::now(), answer)));
+                    });
                     known.order.push_back(once.id.clone());
-                    known
-                        .answers
-                        .insert(once.id.clone(), Answered { request, asked, outcome: outcome.clone() });
+                    let answered = Answered { request: once.request.clone(), outcome: outcome.clone() };
+                    known.answers.insert(once.id.clone(), answered);
                     outcome
                 }
             }
         };
-        let answer = outcome.await;
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).forget(KEPT);
-        answer
+        let ended = outcome.wait_for(Option::is_some).await.map(|ended| ended.clone());
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).forget(KEPT, Instant::now());
+        // Without an end the process is about to stop.
+        ended.ok().flatten().map_or_else(|| Err(runtime("the operation broke")), |(_, answer)| answer)
     }
 }
 
@@ -88,19 +88,19 @@ impl Known {
     }
 
     /// Forget answers that are too old, and the oldest ones while there are more than `most` or while they take
-    /// too much space. Changes that still run keep their place.
-    fn forget(&mut self, most: usize) {
-        let size = |known: &Answered| match known.outcome.peek() {
-            Some(Ok(bytes)) => Some(bytes.len()),
-            Some(Err(_)) => Some(0),
-            None => None,
+    /// too much space. Changes that still run keep their place, or a repeated one would happen twice.
+    fn forget(&mut self, most: usize, now: Instant) {
+        let ended = |known: &Answered| {
+            let ended = known.outcome.borrow();
+            ended.as_ref().map(|(at, answer)| (*at, answer.as_ref().map_or(0, Bytes::len)))
         };
-        let mut bytes: usize = self.answers.values().filter_map(size).sum();
-        let mut count = self.order.len();
+        // Looked at once: a change that ends meanwhile has no part in the sum, so it must not be taken from it.
+        let looked: Vec<_> = self.order.iter().map(|id| self.answers.get(id).and_then(ended)).collect();
+        let mut bytes: usize = looked.iter().flatten().map(|(_, size)| size).sum();
+        let (mut count, mut looked) = (self.order.len(), looked.into_iter());
         self.order.retain(|id| {
-            let Some(known) = self.answers.get(id) else { return false };
-            let Some(own) = size(known) else { return true };
-            if count <= most && bytes <= KEPT_BYTES && known.asked.elapsed() < KEPT_FOR {
+            let Some((at, own)) = looked.next().flatten() else { return true };
+            if count <= most && bytes <= KEPT_BYTES && now.duration_since(at) < KEPT_FOR {
                 return true;
             }
             (count, bytes) = (count - 1, bytes - own);
@@ -114,6 +114,8 @@ impl Known {
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+
+    use futures::FutureExt;
 
     use super::*;
 
@@ -158,10 +160,66 @@ mod tests {
         }
         let held = || repeats.0.lock().unwrap().answers.len();
         assert_eq!(held(), 3);
-        repeats.0.lock().unwrap().answers.values_mut().for_each(|known| known.asked -= KEPT_FOR);
-        large("f").await;
-        assert_eq!(held(), 1);
+        repeats.0.lock().unwrap().forget(KEPT, Instant::now() + KEPT_FOR);
+        assert_eq!(held(), 0);
         repeats.run(once("g", "").as_ref(), async { Ok(vec![0; KEPT_BYTES + 1].into()) }).await.unwrap();
         assert_eq!(held(), 0, "not even one that is too large by itself");
+    }
+
+    #[test]
+    fn changes_that_end_while_others_are_forgotten_do_not_break_the_sum() {
+        for round in 0..200 {
+            let (mut known, mut ends) = (Known::default(), Vec::new());
+            for i in 0..64 {
+                let once = once(&format!("{round} {i}"), "").unwrap();
+                let (say, outcome) = watch::channel(None);
+                known.order.push_back(once.id.clone());
+                known.answers.insert(once.id, Answered { request: once.request, outcome });
+                ends.push(say);
+            }
+            let ending = std::thread::spawn(move || {
+                for say in &ends {
+                    say.send_replace(Some((Instant::now(), Ok(Bytes::from_static(b"answer")))));
+                }
+            });
+            while !known.order.is_empty() {
+                known.forget(0, Instant::now());
+                assert_eq!(known.order.len(), known.answers.len());
+            }
+            ending.join().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn clients_that_leave_do_not_fill_it() {
+        let repeats = Repeats::default();
+        let count = Arc::new(AtomicU32::new(0));
+        let (go, gate) = watch::channel(false);
+        for i in 0..KEPT {
+            let (mut gate, count) = (gate.clone(), count.clone());
+            let work = async move {
+                gate.wait_for(|open| *open).await.map_err(runtime)?;
+                count.fetch_add(1, SeqCst);
+                Ok(Bytes::new())
+            };
+            let once = once(&i.to_string(), "");
+            // It starts the change, and nobody ever waits for the end.
+            assert!(repeats.run(once.as_ref(), work).now_or_never().is_none());
+        }
+        let next = once("next", "");
+        let full = repeats.run(next.as_ref(), async { Ok(Bytes::new()) }).await;
+        assert_eq!(full, Err(Error::RateLimited(1000)), "all of them still run");
+        go.send_replace(true);
+        let known: Vec<_> = {
+            let known = repeats.0.lock().unwrap();
+            known.answers.values().map(|known| known.outcome.clone()).collect()
+        };
+        for mut outcome in known {
+            outcome.wait_for(Option::is_some).await.unwrap();
+        }
+        assert_eq!(count.load(SeqCst), KEPT as u32);
+        assert_eq!(repeats.run(next.as_ref(), async { Ok(Bytes::new()) }).await, Ok(Bytes::new()));
+        repeats.0.lock().unwrap().forget(KEPT, Instant::now() + KEPT_FOR);
+        assert!(repeats.0.lock().unwrap().answers.is_empty());
     }
 }

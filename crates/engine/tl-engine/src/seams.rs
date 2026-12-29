@@ -7,8 +7,9 @@ use crate::sql::RowLabels;
 use async_trait::async_trait;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use tl_core::{Hash, Map, Result, digest};
-use tl_graph::{Compilation, OpNode, PersistMode, Schema};
+use tl_core::{Hash, Map, Result, digest, invalid};
+use tl_exec::Feed;
+use tl_graph::{Compilation, OpNode, PersistMode, PortId, Schema};
 use tl_objects::Objects;
 use tl_refs::{ObjectRefs, PostgresRefs, RefListEntry, Refs, RefsBackend};
 use tl_run::GitRun;
@@ -120,6 +121,22 @@ pub struct UnitInput {
     pub picked: Option<Vec<Range<u64>>>,
 }
 
+/// What a grouped or windowed unit replaces, and the versions of its inputs that this was computed from. The unit
+/// makes no call for a group that reads the same rows as before.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EarlierResult {
+    /// Only those whose rows are grouped. All others have not changed.
+    pub inputs: Map<TargetKey, UnitInput>,
+    pub ports: Map<PortId, EarlierPort>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EarlierPort {
+    pub rows: UnitInput,
+    /// A table with the number of rows of each group, unless each has one.
+    pub counts: Option<UnitInput>,
+}
+
 /// Lines that the calls of one unit wrote.
 pub type UnitLogs = Arc<Mutex<Vec<LogLine>>>;
 
@@ -140,6 +157,7 @@ pub struct UnitRequest {
     pub file_version: Option<CasToken>,
     /// State of the operation's actor before this unit, if an earlier call left one.
     pub actor_state: Option<Vec<u8>>,
+    pub earlier: Option<EarlierResult>,
     /// Values of the secrets that the operation declares.
     pub secrets: Arc<SecretGrants>,
     /// Gets what user code writes to stdout and stderr, also if the unit fails.
@@ -200,6 +218,10 @@ pub trait UnitExecutor: Send + Sync {
     /// No unit of `run_id` is left here, so nobody waits for its owner.
     fn finish_run(&self, _run_id: &str) {}
     async fn invoke_actor(&self, turn: ActorTurn) -> Result<ActorOutcome>;
+    /// Do the same while the values of one argument arrive. What the method yields goes to the feed.
+    async fn feed_actor(&self, _turn: ActorTurn, _feed: Feed) -> Result<ActorOutcome> {
+        Err(invalid("this executor takes no streamed arguments"))
+    }
     /// Abort the active units of a run. Returns how many there were.
     async fn cancel_run(&self, run_id: &str) -> u64;
 }

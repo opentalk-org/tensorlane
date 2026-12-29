@@ -25,6 +25,8 @@ const SLAB: u64 = 32 << 30;
 const SEGMENT: usize = 4 << 20;
 const RING: usize = 4;
 
+pub(super) const ORIGINS: &str = "origins";
+
 /// Where the objects of a store are.
 #[derive(Clone, Debug)]
 pub enum Place {
@@ -81,6 +83,11 @@ impl Place {
         match self {
             Self::Disk(dir) | Self::Bucket { pointer: dir, .. } => dir,
         }
+    }
+
+    /// Repositories with the sources of versions that this store fetched, one for each other store.
+    pub fn origins(&self) -> PathBuf {
+        self.dir().join(ORIGINS)
     }
 
     /// The URL of the bucket, if it is one.

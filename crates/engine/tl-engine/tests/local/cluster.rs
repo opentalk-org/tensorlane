@@ -4,11 +4,11 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use tl_core::{Error, Result};
-use tl_engine::{ActorOutcome, ActorTurn, Engine, RunSubmission, UnitExecutor, UnitRequest};
+use tl_engine::{ActorOutcome, ActorTurn, Engine, RetryRequest, RunSubmission, UnitExecutor, UnitRequest};
 use tl_graph::{OpKind, OpNode};
 use tl_mesh::Mesh;
 use tl_refs::RefKeys;
-use tl_types::{PackReceipt, PeerInfo, RunStatus, WorkUnit};
+use tl_types::{Emitted, PackReceipt, PeerInfo, RunStatus, WorkUnit};
 
 use crate::nodes::{Node, node, pair, single};
 use crate::rig::{appears, caller, compile, soon, submission, target};
@@ -180,4 +180,77 @@ async fn a_worker_knows_whose_units_it_runs_until_the_last_is_done() {
     let count = |word: &str| seen.iter().filter(|said| said.starts_with(word)).count();
     assert!(count("finish") >= 1 && count("finish") <= count("own"), "{seen:?}");
     assert_eq!(seen.last().map(String::as_str), Some("finish"));
+}
+
+/// What the calls of `Forgetful` had to repeat.
+static REPEATED: Mutex<Vec<Emitted>> = Mutex::new(Vec::new());
+
+fn left() -> Emitted {
+    Emitted { positions: [("pos:0".to_owned(), (2, false))].into(), ..Emitted::default() }
+}
+
+/// How it fails.
+static FAILURE: Mutex<Error> = Mutex::new(Error::PlanStale);
+
+/// Fails the first call of each run in the middle of its iterator, unless an earlier run did.
+struct Forgetful(Arc<Worker>);
+
+#[async_trait]
+impl UnitExecutor for Forgetful {
+    async fn execute(&self, request: UnitRequest) -> Result<PackReceipt> {
+        if let Some(evidence) = &request.evidence {
+            let mut known = evidence.lock().unwrap();
+            REPEATED.lock().unwrap().push(known.clone());
+            if *known == Emitted::default() {
+                *known = left();
+                return Err(FAILURE.lock().unwrap().clone());
+            }
+        }
+        self.0.execute(request).await
+    }
+    async fn invoke_actor(&self, turn: ActorTurn) -> Result<ActorOutcome> {
+        self.0.invoke_actor(turn).await
+    }
+    async fn cancel_run(&self, run_id: &str) -> u64 {
+        self.0.cancel_run(run_id).await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_knows_what_an_iterator_call_on_another_peer_did() {
+    // The function failed, or its process.
+    let text = || "lost the connection".to_owned();
+    for error in [Error::Call(text()), Error::Runtime(text())] {
+        REPEATED.lock().unwrap().clear();
+        *FAILURE.lock().unwrap() = error;
+        an_iterator_fails_on_another_peer().await;
+    }
+}
+
+async fn an_iterator_fails_on_another_peer() {
+    let dir = Arc::new(tempfile::tempdir().unwrap());
+    let authority = crate::nodes::Authority::new();
+    let server = node(&dir, &authority, "a", |worker| Arc::new(Secluded(worker))).await;
+    offer(&server, 0, &server).await;
+    let worker = node(&dir, &authority, "b", |worker| Arc::new(Forgetful(worker))).await;
+    offer(&worker, 8000, &server).await;
+    let source = "let numbers = [1, 2, 3]\nlet sum = total(numbers.value group all)\n";
+    let source = compile(&server.rig.engine, source);
+    let failed = soon(server.rig.run(&source)).await;
+    assert_eq!(failed.status, RunStatus::Failed);
+    let messages = server.rig.texts("SELECT message FROM errors").await;
+    assert!(messages.len() == 1 && messages[0].contains("lost the connection"), "{messages:?}");
+    let retry = RetryRequest {
+        caller: caller(),
+        branch: "main".into(),
+        run_id: failed.run_id,
+        only_errors: true,
+        filter: None,
+        new_run: None,
+        secrets: Default::default(),
+    };
+    let retried = soon(server.rig.engine.retry(retry, &source)).await.unwrap();
+    assert_eq!(retried.status, RunStatus::Succeeded);
+    assert_eq!(*REPEATED.lock().unwrap(), [Emitted::default(), left()]);
+    assert_eq!(server.rig.ints("SELECT value FROM \"a.tlane:sum\"").await, [6]);
 }

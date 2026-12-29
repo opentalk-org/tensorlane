@@ -3,6 +3,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::Value;
@@ -22,11 +23,11 @@ pub fn mode(path: &Path) -> u32 {
     std::fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
 }
 
-/// The Python of the checkout, once `uv sync --project py --extra worker` has made it.
+/// The Python of the checkout, once `uv sync --project sdks/python --extra worker` has made it.
 pub fn python() -> Option<PathBuf> {
-    let found = Some(repository().join("py/.venv/bin/python")).filter(|python| python.exists());
+    let found = Some(repository().join("sdks/python/.venv/bin/python")).filter(|python| python.exists());
     if found.is_none() {
-        eprintln!("SKIPPED: there is no py/.venv");
+        eprintln!("SKIPPED: there is no sdks/python/.venv");
     }
     found
 }
@@ -84,6 +85,22 @@ impl Service {
     pub fn stop(mut self) -> Option<i32> {
         self.terminate();
         self.child.wait().unwrap().code()
+    }
+
+    /// Ask it to stop, and return its exit code unless that takes longer than `limit`.
+    pub fn stop_within(mut self, limit: Duration) -> Option<i32> {
+        self.terminate();
+        let deadline = Instant::now() + limit;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status.code();
+            }
+            if Instant::now() > deadline {
+                self.child.kill().unwrap();
+                panic!("the service still runs {limit:?} after SIGTERM");
+            }
+            std::thread::yield_now();
+        }
     }
 
     pub fn wait(mut self) -> Option<i32> {

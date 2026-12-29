@@ -12,6 +12,9 @@ mod repo;
 mod rig;
 mod runs;
 mod screens;
+#[allow(dead_code, reason = "the tests of the server use the rest")]
+#[path = "../../../tl-server/tests/server/shelf.rs"]
+mod shelf;
 mod source;
 #[allow(dead_code, reason = "the tests of the server use the rest")]
 #[path = "../../../tl-server/tests/server/spy.rs"]

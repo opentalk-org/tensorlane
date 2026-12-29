@@ -183,15 +183,15 @@ pub(super) fn refuse(refusal: &Refusal) -> Response<Body> {
 pub(super) fn preflight() -> Response<Body> {
     let mut response = Response::new(full(Bytes::new()));
     *response.status_mut() = StatusCode::NO_CONTENT;
-    set(&mut response, "access-control-allow-methods", "POST");
-    let headers = "authorization, content-type, accept, idempotency-key";
+    set(&mut response, "access-control-allow-methods", "GET, POST");
+    let headers = "authorization, content-type, accept, idempotency-key, range";
     set(&mut response, "access-control-allow-headers", headers);
     set(&mut response, "access-control-max-age", "600");
     response
 }
 
 /// Requests carry no cookies, so a page may read whatever its token got it.
-pub(super) fn readable(response: &mut Response<Body>, origin: HeaderValue) {
+pub(crate) fn readable(response: &mut Response<Body>, origin: HeaderValue) {
     response.headers_mut().insert("access-control-allow-origin", origin);
     set(response, "vary", "origin");
     set(response, "access-control-expose-headers", "tl-upload, content-range, retry-after");

@@ -14,7 +14,7 @@ use super::clock::{Broken, Clock};
 use super::frame::Frame;
 use super::journal::Journal;
 use super::pool::{Mode, Warm};
-use super::printer::UnitLogs;
+use super::printer::{UnitLogs, explained};
 use super::project::Projected;
 use super::replay::Replay;
 use super::seal::{self, Cipher};
@@ -195,7 +195,7 @@ impl<'a> Session<'a> {
             match begin(&mut warm.child, None, &input, &clock).await {
                 Ok(open) => socket = Some(open),
                 // It died since the last call, and nothing of this one has reached it.
-                Err(Broken::Worker(_)) if self.journal.is_none() => self.discard().await,
+                Err(Broken::Worker(_)) if self.journal.is_none() => drop(self.discard().await),
                 Err(broken) => return Err(broken),
             }
         }
@@ -287,9 +287,13 @@ impl<'a> Session<'a> {
             Some(warm) => warm.child.was_killed().await,
             None => false,
         };
-        self.discard().await;
-        let out_of_memory = killed || is_out_of_memory(&error.to_string());
-        let error = if killed { Error::Call("out of memory: the worker was killed".into()) } else { error };
+        let written = self.discard().await;
+        let error = match killed {
+            true => Error::Call("out of memory: the worker was killed".into()),
+            false => explained(error, &written),
+        };
+        // A worker that runs out of memory before it can answer only writes so.
+        let out_of_memory = is_out_of_memory(&error.to_string());
         let repeatable = !begun && self.journal.is_none();
         Failure { error, gaps: Vec::new(), repeatable, out_of_memory, ambiguous: false }
     }
@@ -317,15 +321,12 @@ impl<'a> Session<'a> {
         }
     }
 
-    /// Kill the process and wait until it is gone.
-    pub async fn discard(&mut self) {
-        if let Some(warm) = self.warm.take() {
-            let printer = warm.child.printer.clone();
-            warm.child.stop().await;
-            if let Some(printer) = printer {
-                printer.flush(&self.logs);
-            }
-        }
+    /// Kill the process and wait until it is gone. Returns the last lines of its stderr.
+    pub async fn discard(&mut self) -> String {
+        let Some(warm) = self.warm.take() else { return String::new() };
+        let printer = warm.child.printer.clone();
+        warm.child.stop().await;
+        printer.map(|printer| printer.finish(&self.logs)).unwrap_or_default()
     }
 
     /// Keep what the process wrote so far.

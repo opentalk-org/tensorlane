@@ -2,7 +2,7 @@
 use std::sync::Arc;
 
 use tl_core::{Map, Result};
-use tl_engine::{ActorOutcome, ActorTurn};
+use tl_engine::{ActorOutcome, ActorTurn, Feed};
 use tl_graph::{ActorSpec, ComputeShape, NodeId, OpKind, OpNode, PersistMode, Runtime};
 use tl_worker::OpProcess;
 
@@ -25,12 +25,17 @@ fn operation(id: &str, spec: ActorSpec) -> OpNode {
     }
 }
 
-pub async fn invoke(operators: &Operators, turn: ActorTurn) -> Result<ActorOutcome> {
+/// Call a method, perhaps with an argument whose values still come.
+pub async fn invoke(operators: &Operators, turn: ActorTurn, feed: Option<Feed>) -> Result<ActorOutcome> {
     let ActorTurn { checkpoint, state, method, payload, secrets } = turn;
     let actor = checkpoint.actor;
     let (spec, tree) = operators.catalog.actor(&actor).await?;
     let (op, total) = (Arc::new(operation(&actor, spec)), operators.total);
     let process = blocking(move || create(op, &tree, &secrets, &total)).await?;
-    let (state, reply) = process.invoke_actor(&actor, state.as_deref(), &method, &payload).await?;
+    let state = state.as_deref();
+    let (state, reply) = match feed {
+        None => process.invoke_actor(&actor, state, &method, &payload).await?,
+        Some(feed) => process.feed_actor(&actor, state, &method, &payload, feed).await?,
+    };
     Ok(ActorOutcome { state, reply })
 }

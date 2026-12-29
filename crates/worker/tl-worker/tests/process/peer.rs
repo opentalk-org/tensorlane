@@ -16,6 +16,9 @@ use crate::support::ints;
 /// Names the behaviour of the process in its environment.
 pub const MODE: &str = "TEST_PEER";
 
+/// Names a file for processes that wait for each other.
+pub const SIGNAL: &str = "TEST_SIGNAL";
+
 pub fn env(mode: &str) -> Map<String, String> {
     [(MODE.to_owned(), mode.to_owned())].into()
 }
@@ -24,6 +27,18 @@ pub fn env(mode: &str) -> Map<String, String> {
 pub const LARGE: usize = (4 << 20) + 1000;
 
 pub fn serve(mode: &str) -> Result<()> {
+    if mode == "broken" {
+        // As an interpreter does that cannot import the worker.
+        eprintln!("ModuleNotFoundError: No module named 'probe' (hunter2)");
+        return Ok(());
+    }
+    if mode == "starved" {
+        let signal = std::env::var(SIGNAL).map_err(Error::other)?;
+        if std::fs::File::create_new(signal).is_ok() {
+            eprintln!("Traceback (most recent call last):\nMemoryError");
+            return Ok(());
+        }
+    }
     let mut control = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned()?);
     let hello: serde_json::Value = serde_json::from_slice(&record(&mut control)?)?;
     if mode == "greedy" {
@@ -57,9 +72,10 @@ pub fn serve(mode: &str) -> Result<()> {
                 drop(socket);
                 std::thread::sleep(Duration::from_secs(60));
             }
+            "halves" => halves(&mut socket, &input)?,
             "ready" => ready(&mut socket, &input)?,
             // Whether the host asked for one vector at a time.
-            "hints" | "unnamed" => {
+            "hints" | "unnamed" | "starved" => {
                 let serial = i64::from(hello["hints"].get("concurrency").is_none());
                 if mode == "unnamed" && serial == 0 {
                     // One vector of several failed, and the answer does not tell which.
@@ -92,6 +108,35 @@ pub fn serve(mode: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The first time, the process with row 0 stops in the middle of its call, and then the other one fails.
+fn halves(socket: &mut UnixStream, input: &RecordBatch) -> Result<()> {
+    let signal = std::path::PathBuf::from(std::env::var(SIGNAL).map_err(Error::other)?);
+    let numbers = input.column_by_name("pos:0").ok_or_else(|| Error::other("no argument"))?;
+    let numbers = numbers.as_primitive::<Int64Type>().values();
+    let again = signal.with_extension("again");
+    if again.exists() {
+        for (row, x) in numbers.iter().enumerate() {
+            output(socket, column([*x]), &[("tl.parent", row.to_string())])?;
+        }
+        return done(socket, numbers.len(), &[("", numbers.len())]);
+    }
+    if numbers.contains(&0) {
+        output(socket, column([0]), &[("tl.parent", "0".into())])?;
+        // More than any buffer holds, so the host has taken the rows before.
+        for _ in 0..256 {
+            output(socket, column(0..1024), &[("tl.parent", "1".into())])?;
+        }
+        std::fs::write(&signal, "")?;
+        std::thread::sleep(Duration::from_secs(60));
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !signal.exists() && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    std::fs::write(again, "")?;
+    fail(socket, "the second half failed")
 }
 
 /// The first call fails for 2 and answers the other rows from the last to the first. Every later one succeeds.
