@@ -4,6 +4,7 @@
 // the main thread; a dragged card's wires fall back to splines until the
 // next layout. ELK stays for the dependency map only.
 import { worker as startWorker } from '../lib/platform.js'
+import { fnSocket } from './model.js'
 
 export const G = { width: 244, header: 34, opline: 22, section: 22, row: 21, pad: 8 }
 
@@ -28,15 +29,20 @@ export function lines(card, expanded) {
 }
 const lineHeight = l => l.section ? G.section : G.row
 
-/** The middle of a producer's line in the card (op line or section), or null. */
-export function fnLine(card, id, expanded) {
-  if (card.opLine && card.op?.id === id) return G.header + G.opline / 2
+/**
+ * The height of every socket of a card but the header's: its columns by name,
+ * its producers' lines (op line or section) by `fnSocket`.
+ * @returns {Map<string, number>}
+ */
+export function sockets(card, expanded) {
+  const out = new Map(), put = (key, y) => { if (!out.has(key)) out.set(key, y) }
+  if (card.opLine && card.op) put(fnSocket(card.op.id), G.header + G.opline / 2)
   let y = G.header + (card.opLine ? G.opline : 0)
   for (const l of lines(card, expanded)) {
-    if (l.section === id) return y + G.section / 2
+    l.section ? put(fnSocket(l.section), y + G.section / 2) : put(l.column.name, y + G.row / 2 + 2)
     y += lineHeight(l)
   }
-  return null
+  return out
 }
 
 /** Producers with an input socket on their line: the op line's, then each section's. */
@@ -51,15 +57,8 @@ export function cardHeight(card, expanded) {
 }
 /** Socket position relative to the card origin. `column` null is the header socket. */
 export function socket(card, column, side, expanded) {
-  const x = side === 'in' ? 0 : G.width
-  if (column == null) return { x, y: G.header / 2 }
-  if (column.startsWith('\u00a7')) return { x, y: fnLine(card, column.slice(1), expanded) ?? G.header / 2 }
-  let y = G.header + (card.opLine ? G.opline : 0)
-  for (const l of lines(card, expanded)) {
-    if (l.column?.name === column) return { x, y: y + G.row / 2 + 2 }
-    y += lineHeight(l)
-  }
-  return { x, y: G.header / 2 }   // a column the card does not show: the header
+  // A column the card does not show ends at the header.
+  return { x: side === 'in' ? 0 : G.width, y: (column == null ? null : sockets(card, expanded).get(column)) ?? G.header / 2 }
 }
 
 // Exported for the dependency map (views/deps/page.js), which shares the worker.
@@ -72,7 +71,12 @@ export function elk(graph) {
       pending.delete(data.id)
       data.error ? p.reject(Error(data.error)) : p.resolve(data.graph)
     },
-    onerror: e => { for (const p of pending.values()) p.reject(Error(e.message || 'Layout worker failed')); pending.clear() },
+    onerror: e => {
+      worker.terminate()
+      worker = null   // the next layout starts another
+      for (const p of pending.values()) p.reject(Error(e.message || 'Layout worker failed'))
+      pending.clear()
+    },
   })
   const id = ++serial
   return new Promise((resolve, reject) => { pending.set(id, { resolve, reject }); worker.postMessage({ id, graph }) })
@@ -100,7 +104,12 @@ export async function place(cards, links, seed = new Map()) {
       waiting.delete(data.id)
       data.error ? p.reject(Error(data.error)) : p.resolve(data.out)
     },
-    onerror: e => { for (const p of waiting.values()) p.reject(Error(e.message || 'Layout worker failed')); waiting.clear() },
+    onerror: e => {
+      placer.terminate()
+      placer = null   // the next layout starts another
+      for (const p of waiting.values()) p.reject(Error(e.message || 'Layout worker failed'))
+      waiting.clear()
+    },
   })
   const id = ++placed
   const out = await new Promise((resolve, reject) => { waiting.set(id, { resolve, reject }); placer.postMessage({ id, input }) })

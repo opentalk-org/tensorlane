@@ -226,17 +226,19 @@ function sift(kids, layers, stack, cost) {
     better = false
     for (let L = 0; L < layers; L++) {
       const local = () => (L > 0 ? cost(L - 1) : 0) + cost(L)
+      let bestCost = local()
       for (const ch of kids[L].values()) {
         for (const c of [...ch]) {
           const from = ch.indexOf(c)
-          let best = from, bestCost = local()
-          ch.splice(from, 1)
           // A box stays between its neighbouring boxes.
-          let lo = 0, hi = ch.length
+          let lo = 0, hi = ch.length - 1
           if (c < 0) {
             for (let i = from - 1; i >= 0; i--) if (ch[i] < 0) { lo = i + 1; break }
-            for (let i = from; i < ch.length; i++) if (ch[i] < 0) { hi = i; break }
+            for (let i = from + 1; i < ch.length; i++) if (ch[i] < 0) { hi = i - 1; break }
           }
+          if (lo === hi) continue   // it has no other slot
+          let best = from
+          ch.splice(from, 1)
           for (let p = lo; p <= hi; p++) {
             if (p === from) continue
             ch.splice(p, 0, c); stack(L)
@@ -252,18 +254,22 @@ function sift(kids, layers, stack, cost) {
   }
 }
 
-/** Pairs i < j with q[i] > q[j], by merge sort. */
+let near = new Float64Array(64), far = new Float64Array(64)
+/** Pairs i < j with q[i] > q[j], by merge sort between two buffers that every call shares. */
 function inversions(q) {
-  let count = 0
-  const sort = a => {
-    if (a.length < 2) return a
-    const m = a.length >> 1, l = sort(a.slice(0, m)), r = sort(a.slice(m)), out = []
-    let i = 0, j = 0
-    while (i < l.length && j < r.length) {
-      if (r[j] < l[i]) { count += l.length - i; out.push(r[j++]) } else out.push(l[i++])
+  const n = q.length
+  if (near.length < n) { near = new Float64Array(2 * n); far = new Float64Array(2 * n) }
+  let from = near, to = far, count = 0
+  for (let i = 0; i < n; i++) from[i] = q[i]
+  for (let width = 1; width < n; width *= 2) {
+    for (let start = 0; start < n; start += 2 * width) {
+      const middle = Math.min(start + width, n), end = Math.min(start + 2 * width, n)
+      let i = start, j = middle
+      for (let k = start; k < end; k++) {
+        if (j < end && (i >= middle || from[j] < from[i])) { count += middle - i; to[k] = from[j++] } else to[k] = from[i++]
+      }
     }
-    return out.concat(l.slice(i), r.slice(j))
+    [from, to] = [to, from]
   }
-  sort(q)
   return count
 }

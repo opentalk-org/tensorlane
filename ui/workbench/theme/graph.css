@@ -11,19 +11,22 @@
   background-image: radial-gradient(var(--grid-dot) 1px, transparent 1.2px); background-size: 22px 22px; }
 .viewport { position: absolute; inset: 0; overflow: hidden; cursor: default; outline: none; touch-action: none; }
 .viewport.dragging { cursor: grabbing; }
+/* No will-change: the browser paints such a layer for 100% zoom and scales it, which blurs names and wires at every
+   other zoom and paints 16 times the pixels at 25%. */
 .world { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
 .wires { position: absolute; left: 0; top: 0; width: 1px; height: 1px; overflow: visible; pointer-events: none; }
 .cards, .frames { position: absolute; left: 0; top: 0; }
 
 /* File frames group cards by their defining file. */
-.frame { position: absolute; left: 0; top: 0; border: 1px dashed var(--line-strong); border-radius: 12px;
+.frame { position: absolute; left: 0; top: 0; contain: layout style; border: 1px dashed var(--line-strong); border-radius: 12px;
   background: color-mix(in srgb, var(--bg-1) 45%, transparent); }
 .frame .label { position: absolute; top: 9px; left: 14px; display: flex; align-items: center; gap: 6px;
   color: var(--fg-2); font: 600 var(--fs-sm) var(--mono); }
 .frame .label svg { width: 13px; height: 13px; }
 
 /* Cards. */
-.card { position: absolute; left: 0; top: 0; background: var(--bg-2); border: 1px solid var(--line-strong);
+/* No paint containment: it would cut off the sockets on the edge. */
+.card { position: absolute; left: 0; top: 0; contain: layout style; background: var(--bg-2); border: 1px solid var(--line-strong);
   border-radius: 9px; box-shadow: 0 2px 10px rgba(0, 0, 0, .25); cursor: pointer; user-select: none;
   transition: opacity .12s, box-shadow .12s, border-color .12s; overflow: visible; }
 .card:hover { border-color: var(--wire); }
@@ -70,17 +73,17 @@
 .wire.trunk { stroke: var(--wire); stroke-width: 2.5; }
 .badge rect { fill: var(--bg-3); stroke: var(--line-strong); }
 .badge text { fill: var(--fg-1); font: 600 10px var(--font); }
-.wire.dim, .badge.dim { opacity: .08; }
+.wire.dim, .badge.dim, .prev-label.dim { opacity: .08; }
 
-/* Far zoom: headers only. */
-.viewport.far .card .col, .viewport.far .card .opline, .viewport.far .card .sec { visibility: hidden; }
+/* Far zoom: headers only (graph/render.js `far`). */
 /* The header fills the card and names keep their size on screen (graph/view.js --unzoom). */
 .viewport.far .card .hd { position: absolute; inset: 0; height: auto; padding: 8px 10px; align-items: flex-start; border-bottom: 0; border-radius: 9px; }
 .viewport.far .card .hd > :not(.name, .dot, .st) { display: none; }
 /* The state is a dot in the corner; its word returns with the columns. */
 .viewport.far .card .hd > .st { position: static; font-size: 0; }
 .viewport.far .card .hd .dot { position: absolute; right: 14px; bottom: 14px; width: calc(7px * var(--unzoom)); height: calc(7px * var(--unzoom)); }
-.viewport.far .card .name { font-size: min(calc(10.5px * var(--unzoom)), 42px); line-height: 1.05; white-space: normal; overflow-wrap: anywhere; max-height: 100%; }
+/* No word breaks: a long one makes the name smaller, down to a size where it is cut off instead. */
+.viewport.far .card .name { --fit: max(26px, calc(370px / var(--word))); font-size: min(calc(10.5px * var(--unzoom)), 42px, var(--fit)); line-height: 1.05; white-space: normal; overflow: hidden; text-overflow: ellipsis; max-height: 100%; }
 .viewport.far .frame .label { font-size: min(calc(11px * var(--unzoom)), 30px); top: 4px; white-space: nowrap; }
 .viewport.far .frame .label svg { width: 1em; height: 1em; }
 

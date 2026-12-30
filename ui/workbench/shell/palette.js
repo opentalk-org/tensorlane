@@ -6,7 +6,13 @@ import { state, set, layout, select, go, sideShown, toggleSide } from '../lib/st
 import { shortcut } from '../lib/platform.js'
 import { model, kindOf } from '../graph/model.js'
 import { load } from '../host.js'
+import { exclusive } from './popover.js'
+import { canPreview, canRun, RUN_KEYS, togglePreview } from './runactions.js'
+import { openRunPop } from './runpop.js'
+import { defaultTarget, targetName } from './runtarget.js'
+import { active, ended, retry, stopRun } from './runs.js'
 import { compare } from '../views/changes/page.js'
+import { openRunPlan } from '../views/changes/plan.js'
 import { symbols } from '../views/outline.js'
 import { rows as runs, openRun, subscribe } from '../views/runs/commits.js'
 import { symbol, tableSymbol } from '../lib/symbols.js'
@@ -65,7 +71,14 @@ function operations(d) {
 function commands() {
   const l = state.layout
   const cmd = (label, iconName, run, hint) => ({ group: 'Commands', label, glyph: () => plain(iconName), run, hint })
+  // An active run shows no Run to press; the capsule has its progress.
+  const target = canRun() && !active() && defaultTarget(state.data)
   return [
+    target && cmd(`Plan & Run ${targetName(target)}`, 'play', () => openRunPlan(target), RUN_KEYS),
+    target && cmd('Run options…', 'play', () => openRunPop()),
+    canPreview() && cmd(state.data.mode === 'plan' ? 'Leave plan preview' : 'Preview plan', 'diff', togglePreview),
+    canRun() && active() && cmd('Cancel run', 'stop', () => stopRun()),
+    canRun() && !active() && ended() && ended() !== 'Cancelled' && cmd('Retry failed run', 'refresh', () => retry()),
     cmd('SQL query', 'terminal', () => go.sql(), '3'),
     cmd('New SQL query', 'terminal', () => go.sql('')),
     cmd('Show graph', 'graph', () => go.lineage()),
@@ -98,7 +111,7 @@ function entries() {
   return [
     ...commands(), ...tables(d), ...operations(d),
     ...d.files.map(f => ({ group: 'Files', label: f.path, glyph: () => fileIcon(f.path),
-      hint: `${f.text.split('\n').length} lines`, run: () => go.source(f.path) })),
+      hint: f.text == null ? '' : `${f.text.split('\n').length} lines`, run: () => go.source(f.path) })),
     ...runs().map(r => ({ group: 'Runs', label: r.title, status: statusOf(r), glyph: () => plain('commit'),
       words: [r.git_sha, r.commit, r.branch, r.run_id].join(' '),
       hint: `${r.branch}, ${short(r.git_sha)}, ${ago(r.created_at)}`, run: () => openRun(r) })),
@@ -143,9 +156,11 @@ function marked(text, at) {
 let dismiss = null
 /** Close the palette, if it is open. */
 export const closePalette = () => dismiss?.()
+const closeOthers = exclusive(closePalette)
 
 export function palette() {
   if (document.querySelector('.palette-wrap')) return
+  closeOthers()
   let all = entries(), scope = null, shown = [], index = 0
   const input = h('input.pinput', { spellcheck: 'false', 'aria-label': 'Palette query' })
   const chip = h('span.pal-chip', { hidden: true })

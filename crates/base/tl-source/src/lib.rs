@@ -2,6 +2,7 @@
 //! Vfs lists paths and reads bytes inside one supplied repository snapshot.
 #![forbid(unsafe_code)]
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use tl_core::{Error, Hash, Map, Result, invalid, repo_path};
 
 /// Prefix of the repository declaring a mounted source file. Each
@@ -139,10 +140,42 @@ impl<'a> Snapshot<'a> {
         std::str::from_utf8(self.bytes(path)?).map_err(|_| invalid(format!("invalid UTF-8 in {path}")))
     }
 
+    /// The text of a file that is needed once, so it is not kept.
+    pub fn peek(&self, path: &str) -> Result<Cow<'_, str>> {
+        if self.file(path)?.bytes.get().is_some() {
+            return self.text(path).map(Cow::Borrowed);
+        }
+        self.ensure_current()?;
+        self.vfs.text(path).map(Cow::Owned)
+    }
+
+    /// Whether every listed file that was asked for could be read. An adapter that fails to read one says nothing about
+    /// the code, whatever its error is.
+    pub fn ensure_read(&self) -> Result<()> {
+        let failed = self.files.values().find_map(|file| file.bytes.get()?.as_ref().err());
+        failed.map_or(Ok(()), |error| Err(error.clone()))
+    }
+
     /// Transfer the buffers of successfully read files without reading any more.
     pub fn into_loaded(self) -> impl Iterator<Item = (String, usize, Vec<u8>)> {
         self.files
             .into_iter()
             .filter_map(|(path, file)| Some((path, file.index, file.bytes.into_inner()?.ok()?)))
+    }
+}
+
+/// Whoever reads through a snapshot shares its buffers.
+impl Vfs for Snapshot<'_> {
+    fn paths(&self) -> Vec<String> {
+        self.files.keys().cloned().collect()
+    }
+    fn read(&self, path: &str) -> Result<Vec<u8>> {
+        self.bytes(repo_path(path)?).map(<[u8]>::to_vec)
+    }
+    fn ensure_current(&self) -> Result<()> {
+        self.vfs.ensure_current()
+    }
+    fn size(&self, path: &str) -> Result<u64> {
+        self.vfs.size(path)
     }
 }

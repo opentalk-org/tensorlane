@@ -3,11 +3,19 @@
 import { rows, openRun, shownRow } from '../views/runs/commits.js'
 import { state, set, go, layout, toggleSide } from '../lib/store.js'
 import { palette } from './palette.js'
+import { canRun } from './runactions.js'
+import { defaultTarget } from './runtarget.js'
+import { openRunPlan } from '../views/changes/plan.js'
+import { pressRun } from '../views/changes/runbar.js'
+import { active } from './runs.js'
 
 const actions = {
   palette: () => palette(),
 }
 const VIEW_KEYS = { 1: 'run', 2: 'history', 4: 'fleet', 5: 'storage' }
+/** What lies over the page and has the keyboard. */
+const OVER = '.palette-wrap, .peek-back:not([hidden]), .proj-pop, .run-pop, .menu, .run-switch, dialog.modal[open]'
+const covered = () => [...document.querySelectorAll(OVER)].some(e => e.getClientRects().length)
 const typing = e => e.target.closest?.('input, textarea, select, [contenteditable]')
 
 export function keys() {
@@ -25,6 +33,15 @@ export function keys() {
       return
     }
     if (!mod) return
+    // The first press shows the plan, a second one there runs it. A query editor, a field or an open menu keeps this Enter
+    // for itself. Other pages and an active run show no Run to press.
+    if (e.key === 'Enter' && e.shiftKey) {
+      const planned = state.view === 'compare' && Boolean(state.changes?.target)
+      if (e.defaultPrevented || e.repeat || !planned && state.view !== 'run' || active() || !canRun() || !planned && !defaultTarget(state.data)
+        || typing(e) || covered()) return
+      e.preventDefault()
+      return planned ? pressRun() : openRunPlan(defaultTarget(state.data))
+    }
     const k = e.key.toLowerCase()
     if (k === 'k' || (k === 'p' && e.shiftKey)) palette()
     else if (k === 'b') toggleSide()

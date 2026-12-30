@@ -315,6 +315,41 @@ try {
   await holds([], null)
   await tabs.close()
 
+  // Folders start closed in a large project. What the user chose stays through revisions of any size, not in another project.
+  const tree = await browser.newPage()
+  await tree.goto(origin + '/?project=orchard')
+  await tree.locator('.graph .card').first().waitFor()
+  /** Show a revision with `count` files in `lib/` and one in `etc/`. */
+  const sized = (count, project = 'orchard') => tree.evaluate(async ([count, project]) => {
+    const { state, set } = await import('/workbench/lib/store.js')
+    const paths = ['etc/one.tlane', ...Array.from({ length: count }, (_, i) => `lib/f${i}.tlane`)]
+    set({ data: { ...state.data, project, files: paths.map(path => ({ path, text: '', semantic: [], symbols: [] })) } })
+  }, [count, project])
+  const folder = name => tree.locator('.tree .folder').filter({ hasText: name })
+  const folds = async (etc, lib) => {
+    for (const [name, open] of [['etc', etc], ['lib', lib]])
+      await tree.locator(`.tree .folder[aria-expanded="${open}"]`).filter({ hasText: name }).waitFor()
+  }
+  await sized(39)
+  await folds(true, true)
+  await sized(40)
+  await folds(false, false)
+  await folder('lib').click()
+  await folds(false, true)
+  await sized(5)
+  await folds(true, true)
+  await folder('etc').click()
+  await folds(false, true)
+  await sized(50)
+  await folds(false, true)
+  await tree.locator('.side-filter input').fill('one')
+  await tree.locator('.tree .folder[aria-expanded="true"]').filter({ hasText: 'etc' }).click()
+  await tree.locator('.side-filter input').fill('')
+  await folds(false, true)
+  await sized(5, 'other')
+  await folds(true, true)
+  await tree.close()
+
   // A bare project link gains its branch without a second entry.
   const bare = await browser.newPage()
   await bare.goto(origin + '/?project=orchard')
@@ -331,6 +366,27 @@ try {
   assert.match(page.url(), /projects=deps$/)
   await page.goBack()
   await page.locator('.pj-row').filter({ hasText: 'orchard' }).waitFor()
+
+  // Of a long pipeline only what is near the view is in the page: headers zoomed out, columns closer up. Hover and
+  // short moves keep the elements there, and the selected card is there wherever it is.
+  writeFileSync(join(cwd, 'pipeline.tlane'), Array.from({ length: 120 }, (_, i) => `let t${i} = ${i ? `[...t${i - 1}]` : '[1]'}\n`).join(''))
+  tl('--branch', 'exp/long', 'run', 'pipeline.tlane:t0')
+  await page.goto(origin + '/?project=orchard&branch=exp%2Flong')
+  const cards = page.locator('.graph .card'), count = selector => page.locator('.graph ' + selector).count()
+  await cards.first().waitFor()
+  assert((await cards.count()) < 60 && !await count('.col'), 'headers near the view only')
+  await page.evaluate(() => { window.kept = [...document.querySelectorAll('.graph .card, .wires > *')] })
+  await cards.nth(2).hover()
+  await page.locator('.wire.hot').first().waitFor({ state: 'attached' })
+  await page.mouse.wheel(30, 20)
+  assert(await page.evaluate(() => new Promise(done => requestAnimationFrame(() => done(window.kept.every(e => e.isConnected))))), 'the same elements')
+  await cards.nth(2).click()
+  await page.keyboard.press('0')
+  await page.waitForFunction(() => document.querySelectorAll('.graph .card.selected .col').length === 1)
+  for (let i = 0; i < 12; i++) await page.mouse.wheel(900, 39)
+  await page.waitForFunction(() => !document.querySelector('.graph .card[data-card$=":t0"]') && document.querySelector('.graph .card.selected'))
+  await page.keyboard.press('Shift+F10')
+  await page.locator('.menu').getByText('Open rows').waitFor()
 
   assert.deepEqual(errors, [])
   console.log('Workbench Back, Forward, search return, reload and tab menu passed')

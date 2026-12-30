@@ -1,4 +1,4 @@
-use crate::{Check, Diagnostic, Frontend, Severity, SqlLogicalValidator, build, leaf::Sources};
+use crate::{Check, Diagnostic, Frontend, Map, Severity, SqlLogicalValidator, build, leaf::Sources};
 use tl_core::{Error, Result};
 use tl_graph::SourceMap;
 use tl_source::Vfs;
@@ -13,19 +13,34 @@ pub enum Observed<'a> {
 impl<S: SqlLogicalValidator> Frontend<S> {
     /// Observe bindings during the same check. Only Check::compilation can authorize execution.
     pub fn check_with(&mut self, snapshot: &dyn Vfs, record: &mut dyn FnMut(Observed<'_>)) -> Result<Check> {
-        self.cache.with_sources(snapshot, |sources, cache| {
-            let mut out = Diagnostics::default();
-            let compilation = match build(sources, cache, &self.sql, &mut out, Some(record)) {
-                Ok(checked) => Some(checked),
-                Err(error) => {
-                    sources.ensure_current()?;
-                    out.fallback(sources, error);
-                    None
-                }
-            };
-            Ok(Check { compilation, diagnostics: out.into_items(sources) })
-        })
+        self.cache.with_sources(snapshot, |sources, cache| observe(sources, cache, &self.sql, record))
     }
+
+    /// The same check over files that the caller keeps open, which have their syntax afterwards.
+    pub fn check_in(&self, sources: &Sources<'_>, record: &mut dyn FnMut(Observed<'_>)) -> Result<Check> {
+        observe(sources, &mut Map::new(), &self.sql, record)
+    }
+}
+
+fn observe(
+    sources: &Sources<'_>,
+    modules: &mut Map<String, crate::index::Module>,
+    sql: &dyn SqlLogicalValidator,
+    record: &mut dyn FnMut(Observed<'_>),
+) -> Result<Check> {
+    let mut out = Diagnostics::default();
+    let compilation = match build(sources, modules, sql, &mut out, Some(record)) {
+        Ok(checked) => Some(checked),
+        Err(error) => {
+            out.fallback(sources, error);
+            None
+        }
+    };
+    let diagnostics = out.into_items(sources);
+    // Neither a withdrawn snapshot nor a failed read is a finding about the code.
+    sources.ensure_current()?;
+    sources.ensure_read()?;
+    Ok(Check { compilation, diagnostics })
 }
 
 #[derive(Default)]

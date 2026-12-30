@@ -21,7 +21,7 @@ function callSite(n, files) {
   const path = inner?.file ?? n.path, range = inner?.range ?? n.range
   const line = range?.start.line ?? n.line
   if (!path || line == null) return null
-  const text = files.find(f => f.path === path)?.text.split('\n')[line] ?? ''
+  const text = files.find(f => f.path === path)?.text?.split('\n')[line] ?? ''
   const from = text.indexOf(n.name + '(', range?.start.character ?? 0)
   const character = from >= 0 ? from : text.indexOf(n.name + '(')
   return character >= 0 ? { path, position: { line, character } } : null

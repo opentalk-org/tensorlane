@@ -4,12 +4,15 @@
 // B may be Local changes (the checkout). Files come first, Source Control
 // style, each opening a diff editor, and all of them stacked in the full
 // diff; below them what recomputed and which tables changed, cross-linked
-// with the code that caused it.
+// with the code that caused it. The Run Plan of one target (plan.js) is the same
+// page: its pair is the head and the local edits, its data half is the plan, and
+// the bar runs it.
 import { h, icon, mount, loading, empty, failure } from '../../lib/h.js'
 import { state, set, go } from '../../lib/store.js'
 import { scope, isAbort } from '../../lib/life.js'
-import { LOCAL, revisionOf } from '../../host.js'
-import { ago, count } from '../../lib/format.js'
+import { LOCAL, renew, revisionOf, settled } from '../../host.js'
+import { live, runStatus } from '../../modes.js'
+import { ago, count, short } from '../../lib/format.js'
 import { rows, subscribe, openRun } from '../runs/commits.js'
 import { finished } from '../runs/graph.js'
 import { switcher } from '../runs/switcher.js'
@@ -19,11 +22,17 @@ import { fileTree, lineCounts } from './files.js'
 import { diffEditor } from './editor.js'
 import { fullDiff } from './all.js'
 import { changeMap } from './map.js'
-import { dataList, opDetail, tableDetail, overview } from './data.js'
+import { dataList, opDetail, tableDetail, overview, planOverview } from './data.js'
+import { markLive, openRunPlan, planDetails, plannedPair } from './plan.js'
+import { place, planSummary, runBar } from './runbar.js'
+import { targetPicker } from './targets.js'
+import { atHead } from '../../launch.js'
+import { canRun } from '../../shell/runactions.js'
+import { defaultTarget } from '../../shell/runtarget.js'
 import { describes } from '../../lib/screen.js'
 import { describeChanges, itemOf } from './screen.js'
 
-const LIST = 'tensorlane.changes.list'
+const LIST = 'tensorlane.changes.list', PLAN_GRAPH = 'tensorlane.plan.graph'
 const ALL = '/'   // the open "file" of the full diff, in the URL too; no file has this path
 
 /** Open Compare on `a → b` (b defaults to the shown revision), optionally at a file. */
@@ -57,28 +66,76 @@ export async function compare(preset) {
 export function render(_arg, root) {
   const sc = scope()
   const following = () => !state.changes?.b   // B is the shown revision, A its parent
-  const bar = h('div.viewbar.chg-bar'), side = h('div.chg-side'), main = h('div.chg-main')
+  const planned = () => state.changes?.target ?? null
+  const bar = h('div.viewbar.chg-bar'), side = h('div.chg-side'), main = h('div.chg-main'), nav = h('div'), items = h('div'), notice = h('div.plan-notice')
   const resize = h('div.chg-resize', { title: 'Drag to resize' })
   mount(root, h('div.chg-view', bar, h('div.chg-body', side, resize, main)))
   let shown = null, view = null, sel = null, asked = null, closed = new Set(), editor = null
-  let map = null, asList = localStorage.getItem(LIST) === 'on'   // the graph of the shown comparison; or the same as a list
+  let map = null   // the graph of the shown comparison
+  let asList = localStorage.getItem(LIST) === 'on', planAsList = localStorage.getItem(PLAN_GRAPH) !== 'on'   // or the same as a list
+  const listed = () => planned() ? planAsList : asList
+  let pending = null, attempt = 0, ran = null   // what loads now, and what a plan was made after: a retry, the last run that ended
+  let stale = false   // the owner refused the shown plan, and what it was made of is read anew
+  let unread = null   // why that could not be read: until it is, nothing is planned beside files that may be old
+  let waiting = true   // without a view: whether one is on its way
+  let cachedOpen = false
+  const lead = h('div.plan-lead')
+  const picker = targetPicker(target => openRunPlan(target, { mode: state.changes?.mode }))
+  const controls = runBar({ replan: () => paint(), refresh, redraw: () => drawNotice(),
+    // The plan is of the loaded branch and version too, not only of the target.
+    shown: () => pending || stale || !view?.target || view.target !== planned() || view.branch !== state.data?.branch || view.commit !== state.data?.commit ? null : view })
 
   async function pair() {
+    if (planned()) return plannedPair(state.data)
     const b = state.changes?.b ?? revisionOf(state.data)
     if (!b) return null
     const a = state.changes?.a !== undefined ? state.changes.a : await parentOf(b)
     return { a, b }
   }
+  /** What a plan depends on beside its pair. A run that ended changed what is stored, but one that is under way changes nothing here. */
+  function planKey() {
+    if (!planned()) return ''
+    if (!live(state.run)) ran = `${state.run?.progress?.run}:${runStatus(state.run?.progress)}`
+    return [planned(), state.data.branch, state.data.head, atHead(state.data) ? '' : `${state.data.commit}>${controls.into}`, ran, attempt].join('>')
+  }
 
-  /** No comparison is shown: only `el`. What the last one still loads finds its view gone. */
-  function blank(el) {
-    shown = null; view = null
+  /** Read the files, the program and the plan together, as they are now. */
+  async function refresh() {
+    if (stale) return
+    const { branch, commit } = state
+    stale = true
+    unread = null
+    try {
+      controls.update(state.data)
+      if (view?.error) blank(loading('Planning…'), true)
+      await renew()
+    } catch (error) {
+      if (state.branch === branch && state.commit === commit) unread = error
+    } finally { stale = false }
+    shown = null
+    attempt++
+    paint()
+  }
+
+  /** No comparison is shown: only `el`. What the last one still loads finds its view gone. `waits`: another one is on its way. */
+  function blank(el, waits = false) {
+    shown = null; view = null; pending = null; waiting = waits
     closeEditor()
-    mount(side); mount(main, el)
+    mount(nav, planned() && pageItem(null, 'layers', 'Execution plan')); mount(items); mount(main, el)
   }
 
   const paint = sc.latest(async ({ active }) => {
-    if (!state.data) return blank(loading())
+    if (state.view !== 'compare' || stale) return   // it is brought up to date when it is shown again, or read anew
+    if (!state.data) return blank(loading(), true)
+    const target = planned()
+    if (target) {
+      picker.update(state.data, target)
+      if (!picker.el.isConnected) mount(side, nav, picker.el, items)
+      controls.update(state.data)
+      // Another branch or version is on its way, and tells when it is here.
+      if (!settled()) return view ? undefined : blank(loading(), true)
+    } else if (side.childNodes.length !== 2) mount(side, nav, items)
+    waiting = true
     let p
     try { p = await pair() } catch (error) {
       if (active()) blank(failure(error, paint))
@@ -86,46 +143,89 @@ export function render(_arg, root) {
     }
     if (!active()) return
     if (!p) return blank(empty('No commits'))
-    const key = `${p.a}>${p.b}>${p.b === LOCAL ? state.local?.fingerprint : ''}`
-    paintBar(p, view && shown === key ? view : null)
+    const files = `${p.a}>${p.b}>${p.b === LOCAL ? state.local?.fingerprint : ''}`, key = `${files}|${planKey()}`
+    const same = shown?.key === key && view
+    // The same files, planned for something else: they stay, and so does the old plan until the new one is here.
+    const again = shown?.files === files && view?.list && view
+    paintBar(p, same || again ? view : null)
     // The URL names the open file: follow it when it changes (Back, or another file's Changes).
     const file = state.changes?.file ?? null
-    if (shown !== key || file !== asked) sel = file === ALL ? { kind: 'all' } : file ? { kind: 'file', id: file } : null
+    if (shown?.files !== files || file !== asked) sel = file === ALL ? { kind: 'all' } : file ? { kind: 'file', id: file } : null
     asked = file
-    if (shown === key && view) return draw()
-    blank(loading('Comparing…'))
-    shown = key
-    mount(side, loading())
+    if (same) return draw()
     // Opening a file repaints this same comparison: its data half keeps loading.
-    let mine = null
-    const current = () => mine ? view === mine : active()
+    /** @type {any} */
+    const mine = { ...p, target, branch: state.data.branch, commit: state.data.commit, into: controls.into, list: again?.list, files: again?.files, ops: null, tables: null }
+    const current = () => pending === mine
+    if (!again) blank(loading(target ? 'Planning…' : 'Comparing…'), true)
+    shown = { key, files }
+    pending = mine
+    if (again) paintBar(p, view)
+    main.classList.toggle('plan-wait', Boolean(again))
     try {
-      const list = await listOf(p.a, p.b)
-      if (!active()) return
-      view = mine = { ...p, list, files: list.files, ops: null, tables: null }
-      draw()
-      await details(mine, current)
+      if (target && unread) throw unread
+      if (!again) {
+        // One version beside itself, as a plan without local edits is, has no changed files.
+        mine.list = p.a === p.b ? { files: [], truncated: false } : await listOf(p.a, p.b)
+        if (!current()) return
+        mine.files = mine.list.files
+        view = mine
+        draw()
+      }
+      const found = target ? await planDetails(mine, state.data) : await details(mine)
+      if (!current()) return
+      Object.assign(mine, found)
     } catch (e) {
-      if (!isAbort(e) && current()) blank(failure(e, paint))
+      if (isAbort(e) || !current()) return
+      if (!target) return blank(failure(e, paint))
+      // The files and the picker stay: another target may plan. Files that could not be read are not no files.
+      const error = mine.list ? e : Error(`The changed files could not be read: ${e.message}`, { cause: e })
+      Object.assign(mine, { files: mine.list?.files ?? [], ops: [], tables: [], error })
     }
+    pending = null
+    if (again && again.target !== target && sel && !['all', 'file'].includes(sel.kind)) sel = null
+    view = mine
+    main.classList.remove('plan-wait')
+    paintBar(p, view)
+    draw()
   })
 
-  /** The data half: both programs, and B's run records or its plan. */
-  async function details(v, active) {
+  /** The data half of a comparison: both programs, and B's run records or its plan. */
+  async function details(v) {
     const local = v.b === LOCAL
     const parent = local ? null : await parentOf(v.b).catch(() => undefined)
     const runId = !local && parent === v.a ? rows().find(c => c.commit === v.b)?.run_id : null
     const earlier = runId && rows().find(c => c.commit === v.a)?.run_id
     const [before, after, run, plan, ran] = await Promise.all([programAt(v.a), programAt(v.b),
       runId ? runOf(runId) : null, local ? planOf() : null, earlier ? runOf(earlier) : null])
-    if (!active()) return
-    Object.assign(v, { before, after, run, plan, local,
-      ops: operations({ before, after, list: v.list, run, ran, plan }), tables: tables({ before, after, list: v.list, local, plan }) })
-    paintBar(v, v)
-    draw()
+    return { before, after, run, plan, local,
+      ops: operations({ before, after, list: v.list, run, ran, plan }), tables: tables({ before, after, list: v.list, local, plan }) }
+  }
+
+  const asGraph = p => h('button.btn.ghost.icon', { title: listed() ? 'Show as graph' : 'Show as list', 'aria-label': listed() ? 'Show as graph' : 'Show as list', onClick: () => {
+    if (planned()) localStorage.setItem(PLAN_GRAPH, (planAsList = !planAsList) ? 'off' : 'on')
+    else localStorage.setItem(LIST, (asList = !asList) ? 'on' : 'off')
+    paintBar(planned() ? plannedPair(state.data) : p, view)
+    pickItem(sel?.kind === 'file' || sel?.kind === 'all' ? null : sel)
+  } }, icon(listed() ? 'graph' : 'list'))
+  const fileSum = t => [t.files > 0 && h('span', `${count(t.files)} ${t.files === 1 ? 'file' : 'files'}`), lineCounts(t)]
+
+  /** The bar of a Run Plan: what is planned from, its numbers, and how to run it. */
+  function paintPlanBar(p, v) {
+    const { branch, commit, head } = state.data, t = v?.files && totals(v.files)
+    if (bar.lastChild !== controls.el) mount(bar, lead, controls.el)
+    place(lead, [h('span.plan-from', { title: nameOf(p.b).detail || null }, h('strong', branch), p.b === LOCAL ? ' · Local changes' : commit === head ? '@head' : `@${short(commit)}`),
+      h('button.btn.ghost', { title: 'Compare two versions instead', onClick: () => {
+        const { a, b } = plannedPair(state.data)   // the button outlives the pair it was made for
+        if (a === b) set({ changes: null }); else openChanges(a, b, sel?.kind === 'all' ? ALL : sel?.kind === 'file' ? sel.id : null)
+      } }, 'Compare'),
+      h('span.grow'),
+      h('span.chg-sum', pending ? h('span', 'Planning…') : v?.summary && h('span', planSummary(v)), t?.files > 0 && fileSum(t)), asGraph(p)])
+    controls.update(state.data)
   }
 
   function paintBar(p, v) {
+    if (planned()) return paintPlanBar(p, v)
     const sides = { A: nameOf(p.a), B: nameOf(p.b) }
     const branches = sides.A.branch && sides.B.branch && sides.A.branch !== sides.B.branch
     const pick = (which, title) => {
@@ -135,19 +235,15 @@ export function render(_arg, root) {
         status && !finished(status) && h('span.mo-status.' + status, h('i.dot.' + status), status),
         at && h('span.chg-when', ago(at)), icon('down', 'small'))
     }
-    const t = v ? totals(v.files) : null
+    const t = v?.files ? totals(v.files) : null, target = canRun() && defaultTarget(state.data)
     mount(bar, pick('A', 'Before'), h('span.chg-to', '→'), pick('B', 'After'),
       h('button.btn.ghost.icon', { title: 'Swap before and after', 'aria-label': 'Swap before and after', disabled: p.a == null || p.b === LOCAL,
         onClick: () => openChanges(p.b, p.a, sel?.kind === 'all' ? ALL : null) }, '⇄'),
       h('span.grow'),
-      t && h('span.chg-sum', t.files > 0 && h('span', `${count(t.files)} ${t.files === 1 ? 'file' : 'files'}`), lineCounts(t),
+      t && h('span.chg-sum', fileSum(t),
         v.ops && !v.ops.some(moved) && !v.tables.some(x => x.changed) && h('span', 'same results')),
-      h('button.btn.ghost.icon', { title: asList ? 'Show as graph' : 'Show as list', 'aria-label': asList ? 'Show as graph' : 'Show as list', onClick: () => {
-        asList = !asList
-        localStorage.setItem(LIST, asList ? 'on' : 'off')
-        paintBar(p, v)
-        pickItem(sel?.kind === 'file' || sel?.kind === 'all' ? null : sel)
-      } }, icon(asList ? 'graph' : 'list')))
+      asGraph(p),
+      target && h('button.btn.ghost.plan-open', { title: `What running ${target} would compute, and why`, onClick: () => openRunPlan(target) }, icon('play'), 'Plan & Run'))
   }
 
   function choose(anchor, which, p) {
@@ -157,17 +253,17 @@ export function render(_arg, root) {
   }
 
   const pickItem = item => {
-    if (!view) return   // still loading: nothing to pick in
+    if (!view?.files) return   // still loading: nothing to pick in
     sel = item
     const file = item?.kind === 'all' ? ALL : item?.kind === 'file' ? item.id : null
     if (file || state.changes?.file) {
       asked = file
-      const open = file ? { file } : {}
-      set({ changes: !following() ? { a: view.a, b: view.b, ...open } : file ? open : null })
+      const open = file ? { file } : {}, { target, mode } = state.changes ?? {}
+      set({ changes: target ? { target, ...(mode ? { mode } : {}), ...open } : !following() ? { a: view.a, b: view.b, ...open } : file ? open : null })
     }
     draw()
   }
-  const ctx = () => ({ ...view, pick: pickItem, selected: sel,
+  const ctx = () => ({ ...view, pick: pickItem, selected: sel, cachedOpen, toggleCached: () => { cachedOpen = !cachedOpen; draw() },
     openFile: (path, line) => {
       const file = view.files.find(f => f.path === path)
       if (file) return pickItem({ kind: 'file', id: path, line })
@@ -199,20 +295,32 @@ export function render(_arg, root) {
       onClick: () => { if (!active) pickItem(item) } }, icon(glyph), h('span.name', name), ...more)
   }
 
+  /** Above a Run Plan, in both readings. */
+  function drawNotice() { place(notice, view?.target && view.ops ? controls.notice(view, !listed()) : []) }
+
+  /** Show `el` below the notice, which stays attached: its buttons keep the focus and a press that is under way. */
+  function under(el) {
+    if (main.firstChild === notice && main.childNodes.length === 2) main.lastChild.replaceWith(el)
+    else mount(main, notice, el)
+  }
+
   function draw() {
     if (!view) return
+    const plan = Boolean(view.target)   // while another reading loads, what is shown stays what it is
+    if (plan) markLive(view, state.run, state.data)
     const files = view.files
     if (sel?.kind === 'all' && !files.length) sel = null   // nothing to stack: the overview says so
     const selected = sel?.kind === 'file' ? sel.id : null
     const focused = side.contains(document.activeElement) && /** @type {HTMLElement} */ (document.activeElement).dataset.key
-    mount(side,
-      view.ops && pageItem(null, 'layers', 'What changes'),
-      files.length > 0 && pageItem({ kind: 'all' }, 'diff', 'Full diff', h('span.grow'), h('span.chg-count', count(files.length))),
-      h('div.chg-sec', 'Files', h('span.chg-count', count(files.length)),
+    mount(nav,
+      (view.ops || plan) && pageItem(null, 'layers', plan ? 'Execution plan' : 'What changes'),
+      files.length > 0 && pageItem({ kind: 'all' }, 'diff', 'Full diff', h('span.grow'), h('span.chg-count', count(files.length))))
+    mount(items,
+      (files.length > 0 || !plan) && [h('div.chg-sec', 'Files', h('span.chg-count', count(files.length)),
         view.list.truncated && h('span.chg-tag', { title: 'More files changed than one comparison lists' }, 'more not shown')),
       files.length ? fileTree(files, { selected, pick: f => pickItem({ kind: 'file', id: f.path }), closed,
         toggle: path => { closed.has(path) ? closed.delete(path) : closed.add(path); draw() } })
-        : h('div.chg-none', 'No file changed'),
+        : h('div.chg-none', 'No file changed')],
       view.ops && dataList(view, { selected: sel, pick: pickItem }))
     if (focused) /** @type {HTMLElement | null} */ (side.querySelector(`[data-key="${CSS.escape(focused)}"]`))?.focus({ preventScroll: true })
     const { a, b } = view
@@ -220,16 +328,21 @@ export function render(_arg, root) {
     const file = sel?.kind === 'file' && files.find(f => f.path === sel.id)
     if (file) return openEditor(() => diffEditor({ a, b, file, line: sel.line }))
     closeEditor()
-    if (!view.ops) return mount(main, loading('Reading what recomputed…'))
+    if (!view.ops) return mount(main, loading(plan ? 'Planning…' : 'Reading what recomputed…'))
+    drawNotice()
+    if (view.error) return under(failure(view.error, () => { if (unread) refresh(); else { attempt++; paint() } }))
     const c = ctx()
     const op = sel?.kind === 'op' && view.ops.find(o => o.id === sel.id)
     const table = sel?.kind === 'table' && view.tables.find(t => t.name === sel.id)
     const detail = op ? opDetail(op, c) : table ? tableDetail(table, c) : null
     const beside = detail && h('aside.chg-aside', h('button.btn.ghost.icon.chg-close', { title: 'Close', 'aria-label': 'Close', onClick: () => pickItem(null) }, icon('x')), detail)
-    if (asList || !view.after.tables.length) {
+    if (listed() || !view.after.tables.length) {
       const at = main.querySelector('.chg-pane')?.scrollTop ?? 0
-      mount(main, h('div.chg-split', h('div.chg-pane', overview(c)), beside))
+      // Progress draws the list again: the keyboard stays at the same button.
+      const buttons = () => /** @type {HTMLElement[]} */ ([...main.querySelectorAll('.chg-split button')]), before = buttons(), held = before.indexOf(/** @type {any} */ (document.activeElement))
+      under(h('div.chg-split', h('div.chg-pane', plan ? planOverview(c) : overview(c)), beside))
       main.querySelector('.chg-pane').scrollTop = at
+      if (held >= 0) buttons()[held]?.focus({ preventScroll: true })
       return
     }
     // One graph per comparison: it keeps its place while details open beside it.
@@ -237,12 +350,13 @@ export function render(_arg, root) {
       map?.dispose()
       const el = h('div.chg-graph')
       map = { view, el, ...changeMap(view, el, { selected: () => sel, pick: pickItem }) }
-    } else map.redraw()
+    } else map.redraw(map.sel !== sel)   // progress leaves the graph where it was moved
+    map.sel = sel
     if (map.el.parentElement?.classList.contains('chg-split') && map.el.isConnected) {
       const split = map.el.parentElement
       split.querySelector('.chg-aside')?.remove()
       if (beside) split.append(beside)
-    } else mount(main, h('div.chg-split', map.el, beside))
+    } else under(h('div.chg-split', map.el, beside))
   }
 
   // The file list's width, dragged like the workspace's panes.
@@ -255,10 +369,16 @@ export function render(_arg, root) {
     resize.addEventListener('pointerup', () => resize.removeEventListener('pointermove', move), { once: true })
   })
 
-  sc.add(describes('compare', { describe: full => describeChanges(view, sel, asList, full), open: at => pickItem(itemOf(at, view)) }))
-  sc.on(['data', 'changes', 'local'], paint)
+  sc.add(describes('compare', { describe: full => describeChanges(view, sel, listed(), full, stale || Boolean(pending) || (view ? !settled() : waiting)), open: at => pickItem(itemOf(at, view)) }))
+  sc.on(['changes'], () => { if (planned() !== view?.target) controls.forget() })
+  sc.on(['branch', 'commit'], () => { unread = null; controls.forget() })
+  sc.on(['local'], () => { unread = null })   // just read
+  sc.on(['data', 'changes', 'local', 'view'], paint)
+  // A plan also tells how its run is doing.
+  sc.on(['run'], () => controls.track())
+  sc.on(['run', 'continuous', 'branch', 'commit'], () => { if (planned()) paint() })
   sc.add(subscribe(() => view && paintBar(view, view)))
-  sc.add(() => { closeEditor(); view = null; map?.dispose(); map = null })
+  sc.add(() => { closeEditor(); controls.dispose(); view = pending = null; map?.dispose(); map = null })
   paint()
   return sc.dispose
 }

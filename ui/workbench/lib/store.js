@@ -28,11 +28,13 @@ export const state = {
   sql: false,          // number of the query the Data tab shows instead of a table
   queries: [],         // numbers of the opened query tabs
   flash: null,         // {path, line, end}: reveal and mark once in a source tab
-  changes: null,       // {a, b, file}: the Changes page's revisions (commit, 'local' or null; without b, the shown run) and open file
+  changes: null,       // {a, b, file, target, mode}: the Changes page's revisions (commit, 'local' or null; without b, the shown run) and open file,
+                       // or the Run Plan of `target`, to 'try' or 'watch' instead of run (views/changes/plan.js)
   seed: null,          // {sql, run}: query handed to the SQL editor
   sel: {},             // {node, table, column, row}: one selection shared by every view
   run: null,           // live progress of the run on the branch head
-  continuous: null,    // active continuous runner state ({run_id, target, debounce_ms})
+  picked: null,        // {target, shown}: what Run runs instead of what is shown (shell/runtarget.js)
+  continuous: {},      // the continuous runs started here, by project and branch ({project, branch, run_id, target, debounce_ms, started_at}; launch.js `watched`)
   again: false,        // plan the code of `commit` again instead of showing what it stored
   local: null,         // {fingerprint, head} while the checkout differs from the head (host.js LOCAL)
 }
@@ -104,7 +106,8 @@ export function closeFile(path) {
   replacing(() => set({ files, tab: state.tab === 'src:' + path ? 'lineage' : state.tab }))
 }
 
-// URL: #c=<commit>&again=1&v=<view>&tab=<tab>&f=<a,b>&t=<table>&o=<app:name,view:path>&sql=1&n=<node>&s=<sel table>&col=<column>&ca=<A>&cb=<B>&cf=<file> (Changes; A 'none' is before the first run).
+// URL: #c=<commit>&again=1&v=<view>&tab=<tab>&f=<a,b>&t=<table>&o=<app:name,view:path>&sql=1&n=<node>&s=<sel table>&col=<column>&ca=<A>&cb=<B>&cf=<file> (Changes; A 'none' is before the first run)
+// &ct=<target>&cm=<try|watch> (its Run Plan).
 // The token fragment is consumed before this module reads the hash.
 // Showing another page adds a browser history entry, so Back returns to the
 // page before it. Moving the selection or closing a file updates the entry.
@@ -151,6 +154,8 @@ function writeUrl(push) {
     if (state.changes.b) p.set('ca', state.changes.a ?? 'none')
     if (state.changes.b) p.set('cb', state.changes.b)
     if (state.changes.file) p.set('cf', state.changes.file)
+    if (state.changes.target) p.set('ct', state.changes.target)
+    if (state.changes.mode) p.set('cm', state.changes.mode)
   }
   if (state.again) p.set('again', '1')
   const url = new URL(location.href)
@@ -186,7 +191,8 @@ function parseUrl(hash) {
     table: p.get('t'),
     sql: page || p.has('sql') ? Number(p.get('sql')) || 1 : false,
     queries: p.get('q')?.split(',').map(Number).filter(Boolean) || [],
-    changes: p.has('ca') ? { a: p.get('ca') === 'none' ? null : p.get('ca'), b: p.get('cb'), file: p.get('cf') }
+    changes: p.get('ct') ? { target: p.get('ct'), file: p.get('cf'), ...(['try', 'watch'].includes(p.get('cm')) ? { mode: /** @type {'try' | 'watch'} */ (p.get('cm')) } : {}) }
+      : p.has('ca') ? { a: p.get('ca') === 'none' ? null : p.get('ca'), b: p.get('cb'), file: p.get('cf') }
       : p.has('cf') ? { file: p.get('cf') } : null,
     again: p.has('again'),
     sel: { node: p.get('n') || undefined, table: p.get('s') || undefined, column: p.get('col') || undefined },

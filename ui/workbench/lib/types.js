@@ -141,7 +141,7 @@
 /**
  * @typedef {{
  *   path: string,
- *   text: string,
+ *   text: string | null,
  *   semantic?: number[],
  *   symbols?: any[],
  * }} SourceFile
@@ -176,6 +176,7 @@
  *   can_collect?: boolean,
  *   can_manage?: boolean,
  *   can_edit?: boolean,
+ *   can_run?: boolean,
  *   mode?: 'history' | 'plan' | 'live',
  *   checkout?: boolean,
  *   hosted?: boolean,
@@ -188,6 +189,7 @@
  *   tables: TableInfo[],
  *   nodes: GraphNode[],
  *   deps?: Record<string, { git?: string, rev?: string, sha?: string }>,
+ *   presets?: string[],
  * }} WorkbenchData
  */
 
@@ -225,7 +227,9 @@
 
 /**
  * @typedef {{
- *   run_id: string | null,
+ *   project: string | null,
+ *   branch: string | null,
+ *   run_id: string,
  *   target: string,
  *   debounce_ms: number,
  *   started_at: number,
@@ -256,11 +260,12 @@
  *   sql: number | false,
  *   queries: number[],
  *   flash: { path: string, line: number, end?: number } | null,
- *   changes: { a?: string | null, b?: string | null, file?: string | null } | null,
+ *   changes: { a?: string | null, b?: string | null, file?: string | null, target?: string | null, mode?: 'try' | 'watch' } | null,
  *   seed: { sql: string, run: boolean, id: number, table: string | null, at: number } | null,
  *   sel: Selection,
  *   run: RunObservation | null,
- *   continuous: ContinuousRunState | null,
+ *   picked: { target: string, shown: string | null } | null,
+ *   continuous: Record<string, ContinuousRunState>,
  *   again: boolean,
  *   local: { fingerprint: string, head: string | null } | null,
  * }} WorkbenchState

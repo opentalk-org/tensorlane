@@ -13,7 +13,9 @@
 use serde_json::{Value, json};
 use tl_core::{Map, Result, Set};
 use tl_graph::{Compilation, DesiredGraph, InputSpec, NodeId, OpKind};
+use tl_leaf::Sources;
 use tl_source::Vfs;
+use tl_syntax::{self as syntax, Kind};
 
 /// Paths listed per answer; a larger snapshot reports `truncated`.
 const PATHS: usize = 20_000;
@@ -70,12 +72,88 @@ fn role(path: &str, reached: bool, read: bool) -> &'static str {
     }
 }
 
-/// Whether a file is data to a compilation, whatever its name.
-pub(super) fn is_data(compiled: &Compilation, path: &str) -> bool {
+/// The files that inputs read, whatever their names.
+pub(super) enum Data {
+    Compiled(Set<String>),
+    /// Without a compilation, the ends of all paths that an input could read. They may include some that none does.
+    Possible(Set<String>),
+}
+
+impl Data {
+    pub fn of(compiled: Option<&Compilation>, sources: &Sources<'_>) -> Result<Self> {
+        compiled.map_or_else(|| possible(sources).map(Self::Possible), |c| Ok(Self::Compiled(data(c))))
+    }
+
+    pub fn contains(&self, path: &str) -> bool {
+        match self {
+            Self::Compiled(files) => files.contains(path),
+            Self::Possible(ends) => ends.iter().any(|end| path.ends_with(end)),
+        }
+    }
+}
+
+/// Whatever a path is computed from, its end is in some string of a pipeline. The lock names the files that inputs read
+/// before. Text that is no code yet counts too, whatever it is going to be.
+fn possible(sources: &Sources<'_>) -> Result<Set<String>> {
+    let mut ends = Set::new();
+    let mut rough = |text: &str| {
+        let parts = text.split(['"', '\'', '\n', '=', ',', '(', ')']).map(str::trim);
+        for part in parts.clone().chain(quoted(text)) {
+            ends.extend(serde_json::from_str::<String>(&format!("\"{part}\"")));
+        }
+        ends.extend(parts.map(str::to_owned));
+    };
+    let mut named = Vec::new();
+    for path in sources.paths().filter(|path| path.ends_with(".tlane")) {
+        let text = sources.text(path)?;
+        let code = crate::recovery::lexable(text);
+        rough(&text[code.len()..]);
+        let tokens = syntax::lex(code)?;
+        for (i, token) in tokens.iter().enumerate().filter(|(_, token)| token.kind == Kind::String) {
+            // An import names code.
+            if i == 0 || !matches!(tokens[i - 1].text, "from" | "import") {
+                match serde_json::from_str::<String>(token.text) {
+                    Ok(name) => named.push(name),
+                    Err(_) => rough(token.text),
+                }
+            }
+        }
+    }
+    if sources.contains("tl.lock") {
+        match tl_lang::project_pins(&**sources, false) {
+            // Tables have a colon in their names.
+            Ok((_, lock)) => named.extend(lock.roots.into_keys().filter(|name| !name.contains(':'))),
+            Err(_) => rough(sources.text("tl.lock")?),
+        }
+    }
+    ends.extend(named);
+    // Every path ends with it.
+    ends.remove("");
+    Ok(ends)
+}
+
+/// What is between quotes that no backslash escapes. After an error nobody knows which of them open a string, so this is
+/// also what is between two strings.
+fn quoted(text: &str) -> impl Iterator<Item = &str> {
+    let mut escaped = false;
+    text.split(move |c| {
+        let ends = c == '"' && !escaped;
+        escaped = c == '\\' && !escaped;
+        ends
+    })
+}
+
+/// The files that are data to a compilation.
+fn data(compiled: &Compilation) -> Set<String> {
     let (mut data, mut reached) = (Map::new(), Map::new());
     readers(&compiled.graph, &mut data);
     reaches(&compiled.graph, compiled, &mut reached);
-    role(path, reached.contains_key(path), data.contains_key(path)) == "data"
+    data.into_keys().filter(|path| role(path, reached.contains_key(path), true) == "data").collect()
+}
+
+/// Whether only a compilation knows that `tensorlane/source` may read a file, since an input could read it as data.
+pub fn may_be_data(path: &str) -> bool {
+    crate::pages::readable(path) && role(path, false, true) == "data"
 }
 
 /// The repository files each input reads (as `tl_lang::data_files`), with the inputs reading them.

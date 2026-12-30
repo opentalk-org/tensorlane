@@ -39,6 +39,18 @@ const cache = new WeakMap()
 /** The socket of a producer's line inside a card, addressed like a column. */
 export const fnSocket = id => '\u00a7' + id
 
+/** Who reads whom over `wires`: a card's `inputs`, its `readers`, and `of` it everything it is made from and everything made from it. */
+export function lineage(wires) {
+  const ends = (by, to) => new Map([...Map.groupBy(wires, w => w[by].card)].map(([id, all]) => [id, [...new Set(all.map(w => w[to].card))]]))
+  const up = ends('to', 'from'), down = ends('from', 'to')
+  const reach = (id, next) => {
+    const seen = new Set([id])
+    for (const at of seen) for (const other of next.get(at) ?? []) seen.add(other)
+    return seen
+  }
+  return { inputs: id => up.get(id) ?? [], readers: id => down.get(id) ?? [], of: id => new Set([...reach(id, up), ...reach(id, down)]) }
+}
+
 export function model(data) {
   if (!cache.has(data)) cache.set(data, compute(data))
   return cache.get(data)
@@ -47,7 +59,7 @@ function compute(data) {
   const nodes = new Map(data.nodes.map(n => [n.id, n]))
   const texts = new Map((data.files || []).map(f => [f.path, f.text]))
   const split = new Map()
-  const lines = path => split.get(path) ?? (texts.has(path) ? split.set(path, texts.get(path).split('\n')).get(path) : null)
+  const lines = path => split.get(path) ?? (texts.get(path) != null ? split.set(path, texts.get(path).split('\n')).get(path) : null)
   // 1. One card per distinct table; aliases (imports, loop re-exports) fold in.
   const tables = new Map()
   for (const t of data.tables) {

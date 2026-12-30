@@ -293,8 +293,6 @@ table.fleet-nodes .fleet-sub td { height: 28px; padding: 0 24px 0 0; }
 .apps-actions { display: flex; gap: 8px; margin-top: 12px; justify-content: flex-end; }
 .apps-tokens h4 { margin: 8px 0; font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--fg-2); }
 .fleet-svc-actions { display: inline-flex; gap: 6px; }
-.cont-form { display: flex; flex-direction: column; gap: 10px; min-width: 320px; }
-.cont-form label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--fg-2); }
 /* How to connect a SQL client (views/sql/view.js). */
 dialog.modal:has(.sqlc) { width: min(560px, 94vw); }
 .sqlc, .sqlc section { display: flex; flex-direction: column; min-width: 0; }

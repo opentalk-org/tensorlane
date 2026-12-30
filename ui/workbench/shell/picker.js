@@ -1,9 +1,11 @@
 // A filterable popover list under an anchor, in the project picker's style:
 // type to filter, ↑↓ to move, Enter to choose, Esc or a click outside to close.
 import { h, mount } from '../lib/h.js'
+import { exclusive } from './popover.js'
 
 let popover = null
 export function closePicker() { popover?.remove(); popover = null }
+const closeOthers = exclusive(closePicker)
 
 /**
  * Open a picker under `anchor`. `items` are shown by `row(item, active)`
@@ -13,6 +15,7 @@ export function closePicker() { popover?.remove(); popover = null }
  */
 export function picker(anchor, { items, text, row, choose, active = null, placeholder, foot = null, extra = null }) {
   if (popover) return closePicker()
+  closeOthers()
   const filter = h('input.field.proj-filter', { placeholder, 'aria-label': placeholder, spellcheck: false })
   const list = h('div.proj-list', { role: 'listbox' })
   popover = h('div.float.proj-pop', filter, list, (foot || extra) && h('div.proj-foot-row', h('div.proj-foot.faint', foot), extra))

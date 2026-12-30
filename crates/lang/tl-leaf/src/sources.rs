@@ -1,19 +1,39 @@
 //! A single compilation owns the listing, source bytes and parsed modules.
 //! Import reachability and symbol hashes still belong to each inspection.
-use super::{Error, Result, Set, Vfs, invalid, python};
+use super::{
+    Error, Hash, Map, Result, Set, Vfs, invalid,
+    pylock::{self, PyLock},
+    python, validate_manifest,
+};
 use std::{
-    cell::OnceCell,
-    sync::{Arc, Mutex},
+    cell::{OnceCell, RefCell},
+    iter,
+    panic::resume_unwind,
+    rc::Rc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread,
 };
 
 type Parsed<T, E = Error> = OnceCell<Box<std::result::Result<T, E>>>;
 type PythonModule = Parsed<python::Module, (usize, Error)>;
+
+/// The stack of a thread that parses: the main thread's usual one.
+const STACK: usize = 8 << 20;
+/// Threads that parse at once. Each keeps the syntax of its files, and more of them wait for memory.
+const PARSERS: usize = 8;
 
 #[derive(Default)]
 struct File {
     python: PythonModule,
     rust: Parsed<syn::File>,
     toml: Parsed<toml::Value>,
+    /// What every operation asks of a manifest or a lock again.
+    manifest: Parsed<()>,
+    pyproject: OnceCell<Hash>,
+    pylock: Parsed<PyLock>,
 }
 
 pub struct Sources<'a> {
@@ -22,6 +42,9 @@ pub struct Sources<'a> {
     // This proof depends on current .tlane declarations. It cannot be
     // carried over with the path-local File syntax cache.
     generated: OnceCell<Set<String>>,
+    /// What each statement of a module touches on import, by file and place. It
+    /// depends on the modules it imports, so it cannot be carried over either.
+    touched: RefCell<Map<String, Map<usize, Rc<python::Touched>>>>,
     #[cfg(any(test, feature = "parse-counts"))]
     parses: std::cell::RefCell<tl_core::Map<String, usize>>,
 }
@@ -46,17 +69,22 @@ impl<'a> Sources<'a> {
     }
     pub fn new(vfs: &'a dyn Vfs) -> Result<Self> {
         let snapshot = tl_source::Snapshot::new(vfs)?;
-        let files = std::iter::repeat_with(File::default).take(snapshot.paths().len()).collect();
+        let files = iter::repeat_with(File::default).take(snapshot.paths().len()).collect();
         Ok(Self {
             snapshot,
             files,
             generated: OnceCell::new(),
+            touched: Default::default(),
             #[cfg(any(test, feature = "parse-counts"))]
             parses: Default::default(),
         })
     }
+    /// A check that is repeated over the same files finds the same ones.
     pub fn verified_outputs(&self, files: Set<String>) -> Result<()> {
-        self.generated.set(files).map_err(|_| invalid("generated files already verified"))
+        match self.generated.get() {
+            Some(known) if *known == files => Ok(()),
+            _ => self.generated.set(files).map_err(|_| invalid("generated files already verified")),
+        }
     }
     pub(crate) fn is_generated(&self, path: &str) -> bool {
         self.generated.get().is_some_and(|files| files.contains(path))
@@ -68,6 +96,57 @@ impl<'a> Sources<'a> {
     pub(super) fn python(&self, path: &str) -> Result<&python::Module> {
         self.python_at(path).map_err(|(_, e)| e)
     }
+    /// Parse all Python at once: a file parses alone, and most of a check is that.
+    /// One that cannot be read is left to whoever asks for it. A withdrawn snapshot stops
+    /// every thread before its next file, and nothing is kept.
+    pub(super) fn parse_python(&self) -> Result<()> {
+        let unread = |path: &&String| {
+            (path.ends_with(".py") || path.ends_with(".pyi"))
+                && self.file(path).is_ok_and(|file| file.python.get().is_none())
+        };
+        let mut texts = Vec::new();
+        for path in self.paths().filter(unread) {
+            self.ensure_current()?;
+            texts.extend(self.text(path).ok().map(|text| (path.as_str(), text)));
+        }
+        let (next, withdrawn) = (AtomicUsize::new(0), AtomicBool::new(false));
+        let take = || {
+            let index = (!withdrawn.load(Ordering::Relaxed)).then(|| next.fetch_add(1, Ordering::Relaxed))?;
+            texts.get(index).copied()
+        };
+        let parse = |(path, text)| (path, python::parse(text, path));
+        let threads = thread::available_parallelism().map_or(1, usize::from).min(PARSERS).min(texts.len());
+        let modules = thread::scope(|scope| {
+            // Nested code recurses as deep here as on the main thread. A thread that the system
+            // refuses is no loss, since the others and this one take its files.
+            let work = || iter::from_fn(take).map(parse).collect::<Vec<_>>();
+            let start = |_| thread::Builder::new().stack_size(STACK).spawn_scoped(scope, work).ok();
+            let others = (1..threads).filter_map(start).collect::<Vec<_>>();
+            // Only this thread may ask the snapshot, so it asks for all of them.
+            let current = || {
+                let current = self.ensure_current();
+                withdrawn.fetch_or(current.is_err(), Ordering::Relaxed);
+                current
+            };
+            let own = iter::from_fn(|| current().map(|()| take()).transpose());
+            let mut found = own.map(|file| file.map(parse)).collect::<Result<Vec<_>>>();
+            for other in others {
+                let parsed = other.join().unwrap_or_else(|panic| resume_unwind(panic));
+                if let Ok(found) = &mut found {
+                    found.extend(parsed);
+                }
+            }
+            found
+        })?;
+        for (path, module) in modules {
+            #[cfg(any(test, feature = "parse-counts"))]
+            self.parsing(path);
+            if let Ok(file) = self.file(path) {
+                let _ = file.python.set(Box::new(module));
+            }
+        }
+        Ok(())
+    }
     // A cached syntax error belongs to the same bytes as a cached AST.
     pub(super) fn python_at(&self, path: &str) -> std::result::Result<&python::Module, (usize, Error)> {
         let file = self.file(path).map_err(|e| (0, e))?;
@@ -77,6 +156,20 @@ impl<'a> Sources<'a> {
             self.parsing(path);
             python::parse(text, path)
         })
+    }
+    /// Many operations reach the same statement, and it touches the same for each.
+    pub(super) fn touched(
+        &self,
+        file: &str,
+        place: usize,
+        find: impl FnOnce() -> python::Touched,
+    ) -> Rc<python::Touched> {
+        if let Some(known) = self.touched.borrow().get(file).and_then(|parts| parts.get(&place)) {
+            return known.clone();
+        }
+        let found = Rc::new(find());
+        self.touched.borrow_mut().entry(file.to_owned()).or_default().insert(place, found.clone());
+        found
     }
     pub(super) fn rust(&self, path: &str) -> Result<&syn::File> {
         parsed(&self.file(path)?.rust, || {
@@ -88,6 +181,20 @@ impl<'a> Sources<'a> {
     }
     pub(super) fn toml(&self, path: &str) -> Result<&toml::Value> {
         parsed(&self.file(path)?.toml, || crate::packages::decode_toml(self.text(path)?, path))
+    }
+    /// A TOML file whose references stay in its own repository.
+    pub(super) fn manifest(&self, path: &str) -> Result<&toml::Value> {
+        let value = self.toml(path)?;
+        parsed(&self.file(path)?.manifest, || validate_manifest(path, value))?;
+        Ok(value)
+    }
+    pub(super) fn pyproject_hash(&self, path: &str) -> Result<&Hash> {
+        let value = self.manifest(path)?;
+        Ok(self.file(path)?.pyproject.get_or_init(|| pylock::pyproject_hash(value)))
+    }
+    pub(super) fn pylock(&self, path: &str) -> Result<&PyLock> {
+        let value = self.manifest(path)?;
+        parsed(&self.file(path)?.pylock, || PyLock::new(path, value))
     }
 }
 

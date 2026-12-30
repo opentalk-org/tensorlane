@@ -2,10 +2,12 @@
 // Items: {label, run(event), check?, keep?, hint?, title?, danger?, disabled?}; `keep` leaves it open.
 // A string item other than '-' is a section heading.
 import { h, icon, mount } from '../lib/h.js'
+import { exclusive } from './popover.js'
 
 let current = null, owner = null   // the open menu and the button it belongs to, if any
 let back = null                    // names the element that gets the focus back
 export function closeMenu() { current?.remove(); current = owner = back = null }
+const closeOthers = exclusive(closeMenu)
 
 /** Close the menu and return the focus, unless something else has taken it. */
 function dismiss() {
@@ -29,6 +31,7 @@ function menuKey(e) {
 
 /** Show `items`. `place(width, height)` answers the wanted corner. */
 function open(items, place) {
+  closeOthers()
   const el = h('div.menu.float', {
     role: 'menu', onKeydown: menuKey, onContextmenu: e => e.preventDefault(),
     // A press beside the items keeps the focus; one on the menu's own scrollbar scrolls.

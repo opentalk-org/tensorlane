@@ -1,139 +1,161 @@
-// Starting runs, and the note beside the tabs: a way to see and run
-// Local changes (the cost is the tooltip), or how far the active run is. What
+// The Run capsule at the end of the tabs. It is Run for what is open (runtarget.js) with its launcher (runpop.js), or
+// else the active run's progress, beside how the last run ended, what is watched and the ways out of a shown plan. What
 // Pipeline shows follows from the revision picked in the top bar or History (see `load` in ../host.js).
 // A plan of Local changes follows edits on disk while Auto-refresh is on;
 // regaining focus checks at once, or re-plans once while paused.
 import { h, mount, icon } from '../lib/h.js'
-import { state, set, on, layout } from '../lib/store.js'
-import { load, runStatus, follow, show, cancelRun, startRun, startContinuousRun, stopContinuousRun } from '../host.js'
-import { dialog } from './dialog.js'
-import { toast } from './toast.js'
-import { short } from '../lib/format.js'
+import { state, set, on } from '../lib/store.js'
+import { load, live, runStatus, follow, hosted, ownRun } from '../host.js'
+import { atHead, cancelRun, mayRun, retryRun, watched } from '../launch.js'
 import { planTotals } from '../modes.js'
 import { localChanges } from '../views/changes/page.js'
+import { openRunPlan } from '../views/changes/plan.js'
+import { canRun, leavePlan, RUN_KEYS, stopContinuous } from './runactions.js'
+import { closeRunPop, openRunPop, targetIcon } from './runpop.js'
+import { defaultTarget, targetName } from './runtarget.js'
+import { toast } from './toast.js'
 
-// The owner starts runs from a commit, so the first one comes from the command line.
-const FIRST = 'Start the first run in a terminal: tl run <file>:<table>'
-const clip = text => text.length > 80 ? text.slice(0, 79) + '…' : text
-const seconds = s => s >= 90 ? `${Math.round(s / 60)} min` : `${Math.round(s)} s`
+export const seconds = s => s >= 90 ? `${Math.round(s / 60)} min` : `${Math.round(s)} s`
+export const ENDED = { failed: 'Failed', partial: 'Partly failed', cancelled: 'Cancelled' }
 
-/** History's controls: start a run, once or continuously. */
+/** History's controls: start a run, once or continuously. They stay the same elements, so the launcher keeps its anchor. */
 export function runControls() {
-  const root = h('div.run-controls')
+  const once = h('button.btn.outline', { title: 'Run a preset, file or table', 'aria-haspopup': 'dialog', 'aria-expanded': 'false', onClick: () => openRunPop({ anchor: once }) }, icon('play'), 'Run')
+  const often = h('button.btn.outline', { title: 'Run whenever inputs or code change', 'aria-haspopup': 'dialog', 'aria-expanded': 'false', onClick: () => openRunPop({ anchor: often, mode: 'watch' }) }, icon('loop'), 'Run continuously')
+  const stop = h('button.btn.outline', { onClick: () => stopContinuous() }, icon('stop'), 'Stop continuous run')
+  const root = h('div.run-controls', once, often, stop)
   function render() {
-    const d = state.data, cont = state.continuous
-    mount(root,
-      h('button.btn.primary', { disabled: !d?.head, title: d && !d.head ? FIRST : 'Run a table', onClick: () => openRunDialog(d) }, icon('play'), 'Run'),
-      cont ? h('button.btn.outline', { title: `Running continuously: ${cont.target}, debounce ${cont.debounce_ms} ms`,
-        onClick: async () => {
-          try { await stopContinuousRun(); toast('Continuous runner stopped') } catch (err) { toast(err.message, 'error') }
-        } }, icon('stop'), 'Stop continuous run')
-        : h('button.btn.outline', { disabled: !d, title: 'Run a table whenever its upstream external tables advance', onClick: () => openContinuousDialog(d) }, icon('loop'), 'Run continuously'))
+    const d = state.data, going = watched(), may = mayRun(), head = may && atHead(d)
+    root.hidden = Boolean(d) && !may
+    once.disabled = often.disabled = !canRun() || !defaultTarget(d)
+    often.hidden = !head || Boolean(going)
+    stop.hidden = !head || !going
+    stop.title = going ? `Watching ${going.target}, debounce ${going.debounce_ms} ms` : ''
   }
-  const off = on(['data', 'continuous'], render)
+  const off = on(['data', 'branch', 'continuous', 'picked'], render)
   render()
   return { el: root, close: off }
 }
 
-/** The way to run a shown plan, or the active run's progress. */
-export function runNote() {
-  const root = h('div.run-note')
-  function render() {
-    const d = state.data
-    if (d?.mode === 'plan') return mount(root, planNote(d))
-    // Following the branch also tells how its last run ended, unless it became the head.
-    const ended = !state.commit && ['failed', 'cancelled'].includes(runStatus(state.run?.progress))
-    mount(root, d && state.run && (d.mode === 'live' || ended) ? liveNote(state.run, d.replanError) : null)
+export const idOf = run => run?.progress?.run
+/** Whether a run of the shown branch is followed that can be cancelled, and whether its last one ended without all its results. */
+export const active = () => ownRun() && live(state.run)
+export const ended = () => ownRun() && (!state.commit || !state.data?.head) && ENDED[runStatus(state.run?.progress)]
+
+/** The runs being cancelled or retried: their buttons wait, also when progress draws them again. */
+const busy = new Set()
+async function change(id, act) {
+  if (!id || !mayRun() || busy.has(id)) return
+  busy.add(id)
+  paint()
+  try { await act() } catch (error) { toast(error.message, 'error') } finally { busy.delete(id); paint() }
+}
+export const stopRun = (id = idOf(state.run)) => change(id, async () => toast(await cancelRun(id) ? 'Cancellation requested' : 'Run already finishing'))
+export const retry = (id = idOf(state.run)) => change(id, () => { toast('Retrying what failed'); return retryRun(id) })
+
+const cost = t => [t.stages ? `${t.stages} ${t.stages === 1 ? 'stage' : 'stages'} to compute` : 'Everything would be reused',
+  t.seconds > 0 && `~${seconds(t.seconds)}`, t.usd > 0 && `~$${t.usd.toFixed(2)}`].filter(Boolean).join(', ')
+
+/** How far a run is: `Running · 4/12`, or its rows before it has stages.
+    @param {import('../lib/types.js').RunObservation} run */
+export function progressOf({ progress, live: at }) {
+  const word = typeof progress.state === 'string' ? progress.state : 'Running', stages = at ? at.completed_stages + at.pending_stages : 0
+  const done = stages > 0 ? `${at.completed_stages}/${stages}` : progress.completed_rows > 0 ? `${Intl.NumberFormat().format(progress.completed_rows)} rows` : null
+  return [word[0].toUpperCase() + word.slice(1).toLowerCase(), done].filter(Boolean).join(' · ')
+}
+
+/** What a shown plan could not plan, or an active run could not read: a few words, and all of it. */
+function warningOf(d) {
+  if (d.mode === 'live' && d.replanError) return ['Edits do not compile', `Local changes do not compile\n${d.replanError}\nThe graph is the head’s, so it may not mark this run’s progress.`]
+  if (d.mode !== 'plan') return null
+  if (d.replanError) return ['Not planned', `${d.replanError}\nShowing the last good plan.`]
+  const { errors } = planTotals(d.plans)
+  return errors.length ? [`${errors.length} not planned`, errors.map(e => `${e.file}: ${e.error}`).join('\n')] : null
+}
+
+let paint = () => {}
+/** Open Pipeline's bottom drawer. */
+export const openDrawer = drawer => set({ view: 'run', layout: { ...state.layout, bottomOpen: true, drawer } })
+/** The controls at the end of the tabs, the capsule last, so that it stays in place. They are made once and only shown or hidden, so the launcher keeps its anchor and the keyboard its place. */
+export function runCapsule() {
+  const glyph = h('span.run-icon'), name = h('span.run-name'), dot = h('i.run-local-dot', { title: 'With your local changes' })
+  const pick = h('button.run-pick', { 'aria-haspopup': 'dialog', 'aria-expanded': 'false', onClick: () => openRunPop({ anchor: pick }) }, glyph, name, dot, icon('down', 'run-down'))
+  const play = h('button.run-play', { onClick: () => openRunPlan(defaultTarget(state.data)) }, icon('play'))
+  const text = h('span.run-text'), progress = h('button.run-progress', { onClick: () => openDrawer('logs') }, h('i.dot.running'), text)
+  const stop = h('button.run-stop', { title: 'Stop this run (tl cancel)', 'aria-label': 'Stop this run', onClick: () => stopRun() }, icon('stop'))
+  const cap = h('div.run-cap', pick, play, progress, stop)
+
+  const how = h('span.run-how'), again = h('button.run-act', { title: 'Repeat what failed, with the code and data of that run (tl retry)', onClick: () => retry() }, 'Retry')
+  const errors = h('button.run-act', { title: 'What stopped this run', onClick: () => openDrawer('errors') }, 'Errors')
+  const ending = h('div.run-ended', how, again, errors)
+
+  const what = h('span.run-watching'), end = h('button.run-stop', { title: 'Stop watching', 'aria-label': 'Stop watching', onClick: () => stopContinuous() }, icon('stop'))
+  const watching = h('div.run-watch', h('i.dot.running'), what, end)
+
+  const edits = h('button.run-tool', { title: 'Changes\nWhat you edited since the last run: the open file, or every file', 'aria-label': 'Changes',
+    onClick: () => localChanges(state.tab.startsWith('src:') ? state.tab.slice(4) : null) }, icon('diff'))
+  const results = h('button.run-act', { onClick: () => { if (state.data) leavePlan(state.data) } }, 'Results')
+  const words = h('span'), warning = h('span.run-warn', { role: 'status' }, icon('alert'), words)
+  const root = h('div.run-dock', warning, edits, results, ending, watching, cap)
+
+  let drawn   // the target whose icon is shown, null for none; nothing is drawn yet
+  paint = () => {
+    const d = state.data, focused = /** @type {HTMLElement | null} */ (document.activeElement), held = root.contains(focused)
+    const may = mayRun(), on = active(), id = idOf(state.run), target = may && !on ? defaultTarget(d) : null
+    cap.hidden = !d || !may && !on
+    pick.hidden = play.hidden = on
+    progress.hidden = !on
+    stop.hidden = !on || !may
+    if (on) {
+      if (pick.getAttribute('aria-expanded') === 'true') closeRunPop()
+      text.textContent = progressOf(state.run)
+      progress.title = [state.run.run_message, 'Show the logs'].filter(Boolean).join('\n')
+      stop.disabled = busy.has(id)
+    } else if (!cap.hidden) {
+      const head = atHead(d), local = Boolean(state.local) && !hosted() && head
+      if (drawn !== target) mount(glyph, target ? targetIcon(target, d) : icon('play'))
+      drawn = target
+      name.textContent = target ? targetName(target) : 'Nothing to run'
+      dot.hidden = !local
+      pick.disabled = play.disabled = !target || !canRun()
+      pick.title = target ? `${target}\nChoose what to run` : 'No table to run'
+      play.title = !target ? 'No table to run' : [`Plan and run ${target} (${RUN_KEYS})`, head ? `On ${d.branch}${local ? ', with your local changes' : ''}` : 'With this version’s code, into another branch',
+        d.checkout && cost(planTotals(d.plans))].filter(Boolean).join('\n')
+      play.setAttribute('aria-label', target ? `Plan and run ${target}` : 'Run')
+    }
+    const word = d && !on && ended()
+    ending.hidden = !word
+    if (word) {
+      const failed = word !== 'Cancelled'
+      how.textContent = busy.has(id) ? 'Retrying…' : word
+      ending.classList.toggle('failed', failed)
+      ending.title = state.run.run_message ?? ''
+      again.hidden = !failed || !may
+      again.disabled = busy.has(id)
+    }
+    const going = d && watched()
+    watching.hidden = !going
+    if (going) {
+      what.textContent = `Watching ${targetName(going.target)}`
+      watching.title = `${going.target} runs on ${going.branch} whenever its inputs or code change, debounce ${going.debounce_ms} ms`
+      end.hidden = !may
+    }
+    const plan = d?.mode === 'plan'
+    edits.hidden = !plan || !d.checkout || !d.head
+    results.hidden = !plan || Boolean(d.checkout)
+    if (!results.hidden) results.title = `Show what this run stored\nRunning its code now: ${cost(planTotals(d.plans))}`
+    const warned = d && warningOf(d)
+    warning.hidden = !warned
+    if (warned) [words.textContent, warning.title] = warned
+    // What had the focus may be gone: the capsule's other half takes it.
+    if (held && focused.closest('[hidden]')) (on ? progress : pick).focus()
   }
-  on(['data', 'run'], render)
+  on(['data', 'run', 'tab', 'table', 'sql', 'sel', 'continuous', 'local', 'branch', 'commit', 'picked'], () => paint())
   // Paused, regaining focus still re-plans once.
   addEventListener('focus', () => {
     if (state.live) follow(true)
     else if (state.data?.mode === 'plan' && state.conn.status === 'ready') load()
   })
-  render()
+  paint()
   return root
-}
-
-function planNote(d) {
-  const t = planTotals(d.plans)
-  const cost = [t.stages ? `${t.stages} ${t.stages === 1 ? 'stage' : 'stages'} to compute` : 'Everything would be reused',
-    t.seconds > 0 && `~${seconds(t.seconds)}`, t.usd > 0 && `~$${t.usd.toFixed(2)}`].filter(Boolean).join(', ')
-  return [
-    t.errors.length > 0 && h('span.run-note-err', { title: t.errors.map(e => `${e.file}: ${e.error}`).join('\n') },
-      icon('alert'), ` ${t.errors.length} not planned`),
-    d.replanError && h('span.run-note-err', { title: `${d.replanError}\nShowing the last good plan.` },
-      icon('alert'), ` ${clip(d.replanError.split('\n')[0])}`),
-    d.checkout && d.head && h('button.btn.ghost.icon', { title: 'Changes\nWhat you edited since the last run: the open file, or every file', 'aria-label': 'Changes',
-      onClick: () => localChanges(state.tab.startsWith('src:') ? state.tab.slice(4) : null) }, icon('diff')),
-    // A run takes the checkout to the head; an older run's code is only planned.
-    d.checkout ? h('button.btn.primary.small', { disabled: !d.head, title: d.head ? `Run a table with your local changes\n${cost}` : FIRST, onClick: () => openRunDialog(d) }, icon('play'), 'Run')
-      : h('button.btn.outline.small', { title: `Show what this run stored\nRunning its code now: ${cost}`, onClick: () => show(d.commit === d.head ? null : d.commit) }, 'Show results')]
-}
-
-/** The followed run: its state and stage progress. Errors live in the drawer. */
-function liveNote(run, broken) {
-  const status = runStatus(run.progress), live = run.live
-  const stages = live && `${live.completed_stages}/${live.completed_stages + live.pending_stages} stages`
-  const active = ['queued', 'running', 'planning'].includes(status)
-  // Cancel asks the owner to stop the run (`tl cancel`); the run then ends as
-  // Cancelled and the next progress poll shows it.
-  const cancel = active && h('button.btn.ghost.danger.run-cancel', { title: 'Cancel this run (tl cancel)',
-    onClick: async e => {
-      const button = e.currentTarget
-      button.disabled = true
-      try { await cancelRun(run.progress.run); toast('Cancellation requested') }
-      catch (err) { toast(err.message, 'error'); button.disabled = false }
-    } }, icon('stop'), 'Cancel')
-  const rows = run.progress?.completed_rows != null && `${Intl.NumberFormat().format(run.progress.completed_rows)} rows`
-  if (!active) return [h('span.run-note-err', icon('alert'), ` Last run ${status}`),
-    h('button.btn.outline.small', { title: 'What stopped this run', onClick: () => layout({ bottomOpen: true, drawer: 'errors' }) }, 'Show errors')]
-  return h('span.run-note-text', status || 'run', stages && `, ${stages}`, rows && `, ${rows}`,
-    broken && h('span.run-note-err', { title: `${broken}\nThe graph is the head’s, so it may not mark this run’s progress.` }, icon('alert'), ' Local changes do not compile'), cancel)
-}
-
-const tableField = data => {
-  const stored = (data.tables || []).map(t => t.name)
-  return h('select.field', { required: true }, stored.map(name => h('option', { value: name, selected: name === state.table }, name)))
-}
-
-/** Run one table at the head of the branch; Pipeline then follows it. */
-function openRunDialog(data) {
-  const target = tableField(data)
-  const dlg = dialog('Run',
-    h('form.cont-form', { onSubmit: async e => {
-      e.preventDefault()
-      try {
-        await startRun({ commit: data.head, target: target.value })
-        dlg.close()
-        set({ view: 'run', tab: 'lineage' })
-      } catch (err) { toast(err.message, 'error') }
-    } },
-    h('label', 'Table', target),
-    h('p.faint', `On ${data.branch}${state.local ? ', with your local changes' : ''}. Unchanged results are reused.`),
-    h('div.apps-actions', h('button.btn.primary', { type: 'submit' }, icon('play'), 'Run'))))
-  target.focus()
-}
-
-function openContinuousDialog(data) {
-  const targetIn = tableField(data)
-  const debounceIn = h('input.field.num', { type: 'number', min: '50', step: '50', value: '500', required: true })
-  const dlg = dialog('Run Continuous',
-    h('form.cont-form', {
-      onSubmit: async e => {
-        e.preventDefault()
-        const target = targetIn.value.trim()
-        const debounce_ms = Number(debounceIn.value) || 500
-        if (!target) return
-        try {
-          await startContinuousRun({ target, debounce_ms })
-          toast(`Continuous run started for ${target} (${debounce_ms} ms debounce)`)
-          dlg.close()
-        } catch (err) { toast(err.message, 'error') }
-      },
-    },
-    h('label', 'Target', targetIn),
-    h('label', 'Debounce (ms)', debounceIn),
-    h('div.apps-actions', h('button.btn.primary', { type: 'submit' }, icon('loop'), 'Start Continuous'))))
-  targetIn.focus()
 }

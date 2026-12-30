@@ -1,6 +1,9 @@
 //! Files, diagnostics and row types of a version of the code. They come from Git, so nothing here writes.
+mod kept;
 #[cfg(test)]
 mod tests;
+
+use std::{io, sync::Arc};
 
 use serde_json::{Value, json};
 use tl_api::{EditorRequest, Json, Revision, Source};
@@ -13,6 +16,9 @@ use tl_repo::{Dependency, GitRepository, GitVfs};
 use tl_run::{Caller, CommitId, Preview};
 use tl_source::Vfs;
 
+pub(super) use kept::Kept;
+use kept::Version;
+
 use super::HostOperations;
 use super::committed::sources;
 use crate::project::Project;
@@ -23,7 +29,7 @@ const REQUESTS: usize = 512;
 /// Versions that are searched for one with code, since an edit of rows has none.
 const VERSIONS: usize = 1000;
 /// What one batch sends, and source that it compiles.
-const BATCH: u64 = 16 << 20;
+const BATCH: u64 = tl_lsp::ANSWER_LIMIT;
 
 /// Code that a request names.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,11 +107,13 @@ impl Code {
         }
     }
 
-    fn view(&self, repo: &GitRepository) -> Result<GitVfs> {
+    /// Its files, and what is known of them already.
+    fn open(&self, repo: &GitRepository, kept: &Kept) -> Result<(GitVfs, Arc<Version>)> {
         let (source, overrides) = self.freeze(repo)?;
         let view = repo.at_preview(&source)?;
         let direct = pins(&view)?;
-        repo.mount_sources(view, &direct, &overrides, None, |_, view| pins(view))
+        let view = repo.mount_sources(view, &direct, &overrides, None, |_, view| pins(view))?;
+        Ok((view, kept.version((source, overrides))))
     }
 }
 
@@ -113,9 +121,13 @@ impl Code {
 fn size(view: &dyn Vfs, path: &str) -> Result<u64> {
     let size = view.size(path)?;
     if size > TEXT_LIMIT {
-        return Err(invalid(format!("{path} is larger than 8 MiB")));
+        return Err(invalid(large(path)));
     }
     Ok(size)
+}
+
+fn large(path: &str) -> String {
+    format!("{path} is larger than 8 MiB")
 }
 
 /// Whether the manifest and lock of a project, which name its dependencies, are small enough to read.
@@ -149,15 +161,31 @@ pub(super) async fn answer_from(
     code: Code,
     requests: Vec<EditorRequest>,
 ) -> Result<Vec<Json>> {
-    let root = host.project.root.clone();
+    let (root, kept) = (host.project.root.clone(), host.code.clone());
     blocking(move || {
-        let view = code.view(&repository(&root)?)?;
-        let mut batch = Batch::new(&view);
-        let answers =
-            requests.iter().map(|request| serde_json::from_value(batch.answer(request)).map_err(runtime));
-        answers.collect()
+        let (view, version) = code.open(&repository(&root)?, &kept)?;
+        let mut batch = Batch::new(&view, version)?;
+        Ok(requests.iter().map(|request| sent(batch.answer(request))).collect())
     })
     .await
+}
+
+/// An answer as the API sends it. Deserializing it would copy every level of a large graph once more.
+fn sent(answer: Value) -> Json {
+    match answer {
+        Value::Null => Json::Null,
+        Value::Bool(value) => Json::Bool(value),
+        Value::Number(value) => match (value.as_i64(), value.as_u64()) {
+            (Some(value), _) => Json::Int(value),
+            (None, Some(value)) => Json::Large(value),
+            (None, None) => value.as_f64().map_or(Json::Null, Json::Float),
+        },
+        Value::String(text) => Json::Text(text),
+        Value::Array(items) => Json::List(items.into_iter().map(sent).collect()),
+        Value::Object(fields) => {
+            Json::Object(fields.into_iter().map(|(key, value)| (key, sent(value))).collect())
+        }
+    }
 }
 
 /// Compile code within the limits of a batch, and ask about it while its files can be read.
@@ -166,40 +194,71 @@ pub(super) async fn compiled<T: Send + 'static>(
     code: Code,
     ask: impl FnOnce(&Compilation, &dyn Vfs) -> T + Send + 'static,
 ) -> Result<T> {
-    let root = host.project.root.clone();
+    let (root, kept) = (host.project.root.clone(), host.code.clone());
     blocking(move || {
-        let view = code.view(&repository(&root)?)?;
-        let mut batch = Batch::new(&view);
-        batch.measure()?;
-        Ok(ask(&batch.frontend.compile(&view)?, &view))
+        let (view, version) = code.open(&repository(&root)?, &kept)?;
+        let mut batch = Batch::new(&view, version)?;
+        batch.compilable()?;
+        let Batch { sources, version, frontend, .. } = &mut batch;
+        let files: &dyn Vfs = &**sources;
+        let checked = version.compiled(frontend, sources)?;
+        match checked.compilation() {
+            Some(compilation) => Ok(ask(compilation, files)),
+            // The checker says what is wrong as diagnostics, and this as an error.
+            None => {
+                let _slot = kept::COMPILING.enter();
+                Ok(ask(&frontend.compile(files)?, files))
+            }
+        }
     })
     .await
 }
 
+/// Counts the bytes of an answer, which are never needed together.
+struct Counter(u64);
+
+impl io::Write for Counter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 += bytes.len() as u64;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 type Validate = fn(&str, &Map<String, Schema>) -> Result<Schema>;
 
-/// The requests of one batch, which share an editor, its one compilation, and a limit.
+/// The requests of one batch, which share open files, an editor, and a limit. Batches of one version share its
+/// compilation.
 struct Batch<'a> {
-    view: &'a dyn Vfs,
-    editor: Editor,
+    sources: tl_leaf::Sources<'a>,
+    version: Arc<Version>,
+    /// Knows the compilation once a request needs it, or somebody else did.
+    editor: Option<Editor>,
     frontend: Frontend<Validate>,
-    /// Whether there is little enough source to compile, once a request needs to know.
-    compilable: Option<Result<()>>,
     /// Bytes that the answers may still have.
     left: u64,
 }
 
 impl<'a> Batch<'a> {
-    fn new(view: &'a dyn Vfs) -> Self {
+    fn new(view: &'a dyn Vfs, version: Arc<Version>) -> Result<Self> {
         let frontend = Frontend::new(tl_sql::validate_view as Validate);
-        Self { view, editor: Editor::default(), frontend, compilable: None, left: BATCH }
+        let sources = tl_leaf::Sources::new(view)?;
+        Ok(Self { sources, version, editor: None, frontend, left: BATCH })
+    }
+
+    fn files(&self) -> &dyn Vfs {
+        &*self.sources
     }
 
     /// The same answer, once it is known to fit. The quotes of a text are free, so a batch fits two of the
     /// largest files.
     fn counted(&mut self, answer: Value) -> Result<Value> {
         let quotes = if answer.is_string() { 2 } else { 0 };
-        let bytes = serde_json::to_vec(&answer).map_err(runtime)?.len() as u64 - quotes;
+        let mut size = Counter(0);
+        serde_json::to_writer(&mut size, &answer).map_err(runtime)?;
+        let bytes = size.0 - quotes;
         self.left = self.left.checked_sub(bytes).ok_or_else(full)?;
         Ok(answer)
     }
@@ -215,14 +274,27 @@ impl<'a> Batch<'a> {
         }
     }
 
-    /// Whether there is little enough source to compile, with its manifests and locks. Each size may take a process of Git.
-    fn measure(&self) -> Result<()> {
-        let mut left = BATCH;
-        for path in self.view.paths().iter().filter(|path| tl_lsp::is_compiled(path)) {
-            let rest = left.checked_sub(size(self.view, path)?);
-            left = rest.ok_or_else(|| invalid("this project has too much source to check it here"))?;
-        }
-        Ok(())
+    /// Why there is too much source to compile, with its manifests and locks, if there is. Each size may take a process
+    /// of Git, so a version is measured once.
+    fn excess(&self) -> Result<Option<String>> {
+        self.version.excess(|| {
+            let mut left = BATCH;
+            for path in self.sources.paths().filter(|path| tl_lsp::is_compiled(path)) {
+                let size = self.files().size(path)?;
+                if size > TEXT_LIMIT {
+                    return Ok(Some(large(path)));
+                }
+                let Some(rest) = left.checked_sub(size) else {
+                    return Ok(Some("this project has too much source to check it here".into()));
+                };
+                left = rest;
+            }
+            Ok(None)
+        })
+    }
+
+    fn compilable(&self) -> Result<()> {
+        self.excess()?.map_or(Ok(()), |why| Err(invalid(why)))
     }
 
     /// The language server answers, within the limits of a batch. Sizes are known before anything is read.
@@ -247,24 +319,45 @@ impl<'a> Batch<'a> {
         if method == "textDocument/formatting" && !path.ends_with(".tlane") {
             return Err(invalid("only .tlane files are formatted"));
         }
+        // Everything else about a document is about a pipeline, except what the compiler finds in its other files.
+        let read =
+            !tl_lsp::plain(method) && !matches!(method, "tensorlane/fileRoles" | "tensorlane/operation");
+        let found = method == "textDocument/diagnostic" && tl_lsp::is_compiled(path);
+        if read && !path.is_empty() && !path.ends_with(".tlane") && !found {
+            return Err(invalid(format!("{method} is about .tlane files, not {path}")));
+        }
         if !path.is_empty() {
-            let size = size(self.view, path)?;
+            let size = size(self.files(), path)?;
             if method == "tensorlane/source" && size > self.left {
                 return Err(full());
             }
         }
-        if method == "tensorlane/apps" && self.view.paths().iter().any(|path| path == "tl.toml") {
-            size(self.view, "tl.toml")?;
+        if method == "tensorlane/apps" && self.sources.contains("tl.toml") {
+            size(self.files(), "tl.toml")?;
         }
         // Types come from every pipeline, though nothing compiles.
         let whole = !tl_lsp::plain(method) && method != "textDocument/formatting";
-        if whole || method == "tensorlane/types" {
-            if self.compilable.is_none() {
-                self.compilable = Some(self.measure());
-            }
-            self.compilable.clone().transpose()?;
+        // Only the project as a whole says whether a file is data.
+        let shows = method == "tensorlane/source" && tl_lsp::may_be_data(path);
+        if whole || shows || method == "tensorlane/types" {
+            self.compilable()?;
         }
-        let answer = self.editor.request(&mut self.frontend, self.view, path, method, &params)?;
+        if self.editor.is_none() {
+            let compiled = if tl_lsp::compiles(method) || shows {
+                Some(self.version.compiled(&self.frontend, &self.sources)?)
+            } else {
+                self.version.known()
+            };
+            self.editor = compiled.map(Editor::from_snapshot);
+        }
+        if tl_lsp::recovers(method)
+            && let Some(snapshot) = self.editor.as_ref().and_then(Editor::snapshot)
+        {
+            snapshot.recover(&mut self.frontend, &self.sources, || kept::COMPILING.enter())?;
+        }
+        let mut plain = Editor::default();
+        let editor = self.editor.as_mut().unwrap_or(&mut plain);
+        let answer = editor.request_in(&mut self.frontend, &self.sources, path, method, &params)?;
         self.counted(answer)
     }
 }

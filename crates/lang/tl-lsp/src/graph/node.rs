@@ -1,25 +1,32 @@
 //! One operation of `tensorlane/graph`, in the same shape at module level and
 //! inside a loop body.
-use super::{Labels, invocation, kind, loops, render_schema};
+use super::{Labels, definition, invocation, kind, loops, render_schema};
 use crate::{Value, expansion::Documents, json};
+use std::sync::{Mutex, PoisonError};
 use tl_core::{Map, Result};
 use tl_graph::{Compilation, ComputeShape, DesiredGraph, NodeId, OpKind, OpNode};
+use tl_leaf::Sources;
+
+/// Where the called functions of a snapshot are defined, by file and name.
+pub(super) type Definitions = Mutex<Map<(String, String), Value>>;
 
 pub(crate) struct Nodes<'a> {
     pub c: &'a Compilation,
-    pub vfs: &'a dyn crate::Vfs,
+    pub sources: &'a Sources<'a>,
     pub labels: &'a Labels,
     /// A Keep selector names an operation by its one unambiguous binding.
     pub selectors: Map<&'a NodeId, &'a String>,
     pub chains: Documents<'a>,
+    definitions: &'a Definitions,
 }
 
 impl<'a> Nodes<'a> {
     pub fn new(
-        vfs: &'a dyn crate::Vfs,
+        sources: &'a Sources<'a>,
         c: &'a Compilation,
         labels: &'a Labels,
         chains: Documents<'a>,
+        definitions: &'a Definitions,
     ) -> Self {
         let selectors = c
             .names
@@ -28,7 +35,19 @@ impl<'a> Nodes<'a> {
             .filter(|(_, ids)| ids.len() == 1)
             .map(|(name, ids)| (ids.first().unwrap(), name))
             .collect();
-        Self { c, vfs, labels, selectors, chains }
+        Self { c, sources, labels, selectors, chains, definitions }
+    }
+
+    /// Where a called function is defined. Nobody waits while a file is parsed, and only what was found is kept.
+    fn definition(&self, n: &OpNode, file: &str, symbol: &str) -> Option<Value> {
+        let called = (file.to_owned(), symbol.to_owned());
+        let known = || self.definitions.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(found) = known().get(&called) {
+            return Some(found.clone());
+        }
+        let found = definition(self.sources, n)?;
+        known().insert(called, found.clone());
+        Some(found)
     }
 
     /// `scopes` resolve input columns: the loop body, if any, then the module
@@ -85,6 +104,8 @@ impl<'a> Nodes<'a> {
             node["output"] = json!(call.output);
             node["order"] = json!(call.order);
             node["definition"] = json!(call.file);
+            // Null when the source has no such declaration.
+            node["source"] = json!(self.definition(n, &call.file, &call.symbol));
             node["keys"] = json!(call.key);
             if *shape != ComputeShape::Reduce
                 && let Some(selector) = self.selectors.get(id)

@@ -29,7 +29,7 @@ export const workbenchData = page =>
 
 /** Start a run as the page's buttons do: its ID, or why it was refused. */
 export const startRun = (page, given) => page.evaluate(async given =>
-  (await import('/workbench/host.js')).startRun(given).catch(error => error.message), given)
+  (await import('/workbench/launch.js')).startRun(given).catch(error => error.message), given)
 
 /** Show `lineage`, `views` or `apps` from the links under the Explorer. */
 export async function openTab(page, tab) {

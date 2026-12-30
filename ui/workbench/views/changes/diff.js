@@ -5,6 +5,7 @@
 import { h, mount, empty } from '../../lib/h.js'
 import { semantic, captures, language, line as colored, indentWidth } from '../../lib/highlight.js'
 import { count } from '../../lib/format.js'
+import { ensureFile } from '../../program.js'
 import { STATUS } from './files.js'
 import { pageOf, programAt } from './model.js'
 import { linesOf, inline, sideBySide, unfold } from './rows.js'
@@ -33,10 +34,12 @@ export function modeToggle(changed) {
 /** Each side's colors by 0-based line: `{primary, secondary}`. */
 async function colorsOf(rev, path, text) {
   if (text == null) return { primary: new Map(), secondary: new Map() }
-  const program = await programAt(rev).catch(() => null)
-  const file = program?.files.find(f => f.path === path)
   // Compiler tokens describe exactly this revision's text; otherwise Tree-sitter alone.
-  const primary = path.endsWith('.tlane') && file?.text === text ? semantic(file.semantic, program.legend) : new Map()
+  const compiled = async () => {
+    const program = await programAt(rev), file = await ensureFile(program, path)
+    return file?.text === text && file.semantic ? semantic(file.semantic, program.legend) : new Map()
+  }
+  const primary = path.endsWith('.tlane') ? await compiled().catch(() => new Map()) : new Map()
   return { primary, secondary: await captures(text, language(path)).catch(() => new Map()) }
 }
 

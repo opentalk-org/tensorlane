@@ -15,6 +15,7 @@ pub(super) use bindings::{bindings, member};
 use hidden::Offered;
 pub(super) use links::Exposed;
 use links::Links;
+pub(super) use reach::Touched;
 use scan::{Import, Part, parse_parts};
 
 /// What importing a module does besides defining its names.
@@ -36,6 +37,8 @@ pub(super) struct Module {
     pub(super) bindings: Map<String, String>,
     metadata: Option<toml::Value>,
     pub(super) parts: Vec<Part>,
+    /// The parts that define each name, in their order.
+    labels: Map<String, Vec<usize>>,
     imports: Vec<Import>,
     path_receivers: Set<String>,
     ban: Option<&'static str>,
@@ -48,11 +51,18 @@ pub(super) fn parse(src: &str, file: &str) -> std::result::Result<Module, (usize
     let metadata = script_metadata(file, src).map_err(|e| (0, e.context(file)))?;
     let bindings = index(&suite);
     let parsed = parse_parts(&suite, src, file, &bindings)?;
+    let mut labels = Map::<String, Vec<usize>>::new();
+    for (index, part) in parsed.parts.iter().enumerate() {
+        if let Some(label) = &part.label {
+            labels.entry(label.clone()).or_default().push(index);
+        }
+    }
     Ok(Module {
         bindings,
         suite,
         metadata,
         parts: parsed.parts,
+        labels,
         imports: parsed.imports,
         path_receivers: parsed.path_receivers,
         ban: parsed.ban,
@@ -61,6 +71,10 @@ pub(super) fn parse(src: &str, file: &str) -> std::result::Result<Module, (usize
 }
 
 impl Module {
+    fn labeled(&self, name: &str) -> impl Iterator<Item = &Part> {
+        self.labels.get(name).into_iter().flatten().map(|&index| &self.parts[index])
+    }
+
     pub(super) fn check_script(&self, repo: &mut Repo<'_>, file: &str) -> Result<()> {
         if let Some(script) = &self.metadata {
             let script_lock = format!("{file}.lock");

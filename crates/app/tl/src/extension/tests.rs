@@ -273,3 +273,32 @@ async fn a_branch_without_code_shows_a_limited_token_none_of_another() {
         }
     }
 }
+
+#[tokio::test]
+async fn versions_of_the_code_are_compiled_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = checkout(dir.path()).await;
+    let host = host(&project, false);
+    let graph = async |path: &str| {
+        let answer = said(&host, asked(Revision::Checkout, "tensorlane/graph", path)).await.unwrap();
+        answer["Editor"][0].clone()
+    };
+    let compiled =
+        async |code| code::compiled(&host, code, |found, _| std::ptr::from_ref(found) as usize).await;
+    assert_eq!(graph("a.tlane").await["result"]["tables"].as_array().unwrap().len(), 2);
+    let first = compiled(code::Code::Checkout).await.unwrap();
+    assert_eq!(graph("draft.tlane").await["result"]["tables"].as_array().unwrap().len(), 1);
+    assert_eq!(compiled(code::Code::Checkout).await.unwrap(), first);
+
+    // Any edit is another version, and the one before is still there.
+    let before = std::fs::read(project.root.join("a.tlane")).unwrap();
+    std::fs::write(project.root.join("a.tlane"), CODE).unwrap();
+    assert_eq!(graph("a.tlane").await["result"]["tables"].as_array().unwrap().len(), 1);
+    assert_ne!(compiled(code::Code::Checkout).await.unwrap(), first);
+    std::fs::write(project.root.join("a.tlane"), "let broken = absent(1)\n").unwrap();
+    assert!(graph("a.tlane").await["error"].is_string());
+    let error = compiled(code::Code::Checkout).await.unwrap_err();
+    assert!(error.to_string().contains("absent"), "{error}");
+    std::fs::write(project.root.join("a.tlane"), before).unwrap();
+    assert_eq!(compiled(code::Code::Checkout).await.unwrap(), first);
+}

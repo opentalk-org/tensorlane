@@ -120,6 +120,8 @@ pub fn validate_sources(vfs: &dyn Vfs) -> Result<()> {
 /// Report all source errors. A withdrawn snapshot aborts the scan immediately.
 pub fn validate_in(vfs: &Sources<'_>, mut report: impl FnMut(&str, usize, Error)) -> Result<()> {
     let mut repo = Repo::new(vfs);
+    vfs.ensure_current()?;
+    vfs.parse_python()?;
     for file in vfs.paths() {
         vfs.ensure_current()?;
         let result = if file.ends_with(".py") || file.ends_with(".pyi") {
@@ -133,7 +135,7 @@ pub fn validate_in(vfs: &Sources<'_>, mut report: impl FnMut(&str, usize, Error)
         } else if file.ends_with(".rs") {
             rust::validate(&mut repo, file)
         } else if matches!(basename(file), "uv.lock" | "pyproject.toml" | "Cargo.toml" | "Cargo.lock") {
-            vfs.toml(file).and_then(|value| validate_manifest(file, value))
+            vfs.manifest(file).map(|_| ())
         } else {
             continue;
         };
@@ -194,7 +196,7 @@ struct Repo<'v> {
     py_docs: Map<String, Hash>,
     py_documents: bool,
     py_exposed: python::Exposed,
-    py_locks: Vec<pylock::PyLock<'v>>,
+    py_locks: Vec<pylock::Environment<'v>>,
     reached_third_party: Set<String>,
 }
 
@@ -218,13 +220,6 @@ impl<'v> Repo<'v> {
         }
     }
 
-    fn finalize_python_locks(&mut self) {
-        let reached = &self.reached_third_party;
-        for lock in std::mem::take(&mut self.py_locks) {
-            self.hashes.insert(lock.path.clone(), pylock::uv_lock_hash(&lock, reached));
-        }
-    }
-
     fn verify_records(&self, sig: &mut Signature) -> Result<()> {
         for param in sig.params.iter_mut().chain(sig.constructor.iter_mut().flatten()) {
             param.ty.resolve(self)?;
@@ -242,8 +237,7 @@ impl<'v> Repo<'v> {
     }
 
     fn manifest(&mut self, path: &str) -> Result<&'v toml::Value> {
-        let value = self.vfs.toml(path)?;
-        validate_manifest(path, value)?;
+        let value = self.vfs.manifest(path)?;
         self.record(path, value.to_string());
         Ok(value)
     }
@@ -258,48 +252,6 @@ impl<'v> Repo<'v> {
         };
         let name = repo_path(explicit.unwrap_or(default))?;
         Ok(format!("{prefix}{name}"))
-    }
-
-    fn python_project(&mut self, file: &str) -> Result<()> {
-        // A missing lock in an independent nested project never grants
-        // access to packages from its parent. Match package discovery here.
-        let mut dir = parent(file);
-        while dir != root(file) && !self.vfs.contains(&format!("{dir}pyproject.toml")) {
-            dir = parent(dir.trim_end_matches('/'));
-        }
-        let project = format!("{dir}pyproject.toml");
-        let metadata = if self.vfs.contains(&project) {
-            let value = self.vfs.toml(&project)?;
-            validate_manifest(&project, value)?;
-            self.hashes.insert(project.clone(), pylock::pyproject_hash(value));
-            Some(value)
-        } else {
-            None
-        };
-        if let Some(owner) = crate::packages::workspace(self.vfs, dir, "pyproject.toml")? {
-            let ws = format!("{owner}pyproject.toml");
-            let value = self.vfs.toml(&ws)?;
-            validate_manifest(&ws, value)?;
-            self.hashes.insert(ws, pylock::pyproject_hash(value));
-            dir = owner;
-        }
-        let lock = if dir == root(file) {
-            self.root_lock(file, "python", "uv.lock")?
-        } else {
-            format!("{dir}uv.lock")
-        };
-        if self.vfs.contains(&lock) {
-            self.python_lock(&lock, metadata)?;
-        }
-        Ok(())
-    }
-
-    fn python_lock(&mut self, path: &str, metadata: Option<&toml::Value>) -> Result<()> {
-        let value = self.vfs.toml(path)?;
-        validate_manifest(path, value)?;
-        let names = self.packages.entry(root(path).to_owned()).or_default();
-        self.py_locks.push(pylock::index_lock(path, value, metadata, names)?);
-        Ok(())
     }
 
     fn pinned(&self, file: &str, name: &str) -> bool {

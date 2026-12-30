@@ -134,3 +134,49 @@ fn data_with_the_name_of_code_is_refused_once_compiled() {
     }
     assert!(ask("tensorlane/source", "ops.py").is_ok());
 }
+
+/// Without a compilation, every file that an input could read is data: by the strings of the pipelines and by the lock.
+#[test]
+fn data_with_the_name_of_code_is_refused_in_broken_code() {
+    let root = format!("[roots]\n\"rows.py\" = {{ id = \"{0}\", schema = \"{0}\" }}\n", "0".repeat(64));
+    for (code, lock) in [
+        ("let rows = jsonl(\"rows.py\")\nlet broken = \n", ""),
+        ("let rows = jsonl(\"rows.py\")\nlet broken = absent(1)\n", ""),
+        ("let rows = jsonl(\"ro\" + \"ws.py\")\nlet broken = \n", ""),
+        ("let rows = jsonl(\"rows\\u002epy\")\nlet broken = \n", ""),
+        ("let broken = \"\nlet rows = jsonl(\"rows.py\")\n", ""),
+        ("let broken = \"\nlet rows = jsonl(\"rows\\u002epy\")\n", ""),
+        ("let broken = ;\nlet rows = jsonl(\"rows\\u002epy\")\n", ""),
+        ("let broken = \"a\\\"\nlet rows = jsonl(\"r\\u006fws\\u002epy\")\n", ""),
+        ("let broken = \n", "[roots\n\"rows\\u002epy\" = 1\n"),
+        ("let broken = \n", root.as_str()),
+        ("let broken = \n", "[roots\n\"rows.py\" = 1\n"),
+    ] {
+        let mut fs = repo(&format!("from \"ops.py\" import f\n{code}"));
+        for (path, text) in [("rows.py", "secret"), ("ops.py", "x = 1\n"), ("tl.lock", lock)] {
+            fs.add(path, text);
+        }
+        let mut compiler = Frontend::new(fixtures::no_sql);
+        let mut editor = Editor::default();
+        let mut ask =
+            |method: &str, path: &str| editor.request(&mut compiler, &fs, "", method, &json!({"path": path}));
+        assert_eq!(ask("tensorlane/fileRoles", "").unwrap()["compiled"], false, "{code}");
+        assert!(ask("tensorlane/source", "rows.py").is_err(), "{code} {lock}");
+        for shown in ["ops.py", "main.tlane", "tl.lock"] {
+            assert!(ask("tensorlane/source", shown).is_ok(), "{code} {lock} {shown}");
+        }
+    }
+}
+
+/// A name may hold what else would end it, also where the code cannot be read.
+#[test]
+fn a_quoted_name_is_read_whole_after_an_error() {
+    let mut fs = repo("let broken = ;\nlet rows = jsonl(\"a\\\"b, (c)=\\u0064.py\")\n");
+    fs.add("a\"b, (c)=d.py", "secret");
+    let mut compiler = Frontend::new(fixtures::no_sql);
+    let mut editor = Editor::default();
+    let mut ask =
+        |method: &str, path: &str| editor.request(&mut compiler, &fs, "", method, &json!({"path": path}));
+    assert_eq!(ask("tensorlane/fileRoles", "").unwrap()["compiled"], false);
+    assert!(ask("tensorlane/source", "a\"b, (c)=d.py").is_err());
+}

@@ -1,14 +1,30 @@
 //! Prune Python manifests and lockfiles to runtime- and import-affecting fields.
-use super::{Hash, Map, Set, digest};
+use super::{Hash, Map, Repo, Result, Set, digest, invalid, packages, parent, root};
 use toml::{Table, Value};
 
 const DEV_EXTRAS: &[&str] =
     &["dev", "test", "tests", "lint", "docs", "doc", "typing", "typecheck", "check", "format"];
 
-pub(super) struct PyLock<'v> {
-    pub path: String,
-    pub value: &'v Value,
-    pub import_to_dist: Map<String, Set<String>>,
+/// A `uv.lock` as the operations of one snapshot read it. Packages are known by their place in the lock.
+pub(super) struct PyLock {
+    /// Everything besides the packages.
+    header: String,
+    packages: Vec<String>,
+    names: Map<String, Vec<usize>>,
+    /// What each package installs, with the extras that the lock asks of it.
+    dependencies: Vec<Vec<usize>>,
+    /// The project itself.
+    roots: Set<usize>,
+    /// Import names, unless a `pyproject.toml` maps the distribution to others.
+    imports: Map<String, Set<usize>>,
+}
+
+/// A lock with the import names that a `pyproject.toml` or a script gives its distributions.
+pub(super) struct Environment<'v> {
+    path: String,
+    lock: &'v PyLock,
+    renamed: Set<usize>,
+    imports: Map<String, Set<usize>>,
 }
 
 /// Hash only runtime and build-affecting fields from `pyproject.toml`.
@@ -43,136 +59,153 @@ pub(super) fn pyproject_hash(value: &Value) -> Hash {
     digest("pyproject", [Value::Table(effective).to_string()])
 }
 
-/// Build the `import -> dist` alias map from `uv.lock` and optional `pyproject.toml`.
-pub(super) fn index_lock<'v>(
-    path: &str,
-    value: &'v Value,
-    metadata: Option<&Value>,
-    names: &mut Set<String>,
-) -> super::Result<PyLock<'v>> {
-    let mut import_to_dist = Map::<String, Set<String>>::new();
-    // Distribution and import names can differ. Use deptry's existing
-    // pyproject mapping only for distributions in this interpreter's lock.
-    let aliases = metadata.and_then(|m| m.get("tool")?.get("deptry")?.get("package_module_name_map"));
-    if let Some(entries) = value.get("package").and_then(Value::as_array) {
-        for pkg in entries {
-            let name = crate::packages::package_name(path, pkg)?;
-            match aliases.and_then(|a| a.get(name)) {
-                None => {
-                    let imp = name.replace('-', "_");
-                    names.insert(imp.clone());
-                    import_to_dist.entry(imp).or_default().insert(name.to_owned());
-                }
-                Some(modules) => {
-                    let imports =
-                        modules.as_array().map(Vec::as_slice).unwrap_or(std::slice::from_ref(modules));
-                    for module in imports {
-                        let module = module
-                            .as_str()
-                            .ok_or_else(|| super::invalid(format!("invalid import name for {name}")))?;
-                        names.insert(module.to_owned());
-                        import_to_dist.entry(module.to_owned()).or_default().insert(name.to_owned());
-                    }
-                }
+impl PyLock {
+    pub(super) fn new(path: &str, value: &Value) -> Result<Self> {
+        let entries = value.get("package").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+        let mut names = Map::<String, Vec<usize>>::new();
+        let mut imports = Map::<String, Set<usize>>::new();
+        for (index, package) in entries.iter().enumerate() {
+            let name = packages::package_name(path, package)?;
+            names.entry(name.to_owned()).or_default().push(index);
+            imports.entry(name.replace('-', "_")).or_default().insert(index);
+        }
+        let header = value.as_table().into_iter().flatten().filter(|(key, _)| *key != "package");
+        let header = header.map(|(key, value)| (key.clone(), value.clone())).collect::<Table>();
+        let extras = requested_extras(entries);
+        let dependencies = entries.iter().map(|package| {
+            let asked = package.get("name").and_then(Value::as_str).and_then(|name| extras.get(name));
+            let optional = optional_dependencies(package)
+                .filter(|(extra, _)| asked.is_some_and(|asked| asked.contains(extra.as_str())))
+                .filter_map(|(_, deps)| deps.as_array());
+            let all = package.get("dependencies").and_then(Value::as_array).into_iter().chain(optional);
+            all.flatten().filter_map(|dep| names.get(dependency_name(dep)?)).flatten().copied().collect()
+        });
+        let own = |package: &Value| {
+            let source = package.get("source");
+            source.and_then(|s| s.get("virtual").or_else(|| s.get("editable"))).and_then(Value::as_str)
+                == Some(".")
+        };
+        Ok(Self {
+            header: Value::Table(header).to_string(),
+            packages: entries.iter().map(Value::to_string).collect(),
+            dependencies: dependencies.collect(),
+            roots: (0..entries.len()).filter(|&index| own(&entries[index])).collect(),
+            names,
+            imports,
+        })
+    }
+
+    fn closure(&self, mut queue: Set<usize>) -> Set<usize> {
+        let mut visited = Set::new();
+        while let Some(index) = queue.pop_first() {
+            if visited.insert(index) {
+                queue.extend(&self.dependencies[index]);
             }
         }
+        visited
     }
-    Ok(PyLock { path: path.to_owned(), value, import_to_dist })
 }
 
-/// Hash a `uv.lock` header plus only the transitive package closure of reached
-/// third-party imports. Skips package entries when zero third-party imports are
-/// reached; falls back to full runtime closure if any import cannot be mapped.
-pub(super) fn uv_lock_hash(lock: &PyLock<'_>, reached: &Set<String>) -> Hash {
-    let mut header = Table::new();
-    if let Some(root) = lock.value.as_table() {
-        for (k, v) in root {
-            if k != "package" {
-                header.insert(k.clone(), v.clone());
+impl<'v> Environment<'v> {
+    /// Distribution and import names can differ. Use deptry's existing
+    /// pyproject mapping only for distributions in this interpreter's lock.
+    pub(super) fn new(path: &str, lock: &'v PyLock, metadata: Option<&Value>) -> Result<Self> {
+        let mut found = Self { path: path.to_owned(), lock, renamed: Set::new(), imports: Map::new() };
+        let aliases = metadata.and_then(|m| m.get("tool")?.get("deptry")?.get("package_module_name_map"));
+        let aliases = aliases.and_then(Value::as_table).into_iter().flatten();
+        let mut locked = aliases
+            .filter_map(|(name, modules)| Some((lock.names.get(name)?, name, modules)))
+            .collect::<Vec<_>>();
+        // The first package of the lock with an invalid alias is the one reported.
+        locked.sort_by_key(|(indices, ..)| indices[0]);
+        for (indices, name, modules) in locked {
+            found.renamed.extend(indices);
+            for module in modules.as_array().map_or(std::slice::from_ref(modules), Vec::as_slice) {
+                let module =
+                    module.as_str().ok_or_else(|| invalid(format!("invalid import name for {name}")))?;
+                found.imports.entry(module.to_owned()).or_default().extend(indices);
             }
         }
+        Ok(found)
     }
-    let header_str = Value::Table(header).to_string();
-    if reached.is_empty() {
-        return digest("uv-lock", [header_str]);
+
+    /// The packages behind an import name.
+    fn packages(&self, import: &str) -> impl Iterator<Item = usize> {
+        let default = self.lock.imports.get(import).into_iter().flatten();
+        let default = default.filter(|index| !self.renamed.contains(index));
+        default.chain(self.imports.get(import).into_iter().flatten()).copied()
     }
-    let Some(entries) = lock.value.get("package").and_then(Value::as_array) else {
-        return digest("uv-lock", [header_str]);
-    };
-    let mut by_name = Map::<&str, Vec<usize>>::new();
-    for (idx, pkg) in entries.iter().enumerate() {
-        if let Some(name) = pkg.get("name").and_then(Value::as_str) {
-            by_name.entry(name).or_default().push(idx);
-        }
+
+    fn import_names(&self) -> impl Iterator<Item = &String> {
+        let kept = |name: &&String| self.packages(name).next().is_some();
+        self.lock.imports.keys().filter(kept).chain(self.imports.keys())
     }
-    let mut seeds = Set::new();
-    let mut unmapped = false;
-    for imp in reached {
-        if let Some(dists) = lock.import_to_dist.get(imp) {
-            let mut found = false;
-            for dist in dists {
-                if let Some(indices) = by_name.get(dist.as_str()) {
-                    seeds.extend(indices.iter().copied());
-                    found = true;
-                }
-            }
-            if !found {
-                unmapped = true;
-            }
+
+    /// Hash the header plus only the transitive package closure of reached
+    /// third-party imports. Skips package entries when zero third-party imports are
+    /// reached; falls back to full runtime closure if any import cannot be mapped.
+    pub(super) fn hash(&self, reached: &Set<String>) -> Hash {
+        let lock = self.lock;
+        let selected = if reached.is_empty() {
+            Set::new()
+        } else if reached.iter().all(|import| self.packages(import).next().is_some()) {
+            lock.closure(reached.iter().flat_map(|import| self.packages(import)).collect())
+        } else if lock.roots.is_empty() {
+            (0..lock.packages.len()).collect()
         } else {
-            unmapped = true;
-        }
+            lock.closure(lock.roots.clone())
+        };
+        let mut packages = selected.into_iter().map(|i| lock.packages[i].as_str()).collect::<Vec<_>>();
+        packages.sort_unstable();
+        digest("uv-lock", std::iter::once(lock.header.as_str()).chain(packages))
     }
-    let selected = if unmapped {
-        runtime_closure(entries, &by_name)
-    } else {
-        transitive_closure(entries, &by_name, seeds)
-    };
-    let mut pkg_strings: Vec<String> = selected.into_iter().map(|i| entries[i].to_string()).collect();
-    pkg_strings.sort_unstable();
-    digest("uv-lock", std::iter::once(header_str).chain(pkg_strings))
 }
 
-fn runtime_closure(entries: &[Value], by_name: &Map<&str, Vec<usize>>) -> Set<usize> {
-    let mut roots = Set::new();
-    for (idx, pkg) in entries.iter().enumerate() {
-        let is_virtual = pkg
-            .get("source")
-            .and_then(|s| s.get("virtual").or_else(|| s.get("editable")))
-            .and_then(Value::as_str)
-            == Some(".");
-        if is_virtual {
-            roots.insert(idx);
+impl Repo<'_> {
+    pub(super) fn finalize_python_locks(&mut self) {
+        for lock in std::mem::take(&mut self.py_locks) {
+            let hash = lock.hash(&self.reached_third_party);
+            self.hashes.insert(lock.path, hash);
         }
     }
-    if roots.is_empty() { (0..entries.len()).collect() } else { transitive_closure(entries, by_name, roots) }
-}
 
-fn transitive_closure(
-    entries: &[Value],
-    by_name: &Map<&str, Vec<usize>>,
-    mut queue: Set<usize>,
-) -> Set<usize> {
-    let extras = requested_extras(entries);
-    let mut visited = Set::new();
-    while let Some(idx) = queue.pop_first() {
-        if !visited.insert(idx) {
-            continue;
+    pub(super) fn python_project(&mut self, file: &str) -> Result<()> {
+        // A missing lock in an independent nested project never grants
+        // access to packages from its parent. Match package discovery here.
+        let mut dir = parent(file);
+        while dir != root(file) && !self.vfs.contains(&format!("{dir}pyproject.toml")) {
+            dir = parent(dir.trim_end_matches('/'));
         }
-        let pkg = &entries[idx];
-        let selected = pkg.get("name").and_then(Value::as_str).and_then(|name| extras.get(name));
-        let optional = optional_dependencies(pkg)
-            .filter(|(extra, _)| selected.is_some_and(|s| s.contains(extra.as_str())))
-            .filter_map(|(_, deps)| deps.as_array());
-        for dep in pkg.get("dependencies").and_then(Value::as_array).into_iter().chain(optional).flatten() {
-            if let Some(name) = dependency_name(dep)
-                && let Some(next) = by_name.get(name)
-            {
-                queue.extend(next.iter().copied());
-            }
+        let project = format!("{dir}pyproject.toml");
+        let metadata = if self.vfs.contains(&project) {
+            self.hashes.insert(project.clone(), self.vfs.pyproject_hash(&project)?.clone());
+            Some(self.vfs.toml(&project)?)
+        } else {
+            None
+        };
+        if let Some(owner) = packages::workspace(self.vfs, dir, "pyproject.toml")? {
+            let ws = format!("{owner}pyproject.toml");
+            let hash = self.vfs.pyproject_hash(&ws)?.clone();
+            self.hashes.insert(ws, hash);
+            dir = owner;
         }
+        let lock = if dir == root(file) {
+            self.root_lock(file, "python", "uv.lock")?
+        } else {
+            format!("{dir}uv.lock")
+        };
+        if self.vfs.contains(&lock) {
+            self.python_lock(&lock, metadata)?;
+        }
+        Ok(())
     }
-    visited
+
+    pub(super) fn python_lock(&mut self, path: &str, metadata: Option<&Value>) -> Result<()> {
+        let lock = Environment::new(path, self.vfs.pylock(path)?, metadata)?;
+        self.packages.entry(root(path).to_owned()).or_default().extend(lock.import_names().cloned());
+        self.py_locks.push(lock);
+        Ok(())
+    }
 }
 
 fn dependency_name(dep: &Value) -> Option<&str> {

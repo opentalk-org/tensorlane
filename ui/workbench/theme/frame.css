@@ -207,11 +207,6 @@ table.calls tr.sub td { color: var(--fg-2); }
 .tree-scroll { flex: 1; overflow: auto; min-height: 0; padding-bottom: 8px; }
 .tree .group { height: 26px; }
 .glyph.type { color: var(--s-type); background: color-mix(in srgb, var(--s-type) 16%, transparent); font-size: 11px; font-weight: 700; }
-/* The note beside the tabs (shell/runs.js): a plan's cost, or the active run's progress. */
-.run-note { display: flex; align-items: center; gap: 6px; margin-right: 8px; }
-.run-note-text { display: inline-flex; align-items: center; white-space: pre; color: var(--fg-3); font-size: var(--fs-xs); }
-.run-note-err { color: var(--fail); margin-left: 6px; display: inline-flex; align-items: center; gap: 3px; }
-.run-note-err .ic { width: 12px; height: 12px; }
 
 /* ── Project switcher (shell/projects.js) ─────────────────────────────── */
 #top button.proj-crumb { display: inline-flex; align-items: center; gap: 3px; background: transparent; border: 1px solid transparent;
@@ -240,7 +235,6 @@ table.calls tr.sub td { color: var(--fg-2); }
 .tree .item:is(:hover, :focus-within, [aria-selected=true]) .in-editor { display: inline-flex; }
 .tree .group .twisty:hover { background: var(--bg-3); color: var(--fg-0); }
 .tree .group[aria-selected=true] { background: var(--accent-soft); color: var(--fg-0); }
-.run-cancel { margin-left: 10px; padding: 1px 8px; font-size: var(--fs-xs); }
 /* The breadcrumb keeps the project and branch; the run title takes what is left. */
 #top .brand > :last-child { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 
@@ -250,7 +244,6 @@ table.calls tr.sub td { color: var(--fg-2); }
   #top .btn.cmd > svg { display: block; }
   #top .btn.cmd > span, #top .btn.cmd > kbd, #top .wide { display: none; }
 }
-@media (max-width: 1000px) { #top .run-note-text { display: none; } }
 /* A phone: two header rows, and the Explorer covers the page while it is open. */
 @media (max-width: 720px) {
   #top { grid-template-columns: minmax(0, 1fr) auto; grid-template-rows: 36px 34px; row-gap: 0; }

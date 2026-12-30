@@ -1,4 +1,6 @@
 use super::{Cell, TypeSpec, inspect, vfs};
+use crate::{Result, SourceCache, Sources, Vfs, invalid};
+use tl_source::InMemoryVfs;
 
 const LEAF: &str = "ops/measure.py";
 
@@ -128,4 +130,49 @@ fn builtin_importers_cannot_be_accessed_as_attributes() {
         let text = format!("import builtins\nload = {expression}\ndef f()->int: return 1");
         assert!(inspect(&vfs(&[(LEAF, &text)]), LEAF, "f").is_err(), "accepted {expression}");
     }
+}
+
+/// A snapshot that is withdrawn once so many of its files were read.
+struct Withdrawn {
+    repo: InMemoryVfs,
+    after: usize,
+    reads: std::cell::Cell<usize>,
+}
+
+impl Vfs for Withdrawn {
+    fn paths(&self) -> Vec<String> {
+        self.repo.paths()
+    }
+    fn read(&self, path: &str) -> Result<Vec<u8>> {
+        self.reads.set(self.reads.get() + 1);
+        self.repo.read(path)
+    }
+    fn ensure_current(&self) -> Result<()> {
+        if self.reads.get() < self.after { Ok(()) } else { Err(invalid("withdrawn")) }
+    }
+}
+
+#[test]
+fn a_withdrawn_snapshot_stops_parsing_and_keeps_nothing() {
+    const FILES: usize = 40;
+    let mut repo = InMemoryVfs::default();
+    for n in 0..FILES {
+        repo.add(&format!("m{n}.py"), format!("def f{n}(x: int) -> int:\n    return x\n"));
+    }
+    // While the texts are read, and once the threads have them all.
+    for after in [1, FILES] {
+        let fs = Withdrawn { repo: repo.clone(), after, reads: Default::default() };
+        let sources = Sources::new(&fs).unwrap();
+        assert!(sources.parse_python().unwrap_err().to_string().contains("withdrawn"));
+        assert_eq!(fs.reads.get(), after, "nothing more is read");
+        let mut cache = SourceCache::default();
+        cache.retain(sources, |_, _| {});
+        assert!(cache.parses.is_empty(), "{:?}", cache.parses);
+    }
+    let fs = Withdrawn { repo, after: usize::MAX, reads: Default::default() };
+    let sources = Sources::new(&fs).unwrap();
+    sources.parse_python().unwrap();
+    let mut cache = SourceCache::default();
+    cache.retain(sources, |_, _| {});
+    assert_eq!((cache.parses.len(), cache.parses.values().sum::<usize>()), (FILES, FILES));
 }

@@ -8,6 +8,7 @@ use tl_source::Vfs;
 use tl_syntax::{self as syntax, Expr, Item, Kind, Token};
 
 mod assist;
+mod editor;
 mod expansion;
 mod graph;
 mod guidance;
@@ -21,9 +22,11 @@ mod roles;
 mod semantic;
 mod signature;
 
+pub use editor::{Editor, EditorSnapshot};
 pub use graph::loop_names;
 use pages::is_source;
-pub use pages::{TEXT_LIMIT, is_compiled, plain, subject};
+pub use pages::{ANSWER_LIMIT, TEXT_LIMIT, compiles, is_compiled, plain, recovers, subject};
+pub use roles::may_be_data;
 
 pub fn capabilities() -> Value {
     json!({
@@ -138,141 +141,6 @@ fn uri(params: &Value, path: &str, file: &str) -> String {
     if root.is_empty() { format!("file:///{file}") } else { format!("{root}/{file}") }
 }
 
-/// A single immutable snapshot in an editor session. Discard on any
-/// document edit or external dependency change. No cache in batch compilers.
-#[derive(Default)]
-pub struct Editor {
-    checked: Option<tl_lang::Check>,
-    labels: graph::Labels,
-    hints: Option<SourceMap>,
-    document: Option<(String, String, index::Index)>,
-    /// `tensorlane/fileRoles`, once per compilation.
-    roles: Option<Value>,
-}
-
-impl Editor {
-    /// `tensorlane/fileRoles`, computed once per compilation.
-    fn roles(&mut self, vfs: &dyn Vfs) -> Result<&Value> {
-        if self.roles.is_none() {
-            let compiled = self.checked.as_ref().and_then(|c| c.compilation.as_ref());
-            self.roles = Some(roles::roles(vfs, compiled)?);
-        }
-        Ok(self.roles.as_ref().unwrap())
-    }
-
-    /// An editor over a commit that the owner already compiled, with its
-    /// restored version bindings (rekeyed historical producers). Requests
-    /// then answer for exactly that snapshot, like any other editor session.
-    pub fn archived(compilation: tl_graph::Compilation) -> Self {
-        Self {
-            labels: graph::labels(&compilation.names),
-            checked: Some(tl_lang::Check { compilation: Some(compilation), diagnostics: Vec::new() }),
-            ..Self::default()
-        }
-    }
-
-    pub fn request<S: tl_lang::SqlLogicalValidator>(
-        &mut self,
-        frontend: &mut tl_lang::Frontend<S>,
-        vfs: &dyn Vfs,
-        path: &str,
-        method: &str,
-        params: &Value,
-    ) -> Result<Value> {
-        vfs.ensure_current()?;
-        let path = subject(method, path, params);
-        if plain(method) {
-            // Data has any name, and a compilation knows which files are data.
-            let compiled = self.checked.as_ref().and_then(|check| check.compilation.as_ref());
-            if method == "tensorlane/source" && compiled.is_some_and(|c| roles::is_data(c, path)) {
-                return Err(pages::refused());
-            }
-            return pages::answer(vfs, method, path, params);
-        }
-        // Highlighting and local repairs must also work during incomplete edits.
-        if matches!(
-            method,
-            "textDocument/formatting" | "textDocument/codeAction" | "textDocument/foldingRange"
-        ) || (self.checked.is_none() && method.starts_with("textDocument/semanticTokens/"))
-        {
-            return editor_request(vfs, path, method, params, None);
-        }
-        if self.checked.is_none() {
-            self.checked = Some(frontend.check_with(vfs, &mut |observed| match observed {
-                tl_lang::Observed::Complete(map) => self.labels = graph::labels(map),
-                tl_lang::Observed::Partial(map) => self.hints = Some(*map),
-            })?);
-        }
-        if method == "tensorlane/fileRoles" {
-            return Ok(self.roles(vfs)?.clone());
-        }
-        let check = self.checked.as_ref().unwrap();
-        if method == "textDocument/diagnostic" {
-            let mut report = diagnostics(&vfs.text(path)?, path, &check.diagnostics);
-            let mut related = Map::new();
-            for group in check.diagnostics.chunk_by(|a, b| a.file == b.file) {
-                let file = &group[0].file;
-                if file != path && !file.starts_with('@') {
-                    let src = vfs.text(file).unwrap_or_default();
-                    related.insert(uri(params, path, file), diagnostics(&src, file, group));
-                }
-            }
-            if !related.is_empty() {
-                report["relatedDocuments"] = json!(related)
-            }
-            return Ok(report);
-        }
-        let compiled = check.compilation.as_ref();
-        if method == "tensorlane/operation" {
-            let Some(c) = compiled else { return Ok(Value::Null) };
-            return graph::operation(vfs, c, params);
-        }
-        if method == "tensorlane/graph" && compiled.is_none() {
-            return graph::unavailable(vfs, path, &check.diagnostics, params);
-        }
-        if compiled.is_none()
-            && self.hints.is_none()
-            && matches!(method, "textDocument/completion" | "textDocument/hover" | "textDocument/definition")
-        {
-            self.hints = Some(recovery::schemas(frontend, vfs, &check.diagnostics)?);
-            if self.hints.as_ref().is_some_and(|h| !h.tables.is_empty()) {
-                self.document = None;
-            }
-        }
-        if self.document.as_ref().is_none_or(|(file, _, _)| file != path) {
-            let sources = tl_leaf::Sources::new(vfs)?;
-            let index =
-                index::Index::new(&sources, path, compiled.map(|c| &c.names).or(self.hints.as_ref()), true)?;
-            self.document = Some((path.to_owned(), sources.text(path)?.to_owned(), index));
-        }
-        let (_, src, index) = self.document.as_ref().unwrap();
-        let doc = Text::new(src);
-        match method {
-            "textDocument/references" | "textDocument/prepareRename" | "textDocument/rename" => {
-                let Some(c) = compiled else { return Ok(Value::Null) };
-                let Some(at) = doc.byte(&params["position"]) else { return Ok(Value::Null) };
-                let Some(name) = index.lookup(src, at, false) else { return Ok(Value::Null) };
-                references::find(vfs, path, params, method, (at, name), c, |changed| {
-                    frontend.compile(changed)
-                })
-            }
-            "tensorlane/target" => {
-                let Some(c) = compiled else { return Ok(Value::Null) };
-                let Some(name) = doc.byte(&params["position"]).and_then(|at| index.lookup(src, at, true))
-                else {
-                    return Ok(Value::Null);
-                };
-                Ok(graph::target(c, path, name))
-            }
-            "tensorlane/graph" => graph::project(vfs, compiled.unwrap(), path, &doc, index, &self.labels),
-            "textDocument/codeLens" => {
-                Ok(compiled.map_or_else(|| json!([]), |c| graph::lenses(c, path, &doc, index)))
-            }
-            _ => answer(vfs, path, method, params, &doc, index, compiled),
-        }
-    }
-}
-
 /// Supply checked names for this snapshot, or `None` for syntax-based editing.
 pub fn editor_request(
     vfs: &dyn Vfs,
@@ -281,21 +149,36 @@ pub fn editor_request(
     params: &Value,
     names: Option<&SourceMap>,
 ) -> Result<Value> {
-    let source = vfs.text(repo_path(path)?)?;
-    let doc = Text::new(&source);
+    request_in(&tl_leaf::Sources::new(vfs)?, path, method, params, names)
+}
+
+fn request_in(
+    sources: &tl_leaf::Sources<'_>,
+    path: &str,
+    method: &str,
+    params: &Value,
+    names: Option<&SourceMap>,
+) -> Result<Value> {
+    let path = repo_path(path)?;
+    let once;
+    let source = if pages::local(method) {
+        once = sources.peek(path)?;
+        &*once
+    } else {
+        sources.text(path)?
+    };
+    let doc = Text::new(source);
     match method {
         "textDocument/diagnostic" => return Ok(json!({"kind":"full","items":syntax_errors(&doc)})),
         "textDocument/foldingRange" => return Ok(guidance::folds(&doc)),
         "textDocument/formatting" => {
-            return Ok(json!([{"range":doc.range(0,source.len()),"newText":syntax::format(&source)?}]));
+            return Ok(json!([{"range":doc.range(0,source.len()),"newText":syntax::format(source)?}]));
         }
         "textDocument/codeAction" => return Ok(assist::fixes(&doc, params)),
         _ => {}
     }
-    let sources = tl_leaf::Sources::new(vfs)?;
-    let index =
-        index::Index::new(&sources, path, names, !method.starts_with("textDocument/semanticTokens/"))?;
-    answer(vfs, path, method, params, &doc, &index, None)
+    let index = index::Index::new(sources, path, names, !method.starts_with("textDocument/semanticTokens/"))?;
+    answer(&**sources, path, method, params, &doc, &index, None)
 }
 
 fn answer(

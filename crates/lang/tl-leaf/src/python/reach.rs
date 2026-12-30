@@ -2,10 +2,11 @@
 use super::super::{Map, Result, Set, invalid};
 use super::scan::Part;
 use super::{Links, Module, stdlib};
+use std::rc::Rc;
 
 /// What a call made on import can touch.
 #[derive(Default)]
-pub(super) struct Touched {
+pub(in super::super) struct Touched {
     /// Names of this module and paths of imported ones.
     names: Set<String>,
     /// It reaches another module of this repository, or changes a library. Code that names neither can see the difference.
@@ -66,7 +67,7 @@ impl Module {
             if touched.elsewhere {
                 names.extend(part.label.as_deref());
             } else if !touched.names.is_empty() {
-                calls.push((*part, touched.names));
+                calls.push((*part, touched));
             }
         }
         // Parts keep this order in the hash: visiting them differently would
@@ -91,7 +92,7 @@ impl Module {
             // Only a function that ran on import may have bound a name.
             read.extend(parts.iter().flat_map(|part| part.refs.iter().cloned()));
             calls.retain(|(part, touched)| {
-                let unread = touched.is_disjoint(&read);
+                let unread = touched.names.is_disjoint(&read);
                 if !unread {
                     names.extend(part.label.as_deref());
                 }
@@ -108,7 +109,11 @@ impl Module {
     }
 
     /// What a statement can change through the names it reads on import.
-    pub(super) fn touched(&self, part: &Part, links: &Links<'_>) -> Touched {
+    pub(super) fn touched(&self, part: &Part, links: &Links<'_>) -> Rc<Touched> {
+        links.vfs.touched(links.file, part.position, || self.touches(part, links))
+    }
+
+    fn touches(&self, part: &Part, links: &Links<'_>) -> Touched {
         let names = part.immediate().map(String::as_str).collect();
         let mut touched = self.follow(names, Some(part), links);
         if touched.names.contains("*") || !part.decl && part.sets.contains("*") {
@@ -148,7 +153,7 @@ impl Module {
             if self.opens(name) {
                 built.remove(name);
             }
-            for part in self.parts.iter().filter(|part| part.label.as_deref() == Some(name)) {
+            for part in self.labeled(name) {
                 // `ADD = lambda row: ..` is no class, whatever its name.
                 if built.contains(name) && (part.decl || part.handed.is_empty()) {
                     if part.decl && !part.function {
@@ -241,12 +246,12 @@ impl Module {
 
     /// Whether calling `name` creates an object of a class of this module.
     fn creates(&self, name: &str) -> bool {
-        self.parts.iter().any(|part| part.decl && !part.function && part.label.as_deref() == Some(name))
+        self.labeled(name).any(|part| part.decl && !part.function)
     }
 
     /// Whether `name` is a function of this module.
     fn defines(&self, name: &str) -> bool {
-        self.parts.iter().any(|part| part.function && part.label.as_deref() == Some(name))
+        self.labeled(name).any(|part| part.function)
     }
 
     /// Whether creating an object of `class` runs any of its methods. A base
@@ -258,8 +263,7 @@ impl Module {
             if !seen.insert(class) {
                 continue;
             }
-            let label = |part: &&Part| part.label.as_deref() == Some(class) && part.decl && !part.function;
-            for part in self.parts.iter().filter(label) {
+            for part in self.labeled(class).filter(|part| part.decl && !part.function) {
                 // `Rule.names.append(x)` in the constructor of `Rule`.
                 let itself = part.mutates && part.constructs.contains(class);
                 if part.opens || itself {

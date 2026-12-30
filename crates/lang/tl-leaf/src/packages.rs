@@ -45,9 +45,7 @@ pub fn package_hash_in(vfs: &Sources<'_>, name: &str) -> Result<Hash> {
     let text = if name.ends_with(".py") {
         crate::script(name, vfs.text(name)?)?
     } else {
-        let table = vfs.toml(name)?;
-        crate::validate_manifest(name, table)?;
-        table.to_string()
+        vfs.manifest(name)?.to_string()
     };
     Ok(digest("package-manifest", [text]))
 }

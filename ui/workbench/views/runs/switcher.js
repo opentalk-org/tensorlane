@@ -8,8 +8,10 @@ import { rows, status, subscribe, openRun, shownRow } from './commits.js'
 import { load } from '../../host.js'
 import { commitChanges } from '../changes/page.js'
 import { lanesSvg, statusOf } from './graph.js'
+import { exclusive } from '../../shell/popover.js'
 
 let open = null   // the open picker: {anchor, close}
+const closeOthers = exclusive(() => open?.close())
 
 /**
  * @param {HTMLElement} anchor
@@ -24,6 +26,7 @@ export function switcher(anchor, { pick = openRun, items = rows, current = shown
     open.close()
     if (again) return
   }
+  closeOthers()
   const input = h('input.search', { placeholder: 'Find a run…', spellcheck: 'false' })
   const list = h('div.rs-list', { role: 'listbox' }), names = h('div.rs-branches')
   let shown = [], at = Math.max(0, items().findIndex(c => c.commit === current))

@@ -3,7 +3,8 @@
 // has, and unnamed results that only it uses follow, so sizes add up. What another table has too counts only once.
 import { h, icon, mount } from '../../lib/h.js'
 import { state, go } from '../../lib/store.js'
-import { db, startRun } from '../../host.js'
+import { db } from '../../host.js'
+import { mayRun, startRun } from '../../launch.js'
 import { ago, bytes, count, short, tableName, when } from '../../lib/format.js'
 import { toast } from '../../shell/toast.js'
 import { changeBranch, confirmInline, rowAction } from '../runs/branches.js'
@@ -117,7 +118,7 @@ function row(ctx, t, isOpen, toggle) {
 }
 
 function act(ctx, t) {
-  if (t.evicted) return acts(t.in_code && rowAction('refresh', `Rebuild ${label(t)}`, 'Run it again', () => rebuild(t)))
+  if (t.evicted) return acts(t.in_code && mayRun() && rowAction('refresh', `Rebuild ${label(t)}`, 'Run it again', () => rebuild(t)))
   return acts(t.in_code && t.name && rowAction('table', `Open ${label(t)}`, 'Show its rows', () => go.data(t.name)),
     t.droppable && state.data.can_collect && ctx.answer.can_delete
       && rowAction('trash', `Delete ${label(t)}`, `The version on ${state.branch}`, () => confirmDelete(ctx, t), 'danger'))

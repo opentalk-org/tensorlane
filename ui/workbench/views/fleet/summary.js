@@ -2,7 +2,8 @@
 // branch head (progress and Cancel).
 import { h, icon } from '../../lib/h.js'
 import { state } from '../../lib/store.js'
-import { cancelRun, live, load } from '../../host.js'
+import { live, load } from '../../host.js'
+import { cancelRun, mayRun } from '../../launch.js'
 import { count, compact, short } from '../../lib/format.js'
 import { rows } from '../runs/commits.js'
 import { dialog } from '../../shell/dialog.js'
@@ -62,7 +63,7 @@ export function activeRun(r) {
     h('span', h('b.num', count(run.leases)), ' leases on ', h('b.num', count(held.length)), held.length === 1 ? ' node' : ' nodes'),
     others ? h('span.faint', `+${others} other ${others === 1 ? 'run' : 'runs'}`) : null,
     h('span.grow'),
-    !state.commit && h('button.btn.danger.small#cancel-run', { onClick: () => cancel(p.run) }, icon('stop'), 'Cancel'))
+    !state.commit && mayRun() && h('button.btn.danger.small#cancel-run', { onClick: () => cancel(p.run) }, icon('stop'), 'Cancel'))
 }
 
 function cancel(id) {

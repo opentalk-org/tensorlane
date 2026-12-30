@@ -74,11 +74,16 @@ try {
   // A continuous run picks an edit up. Stopping it in the page ends it.
   await page.locator('[data-view="history"]').click()
   await page.getByRole('button', { name: 'Run continuously' }).click()
-  await page.locator('.cont-form select').selectOption('pipeline.tlane:loud')
-  await page.getByRole('button', { name: 'Start Continuous' }).click()
+  await page.locator('.run-pop').getByRole('button', { name: 'Watch', pressed: true }).waitFor()
+  await page.locator('.run-pop [role=option][data-target="pipeline.tlane:loud"]').click()
+  // The launcher shows its plan, which starts it, and the plan has the way to stop it too.
+  await page.locator('.plan-go:enabled').filter({ hasText: 'Watch' }).click()
+  await page.getByRole('button', { name: 'Stop watching' }).and(page.locator('.plan-run button')).waitFor()
+  await page.locator('[data-view="history"]').click()
   const stop = page.getByRole('button', { name: 'Stop continuous run' })
   await stop.waitFor()
-  const id = await page.evaluate(async () => (await import('/workbench/lib/store.js')).state.continuous.run_id)
+  await page.locator('.run-watch:not([hidden])').getByText('Watching loud').waitFor({ state: 'attached' })
+  const id = await page.evaluate(async () => (await import('/workbench/launch.js')).watched().run_id)
   const run = await db.runs.get(id), loud = () => db.sql('SELECT count(*) AS n FROM "pipeline.tlane:loud"').all().then(rows => rows[0].n,
     // An edit leaves what depends on it without rows until the next run.
     error => { assert.equal(error.code, 'PlanStale'); return null })
@@ -90,6 +95,7 @@ try {
   }
   await stop.click()
   await page.getByRole('button', { name: 'Run continuously' }).waitFor()
+  await page.locator('.run-watch[hidden]').waitFor({ state: 'attached' })
   await notes.append({ id: 5, text: 'five' })
   await new Promise(done => setTimeout(done, 2000))
   assert.equal(await loud(), null, 'a stopped run goes on')

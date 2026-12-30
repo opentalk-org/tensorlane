@@ -3,11 +3,14 @@
 use super::{Text, Value, index::Index, json};
 use tl_core::{Map, Set};
 use tl_graph::{Arg, Compilation, ComputeShape, InvocationScope, OpKind, OpNode};
+use tl_leaf::Sources;
 
 mod loops;
 mod node;
+mod whole;
 
 pub use loops::loop_names;
+pub(super) use whole::whole;
 
 /// Keep invalid snapshots out of the graph. Use the same UTF-16 range as the
 /// diagnostic provider, including when the error is in a different module.
@@ -182,21 +185,42 @@ pub(super) fn labels(map: &tl_graph::SourceMap) -> Labels {
     labels
 }
 
+/// What is the same for every document of a snapshot.
+pub(super) struct Project {
+    presets: Vec<String>,
+    /// The project's own pins; a mounted override still reports the pin it replaces.
+    deps: Map<String, Value>,
+    definitions: node::Definitions,
+}
+
+impl Project {
+    pub(super) fn read(vfs: &dyn super::Vfs) -> super::Result<Self> {
+        let (manifest, lock) = tl_lang::project_pins(vfs, false)?;
+        let pinned = |pin: tl_lang::Pin| json!({"git":pin.git,"rev":pin.rev,"sha":pin.sha});
+        Ok(Self {
+            presets: manifest.run.into_keys().collect(),
+            deps: lock.deps.into_iter().map(|(alias, pin)| (alias, pinned(pin))).collect(),
+            definitions: Default::default(),
+        })
+    }
+}
+
+/// The graph of one document, or of the project without a `path`. `open` has the documents whose
+/// own tables it shows; those of others it only names as far as they contribute.
 pub(super) fn project(
-    vfs: &dyn super::Vfs,
+    sources: &Sources<'_>,
     c: &Compilation,
     path: &str,
-    doc: &Text<'_>,
-    index: &Index,
+    open: &Map<&str, (Text<'_>, &Index)>,
     labels: &Labels,
+    project: &Project,
 ) -> super::Result<Value> {
     let mut tables = Vec::new();
     let mut owners = Map::new();
-    let mut locations = Map::new();
+    let mut locations = Map::<_, (&str, Value, bool)>::new();
     let mut active = Set::new();
     let mut pending = vec![];
-    let prefix = format!("{path}:");
-    for (_, t) in c.names.tables.range(prefix.clone()..).take_while(|(k, _)| k.starts_with(&prefix)) {
+    for (_, t) in c.names.tables.iter().filter(|(key, _)| open.contains_key(tl_lang::split(key).0)) {
         pending.push(&t.row.node);
         pending.extend(t.columns.values().map(|r| &r.node));
     }
@@ -209,35 +233,49 @@ pub(super) fn project(
     }
     // Trace owners through the checked source map. Only load imported
     // documents with a contributing producer, once per file.
-    let mut foreign = Map::new();
+    let mut documents = Map::new();
     for (key, t) in &c.names.tables {
         let (file, _) = tl_lang::split(key);
-        if file == path || c.names.definitions.get(key).is_none_or(|(f, _)| f != file) {
+        if open.contains_key(file) || c.names.definitions.get(key).is_none_or(|(f, _)| f != file) {
             continue;
         }
         if (active.contains(&t.row.node) || t.columns.values().any(|r| active.contains(&r.node)))
-            && !foreign.contains_key(file)
+            && !documents.contains_key(file)
         {
-            foreign.insert(file, vfs.text(file)?);
+            documents.insert(file, Text::new(sources.text(file)?));
         }
     }
-    let documents = foreign.iter().map(|(f, text)| (*f, Text::new(text))).collect::<Map<_, _>>();
     let expanded = active.iter().filter_map(|id| c.names.expansions.get(*id));
-    let sources = super::expansion::Sources::load(vfs, expanded.chain(c.names.table_expansions.values()))?;
-    let chains = sources.documents();
+    let chains =
+        super::expansion::Documents::load(sources, expanded.chain(c.names.table_expansions.values()))?;
     for (key, t) in &c.names.tables {
         let (file, name) = tl_lang::split(key);
-        let local = file == path;
+        let local = open.get(file);
         let declaration = c.names.definitions.get(key);
         let imported = declaration.is_some_and(|(f, _)| f != file);
-        let location = if local {
-            index.names.get(name).filter(|d| d.file == path).map(|d| doc.range(d.start, d.end))
+        if imported && path.is_empty() {
+            continue;
+        }
+        let location = if let Some((doc, index)) = local {
+            index.names.get(name).filter(|d| d.file == file).map(|d| doc.range(d.start, d.end))
         } else {
             if imported || !documents.contains_key(file) || !active.contains(&t.row.node) {
                 continue;
             }
             declaration.map(|(_, at)| documents[file].range(*at, at + name.len()))
         };
+        // `replace` holds within one document. Among all of them the first that
+        // shows a node locates it, unless another has its base.
+        let mut locate =
+            |id, range: &Value, replace: bool, base: bool| {
+                let known = locations.get(id);
+                let kept = known.is_some_and(|(by, _, at_base)| {
+                    if path.is_empty() && *by != file { !base || *at_base } else { !replace }
+                });
+                if !kept {
+                    locations.insert(id, (file, range.clone(), base));
+                }
+            };
         let mut fields = Map::new();
         let mut ids = Set::from([&t.row.node]);
         for (field, r) in &t.columns {
@@ -245,11 +283,12 @@ pub(super) fn project(
                 continue;
             }
             ids.insert(&r.node);
-            if local && let Some(def) = index.names.get(&format!("{name}.{field}")).filter(|d| d.file == path)
+            if let Some((doc, index)) = local
+                && let Some(def) = index.names.get(&format!("{name}.{field}")).filter(|d| d.file == file)
             {
                 let range = doc.range(def.start, def.end);
                 if r.node != t.row.node {
-                    locations.insert(&r.node, (file, range.clone()));
+                    locate(&r.node, &range, true, false);
                 }
                 fields.insert(field, range);
             }
@@ -261,11 +300,8 @@ pub(super) fn project(
         for id in ids {
             owners.entry(id).or_insert_with(Vec::new).push(key);
             if let Some(range) = &location {
-                if base && id == &t.row.node {
-                    locations.insert(id, (file, range.clone()));
-                } else {
-                    locations.entry(id).or_insert_with(|| (file, range.clone()));
-                }
+                let base = base && id == &t.row.node;
+                locate(id, range, base, base);
             }
         }
         let mut table = json!({"name":key,"schema":render_schema(&t.schema),"row":t.row,"columns":t.columns,"fields":fields,
@@ -281,23 +317,17 @@ pub(super) fn project(
         }
         tables.push(table);
     }
-    let renderer = node::Nodes::new(vfs, c, labels, chains);
+    let renderer = node::Nodes::new(sources, c, labels, chains, &project.definitions);
     let mut nodes = Vec::new();
     for id in active {
         let Some(n) = c.graph.nodes.get(id) else { continue };
-        let location = locations.get(id).map(|(file, range)| (*file, range));
+        let location = locations.get(id).map(|(file, range, _)| (*file, range));
         let tables = owners.get(id).map(Vec::as_slice).unwrap_or_default();
         nodes.push(renderer.render(&[&c.graph], n, location, tables)?);
     }
-    let presets = tl_lang::project_manifest(vfs, None)?.run.into_keys().collect::<Vec<_>>();
-    // The project's own pins; a mounted override still reports the pin it replaces.
-    let deps = tl_lang::project_pins(vfs, false)?
-        .1
-        .deps
-        .into_iter()
-        .map(|(alias, pin)| (alias, json!({"git":pin.git,"rev":pin.rev,"sha":pin.sha})))
-        .collect::<Map<_, _>>();
-    Ok(json!({"version":1,"file":path,"tables":tables,"nodes":nodes,"presets":presets,"deps":deps}))
+    Ok(
+        json!({"version":1,"file":path,"tables":tables,"nodes":nodes,"presets":project.presets,"deps":project.deps}),
+    )
 }
 
 /// A node of the graph or of a loop body: a body's operations
@@ -311,22 +341,22 @@ fn nested<'a>(graph: &'a tl_graph::DesiredGraph, id: &tl_graph::LineageId) -> Op
     })
 }
 
+/// `{file, line, end}` of the function or class that a compute operation calls, with lines from 1.
+fn definition(sources: &Sources<'_>, node: &OpNode) -> Option<Value> {
+    let OpKind::Compute { call, .. } = &node.kind else { return None };
+    let span = tl_leaf::symbol_span(sources, &call.file, &call.symbol)?;
+    let text = Text::new(sources.text(&call.file).ok()?);
+    let line = |byte| text.coordinates(byte).0 + 1;
+    Some(json!({"file":call.file,"line":line(span.start),"end":line(span.end)}))
+}
+
 /// Resolve one archived assignment by lineage. Several names can refer to
 /// the same operation. Return its declarations, never argument values.
-pub(super) fn operation(vfs: &dyn super::Vfs, c: &Compilation, params: &Value) -> super::Result<Value> {
+pub(super) fn operation(sources: &Sources<'_>, c: &Compilation, params: &Value) -> super::Result<Value> {
     let id = tl_graph::LineageId(params["node"].as_str().unwrap_or_default().into());
     let Some(node) = nested(&c.graph, &id) else { return Ok(Value::Null) };
     let (kind, name) = kind(node);
-    let sources = tl_leaf::Sources::new(vfs)?;
-    let definition = if let OpKind::Compute { call, .. } = &node.kind {
-        tl_leaf::symbol_span(&sources, &call.file, name).and_then(|span| {
-            let text = Text::new(sources.text(&call.file).ok()?);
-            Some(json!({"file":call.file,"line":text.coordinates(span.start).0+1,
-                "end":text.coordinates(span.end).0+1}))
-        })
-    } else {
-        None
-    };
+    let definition = definition(sources, node);
     let mut bindings = Vec::new();
     // A sibling output of the same tuple is not a dependency.
     let parents = node.inputs.values().collect::<Set<_>>();

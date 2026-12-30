@@ -205,3 +205,16 @@ export function causes(starts, nodes) {
   }
   return found
 }
+
+/**
+ * Run state names: `Running`, `Queued`, `{Succeeded: commit}`, `{Failed: …}`, …
+ * @param {import('./lib/types.js').RunProgress | null | undefined} progress
+ * @returns {string}
+ */
+export function runStatus(progress) {
+  const raw = progress?.state
+  const name = (typeof raw === 'string' ? raw : Object.keys(raw || {})[0] || '').toLowerCase()
+  return name === 'queued' ? 'running' : name
+}
+/** @param {import('./lib/types.js').RunObservation | null | undefined} run */
+export const live = run => runStatus(run?.progress) === 'running'

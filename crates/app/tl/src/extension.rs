@@ -36,11 +36,12 @@ pub struct HostOperations {
     /// The window that opened the project, which runs its apps and can remove its data.
     pub front: Option<Arc<Foreground>>,
     commits: telemetry::Commits,
+    code: code::Kept,
 }
 
 impl HostOperations {
     pub fn new(project: Arc<Project>, name: String, hosted: bool) -> Self {
-        Self { project, name, hosted, front: None, commits: Default::default() }
+        Self { project, name, hosted, front: None, commits: Default::default(), code: Default::default() }
     }
 
     /// Whether requests see only what somebody committed. Files of a checkout are nobody else's business.

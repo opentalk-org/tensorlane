@@ -128,7 +128,8 @@ fn archived_editor_lists_reads_and_projects_the_committed_sources() {
     let graph = request("main.tlane", "tensorlane/graph", at(0, 0)).unwrap();
     let twice = graph["nodes"].as_array().unwrap().iter().find(|n| n["name"] == "twice").expect("twice");
     assert_eq!(twice["keep"], "ops.py:twice", "{twice}");
-    assert!(twice.get("source").is_none(), "the graph never carries source bytes");
+    // The graph never carries source bytes, only their place.
+    assert_eq!(twice["source"], json!({"file":"ops.py","line":1,"end":1}));
     for path in ["main.tlane", "other.tlane", "main.tlane"] {
         let graph = request(path, "tensorlane/graph", at(0, 0)).unwrap();
         let hashes = graph["nodes"].as_array().unwrap().iter().map(|n| &n["op_hash"]).collect::<Vec<_>>();

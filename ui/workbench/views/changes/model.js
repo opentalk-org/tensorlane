@@ -46,14 +46,17 @@ function once(key, load) {
 const keyOf = rev => rev === LOCAL ? 'local:' + (state.local?.fingerprint ?? '') : String(rev)
 
 /** The owner answers PlanStale while a publication holds the catalog: ask again. */
-async function changes(a, b, file) {
-  const [from, to] = [await versionOf(a), await versionOf(b)]
+export async function patiently(ask) {
   for (let attempt = 0; ; attempt++) {
-    try { return await db().changes(from, to, file) } catch (e) {
+    try { return await ask() } catch (e) {
       if (!(e instanceof PlanStale) || attempt >= 4) throw e
       await new Promise(r => setTimeout(r, 250 * (attempt + 1)))
     }
   }
+}
+async function changes(a, b, file) {
+  const [from, to] = [await versionOf(a), await versionOf(b)]
+  return patiently(() => db().changes(from, to, file))
 }
 
 /** `{files, truncated, data?}`: the changed files, and for two commits `tl diff`'s data. */

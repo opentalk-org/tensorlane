@@ -171,7 +171,7 @@ table.chg-cols { width: 100%; border-collapse: collapse; } table.chg-cols :is(td
 .side-top { padding: 8px 8px 6px; } .open-rows { display: none; width: 20px; height: 20px; min-width: 0; padding: 0; margin: 0 -2px; } .tree .item:is(:hover, :focus-within) .open-rows { display: inline-flex; }
 /* One row of tabs. */
 #tabsbar { height: 36px; justify-content: flex-start; padding: 0 8px 0 0; gap: 0; } #tabsbar .tabs { flex: 0 1 auto; } #tabsbar .tab > svg, #tabsbar .tab > svg.i { width: 15px; height: 15px; flex: none; } #tabsbar .tab:first-child .tab-name { padding-right: 2px; }
-#tabsbar .editor-tools, #tabsbar .run-note, .tab-tools { display: flex; align-items: center; gap: 4px; flex: none; margin: 0; } #tabsbar .run-note { margin-left: 8px; }
+#tabsbar .editor-tools, .tab-tools { display: flex; align-items: center; gap: 4px; flex: none; margin: 0; }
 .src-errors { color: var(--fail); font-size: 12px; margin-right: 6px; }
 /* History controls. */
 .run-controls { display: flex; align-items: center; gap: 8px; }
@@ -251,7 +251,7 @@ table.pj tbody td { height: 28px; padding-top: 0; padding-bottom: 0; } .pj-dir, 
 .viewport.far .card[class*=mark-] { border-width: calc(1.5px * var(--unzoom)); }
 @media (max-width: 900px) { .chg-sum { display: none !important; } #app .chg-pick .chg-when { display: none; } .chg-aside { position: absolute; right: 0; top: 0; bottom: 0; z-index: 3; } }
 .chg-sum { align-items: center; } #app .chg-sum .chg-nums { line-height: inherit; align-items: center; margin-top: 0; } .chg-sum > span { line-height: 20px; }
-.viewport.far .card[class*=mark-] .hd { padding: 4px 8px; } .viewport.far .card[class*=mark-] .name { font-size: min(calc(9.5px * var(--unzoom)), 38px); } .viewport.far .card .hd > .mark { left: 8px; bottom: 5px; font-size: min(calc(8.5px * var(--unzoom)), 30px); }
+.viewport.far .card[class*=mark-] .hd { padding: 4px 8px; } .viewport.far .card[class*=mark-] .name { font-size: min(calc(9.5px * var(--unzoom)), 38px, var(--fit)); } .viewport.far .card .hd > .mark { left: 8px; bottom: 5px; font-size: min(calc(8.5px * var(--unzoom)), 30px); }
 /* The hover card's sample rows: a cell stays in its column, and only whole tags show. */
 .hc-sample th { padding-right: 20px; } .hc-sample td { max-width: none; padding-right: 20px; } .hc-sample :is(th, td):last-child { padding-right: 0; }
 .hc-sample td > * { max-width: 230px; vertical-align: middle; } .hc-sample td > .v-str { display: inline-block; white-space: nowrap; } .hc-sample td > .v-tags { flex-wrap: wrap; height: 20px; row-gap: 8px; }

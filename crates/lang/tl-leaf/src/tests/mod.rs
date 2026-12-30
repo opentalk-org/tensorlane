@@ -8,6 +8,7 @@ mod effects;
 mod identity;
 mod imports;
 mod includes;
+mod locks;
 mod operators;
 
 fn vfs(files: &[(&str, &str)]) -> InMemoryVfs {

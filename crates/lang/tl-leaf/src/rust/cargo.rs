@@ -1,7 +1,6 @@
 //! Build the effective Cargo inputs of a single operation. Only the entry
 //! workspace can select patches and profiles, including for path dependencies.
 use super::{Repo, Result, crate_dir, dev, invalid, parent, prune, resolve, root, targets};
-use crate::validate_manifest;
 use prune::{declared_paths, dependency_groups, inherits};
 use tl_core::{Map, Set};
 use toml::{Table, Value};
@@ -66,8 +65,7 @@ impl Packages {
         if !repo.seen.insert(manifest.clone()) {
             return Ok(());
         }
-        let cargo = repo.vfs.toml(&manifest)?;
-        validate_manifest(&manifest, cargo)?;
+        let cargo = repo.vfs.manifest(&manifest)?;
         let workspace = workspace_manifest(repo, &manifest, cargo)?;
         let owner = workspace.as_deref().unwrap_or(&manifest);
         let mut effective =
@@ -101,13 +99,7 @@ impl Packages {
             } else {
                 local_lock
             };
-            let pins = if repo.vfs.contains(&lock) {
-                let value = repo.vfs.toml(&lock)?;
-                validate_manifest(&lock, value)?;
-                Some(value)
-            } else {
-                None
-            };
+            let pins = if repo.vfs.contains(&lock) { Some(repo.vfs.manifest(&lock)?) } else { None };
             let settings = repo.vfs.toml(owner)?;
             if let Some(patches) = settings.get("patch") {
                 let selected = self.patches(repo, owner, patches, pins)?;
@@ -156,8 +148,7 @@ impl Packages {
     }
 
     fn inherited_settings(&mut self, repo: &mut Repo<'_>, owner: &str, cargo: &Value) -> Result<Table> {
-        let settings = repo.vfs.toml(owner)?;
-        validate_manifest(owner, settings)?;
+        let settings = repo.vfs.manifest(owner)?;
         let workspace = settings
             .get("workspace")
             .and_then(Value::as_table)

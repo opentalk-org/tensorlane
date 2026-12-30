@@ -52,7 +52,7 @@ pub fn loop_names(
 
 pub(super) fn body(nodes: &Nodes<'_>, scopes: &[&DesiredGraph], n: &OpNode) -> Result<Value> {
     let OpKind::Loop { body, bindings, .. } = &n.kind else { unreachable!("caller matched a loop") };
-    let context = module(nodes.c, &|file| nodes.vfs.text(file), &n.id)?;
+    let context = module(nodes.c, &|file| nodes.sources.text(file).map(str::to_owned), &n.id)?;
     // Placeholder `Input(Feedback(i))` reads the previous snapshot of the
     // binding at port `feedback[i]`, and its seed on the first iteration.
     let mut previous = Map::new();

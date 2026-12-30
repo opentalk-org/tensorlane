@@ -61,6 +61,7 @@
   --s-string: #2e7d32; --s-number: #c2410c; --s-comment: #5b6373; --s-operator: #0a6f9a;
   --s-property: #2a3140; --s-function: #a3620b; --s-sql: #8e3fc9;
   --shadow: 0 8px 28px rgba(20, 26, 40, .16), 0 0 0 1px var(--line-strong);
+  --shadow-dlg: 0 12px 40px rgba(20, 26, 40, .2);
   --grid-dot: rgba(0, 0, 0, .07);
 }
 :root {

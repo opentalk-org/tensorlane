@@ -4,7 +4,8 @@
 // note when it was recorded: when, why, and which collection.
 import { h, icon } from '../../lib/h.js'
 import { state, set } from '../../lib/store.js'
-import { show, startRun } from '../../host.js'
+import { show } from '../../host.js'
+import { mayRun, startRun } from '../../launch.js'
 import { toast } from '../../shell/toast.js'
 import { when, tableName, short } from '../../lib/format.js'
 
@@ -91,7 +92,7 @@ export function evictedPanel(table, eviction) {
     h('div.row',
       older
         ? h('button.btn.primary', { onClick: () => showPlan(table) }, icon('refresh'), 'Plan this run\'s code')
-        : h('button.btn.primary', { onClick: () => runTable(table) }, icon('refresh'), intermediate ? 'Rebuild intermediate' : 'Rebuild'),
+        : mayRun() && h('button.btn.primary', { onClick: () => runTable(table) }, icon('refresh'), intermediate ? 'Rebuild intermediate' : 'Rebuild'),
       !older && h('button.btn.outline', { onClick: () => showPlan(table) }, 'Show plan'),
       h('button.btn.outline', { onClick: () => set({ view: 'storage' }) }, icon('disk'), 'Storage')))
 }

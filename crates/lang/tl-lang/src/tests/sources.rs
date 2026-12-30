@@ -201,3 +201,59 @@ fn oversized_pipeline_syntax_is_disposable() -> Result<()> {
     assert_eq!(frontend.cache.parses, Map::from([("large.tlane".into(), 1)]));
     Ok(())
 }
+
+/// A repository that cannot read one of its files, or that is withdrawn at the end.
+struct Failing {
+    repo: InMemoryVfs,
+    unread: Option<&'static str>,
+    current: Cell<usize>,
+}
+impl Vfs for Failing {
+    fn paths(&self) -> Vec<String> {
+        self.repo.paths()
+    }
+    fn read(&self, path: &str) -> Result<Vec<u8>> {
+        // Git reports its failures with the kind of an error in the code.
+        if self.unread == Some(path) { Err(tl_core::invalid("git failed")) } else { self.repo.read(path) }
+    }
+    fn ensure_current(&self) -> Result<()> {
+        let left = self.current.get().checked_sub(1).ok_or_else(|| tl_core::invalid("withdrawn"))?;
+        self.current.set(left);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_failed_read_or_a_withdrawn_snapshot_is_no_finding() {
+    let mut repo = InMemoryVfs::default();
+    repo.add("main.tlane", "from \"ops.py\" import f\nlet a = [1]\nlet b = f(a.value)\n");
+    repo.add("ops.py", "def f(x: int) -> int:\n    return x\n");
+    let mut fs = Failing { repo, unread: None, current: Cell::new(usize::MAX) };
+    let check = |fs: &Failing| {
+        let sources = tl_leaf::Sources::new(fs)?;
+        let first = Frontend::new(no_sql).check_in(&sources, &mut |_| {});
+        // Asking again over the same files is the same check.
+        let again = Frontend::new(no_sql).check_in(&sources, &mut |_| {});
+        assert_eq!(first.is_ok(), again.is_ok());
+        first.map(|check| check.compilation.is_some())
+    };
+    assert!(check(&fs).unwrap());
+    for path in ["main.tlane", "ops.py"] {
+        fs.unread = Some(path);
+        assert!(check(&fs).unwrap_err().to_string().contains("git failed"), "{path}");
+        assert!(Frontend::new(no_sql).check(&fs).is_err(), "{path}");
+    }
+    fs.unread = None;
+    fs.repo.add("ops.py", "def f(:\n");
+    assert!(!check(&fs).unwrap(), "an error in the code is one");
+    fs.repo.add("ops.py", "def f(x: int) -> int:\n    return x\n");
+
+    // Withdrawn just before the result.
+    let sources = tl_leaf::Sources::new(&fs).unwrap();
+    let before = fs.current.get();
+    Frontend::new(no_sql).check_in(&sources, &mut |_| {}).unwrap();
+    let checks = before - fs.current.get();
+    let sources = tl_leaf::Sources::new(&fs).unwrap();
+    fs.current.set(checks - 1);
+    assert!(Frontend::new(no_sql).check_in(&sources, &mut |_| {}).is_err());
+}

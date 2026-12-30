@@ -4,10 +4,11 @@ import { send } from '../session.js'
 import { NotFound, PermissionDenied, Project, Server, Wire } from './sdk/index.js'
 import { state, set, on, replacing } from './lib/store.js'
 import { program } from './program.js'
-import { applyPlan, applyLive } from './modes.js'
+import { applyPlan, applyLive, live } from './modes.js'
 import { inspection } from '../ide/data.js'
 import { METADATA_BYTES, bounded, inspect, inspectWhole, query, queryWhole } from './inspect.js'
 import { applyEvicted } from './views/storage/evicted.js'
+export { live, runStatus } from './modes.js'
 
 let serial = 0, poller, runBranch = null, authToken = null, address = null
 /** @typedef {InstanceType<typeof Project>} Opened */
@@ -34,8 +35,9 @@ export function connect(token, project = null) {
   opened.clear()
   // Another project may have the same branches, and even the same commits.
   programs.clear()
-  granted = localSource = runBranch = null
+  granted = localSource = runBranch = followed = null
   fixed = false
+  set({ continuous: {} })
   wire = wireOf(project, token)
   reads = wireOf(project, token, bounded(fetcher))
   metadata = wireOf(project, token, bounded(fetcher, METADATA_BYTES))
@@ -96,13 +98,18 @@ export const ask = (requests, signal) => db().code.editor(requests, { at: codeOf
 /** The revision the workspace shows: a commit, or `LOCAL`. */
 export const revisionOf = d => d?.checkout && state.local ? LOCAL : d?.commit
 
+/** Whether what is loaded is the selected branch and version. During a switch it is still the last one. */
+export function settled() {
+  const d = state.data
+  return Boolean(d) && d.branch === state.branch && (state.commit === LOCAL ? Boolean(d.checkout) : d.commit === (state.commit || d.head))
+}
+
 // Views and app manifests use the displayed source. Local changes still
 // query the saved data of the head they were planned against. During a
 // switch, never pair the new selection with the previous load's commit.
 export function sourceSnapshot() {
   const d = state.data
-  if (!d || d.branch !== state.branch) return null
-  if (state.commit === LOCAL ? !d.checkout : d.commit !== (state.commit || d.head)) return null
+  if (!settled()) return null
   const local = state.commit === LOCAL || revisionOf(d) === LOCAL
   const query = new URLSearchParams({ branch: d.branch })
   if (local) query.set('local', '1')
@@ -110,19 +117,6 @@ export function sourceSnapshot() {
   return { branch: d.branch, commit: d.commit, local, query: '?' + query, at: local ? d.source : d.commit,
     fingerprint: local ? d.fingerprint : null }
 }
-
-/**
- * Run state names: `Running`, `Queued`, `{Succeeded: commit}`, `{Failed: …}`, …
- * @param {import('./lib/types.js').RunProgress | null | undefined} progress
- * @returns {string}
- */
-export function runStatus(progress) {
-  const raw = progress?.state
-  const name = (typeof raw === 'string' ? raw : Object.keys(raw || {})[0] || '').toLowerCase()
-  return name === 'queued' ? 'running' : name
-}
-/** @param {import('./lib/types.js').RunObservation | null | undefined} run */
-export const live = run => runStatus(run?.progress) === 'running'
 
 // A commit's or frozen tree's program never changes; the last few stay loaded.
 const programs = new Map()
@@ -135,7 +129,7 @@ function cached(key, loader) {
 }
 function programAt(data) {
   return cached(data.branch + '@' + data.commit, () => data.commit
-    ? program(requests => db(data.branch).code.editor(requests, { at: data.commit }), statement => metadataAt(data, statement)) : Promise.resolve({ files: [], legend: [], tables: [], nodes: [] }))
+    ? program(requests => db(data.branch).code.editor(requests, { at: data.commit }), statement => metadataAt(data, statement)) : Promise.resolve({ files: [], legend: [], tables: [], nodes: [], deps: {}, presets: [] }))
 }
 // A plan and an active run read the source the owner froze for the plan, and stored
 // row counts at the branch head (unpinned, like `tl sql`).
@@ -167,7 +161,7 @@ async function version(branch, picked) {
   const evicted = commit ? project.storage.evicted({ at: commit }).then(answer => answer.evicted, withheld(null)) : null
   evicted?.catch(() => {})   // reported where it is awaited
   return { branch, commit, head: newest?.commit ?? null, git_sha: shown?.git_sha ?? null, run_id: shown?.run_id ?? null, branches, resources, run, evicted,
-    can_collect: may.has('storage'), can_manage: may.has('storage'), can_edit: may.has('branches') }
+    can_collect: may.has('storage'), can_manage: may.has('storage'), can_edit: may.has('branches'), can_run: may.has('run') }
 }
 
 /**
@@ -245,6 +239,8 @@ export async function load({ quiet = false } = {}) {
 // on a change or a return.
 const FOLLOW_MS = [1000, 8000]
 let follower, followDelay = FOLLOW_MS[0], fixed = false
+/** Whether the project is on a server, which has no checkout. */
+export const hosted = () => fixed || Boolean(authToken || state.data?.hosted)
 const following = () => !fixed && state.data && state.live && !document.hidden && state.conn.status === 'ready'
 
 /** Schedule the next check; `now` checks at once and restarts the backoff. */
@@ -273,9 +269,27 @@ export async function catchUp() {
   let answer
   try { answer = await db().planFingerprint() } catch { return }   // sources that cannot be frozen: the plan says why
   if (answer.fixed || d !== state.data) return
+  await arrive(answer)
+}
+/** Take in what the owner says of the checkout and the head, and load what moved. */
+async function arrive(answer) {
   noteLocal(answer)
+  const d = state.data
+  if (!d) return   // the load under way brings the rest
   const follows = !state.commit || state.commit === LOCAL
   if (follows && answer.head !== d.head || d.checkout && answer.fingerprint !== d.fingerprint) await load({ quiet: true })
+}
+
+/** The owner refused a plan as stale: read the checkout and the head anew, also while Auto-refresh is paused. Throws when they cannot be read. */
+export async function renew() {
+  const { branch, data } = state, project = address
+  localSource = null
+  const answer = await db().planFingerprint()
+  if (state.branch !== branch || address !== project) return   // the page that asked is gone
+  if (answer.fixed || hosted()) await load({ quiet: true })   // no checkout, whose check would tell of another head
+  else await arrive(answer)
+  // A quiet load keeps what is shown, and only notes why it failed.
+  if (state.data !== data && state.data?.replanError) throw Error(state.data.replanError)
 }
 
 async function checkPlan() {
@@ -312,10 +326,14 @@ export function show(commit, again = false) {
   if (same) load()   // a commit change loads by itself (begin.js)
 }
 
-/** What running the checkout would do; without Local changes, that is the head planned again. */
+/** Show what running the checkout would do; without Local changes, that is the head planned again.
+    False when the page went to another branch before the owner answered. */
 export async function showCheckoutPlan() {
+  const { branch } = state, project = address
   const { local } = await db().planFingerprint()
+  if (!state.data || state.branch !== branch || address !== project) return false
   show(local ? LOCAL : state.data.head, !local)
+  return true
 }
 
 /** Follow a live run on the head; reload the commit when it finishes. */
@@ -351,39 +369,15 @@ function watch() {
   }, document.hidden ? 6000 : 1500)
 }
 
-/**
- * Run a table at the head, as `tl run` does, or with the code and data of the
- * earlier `commit` into the other branch `to`. `keep` names the operation
- * whose stored results stay, and `rows` tries that many first rows.
- */
-export async function startRun({ target, commit = state.data.commit, keep = null, to = null, rows = null }) {
-  const earlier = commit !== state.data.head
-  if (earlier && (!to || to === state.branch)) throw Error('An earlier version runs into another branch. Name one')
-  const cache = keep ? `KEEP ${keep}` : null
-  const { id, branch } = await db().run(target, { ...earlier && { commit, from: commit, branch: to }, cache, tryRows: rows ?? null,
-    message: cache ?? (rows ? '' : `run ${target.split(':')[1]}`) })
-  set({ run: { branch, progress: { run: id, state: 'Queued', completed_rows: 0 }, run_message: target } })
-  runBranch = state.branch
-  // Follow the branch: it shows the started run.
-  show(null)
-  return id
-}
-
-export async function startContinuousRun({ target, debounce_ms = 500 }) {
-  const { id, branch } = await db().run(target, { message: `continuous ${target}`, continuous: true, debounceMs: debounce_ms, idleTtlS: 300 })
-  const info = { run_id: id, target, debounce_ms, started_at: Date.now() }
-  set({ continuous: info })
-  set({ run: { branch, progress: { run: id, state: 'Running', completed_rows: 0 }, run_message: `${target} (continuous)` } })
+/** The run that was last followed from here, and the branch whose page did. @type {{ id: string, branch: string } | null} */
+let followed = null
+/** Whether `run` is the shown branch's to tell of, stop and repeat: on it, a try of it, or started from its page into a branch of its own. */
+export const ownRun = (run = state.run) => Boolean(run) && ([state.branch, `try/${state.branch}`].includes(run.branch)
+  || followed?.branch === state.branch && followed.id === run.progress?.run)
+/** Follow a run of the shown branch that was just started, on whatever page is open. */
+export function followRun(run) {
+  followed = { id: run.progress.run, branch: state.branch }
+  set({ run })
   runBranch = state.branch
   show(null)
-  return info
-}
-
-/** Stop a run. False when it was already ending. */
-export const cancelRun = id => db().runs.cancel(id)
-
-export async function stopContinuousRun() {
-  const active = state.continuous
-  if (active) await cancelRun(active.run_id)
-  set({ continuous: null })
 }

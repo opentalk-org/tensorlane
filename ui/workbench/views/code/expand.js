@@ -7,6 +7,7 @@
 import { h, icon } from '../../lib/h.js'
 import { semantic, captures, line as paint } from '../../lib/highlight.js'
 import { worst, describe } from '../../modes.js'
+import { ensureFile } from '../../program.js'
 
 const FUNCTION = 12   // LSP SymbolKind.Function
 
@@ -35,14 +36,15 @@ export function callsIn(data, path) {
   return out
 }
 
-/** Highlighting of every file a body may come from (async Tree-sitter colors). */
+/** Highlighting of every file that the body of a call in `path` may come from (async Tree-sitter colors). */
 export async function bodyColors(data, path) {
-  const files = new Set(data.nodes.flatMap(n => (n.expansion || []).map(f => f.body.file)))
+  const called = data.nodes.filter(n => n.expansion?.[0]?.call.file === path)
+  const files = new Set(called.flatMap(n => n.expansion.map(f => f.body.file)))
   const colors = new Map()
   await Promise.all([...files].map(async file => {
-    const f = data.files.find(x => x.path === file)
+    const f = await ensureFile(data, file)
     if (!f) return
-    colors.set(file, { lines: f.text.split('\n'), primary: semantic(f.semantic, data.legend),
+    colors.set(file, { lines: f.text.split('\n'), primary: semantic(f.semantic ?? [], data.legend),
       secondary: await captures(f.text).catch(() => new Map()), symbols: f.symbols || [] })
   }))
   return colors

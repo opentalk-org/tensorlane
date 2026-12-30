@@ -27,7 +27,8 @@ function ranBecause(node, old, { data }, options) {
   return ['code and inputs unchanged', ...(options?.cache ? ['the run used --cache rules'] : [])]
 }
 
-/** One entry per operation of either side: `{id, node, name, status, reasons, run, code, fresh}`; a `fresh` one is not in A. */
+/** One entry per operation of either side: `{id, node, name, status, reasons, run, code, fresh}`; a `fresh` one is not in A.
+    `inPlan` is set where the plan names the operation. */
 export function operations({ before, after, list, run, ran, plan }) {
   const was = new Map(before.nodes.map(n => [identity(n), n])), now = new Map(after.nodes.map(n => [identity(n), n]))
   // Renaming what an operation writes keeps its lineage ID: it is the same
@@ -60,6 +61,7 @@ export function operations({ before, after, list, run, ran, plan }) {
     const differs = hashes.has(id) || (old && hashes.has(old.id))
     if (planned) {
       const p = planned.get(id)
+      op.inPlan = Boolean(p?.plan)
       op.status = p?.status ? PLANNED[p.status] || p.status : 'reused'
       op.reasons = (p?.plan?.reasons || []).map(reasonText)
       op.code ||= (p?.plan?.reasons || []).some(r => r === 'OpCodeChanged' || r === 'ArgsOrSqlChanged')
@@ -85,14 +87,18 @@ export function operations({ before, after, list, run, ran, plan }) {
 /** Whether an operation's entry is a change worth listing. */
 export const moved = op => !['reused', 'same'].includes(op.status)
 
+/** What a Run Plan reuses, and what it computes. An operation outside the plan is neither. */
+export const isCached = op => op.inPlan && op.status === 'reused'
+export const isComputed = op => op.inPlan && op.status !== 'reused'
+
 /** Whether a moved `op` is listed: input data that only appeared or went is told by its table; an edit or a failure is not. */
 export const isListed = op => op.node.kind !== 'Input' || op.status === 'failed' || (op.edited && op.node.tables?.length > 0)
 
 /** Whether the change begins at `op`: its own code, a new operation, or any cause but an input. */
 export const begins = op => moved(op) && (op.edited || !op.reasons.includes('an input changed'))
 
-/** `items` as the change reaches them: failures, then where it begins, then downstream by distance. */
-export function inOrder(items, ops) {
+/** How far each of `ops` is from where its data begins. */
+function depths(ops) {
   const byId = new Map(ops.map(op => [op.id, op])), depth = new Map()
   const reach = id => {
     if (depth.has(id)) return depth.get(id)
@@ -101,8 +107,19 @@ export function inOrder(items, ops) {
     depth.set(id, Math.max(0, ...above))
     return depth.get(id)
   }
+  return reach
+}
+/** `items` as the change reaches them: failures, then where it begins, then downstream by distance. */
+export function inOrder(items, ops) {
+  const reach = depths(ops)
   const rank = op => op.status === 'failed' ? 0 : begins(op) ? 1 : 2
   return [...items].sort((a, b) => rank(a) - rank(b) || reach(a.id) - reach(b.id) || a.name.localeCompare(b.name))
+}
+
+/** `items` as a run reaches them: what others read comes before them. */
+export function downstream(items, ops) {
+  const reach = depths(ops)
+  return [...items].sort((a, b) => reach(a.id) - reach(b.id) || a.name.localeCompare(b.name))
 }
 
 /** The shortest way to `op` from each place upstream where the change begins: lists of operations, `op` left out. */

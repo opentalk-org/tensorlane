@@ -4,31 +4,23 @@ use super::{Text, Value, json};
 use tl_core::Map;
 use tl_graph::{ExpansionFrame, SourceSpan};
 
-/// The text of every file that a rendered chain refers to, read once.
-pub(super) struct Sources(Map<String, String>);
+/// Every file that a rendered chain refers to.
+pub(super) struct Documents<'a>(Map<&'a str, Text<'a>>);
 
-impl Sources {
-    pub(super) fn load<'a>(
-        vfs: &dyn super::Vfs,
+impl<'a> Documents<'a> {
+    pub(super) fn load(
+        sources: &'a tl_leaf::Sources<'_>,
         chains: impl IntoIterator<Item = &'a Vec<ExpansionFrame>>,
     ) -> super::Result<Self> {
         let mut texts = Map::new();
-        for frame in chains.into_iter().flatten() {
-            for span in [&frame.call, &frame.body] {
-                if !texts.contains_key(&span.file) {
-                    texts.insert(span.file.clone(), vfs.text(&span.file)?);
-                }
+        for span in chains.into_iter().flatten().flat_map(|frame| [&frame.call, &frame.body]) {
+            if !texts.contains_key(span.file.as_str()) {
+                texts.insert(span.file.as_str(), Text::new(sources.text(&span.file)?));
             }
         }
         Ok(Self(texts))
     }
-
-    pub(super) fn documents(&self) -> Documents<'_> {
-        Documents(self.0.iter().map(|(file, text)| (file.as_str(), Text::new(text))).collect())
-    }
 }
-
-pub(super) struct Documents<'a>(Map<&'a str, Text<'a>>);
 
 impl Documents<'_> {
     /// `[{function, call: {file, range}, body: {file, range}}]`, outermost first.

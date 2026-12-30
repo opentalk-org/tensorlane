@@ -5,10 +5,10 @@
 // live in the hover card. The editor adds inlay hints, diagnostics and
 // Ctrl/⌘-click definitions. Python and Rust files mark the operations they define.
 import { editorButton } from '../../lib/platform.js'
-import { h, mount, loading, empty } from '../../lib/h.js'
+import { h, mount, loading, empty, failure } from '../../lib/h.js'
 import { state, on, set, go } from '../../lib/store.js'
 import { ask, codeOf } from '../../host.js'
-import { ROOT } from '../../program.js'
+import { ROOT, ensureFile } from '../../program.js'
 import { model } from '../../graph/model.js'
 import { expand } from '../../graph/loops.js'
 import { semantic, captures, language, line as paint, indentWidth } from '../../lib/highlight.js'
@@ -86,15 +86,27 @@ export function render(tab, root) {
     painted = data
     drawn = false
     mount(code, loading())
-    const file = data.files.find(f => f.path === path) ?? await textOf(data, path)
+    const tlane = path.endsWith('.tlane')
+    const calls = tlane ? callsIn(data, path) : new Map()
+    let file, colors = new Map()
+    try {
+      file = await ensureFile(data, path)
+      if (painted !== data) return   // textOf reads the version that is shown now
+      // What the program lists and refuses is data, which nothing else shows either.
+      if (!file && !data.files.some(f => f.path === path)) file = await textOf(data, path)
+      if (file && calls.size) colors = await bodyColors(data, path)
+    } catch (error) {
+      if (painted !== data) return
+      drawn = true
+      return mount(code, failure(error, () => { painted = null; draw() }))
+    }
     if (painted !== data) return
     drawn = true
     if (!file) return mount(code, empty('Not in this commit, or not a file that is shown here', path))
     const lines = file.text.split('\n')
     code.style.setProperty('--indent', indentWidth(file.text))
-    const tlane = path.endsWith('.tlane')
     // Compiler tokens exist only for .tlane; Tree-sitter colors every known language.
-    const primary = tlane ? semantic(file.semantic, data.legend) : new Map()
+    const primary = tlane ? semantic(file.semantic ?? [], data.legend) : new Map()
     const secondary = await captures(file.text, language(path)).catch(() => new Map())
     if (painted !== data) return
     // Loop bodies expanded as in the graph, so their operations mark their definitions too.
@@ -103,9 +115,6 @@ export function render(tab, root) {
     cards = new Map(built.cards.filter(c => c.type === 'table').map(c => [c.key, c]))
     anchors = anchorsOf(flat, path, built)
     const columns = tlane ? columnBadges(data, path) : new Map()
-    const calls = tlane ? callsIn(data, path) : new Map()
-    const colors = calls.size ? await bodyColors(data, path) : new Map()
-    if (painted !== data) return
     const toggle = key => { opened.has(key) ? opened.delete(key) : opened.add(key); painted = null; draw() }
     const ctx = { data, colors, cards: built.cards, open: opened, toggle, eol }
     redrawn = true

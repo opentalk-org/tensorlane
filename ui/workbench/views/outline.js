@@ -3,6 +3,7 @@
 // joined to graph cards; a Python or Rust file lists the operations the
 // program defines there (`tensorlane/operation`). Nothing here parses source.
 import { model } from '../graph/model.js'
+import { within } from '../program.js'
 
 // LSP SymbolKind values the editor emits.
 const KIND = { namespace: 3, actor: 5, function: 12, binding: 13, type: 23 }
@@ -20,7 +21,13 @@ export function symbols(data, path) {
       seen.add(n.name)
       out.push({ kind: 'op', name: n.name, line: n.source.line - 1, node: n })
     }
-    // Imported operations the graph does not list on their own (loop bodies).
+    // The operations of loop bodies, which the graph does not list on their own, and
+    // imported ones that nothing calls, as far as the files that import them are read.
+    for (const n of data.nodes) if (n.body) for (const { source, name } of within(n)) {
+      if (source?.file !== path || seen.has(name)) continue
+      seen.add(name)
+      out.push({ kind: 'op', name, line: source.line - 1 })
+    }
     for (const f of data.files) for (const s of f.symbols || []) {
       if (s.definition?.file !== path || seen.has(s.name)) continue
       seen.add(s.name)
@@ -40,7 +47,12 @@ export function symbols(data, path) {
     // A function defined in another file is an import; it is listed there.
     else if (s.kind === KIND.function && (!s.definition || s.definition.file === path)) out.push({ kind: 'function', name: s.name, line })
   }
-  // Cards without their own binding (shared ops, loop bodies) sit at their op's line.
-  for (const c of cards) if (!placed.has(c.id) && c.op?.line != null) out.push({ kind: 'card', name: c.title, line: c.op.line, card: c })
+  // Cards without their own binding (shared ops, loop bodies) sit at their op's line. Before
+  // the file is read, the graph alone says where its tables are.
+  for (const c of cards) {
+    if (placed.has(c.id)) continue
+    const line = (file.symbols ? null : c.table?.range?.start.line) ?? c.op?.line
+    if (line != null) out.push({ kind: 'card', name: c.title, line, card: c })
+  }
   return out.sort((a, b) => a.line - b.line)
 }

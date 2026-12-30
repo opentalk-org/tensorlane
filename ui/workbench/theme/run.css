@@ -1,0 +1,117 @@
+/* The Run capsule at the end of the tabs (shell/runs.js), its launcher (shell/runpop.js) and the quiet Run marks of the
+   Explorer (views/pipeline.js) and Lineage cards (graph/render.js). */
+.run-dock { display: flex; align-items: center; gap: 6px; flex: none; margin-left: 8px; font-size: var(--fs-sm); white-space: nowrap; }
+.run-dock button, .run-pop button { font: inherit; cursor: pointer; }
+.run-dock button:disabled, .run-pop button:disabled { opacity: .5; cursor: default; }
+.run-dock button:focus-visible, .run-pop button:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+:is(.run-play, .run-stop, .run-glyph, .run-start, .tree-run, .card-run) svg.i, svg.run-glyph { fill: currentColor; }
+
+.run-cap, .run-watch, .run-ended { display: flex; align-items: center; box-sizing: border-box; height: 26px; overflow: hidden;
+  border: 1px solid var(--line-strong); border-radius: 7px; background: var(--bg-2); color: var(--fg-1); }
+.run-cap > button, .run-watch > button { display: flex; align-items: center; height: 100%; padding: 0; border: 0; background: none; color: inherit; }
+.run-cap > .run-pick { gap: 6px; padding: 0 7px 0 8px; color: var(--fg-0); }
+.run-pick:is(:hover:enabled, [aria-expanded=true]), .run-progress:hover { background: var(--bg-3) !important; }
+.run-icon { display: grid; place-items: center; }
+.run-icon svg { width: 13px; height: 13px; }
+.run-icon svg.i { color: var(--fg-2); }
+.run-name { max-width: 18ch; overflow: hidden; text-overflow: ellipsis; font-weight: 500; }
+.run-local-dot { width: 5px; height: 5px; flex: none; border-radius: 50%; background: var(--stale); }
+svg.i.run-down { width: 10px; height: 10px; color: var(--fg-3); stroke-width: 2.5; }
+.run-cap > :is(.run-play, .run-stop), .run-watch > .run-stop { justify-content: center; width: 26px; border-left: 1px solid var(--line); }
+.run-play { color: var(--accent) !important; }
+.run-play svg.i { width: 12px; height: 12px; }
+.run-play:hover:enabled { background: color-mix(in srgb, var(--accent) 16%, transparent) !important; }
+.run-stop { color: var(--fg-2) !important; }
+.run-stop svg.i { width: 13px; height: 13px; }
+.run-stop:hover:enabled { background: var(--fail-soft) !important; color: var(--fail) !important; }
+.run-cap > .run-progress { gap: 8px; padding: 0 10px; color: var(--fg-0); font-variant-numeric: tabular-nums; }
+
+.run-text { overflow: hidden; text-overflow: ellipsis; }
+
+.run-watch { gap: 7px; padding-left: 9px; }
+.run-watching { max-width: 26ch; overflow: hidden; text-overflow: ellipsis; }
+.run-watch .run-stop { margin-left: 2px; }
+.run-dock .run-watch .dot.running, .run-pop .dot.running { background: var(--ok); --run: var(--ok); }
+.run-how { padding: 0 8px; border-right: 1px solid var(--line); color: var(--fg-2); }
+.run-ended.failed { border-color: color-mix(in srgb, var(--fail) 35%, var(--line)); }
+.run-ended.failed .run-how { color: var(--fail); }
+.run-act { height: 24px; padding: 0 8px; border: 0; background: none; color: var(--fg-1); }
+.run-act + .run-act { border-left: 1px solid var(--line); }
+.run-act:hover:enabled, .run-tool:hover { background: var(--bg-3); color: var(--fg-0); }
+.run-dock > .run-act, .run-tool { height: 26px; border: 0; border-radius: 6px; }
+.run-tool { display: grid; place-items: center; width: 26px; padding: 0; background: none; color: var(--fg-2); }
+.run-tool svg.i { width: 14px; height: 14px; }
+.run-warn { display: inline-flex; align-items: center; gap: 4px; color: var(--fail); }
+.run-warn svg.i { width: 13px; height: 13px; }
+
+/* As the bar gets narrow the tabs keep their room: first go the names that a tooltip has too, then what the drawer says as well. */
+#tabsbar { container: tabs / inline-size; }
+@container tabs (max-width: 900px) { .run-dock > .run-ended:not([hidden]) + .run-watch .run-watching { display: none; } }
+@container tabs (max-width: 680px) { .run-name, .run-warn span, .run-watch .run-watching { display: none; } }
+@container tabs (max-width: 480px) { .run-ended.failed .run-how, .run-ended.failed .run-act:last-child, .run-local-dot { display: none; } .run-text { max-width: 7ch; } }
+
+/* The launcher. */
+.run-pop { display: flex; flex-direction: column; width: min(344px, calc(100vw - 16px)); max-height: calc(100vh - 16px); overflow: hidden; box-sizing: border-box;
+  border: 1px solid var(--line-strong); border-radius: 10px; background: var(--bg-1); box-shadow: var(--shadow-dlg); color: var(--fg-1); font-size: var(--fs-sm); }
+.run-find { display: flex; align-items: center; gap: 8px; flex: none; height: 38px; padding: 0 10px 0 12px; border-bottom: 1px solid var(--line); }
+.run-find svg.i { width: 14px; height: 14px; flex: none; color: var(--fg-3); }
+.run-find kbd { flex: none; color: var(--fg-3); font-size: 10px; border-color: var(--line); white-space: nowrap; }
+.run-filter { flex: 1; min-width: 0; height: 100%; padding: 0; border: 0; outline: none; background: none; color: var(--fg-0); font: 400 13px var(--font); }
+.run-filter::placeholder { color: var(--fg-3); }
+.run-list { flex: 0 1 auto; min-height: 60px; max-height: 280px; overflow: auto; padding: 4px 0 6px; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
+.run-head { padding: 8px 14px 4px; color: var(--fg-3); font-size: 10px; font-weight: 600; letter-spacing: .07em; text-transform: uppercase; }
+.run-opt { display: flex; align-items: center; gap: 8px; height: 30px; margin: 0 6px; padding: 0 8px; border-radius: 6px; cursor: pointer; }
+.run-opt > svg, .run-opt > .glyph svg { width: 15px; height: 15px; flex: none; }
+.run-opt > svg.i { color: var(--fg-2); }
+.run-opt.on { background: var(--bg-3); }
+.run-opt-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-0); }
+.run-opt-meta { flex: 1 1 0; min-width: 72px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; color: var(--fg-3); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
+.run-opt > svg.run-tick { width: 13px; height: 13px; margin-left: -2px; color: var(--accent); }
+.run-opt > svg.run-glyph { width: 11px; height: 11px; color: var(--accent); opacity: 0; }
+.run-opt.on > svg.run-glyph { opacity: 1; }
+.run-opt[aria-disabled] { opacity: .5; cursor: default; }
+.run-none { padding: 18px; text-align: center; color: var(--fg-3); }
+
+.run-foot { flex: none; padding: 8px; border-top: 1px solid var(--line); background: var(--bg-0); }
+.run-foot-row { display: flex; align-items: center; gap: 8px; min-height: 26px; }
+.run-foot-row + .run-foot-row { margin-top: 8px; padding: 0 2px 0 4px; }
+.run-seg { display: flex; gap: 2px; padding: 2px; border-radius: 7px; background: var(--bg-3); }
+.run-seg button { height: 22px; padding: 0 12px; border: 0; border-radius: 5px; background: none; color: var(--fg-2); }
+.run-seg button:hover:enabled { color: var(--fg-0); }
+.run-seg button[aria-pressed=true] { background: var(--bg-1); color: var(--fg-0); font-weight: 500; }
+.run-plan { display: flex; align-items: center; gap: 6px; height: 26px; padding: 0 9px; border: 0; border-radius: 6px; background: none; color: var(--fg-2); }
+.run-plan svg.i { width: 13px; height: 13px; }
+.run-plan:hover { background: var(--bg-3); color: var(--fg-0); }
+.run-label { display: flex; align-items: center; gap: 8px; min-width: 0; white-space: nowrap; color: var(--fg-2); }
+.run-label:has([name=branch]) { flex: 1; }
+.run-field { box-sizing: border-box; flex: 1; min-width: 0; height: 24px; padding: 0 7px; border: 1px solid var(--line-strong); border-radius: 5px; outline: none;
+  background: var(--bg-1); color: var(--fg-0); font: 400 var(--fs-sm) var(--font); }
+.run-field:focus { border-color: var(--accent); }
+.run-field.num { flex: none; width: 58px; text-align: right; font-variant-numeric: tabular-nums; appearance: textfield; }
+.run-field.num::-webkit-inner-spin-button { display: none; }
+.run-foot-row > .run-watching { flex: 1; min-width: 0; max-width: none; white-space: nowrap; }
+.run-start { display: flex; align-items: center; gap: 5px; flex: none; height: 24px; padding: 0 10px; border: 1px solid var(--line-strong); border-radius: 5px; background: var(--bg-2); color: var(--fg-0); }
+.run-start svg.i { width: 11px; height: 11px; color: var(--accent); }
+.run-start:hover { background: color-mix(in srgb, var(--accent) 16%, transparent); }
+.run-start.stop svg.i { color: var(--fg-2); }
+.run-start.stop:hover { background: var(--fail-soft); }
+
+/* Run marks: nothing at rest, there under the pointer or the keyboard. */
+.tree-run, .card-run { display: grid; place-items: center; flex: none; padding: 0; border: 0; background: none; color: var(--fg-2); cursor: pointer; opacity: 0; }
+.tree-run { width: 20px; height: 20px; margin: 0 -4px 0 auto; border-radius: 4px; }
+.tree-run svg.i { width: 11px !important; height: 11px !important; }
+.tree .group .meta + .tree-run, .tree .group .tree-run + :is(.chg-st, .in-editor) { margin-left: 0; }
+/* A table's row count sits at the edge until its buttons are needed. */
+.tree .item .tree-run { width: 0; margin: 0 -7px 0 0; overflow: hidden; }
+.tree .item:is(:hover, :focus-within) .tree-run { width: 20px; margin: 0 -2px; }
+.tree :is(.group, .item):is(:hover, :focus-within) .tree-run, .tree-run:focus-visible, .card:is(:hover, :focus-within) .card-run { opacity: 1; }
+:is(.tree-run, .card-run):hover { color: var(--accent); }
+/* On a card it takes the place of the kind's glyph. */
+.card-run { position: absolute; left: 8px; top: 6px; width: 22px; height: 22px; border-radius: 5px; }
+.card-run svg.i { width: 11px; height: 11px; }
+.card-run:hover { background: color-mix(in srgb, var(--accent) 16%, transparent); }
+.card:is(:hover, :focus-within) .hd:has(.card-run) > .glyph { opacity: 0; }
+/* Zoomed out it is drawn at its size on screen, in the corner across from the state. */
+.viewport.far .card:is(:hover, :focus-within) .hd > .card-run { display: grid; left: auto; right: 6px; top: 6px; width: min(calc(18px * var(--unzoom)), 48px); height: min(calc(18px * var(--unzoom)), 48px);
+  background: var(--bg-3); color: var(--accent); }
+.viewport.far .card-run svg.i { width: 60%; height: 60%; }

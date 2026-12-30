@@ -1,0 +1,43 @@
+/* The Run Plan (views/changes/plan.js) in the Changes page: its target picker, the controls in the bar, what stands above
+   the plan, and an active run's marks. */
+.plan-lead { display: flex; align-items: center; gap: 6px; flex: 1 1 auto; min-width: 0; }
+.plan-from { min-width: 0; padding: 0 4px 0 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-2); font-size: 13px; } .plan-from strong { color: var(--fg-0); font-weight: 600; }
+.plan-run, .plan-status { display: flex; align-items: center; gap: 8px; flex: none; font-size: var(--fs-sm); white-space: nowrap; }
+.plan-run { padding-left: 4px; } .plan-run .run-label { color: var(--fg-2); } .plan-run .run-field[name=branch] { flex: none; width: 150px; }
+.plan-run button, .plan-strip button { font: inherit; cursor: pointer; } .plan-run button:disabled { opacity: .5; cursor: default; }
+.plan-run [hidden], .plan-status:empty, .plan-notice:empty { display: none; }
+.plan-status { gap: 6px; } .plan-status .run-text { color: var(--fg-0); font-variant-numeric: tabular-nums; }
+.plan-status .dot, .plan-strip .dot { background: var(--ok); --run: var(--ok); }
+.plan-status .run-act, .plan-strip .run-act { height: 24px; border: 0; border-radius: 5px; } .plan-status .run-act + .run-act, .plan-strip .run-act + .run-act { border-left: 0; }
+.run-act.stop:hover { background: var(--fail-soft); color: var(--fail); }
+.plan-end { display: inline-flex; align-items: center; gap: 4px; color: var(--ok); font-weight: 500; } .plan-end.failed { color: var(--fail); } .plan-end svg.i { width: 13px; height: 13px; }
+#app .plan-go { gap: 6px; height: 26px; font-weight: 600; } .plan-go svg.i, .plan-open svg.i { width: 12px; height: 12px; fill: currentColor; } #app .plan-open { gap: 6px; color: var(--fg-1); } .plan-open svg.i { color: var(--accent); }
+
+.plan-pick { margin-top: 6px; padding-bottom: 6px; border-block: 1px solid var(--line); }
+.plan-pick .run-find { height: 34px; } .plan-pick .run-filter { font-size: 12.5px; }
+.plan-targets .chg-sec { height: 24px; margin-top: 4px; }
+.plan-target { width: 100%; border: 0; background: none; font-family: inherit; text-align: left; cursor: pointer; } .plan-target > svg, .plan-target > .glyph svg { width: 15px; height: 15px; flex: none; } .plan-target > svg.i { color: var(--fg-2); }
+.plan-target[aria-current] { background: var(--accent-soft); color: var(--fg-0); } .plan-target > svg.i.plan-tick { width: 13px; height: 13px; color: var(--accent); }
+.plan-meta { flex: 0 100 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-3); font-size: 11px; }
+.plan-more { width: 100%; border: 0; background: none; font-family: inherit; cursor: pointer; } .plan-more:disabled { cursor: default; } .plan-more:hover:enabled { color: var(--fg-0); } .plan-more svg.i { width: 12px; height: 12px; margin: 0 -3px 0 -2px; }
+
+.plan-notice { flex: none; border-bottom: 1px solid var(--line); background: var(--bg-1); }
+.plan-what { display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 0 20px; font-size: 12.5px; white-space: nowrap; overflow: hidden; }
+.plan-what > svg, .plan-what > .glyph svg { width: 16px; height: 16px; flex: none; } .plan-what strong { font: 600 14px var(--mono); color: var(--fg-0); } .plan-to { color: var(--fg-3); } .plan-to span { color: var(--fg-1); }
+.plan-what > .faint { margin-left: 8px; overflow: hidden; text-overflow: ellipsis; }
+.plan-strip { position: relative; display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 4px 20px; border-top: 1px solid var(--line); color: var(--fg-1); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.plan-strip > span:not(.grow) { min-width: 0; overflow-wrap: anywhere; } .plan-strip > svg.i { width: 14px; height: 14px; flex: none; }
+.plan-strip.failed { background: var(--fail-soft); } .plan-strip.failed > svg.i { color: var(--fail); } .plan-strip.warned { background: var(--stale-soft); } .plan-strip.warned > svg.i { color: var(--stale); } .plan-strip.live { background: var(--ok-soft); }
+.plan-progress { position: absolute; left: 0; right: 0; bottom: 0; height: 2px; background: var(--line); } .plan-progress i { display: block; height: 100%; background: var(--ok); transition: width .3s; }
+.chg-main.plan-wait > * { opacity: .5; transition: opacity .15s .15s; }
+
+.plan-same { display: flex; align-items: center; gap: 8px; padding: 24px 0 4px; font-size: 13px; } .plan-same strong { color: var(--fg-0); font-weight: 600; } .plan-same svg.i { width: 16px; height: 16px; color: var(--ok); }
+.plan-fold { display: flex; align-items: baseline; gap: 8px; margin-left: -4px; padding: 0 4px; border: 0; border-radius: 4px; background: none; color: inherit; font: inherit; cursor: pointer; } .plan-fold:hover { background: var(--bg-3); } .plan-fold svg.i { align-self: center; width: 12px; height: 12px; color: var(--fg-2); }
+.chg-list section + section.plan-cached h3, .plan-same + section h3 { padding-top: 24px; }
+.plan-state { display: inline-flex; align-items: center; gap: 6px; } .plan-state.running { color: var(--fg-0); } .plan-state.done { color: var(--ok); } .plan-state.failed { color: var(--fail); } .plan-state:is(.waiting, .reuse) { color: var(--fg-3); }
+.dot.done { background: var(--ok); } .dot.waiting { background: var(--idle); }
+.plan-volume { white-space: pre-line; } .chg-table .c-volume { width: 170px; } .chg-table .plan-volume { color: var(--fg-2); }
+.card.mark-running, .card.mark-done { --mark: var(--ok); } .card.mark-waiting, .card.mark-kept { --mark: var(--fg-3); } .card.mark-kept, .card.mark-waiting { border-color: var(--line-strong); }
+
+@media (max-width: 1180px) { #app .chg-bar:has(.plan-run) { height: auto; min-height: 36px; flex-wrap: wrap; row-gap: 4px; padding-block: 4px; } }
+@media (max-width: 720px) { .plan-run { flex-wrap: wrap; } }

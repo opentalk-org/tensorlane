@@ -2,9 +2,15 @@ use tl_source::InMemoryVfs;
 
 use super::*;
 
+mod data;
+
+fn batch(view: &dyn Vfs) -> Batch<'_> {
+    Batch::new(view, Default::default()).unwrap()
+}
+
 fn ask(view: &InMemoryVfs, method: &str, path: &str, params: Value) -> Result<Value> {
     let params = serde_json::from_value(params).unwrap();
-    Batch::new(view).one(&EditorRequest { path: path.into(), method: method.into(), params })
+    batch(view).one(&EditorRequest { path: path.into(), method: method.into(), params })
 }
 
 #[test]
@@ -87,17 +93,17 @@ fn a_file_is_formatted_as_one_edit() {
 #[test]
 fn a_batch_sends_and_compiles_only_so_much() {
     let mut view = InMemoryVfs::default();
-    view.add("large.py", vec![b'#'; TEXT_LIMIT as usize]);
+    view.add("large.tlane", vec![b'/'; TEXT_LIMIT as usize]);
     view.add("larger.py", vec![b'#'; TEXT_LIMIT as usize + 1]);
     let read = |path: &str| EditorRequest {
         path: path.into(),
         method: "tensorlane/source".into(),
         params: serde_json::from_value(Value::Null).unwrap(),
     };
-    let mut batch = Batch::new(&view);
+    let mut batch = batch(&view);
     assert!(batch.one(&read("larger.py")).unwrap_err().to_string().contains("8 MiB"));
-    assert!(batch.one(&read("large.py")).is_ok() && batch.one(&read("large.py")).is_ok());
-    assert!(batch.one(&read("large.py")).unwrap_err().to_string().contains("16 MiB"));
+    assert!(batch.one(&read("large.tlane")).is_ok() && batch.one(&read("large.tlane")).is_ok());
+    assert!(batch.one(&read("large.tlane")).unwrap_err().to_string().contains("16 MiB"));
 
     view.add("a.tlane", "external numbers: { x: int }\n");
     let types = json!({ "language": "python" });
@@ -149,7 +155,7 @@ fn a_batch_measures_the_source_once() {
         view.add(&format!("f{file}.tlane"), format!("external n{file}: {{ x: int }}\n"));
     }
     let view = Sized(view, Default::default());
-    let mut batch = Batch::new(&view);
+    let mut batch = batch(&view);
     let params = serde_json::from_value(json!({ "language": "python" })).unwrap();
     let request = EditorRequest { path: String::new(), method: "tensorlane/types".into(), params };
     for _ in 0..10 {
@@ -180,7 +186,7 @@ fn every_kind_of_answer_counts_toward_the_batch() {
         ("tensorlane/apps", ""),
         ("textDocument/diagnostic", "a.tlane"),
     ] {
-        let mut batch = Batch::new(&view);
+        let mut batch = batch(&view);
         let answer = batch.answer(&asked(method, path));
         assert!(answer["result"].to_string().len() > 2, "{method}: {answer}");
         assert!(BATCH - batch.left >= answer["result"].to_string().len() as u64, "{method}");
@@ -189,7 +195,7 @@ fn every_kind_of_answer_counts_toward_the_batch() {
         let answer = batch.answer(&asked(method, path));
         assert!(answer["error"].as_str().unwrap().contains("16 MiB"), "{method}: {answer}");
     }
-    let mut batch = Batch::new(&view);
+    let mut batch = batch(&view);
     assert!(batch.answer(&asked("absent", ""))["error"].is_string());
     assert!(batch.left < BATCH, "an error is an answer too");
 }
@@ -203,7 +209,7 @@ fn the_workbench_loads_a_program() {
         "a.tlane",
         "from \"ops.py\" import twice\nlet numbers = [1]\nlet doubled = twice(numbers.value)\n",
     );
-    let mut batch = Batch::new(&view);
+    let mut batch = batch(&view);
     let mut ask = |method: &str, path: &str, params: Value| {
         let params = serde_json::from_value(params).unwrap();
         let asked = EditorRequest { path: path.into(), method: method.into(), params };
@@ -254,6 +260,13 @@ fn a_file_is_named_by_the_request_or_its_parameters() {
         assert!(read(path, params.clone()).is_err(), "{path} {params}");
     }
     assert!(ask(&view, "textDocument/rename", "a.tlane", Value::Null).is_err());
+}
+
+#[test]
+fn an_answer_is_sent_as_it_would_be_read() {
+    let answer = json!({ "result": [null, true, -3, i64::MAX, u64::MAX, 1.5, 2.0, "é", [], {}, { "a": { "b": [1] } }] });
+    assert_eq!(sent(answer.clone()), serde_json::from_value::<Json>(answer.clone()).unwrap());
+    assert_eq!(serde_json::to_value(sent(answer.clone())).unwrap(), answer);
 }
 
 #[test]

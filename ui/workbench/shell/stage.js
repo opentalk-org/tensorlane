@@ -9,7 +9,7 @@ import { model } from '../graph/model.js'
 import { tableName } from '../lib/format.js'
 import { forget, textOf } from '../views/sql/tabs.js'
 import { contextMenu } from './menu.js'
-import { runNote } from './runs.js'
+import { runCapsule } from './runs.js'
 import { load } from '../host.js'
 
 const PAGE = {
@@ -49,7 +49,7 @@ export function stage() {
   const blocked = h('div.stage-blocked')
   const pages = new Map()   // key → {el, dispose}
   const slots = new Map()   // source page key → its buttons in the tab bar
-  mount(bar, tabs, h('span.grow'), tools, runNote())
+  mount(bar, tabs, h('span.grow'), tools, runCapsule())
 
   // Opened tabs in the order they were opened, kept for this browser tab.
   // Tables, files and queries are also in the link.

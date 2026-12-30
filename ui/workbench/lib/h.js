@@ -88,6 +88,7 @@ const PATHS = {
   volume: 'M4 9h4l5-4v14l-5-4H4zM16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12',
   muted: 'M4 9h4l5-4v14l-5-4H4zM16 9l6 6M22 9l-6 6',
   stop: 'M7 7h10v10H7z',
+  flask: 'M9 3h6M10 3v5.5L5.2 18a2 2 0 0 0 1.7 3h10.2a2 2 0 0 0 1.7-3L14 8.5V3M7.5 14h9',
   x: 'M6 6l12 12M18 6L6 18',
   chevron: 'M9 6l6 6-6 6',
   down: 'M6 9l6 6 6-6',
