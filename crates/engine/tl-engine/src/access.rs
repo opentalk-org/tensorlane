@@ -79,23 +79,27 @@ impl Access<'_> {
         self.caller.scope.branches.is_some()
     }
 
-    /// Tables that the caller may read, or `None` for all. One without the right to read has no such limit: it
-    /// gets no rows from any operation that it may do.
+    /// Tables that the caller may learn about, or `None` for all. This holds for every token: one that may not read
+    /// any rows learns nothing about hidden tables from its other operations either.
     fn readable(&self) -> Option<&Set<String>> {
+        self.caller.scope.tables.as_ref()
+    }
+
+    /// Tables that a token without a list of its own for this permission is limited to. No tables at all says that
+    /// reading is not allowed, which is no limit for anything else.
+    fn named(&self) -> Option<&Set<String>> {
         let scope = &self.caller.scope;
-        scope.tables.as_ref().filter(|_| scope.granted(Permission::Read.name()))
+        let reads = scope.granted(Permission::Read.name());
+        scope.tables.as_ref().filter(|tables| !tables.is_empty() || reads)
     }
 
     /// Tables that the caller may touch with this permission, or `None` for all.
     pub fn limit(&self) -> Option<&Set<String>> {
         let scope = &self.caller.scope;
         match self.permission {
-            Permission::Run => scope.runs.as_ref().or_else(|| self.readable()),
-            // Whoever checked the edit names its table here. Nothing at all means that reading is not allowed.
-            Permission::Edit => scope
-                .tables
-                .as_ref()
-                .filter(|tables| !tables.is_empty() || scope.granted(Permission::Read.name())),
+            Permission::Run => scope.runs.as_ref().or_else(|| self.named()),
+            // Whoever checked the edit names its table here.
+            Permission::Edit => self.named(),
             _ => self.readable(),
         }
     }
@@ -115,7 +119,7 @@ impl Access<'_> {
         let scope = &self.caller.scope;
         let read = scope.granted(Permission::Read.name()).then_some(scope.tables.as_ref());
         let run = scope.granted(Permission::Run.name());
-        let run = run.then(|| scope.runs.as_ref().or_else(|| self.readable()));
+        let run = run.then(|| scope.runs.as_ref().or_else(|| self.named()));
         let within = |limit: Option<Option<&Set<String>>>, name: &str| {
             limit.is_some_and(|limit| limit.is_none_or(|items| allows(items, name)))
         };
@@ -205,12 +209,30 @@ impl Access<'_> {
         denied("this token does not allow this table")
     }
 
+    /// The older version of a table that a source reads, by the names of that table there. A plan shows its commit and
+    /// its columns. A run shows nobody what it reads, just like the current tables that it reads.
+    pub fn reads_version(&self, names: impl IntoIterator<Item = String>) -> Result<&Self> {
+        match self.permission {
+            Permission::Run => Ok(self),
+            _ => self.target(names),
+        }
+    }
+
     /// The caller may change what is stored of this table, whether it may read it or not.
     pub fn stores(&self, name: &str) -> Result<&Self> {
         if self.caller.scope.tables.as_ref().is_none_or(|tables| tables.contains(name)) {
             return Ok(self);
         }
         denied("this token does not allow this table")
+    }
+
+    /// The caller may start or end the protection of a table, or of a whole version without a name. That one has the rows of every
+    /// table, so a caller with a list of tables may not. A token for branches alone has no such list.
+    pub fn releases(&self, table: Option<&str>) -> Result<&Self> {
+        if self.named().is_none_or(|tables| table.is_some_and(|table| tables.contains(table))) {
+            return Ok(self);
+        }
+        denied("this token does not allow this pin")
     }
 
     /// Secrets and code of a compilation that is about to run.

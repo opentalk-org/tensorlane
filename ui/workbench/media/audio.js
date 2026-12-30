@@ -1,14 +1,17 @@
-// Audio player: play button | waveform | time, in two sizes (grid cell and
-// record card) over the shared engine in sound.js. Elements carry their
+// Audio player over the shared engine in sound.js, in two sizes: a grid cell
+// (play | waveform | time) and the record card (waveform above the toolbar of
+// controls.js). Both seek by click and drag. Elements carry their
 // ticket in `data-audio`; the engine's changes repaint every element of the
 // clips involved, so cells rebuilt mid-playback pick up the playhead at once.
 import { h, icon } from '../lib/h.js'
-import { bytes } from '../lib/format.js'
-import { analyse, ready, Gone, onChange, currentTicket, isPlaying, position, toggle, seek } from './sound.js'
+import { analyse, ready, Gone, onChange, currentTicket, isPlaying, position, toggle, seek, follow, release } from './sound.js'
+import { controls, facts, toggleLoop, toggleMute } from './controls.js'
+import { downloadButton } from './download.js'
 import { drawWave } from './wave.js'
+import { onGone } from './lifetime.js'
 
-const GEOMETRY = { cell: { bar: 2, gap: 1 }, card: { bar: 2, gap: 1 } }
-const views = new WeakMap()     // element → {v, size, track, base, played, ghost, tip, time, hover}
+const BARS = { bar: 2, gap: 1 }
+const views = new WeakMap()     // element → {size, track, base, played, time, panel, hover}
 
 /** `0:00.58` under a minute, `1:05` under an hour, `1:02:05` beyond. */
 export function clock(t, scale = t) {
@@ -16,12 +19,6 @@ export function clock(t, scale = t) {
   if (scale < 60) return '0:' + t.toFixed(2).padStart(5, '0')
   const s = Math.floor(t % 60), m = Math.floor(t / 60) % 60, hr = Math.floor(t / 3600)
   return (hr ? hr + ':' + String(m).padStart(2, '0') : m) + ':' + String(s).padStart(2, '0')
-}
-
-function describe(v, info) {
-  const rate = info.rate && `${+(info.rate / 1000).toFixed(1)} kHz`
-  const channels = info.channels === 1 ? 'mono' : info.channels === 2 ? 'stereo' : info.channels + ' ch'
-  return { long: [v.mime, rate, channels, info.bits && info.bits + '-bit', info.duration.toFixed(2) + ' s', bytes(v.length)].filter(Boolean).join(', ') }
 }
 
 // --- painting -------------------------------------------------------------
@@ -33,7 +30,7 @@ function draw(el) {
   if (!w || !ht) return
   const css = getComputedStyle(el)
   drawWave([view.base, view.played], [css.getPropertyValue('--au-wave').trim(), css.getPropertyValue('--au-played').trim()],
-    info, w, ht, GEOMETRY[view.size])
+    info, w, ht, BARS)
 }
 
 /** Playhead, state classes and time text from the engine. */
@@ -53,16 +50,19 @@ const each = (fn, ticket) =>
   document.querySelectorAll(ticket ? `[data-audio="${CSS.escape(ticket)}"]` : '[data-audio]').forEach(fn)
 
 // While a clip plays only its own elements change each frame.
-let looping = false
+let ticking = false
 function frame() {
   const ticket = currentTicket()
-  looping = isPlaying(ticket)
+  follow()
+  ticking = isPlaying(ticket)
   if (ticket) each(sync, ticket)
-  if (looping) requestAnimationFrame(frame)
+  if (ticking) requestAnimationFrame(frame)
 }
 onChange(() => {
-  each(sync)
-  if (!looping) frame()
+  each(el => { views.get(el)?.panel?.paint(); sync(el) })
+  if (ticking || !isPlaying(currentTicket())) return
+  ticking = true
+  requestAnimationFrame(frame)
 })
 
 // One observer sizes every waveform; a removed element reports size 0 and is dropped.
@@ -79,17 +79,24 @@ new MutationObserver(() => each(draw)).observe(document.documentElement, { attri
 
 function view(v, size) {
   const card = size === 'card'
-  const button = h('button.au-btn', { title: 'Play / pause' + (card ? ' (space)' : ''), tabIndex: -1,
+  const button = h('button.au-btn', { title: 'Play / pause' + (card ? ' (space)' : ''), tabIndex: card ? 0 : -1,
     onMousedown: e => e.preventDefault(),
-    onClick: e => { e.stopPropagation(); start(() => toggle(v)) } },
+    onClick: e => { if (!card) e.stopPropagation(); start(() => toggle(v)) } },
   icon('play', 'au-play'), icon('pause', 'au-pause'))
   const base = h('canvas.au-base'), played = h('canvas.au-played')
   const ghost = h('div.au-ghost'), tip = card ? h('div.au-tip') : null
   const track = h('div.au-track.loading', base, played, h('div.au-head'), ghost, tip)
   const time = h('span.au-time')
-  const el = h('div.au.au-' + size, { dataset: { audio: v.media }, tabIndex: card ? 0 : null }, button, track, time)
-  const state = { v, size, track, base, played, ghost, tip, time, hover: null }
+  const panel = card ? controls(v, { play: button, time, restart: () => start(() => seek(v, 0)) }) : null
+  const el = card
+    ? h('div.au.au-card', { dataset: { audio: v.media }, tabIndex: 0, role: 'group', 'aria-label': 'Audio player' }, track, panel.el)
+    : h('div.au.au-cell', { dataset: { audio: v.media } }, button, track, time, downloadButton(v, 'au-save', { tabIndex: -1 }))
+  const state = { size, track, base, played, time, panel, hover: null }
   views.set(el, state)
+  if (card) {
+    panel.paint()
+    onGone(el, () => release(v.media))
+  }
 
   const start = act => Promise.resolve(act()).catch(e => fail(e))
   function fail(e) {
@@ -97,14 +104,15 @@ function view(v, size) {
     el.classList.add('failed')
     track.classList.remove('loading')
     button.disabled = true
+    panel?.disable()
     el.title = e?.message || 'Cannot decode this clip'
     track.replaceChildren(h('span.au-err', icon('alert'), 'Cannot decode'))
     time.textContent = ''
   }
   function show(info) {
     track.classList.remove('loading')
-    const text = describe(v, info)
-    el.title = text.long
+    if (card) panel.describe(info)
+    else el.title = [...facts(v, info), info.duration.toFixed(2) + ' s'].join(', ')
     draw(el)
     sync(el)
   }
@@ -123,7 +131,7 @@ function view(v, size) {
   // Hover shows a ghost line (and the time); press and drag seek.
   const fraction = e => {
     const r = track.getBoundingClientRect()
-    return Math.min(1, Math.max(0, (e.clientX - r.left) / r.width))
+    return r.width ? Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)) : 0
   }
   function hover(e) {
     const d = ready.get(v.media)?.duration
@@ -156,21 +164,28 @@ function view(v, size) {
   // A double click still opens the row (grid/table.js).
   track.addEventListener('click', e => e.stopPropagation())
 
-  if (card) el.addEventListener('keydown', e => {
-    const d = ready.get(v.media)?.duration
-    if (d == null || e.ctrlKey || e.metaKey || e.altKey) return
-    const step = Math.min(5, Math.max(0.05, d / 20)), at = position(v.media)
-    const act = { ' ': () => toggle(v), ArrowLeft: () => seek(v, at - step), ArrowRight: () => seek(v, at + step),
-      Home: () => seek(v, 0), End: () => seek(v, d) }[e.key]
-    if (!act) return
-    e.preventDefault()
-    e.stopPropagation()
-    start(act)
-  })
+  if (card) {
+    // A click anywhere on the player gives it the keys.
+    el.addEventListener('click', () => { if (!el.contains(document.activeElement)) el.focus({ preventScroll: true }) })
+    el.addEventListener('keydown', e => {
+      const d = ready.get(v.media)?.duration
+      if (d == null || e.ctrlKey || e.metaKey || e.altKey) return
+      // A focused button keeps Space; the volume slider keeps every key.
+      const on = /** @type {HTMLElement} */ (e.target)
+      if (on.matches('input') || (e.key === ' ' && on.matches('button'))) return
+      const step = d < 5 ? 0.25 : 2, at = position(v.media)
+      const act = { ' ': () => toggle(v), arrowleft: () => seek(v, at - step), arrowright: () => seek(v, at + step),
+        0: () => seek(v, 0), home: () => seek(v, 0), end: () => seek(v, d), l: toggleLoop, m: toggleMute }[e.key.toLowerCase()]
+      if (!act) return
+      e.preventDefault()
+      e.stopPropagation()
+      start(act)
+    })
+  }
   return el
 }
 
 /** Grid cell and hover sample: play button, waveform thumbnail, duration. */
 export const audioCell = v => view(v, 'cell')
-/** Record card: full-width player with time and format. */
+/** Record card: full-width player with every control and the format. */
 export const audioPlayer = v => view(v, 'card')

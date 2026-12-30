@@ -9,7 +9,7 @@ use tl_types::{Commit, Completion, FailedRunRecord, ReadSet, RunStatus};
 use super::compose::{Composed, same_data};
 use super::record::update_ref;
 use super::units::{cancelled, driver, sources};
-use super::{REPLACES, Run};
+use super::{CACHED, COMPLETED_ROWS, FAILED_NODE, LEASES, PLAN_HASH, REPLACES, Run};
 use crate::RunOutcome;
 use crate::engine::now_ms;
 use crate::plan::{SCOPE, key};
@@ -28,6 +28,7 @@ struct Loss {
 impl Run {
     pub(super) async fn execute(mut self) -> Result<RunOutcome> {
         let (engine, id, staging) = (self.engine.clone(), self.id.clone(), self.staging.clone());
+        let (live, stop) = (self.live.clone(), self.stop.clone());
         let driven = self.drive().await;
         let result = match driven {
             Ok(()) if self.failed.is_empty() => self.succeed().await,
@@ -45,6 +46,12 @@ impl Run {
                 self.fail(loss).await
             }
         };
+        let (status, commit) = match &result {
+            Ok(outcome) => (outcome.status, outcome.commit.clone().or_else(|| outcome.failed_commit.clone())),
+            Err(_) if *stop.borrow() => (RunStatus::Cancelled, None),
+            Err(_) => (RunStatus::Failed, None),
+        };
+        live.ended(status, commit);
         engine.forget_run(&id);
         // Nothing refers to these rows any more, and the run is over whether they go now or not. The next start
         // of this machine removes what stays.
@@ -284,6 +291,16 @@ impl Run {
         if request.replaces {
             options.insert(REPLACES.into(), "true".into());
         }
+        let (plan, limit) = (&self.prepared.plan, request.max_workers);
+        options.extend(limit.map(|units| ("max_workers".to_owned(), units.to_string())));
+        let first = || self.failed.keys().next().map(|id| self.prepared.label(id));
+        let failed = self.live.failed_node().or_else(first);
+        options.insert(PLAN_HASH.into(), plan.plan_hash().clone());
+        options.insert(CACHED.into(), plan.report().cached.to_string());
+        options.extend(failed.map(|name| (FAILED_NODE.to_owned(), name)));
+        let work = self.log.work();
+        options.insert(COMPLETED_ROWS.into(), work.rows.to_string());
+        options.insert(LEASES.into(), work.calls.to_string());
         options.insert("branch".into(), request.branch.clone());
         options.insert("principal".into(), request.caller.principal.clone());
         Ok(JobRow {

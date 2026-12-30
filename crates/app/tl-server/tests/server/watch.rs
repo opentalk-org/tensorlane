@@ -310,6 +310,18 @@ async fn a_continuous_run_can_be_followed_and_stopped_before_it_does_anything() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_latest_run_that_is_over_is_not_followed() {
+    let host = Host::new().await;
+    host.client(OPERATOR).await.run("a.tlane").start().await.unwrap().wait().await.unwrap();
+    host.reached();
+    let watch = json!([{ "Observe": { "branch": "main", "run": null, "mode": "Watch" } }]);
+    let (_, mut events) = records(&host, OPERATOR, "Watch", watch).await;
+    let state = next(&mut events).await["Event"]["reply"]["Run"]["progress"]["state"].clone();
+    assert!(state["Succeeded"].is_string(), "{state}");
+    assert!(!host.reached().contains(&"subscribe_run"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_token_that_is_revoked_while_changes_gather_starts_nothing() {
     let host = Host::new().await;
     append(&host.client(OPERATOR).await, &[1]).await;

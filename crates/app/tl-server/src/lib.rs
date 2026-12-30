@@ -5,8 +5,11 @@
 mod app;
 mod auth;
 mod control;
+mod counts;
+mod engine;
 mod files;
 mod http;
+mod lifecycle;
 mod listen;
 mod neighbours;
 mod ops;
@@ -21,16 +24,18 @@ mod source;
 mod workbench;
 
 pub use control::{ControlStore, Stored};
+pub use counts::Ongoing;
+pub use engine::ProjectEngine;
 pub use listen::{Door, Tls, check_peer, dial, short_address, with_address};
-pub use neighbours::{Listed, Neighbour, Owner};
+pub use neighbours::{Listed, Neighbour, Owner, Presence};
 pub use ops::{named_actor, raised};
 pub use registry::{ObjectScope, Registry};
 pub use sealing::{Kek, Wiped, random_token};
 pub use secrets::Vault;
 pub use server::{Server, ServerConfig};
 pub use source::{
-    Admission, Dependency, Extension, Frozen, Held, Method, ObjectBody, ObjectProxy, Preset, Project,
-    Retention, Sources,
+    Admission, Dependency, DependencyKind, Extension, Frozen, Held, Lag, Method, ObjectBody, ObjectProxy,
+    Preset, Project, ReadFile, Retention, Sources,
 };
 // What `Vault` gives out.
 pub use tl_engine::{CheckpointKey, SecretGrant, SecretGrants};

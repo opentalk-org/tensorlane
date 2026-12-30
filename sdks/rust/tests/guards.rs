@@ -3,7 +3,7 @@ mod scripted;
 
 use scripted::{Asked, kind, listen, project, refused, seen};
 use serde_json::{Value, json};
-use tl_client::{Kind, anonymous, connect, server};
+use tl_client::{Change, Gc, Kind, anonymous, connect, server};
 
 #[tokio::test]
 async fn a_token_never_crosses_a_network_in_plain_text() {
@@ -61,6 +61,104 @@ async fn a_server_is_read_to_the_end_of_its_answer() {
     assert!(seen(&asked).iter().all(|asked| asked.connection == 0));
     assert_eq!(kind(window.search("x").await), (Kind::NotFound, false));
     assert_eq!(kind(window.impact("demo").await), (Kind::ConnectionLost, false));
+}
+
+/// What two tokens of a hosted server see: each its own project, and both the one they share.
+fn spanning(_: usize, asked: &Asked) -> Option<(u16, Vec<Value>)> {
+    let (mine, upstream) =
+        if asked.token == "Bearer b" { ("two", json!("two")) } else { ("one", Value::Null) };
+    let names = json!([{ "name": "shared" }, { "name": mine }]);
+    let down = match mine {
+        "two" => json!({ "project": "down", "error": "may not see its code" }),
+        _ => json!({ "project": "down", "plans": [] }),
+    };
+    let answer = match asked.operation.as_str() {
+        "search" => json!({ "results": names, "failed": [], "matches": 2, "projects": 2, "pending": 0 }),
+        "projects" => json!({ "projects": names }),
+        "dependencies" => {
+            json!({ "projects": names, "edges": [{ "from": "shared", "alias": "up", "to": upstream }] })
+        }
+        _ if asked.body.contains("shared") => json!({ "upstream": "shared", "projects": [down] }),
+        _ if asked.body.contains(mine) => json!({ "upstream": mine, "projects": [{ "project": "shared" }] }),
+        _ => return Some((200, vec![refused("NotFound")])),
+    };
+    Some((200, vec![answer, json!("Done")]))
+}
+
+#[tokio::test]
+async fn what_spans_projects_asks_every_token() {
+    let (address, _) = listen(spanning).await;
+    let both = server(&address, &["a", "b"], None).unwrap();
+    let all = json!([{ "name": "shared" }, { "name": "one" }, { "name": "two" }]);
+    let found = both.search("x").await.unwrap();
+    assert_eq!((&found["results"], &found["matches"], &found["projects"]), (&all, &json!(3), &json!(3)));
+    let twice = server(&address, &["a", "a"], None).unwrap().search("x").await.unwrap();
+    assert_eq!((&twice["matches"], &twice["projects"]), (&json!(2), &json!(2)));
+    let edges = json!([{ "from": "shared", "alias": "up", "to": "two" }]);
+    assert_eq!(both.dependencies().await.unwrap(), json!({ "projects": all, "edges": edges }));
+    let impact = json!({ "upstream": "two", "projects": [{ "project": "shared" }] });
+    assert_eq!(both.impact("two").await.unwrap(), impact);
+    assert_eq!(kind(both.impact("absent").await), (Kind::NotFound, false));
+    // A token that fails on a project never hides the answer of another.
+    for tokens in [["a", "b"], ["b", "a"]] {
+        let answer = server(&address, &tokens, None).unwrap().impact("shared").await.unwrap();
+        assert_eq!(answer["projects"], json!([{ "project": "down", "plans": [] }]));
+    }
+}
+
+/// 700 pipelines, of which one is wrong. The answer to the third request is one short.
+fn pipelines(count: usize, asked: &Asked) -> Option<(u16, Vec<Value>)> {
+    let ask: Value = serde_json::from_str(&asked.body).ok()?;
+    let answer = |one: &Value| match (one["method"].as_str()?, one["path"].as_str()?) {
+        ("tensorlane/files", _) => {
+            Some(json!({ "result": (0..700).map(|at| format!("p{at}.tlane")).collect::<Vec<_>>() }))
+        }
+        (_, "p600.tlane") => Some(json!({ "result": { "items": [{ "message": "wrong" }] } })),
+        _ => Some(json!({ "result": { "items": [] } })),
+    };
+    let mut answers: Vec<_> = ask["Editor"]["requests"]
+        .as_array()
+        .or_else(|| ask["requests"].as_array())?
+        .iter()
+        .filter_map(answer)
+        .collect();
+    if count == 6 {
+        answers.pop();
+    }
+    Some((200, vec![json!({ "Editor": answers }), json!("Done")]))
+}
+
+#[tokio::test]
+async fn a_check_asks_for_at_most_512_files_at_once_and_never_leaves_one_out() {
+    let (db, asked) = project(pipelines).await;
+    let found = db.code().check().await.unwrap();
+    assert_eq!(found, [("p600.tlane".to_owned(), vec![json!({ "message": "wrong" })])]);
+    assert_eq!(seen(&asked).len(), 3);
+    assert_eq!(kind(db.code().check().await).0, Kind::Schema);
+}
+
+#[tokio::test]
+async fn a_dry_run_keeps_its_candidates_and_a_summary_is_still_the_collection() {
+    let (db, asked) = project(|_, _| {
+        let collection = json!({ "Change": { "Collection": {
+            "dry_run": true, "target": null, "protected": false, "retired_bytes": 0, "expired_failures": 0,
+            "reclaimable_bytes": 7, "deleted_bytes": 0, "selected": 0, "selected_bytes": 0, "stamp": 5 } } });
+        let candidate = json!({ "Change": { "Candidate": {
+            "execution": "e", "port": "p", "bytes": 7, "rebuild_usd": null, "break_even_days": null,
+            "selected": true, "reason": "replaced", "eligible_at": 1 } } });
+        Some((200, vec![collection, candidate, json!("Done")]))
+    })
+    .await;
+    let gc = |brief| Gc { dry_run: true, brief, ..Gc::default() };
+    assert_eq!(db.storage().collected(gc(false)).await.unwrap().len(), 2);
+    let summary = db.storage().collect(Gc { branch: "exp".into(), ..gc(false) }).await.unwrap();
+    assert!(matches!(summary, Some(Change::Collection { stamp: 5, .. })), "{summary:?}");
+    let brief = |asked: &Asked| asked.body.contains("\"brief\":true");
+    assert_eq!(seen(&asked).iter().map(brief).collect::<Vec<_>>(), [false, true]);
+    // A branch that the caller names is the one that is looked at.
+    let branches =
+        seen(&asked).iter().map(|asked| asked.body.contains("\"branch\":\"exp\"")).collect::<Vec<_>>();
+    assert_eq!(branches, [false, true]);
 }
 
 #[tokio::test]

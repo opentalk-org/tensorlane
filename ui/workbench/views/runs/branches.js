@@ -8,9 +8,10 @@ import { db, load } from '../../host.js'
 import { short, ago, when } from '../../lib/format.js'
 import { toast } from '../../shell/toast.js'
 import { rows, subscribe } from './commits.js'
+import { finished } from './graph.js'
 
-/** How many commits the owner walks before it stops counting (heads.rs). */
-const WALK = 100
+/** How many commits the owner walks before it stops counting. */
+const WALK = 1000
 let listing = null, loaded = null, failed = null
 const listeners = new Set()
 const emit = () => listeners.forEach(fn => fn())
@@ -32,11 +33,14 @@ async function refresh() {
 }
 on(['data'], refresh)
 
-/** Apply one change; a moved selected branch shows its new head. */
+/**
+ * Apply one change: `delete`, `reset` to an earlier version or `fastForward`
+ * to a later one. A moved selected branch shows its new head.
+ * @param {string} name @param {'delete' | 'reset' | 'fastForward'} change @param {string} [to]
+ */
 export async function changeBranch(name, change, to) {
   try {
-    const branch = db().branch(name)
-    const commit = await (change === 'delete' ? branch.delete() : branch.fastForward(to))
+    const commit = await db().branch(name)[change](to)
     toast(change === 'delete' ? `Deleted ${name}` : `${name} now at ${short(commit)}`)
     loaded = null
     if (name === state.branch && state.commit) set({ commit: null })
@@ -73,12 +77,12 @@ function actions(b, selectedHead) {
     () => { set({ branch: b.name, commit: null, data: null, sel: {} }); load() })]
   // A fast-forward applies when one head is a strict descendant of the other
   // and the new head is a complete run (the owner refuses edit commits).
-  if (b.ahead > 0 && b.behind === 0 && b.head.status === 'complete')
+  if (b.ahead > 0 && b.behind === 0 && finished(b.head.status))
     out.push(rowAction('union', `Fast-forward ${selected} to ${b.name}`, `Move ${selected} forward to ${short(b.head.commit)}`,
-      () => changeBranch(selected, 'fast_forward', b.head.commit)))
-  if (b.ahead === 0 && b.behind > 0 && selectedHead?.status === 'complete')
+      () => changeBranch(selected, 'fastForward', b.head.commit)))
+  if (b.ahead === 0 && b.behind > 0 && finished(selectedHead?.status))
     out.push(rowAction('union', `Fast-forward ${b.name} to ${selected}`, `Move ${b.name} forward to ${short(selectedHead.commit)}`,
-      () => changeBranch(b.name, 'fast_forward', selectedHead.commit)))
+      () => changeBranch(b.name, 'fastForward', selectedHead.commit)))
   if (!b.protected)
     out.push(rowAction('trash', `Delete ${b.name}`, 'Deletes the name; Git is unchanged',
       button => confirmInline(button, `Delete ${b.name}?`, 'Delete', () => changeBranch(b.name, 'delete')), 'danger'))

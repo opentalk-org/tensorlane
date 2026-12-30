@@ -1,5 +1,6 @@
 //! Loops run as the stages of their iterations. Closing one only names the results of the last iteration.
-use tl_core::{Error, Map, Result, Set, digest, invalid};
+use serde::Serialize;
+use tl_core::{Error, Map, Result, Set, digest, invalid, runtime};
 use tl_graph::{LoopExport, NodeId, OpNode, PortId, Schema};
 use tl_tables::Tables;
 use tl_types::{
@@ -12,7 +13,45 @@ use crate::plan::{EPOCH, SCOPE};
 use crate::rows::TableWriter;
 use crate::sql::{Relation, StoredView, View, lineage};
 
+/// The hint of a stage that ends an iteration, with what its worker reports about that. It is no part of what the
+/// stage computes.
+pub(super) const LOOP_STEP: &str = "tl.loop";
+
+/// What the owner of a run knows about an iteration.
+#[derive(Serialize)]
+struct LoopStep<'a> {
+    project: &'a str,
+    branch: &'a str,
+    op: String,
+    iteration: u32,
+    metrics: Map<&'static str, f64>,
+}
+
 impl Run {
+    /// Which iteration `op` ends and what that took, for a stage that decides whether another one follows.
+    pub(super) fn loop_step(&self, op: &OpNode) -> Result<Option<String>> {
+        if op.loop_stage().is_none() {
+            return Ok(None);
+        }
+        let plan = &self.prepared.plan;
+        let ends = |id: &NodeId| {
+            let mut iterations = plan.loop_run(id)?.iterations().iter();
+            let own = iterations.find(|it| it.until.as_ref().is_some_and(|until| until.id == op.id))?;
+            Some((id.clone(), own))
+        };
+        let Some((id, iteration)) = plan.graph().nodes.keys().find_map(ends) else { return Ok(None) };
+        let took = self.live.totals(iteration.nodes.keys());
+        let metrics = [("calls", took.calls as f64), ("rows", took.rows as f64), ("worker_s", took.worker_s)];
+        let step = LoopStep {
+            project: &self.engine.config().store_id.0,
+            branch: &self.request.branch,
+            op: self.prepared.label(&id),
+            iteration: iteration.number,
+            metrics: metrics.into(),
+        };
+        serde_json::to_string(&step).map(Some).map_err(runtime)
+    }
+
     pub(super) async fn close_loop(&mut self, index: usize) -> Result<()> {
         let op = self.operation(index).clone();
         let exports = self.prepared.plan.loop_exports(&op.id)?.clone();
@@ -53,7 +92,9 @@ impl Run {
             result: NodeResult { proof, tables, ..NodeResult::default() },
             ..NodeState::default()
         };
-        self.complete(index, node, Map::new())
+        self.complete(index, node, Map::new())?;
+        self.live.complete(&op.id, false, self.outline());
+        Ok(())
     }
 
     /// One result of an iteration. Columns of a single table are chosen without reading any.

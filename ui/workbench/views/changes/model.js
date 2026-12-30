@@ -75,7 +75,7 @@ export const rolesAt = rev => rev == null ? Promise.resolve(new Map()) : once('r
 })
 
 const quote = s => `'${String(s).replace(/'/g, "''")}'`
-const sql = statement => read(statement, { latest: true })
+const sql = statement => read(statement, { latest: true, whole: true })
 
 /**
  * What B's own run did, from its run records: per operation the calls by

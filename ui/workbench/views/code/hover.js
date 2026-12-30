@@ -56,12 +56,12 @@ export function interactions(code, path, problems, cardOf, shapeOf) {
     if (!key) {
       const [hover, target] = await ask([
         { path: pos.path ?? path, method: 'textDocument/hover', params: params(pos) },
-        { path: pos.path ?? path, method: 'tensorlane/target', params: params(pos) }], signal).catch(() => [{}, {}])
+        { path: pos.path ?? path, method: 'tensorlane/target', params: params(pos) }], signal).catch(() => [])
       if (signal.aborted) return
       issues = pos.path && pos.path !== path ? [] : problems().filter(d => at(pos, d.range))
-      key = target.result?.key
-      column = target.result?.column
-      body = hover.result?.contents?.value
+      key = target?.result?.key
+      column = target?.result?.column
+      body = hover?.result?.contents?.value
     }
     const card = key && cardOf(key)
     if (!card && !body && !issues.length) return hide()

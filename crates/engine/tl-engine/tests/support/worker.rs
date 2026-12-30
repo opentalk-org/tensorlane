@@ -17,8 +17,8 @@ use tl_graph::{OpKind, Runtime};
 use tl_types::{PackReceipt, WorkUnit};
 use tl_worker::{
     AdmissionBudget, EarlierResult, EarlierTable, FrameMode, FusedStage, InputProvenance, InputSource,
-    InputTable, Launch, LocalWorker, OpProcess, Operator, ProcessConfig, RowIdentities, StageResolver,
-    StageSpec, SubprocessOp, UnitReport, WorkerConfig,
+    InputTable, Launch, LocalWorker, LoopMetricPoint, MetricCollector, OpProcess, Operator, ProcessConfig,
+    RowIdentities, StageResolver, StageSpec, SubprocessOp, UnitReport, WorkerConfig,
 };
 
 /// The environment of the SDK, whose worker runs `strict`. Only a worker process can name the rows that failed.
@@ -44,6 +44,8 @@ pub struct Calls {
     stuck: Arc<Mutex<Map<String, tokio::sync::mpsc::UnboundedSender<()>>>>,
     /// Receipts of the units that ran in chains.
     chains: Arc<Mutex<Vec<Vec<PackReceipt>>>>,
+    /// What the workers measure.
+    meters: Arc<Mutex<Vec<MetricCollector>>>,
 }
 
 impl Calls {
@@ -73,6 +75,11 @@ impl Calls {
     /// Chains of units since the last question.
     pub fn chains(&self) -> Vec<Vec<PackReceipt>> {
         std::mem::take(&mut self.chains.lock().unwrap())
+    }
+
+    /// What the ends of loop iterations reported.
+    pub fn loop_points(&self) -> Vec<LoopMetricPoint> {
+        self.meters.lock().unwrap().iter().flat_map(|meter| meter.recent_loop_points(100)).collect()
     }
 
     pub fn hang(&self, name: &str) -> tokio::sync::mpsc::UnboundedReceiver<()> {
@@ -226,6 +233,7 @@ impl Worker {
         std::fs::create_dir_all(&scratch).unwrap();
         let config = WorkerConfig::new(peer, budget);
         let worker = LocalWorker::new(config, stores.tables(), requests.clone(), scratch).unwrap();
+        calls.meters.lock().unwrap().push(worker.collector().clone());
         Self { requests, worker }
     }
 }

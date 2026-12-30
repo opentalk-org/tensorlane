@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use arrow_array::RecordBatch;
 use async_trait::async_trait;
-use tl_api::{LoopMetricPoint, TelemetryReport};
+use tl_api::{LoopMetricPoint, Query, TelemetryReport};
 use tl_core::{Result, invalid};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
@@ -125,7 +125,7 @@ impl GatewayBackend for Silent {
     async fn authorize(&self, _: &str, _: &str) -> Result<GatewaySession> {
         Err(invalid("not asked"))
     }
-    async fn execute_sql(&self, _: &GatewaySession, _: &str, _: QueryPermit) -> Result<Vec<RecordBatch>> {
+    async fn execute_sql(&self, _: &GatewaySession, _: &Query, _: QueryPermit) -> Result<Vec<RecordBatch>> {
         Err(invalid("not asked"))
     }
     async fn telemetry(&self, _: Option<&str>) -> Result<TelemetryReport> {

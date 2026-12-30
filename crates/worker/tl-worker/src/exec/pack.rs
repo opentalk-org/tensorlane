@@ -202,8 +202,9 @@ impl PortWriter {
         (self.pack_bytes, self.pack_chunks) = (0, 0);
         if let Some(pack) = self.pack.take() {
             let (id, mesh, scope) = (pack.pack_id(), self.shelf.mesh.clone(), self.shelf.scope.clone());
+            let metrics = self.metrics.clone();
             self.uploads.spawn(Tally::carry(async move {
-                pack.finish().await?;
+                metrics.transfer(pack.finish()).await?;
                 // Peers can read it from this node from now on.
                 match mesh {
                     Some(mesh) => mesh.advertise_pack_in(&scope, id).await,

@@ -1,11 +1,12 @@
 //! Runs that repeat whenever their inputs or their code change, until somebody stops them. Each belongs to the
 //! process that started it and ends with that. What it computes are ordinary runs, which every replica knows.
 use std::collections::VecDeque;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures::{StreamExt, stream};
+use futures::StreamExt;
+use futures::stream::{self, BoxStream};
 use tl_api::{ContinuousRun, Permission, Reply, Run, RunInfo, Source};
 use tl_core::{Error, Result, Set, invalid, runtime};
 use tl_engine::RunDetails;
@@ -85,6 +86,11 @@ impl Continuous {
         self.all().held.iter().any(|held| !held.over())
     }
 
+    /// Whether one of this project goes on.
+    pub fn runs_in(&self, store: &StoreId) -> bool {
+        self.all().held.iter().any(|held| held.store == *store && !held.over())
+    }
+
     fn open(&self, new: Held) -> Result<()> {
         let mut all = self.all();
         if all.closed {
@@ -140,6 +146,31 @@ impl Continuous {
     /// The state of one that the caller may follow.
     pub fn info(&self, caller: &Caller, branch: &str, run: &str) -> Option<RunInfo> {
         self.find(caller, run, |held| (held.branch == branch).then(|| held.state.borrow().clone())).flatten()
+    }
+
+    /// Every state from now on of one that the caller may follow. Each is checked anew, because it may say something
+    /// about what the run has reached only since the one before.
+    pub fn follow(
+        self: &Arc<Self>,
+        caller: &Caller,
+        branch: &str,
+        run: &str,
+    ) -> Option<BoxStream<'static, Result<RunInfo>>> {
+        let state =
+            self.find(caller, run, |held| (held.branch == branch).then(|| held.state.clone())).flatten()?;
+        let about = (self.clone(), caller.clone(), branch.to_owned(), run.to_owned());
+        let next = |(mut state, about, first): (watch::Receiver<RunInfo>, _, bool)| async move {
+            // It fails only if the task is gone.
+            if !first && state.changed().await.is_err() {
+                return Ok(None);
+            }
+            state.mark_unchanged();
+            let (all, caller, branch, run): &(Arc<Self>, Caller, String, String) = &about;
+            let missing = || Error::NotFound(format!("no run {run} on {branch}"));
+            let info = all.info(caller, branch, run).ok_or_else(missing)?;
+            Ok(Some((info, (state, about, false))))
+        };
+        Some(stream::try_unfold((state, about, true), next).boxed())
     }
 
     /// Stop one, and wait for its end. Returns whether it was running, or `None` for another kind of run.
@@ -213,7 +244,7 @@ impl Task {
             });
             said(first)
         };
-        let first = self.server.repeats.run(caller.once.as_ref(), work).await?;
+        let first = self.server.repeats.run(caller.once.as_ref(), self.admitted(work)).await?;
         if detach {
             return Ok(Answer::complete(first));
         }
@@ -234,7 +265,7 @@ mod tests {
         let details = RunDetails::new("r".into(), "main", RunStatus::Active, None);
         let ((_state, seen), (stop, _halt)) = (watch::channel(details.info), watch::channel(false));
         let store = StoreId("s".into());
-        let all = Continuous::default();
+        let all = Arc::new(Continuous::default());
         let (branches, targets) = (Set::from(["main".to_owned()]), Set::from(["a.tlane:b".to_owned()]));
         let (branch, owner) = ("main".into(), "owner".into());
         all.open(Held { store: store.clone(), owner, branch, branches, targets, state: seen, stop }).unwrap();

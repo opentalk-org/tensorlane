@@ -52,6 +52,29 @@ fn apps_come_from_the_manifest() {
     std::fs::set_permissions(script, std::fs::Permissions::from_mode(0o755)).unwrap();
     let ran = desk.tl("--branch dev app run rater --port 41000");
     assert_eq!((ran.code, ran.out.as_str()), (7, "work dev for-rater 41001\n"));
+
+    // Gateways come from flags before variables, and their token only from a variable.
+    let asked = |flags: &[&str], variables: &[(&str, &str)]| -> serde_json::Value {
+        let mut command = desk.command(&[&["app", "run", "rater"], flags].concat());
+        command.envs(variables.iter().copied());
+        assert_eq!(Desk::finish(command, "").code, 7);
+        let text = std::fs::read(desk.root().join(".tensorlane/gateways.json")).unwrap();
+        serde_json::from_slice(&text).unwrap()
+    };
+    let token = ("TL_GATEWAY_TOKEN", "a-long-token");
+    let unasked = asked(&[], &[token]);
+    assert!(unasked["token"].is_null() && unasked["sql"].is_null(), "{unasked}");
+    let variables = [token, ("TL_SQL_WIRE_LISTEN", "127.0.0.1:1"), ("TL_METRICS_LISTEN", "127.0.0.1:2")];
+    let gateways = asked(&["--sql", "127.0.0.1:3", "--otlp", "http://127.0.0.1:4"], &variables);
+    let expected = [("sql", "127.0.0.1:3"), ("metrics", "127.0.0.1:2"), ("otlp", "http://127.0.0.1:4")];
+    for (name, value) in expected.into_iter().chain([("token", "a-long-token")]) {
+        assert_eq!(gateways[name], value, "{name}");
+    }
+    // An empty address is none, so the variable counts.
+    let variable = [token, ("TL_OTLP_ENDPOINT", "http://127.0.0.1:5")];
+    assert_eq!(asked(&["--otlp", ""], &variable)["otlp"], "http://127.0.0.1:5");
+    let none = asked(&["--otlp", ""], &[token]);
+    assert!(none["otlp"].is_null() && none["token"].is_null(), "{none}");
 }
 
 #[test]

@@ -10,7 +10,7 @@ import { render as grid } from '../../grid/view.js'
 import { record } from './record.js'
 import { sqlView } from '../sql/view.js'
 import { originOf, queryOf, textOf } from '../sql/tabs.js'
-import { db } from '../../host.js'
+import { LOCAL, db, sourceSnapshot } from '../../host.js'
 import { toast } from '../../shell/toast.js'
 import { describes, plainRow } from '../../lib/screen.js'
 
@@ -26,19 +26,27 @@ export function render(_tab, root) {
   mount(root, wrap)
   document.body.append(backdrop)
   const sqls = new Map()   // query tab number → its editor
-  let shown = null, dispose = null, screen = null, filter = '', followLive = false, following = null, liveCount = 0
+  let shown = null, dispose = null, screen = null, filter = '', followLive = false, following = null, followed = null, liveCount = 0
 
   function stopLive() {
     following?.abort()
     following = null
   }
+  /** One subscription for the shown table on the picked branch and revision. Another one waits until
+   *  that revision is loaded, since it starts there. A newer head of the same branch keeps it. */
   function syncLive() {
+    const next = followLive && shown && sourceSnapshot() ? JSON.stringify([shown, state.branch, state.commit]) : null
+    if (next === followed) return
     stopLive()
-    if (!followLive || !shown) return
+    followed = next
+    liveCount = 0
+    if (!next) return
     const table = shown, stop = new AbortController()
     following = stop
     const follow = async () => {
       for await (const delta of db().table(table).watch({ since: state.data?.commit, signal: stop.signal })) {
+        if (stop.signal.aborted) return
+        // The count of missed commits is not known: the grid reads the table again.
         liveCount += delta.rows_added + delta.rows_updated + delta.rows_deleted
         dispatchEvent(new CustomEvent('grid-delta', { detail: { table, delta } }))
         renderLead()
@@ -88,7 +96,7 @@ export function render(_tab, root) {
     mount(live, h('button.btn.outline', {
       'aria-pressed': String(followLive),
       title: 'Add newly committed rows to this table as they arrive',
-      onClick: () => { followLive = !followLive; liveCount = 0; syncLive(); renderLead() },
+      onClick: () => { followLive = !followLive; syncLive(); renderLead() },
     }, h('i.dot', { class: followLive ? 'running' : 'idle' }), followLive ? `Following${liveCount ? ` (+${liveCount})` : ''}` : 'Follow live'))
   }
   const exports = [{ label: 'Copy project schema (JSON)', title: 'The same as `tl schema --json`',
@@ -101,7 +109,6 @@ export function render(_tab, root) {
     shown = current
     screen = null
     filter = ''
-    liveCount = 0
     syncLive()
     renderLead()
     dispose = current ? grid({ ref: current, lead, live, exports, onFilter: text => { filter = text }, onScreen: s => { screen = s } }, gridHost)
@@ -140,6 +147,9 @@ export function render(_tab, root) {
   }))
   sc.listen(window, 'keydown', keys, true)
   sc.on(['data', 'table', 'sql', 'queries', 'seed'], renderMode)
+  // Whoever picks a run wants its rows, not those that came after it.
+  sc.on(['commit'], () => { if (state.commit && state.commit !== LOCAL) followLive = false })
+  sc.on(['data', 'branch', 'commit'], () => { syncLive(); renderLead() })
   sc.on(['sql'], () => { if (state.sql) requestAnimationFrame(() => sqls.get(state.sql)?.focus()) })
   sc.on(['sel', 'tab', 'sql'], renderPeek)
   sc.add(() => { stopLive(); dispose?.(); for (const q of sqls.values()) q.dispose(); backdrop.remove() })

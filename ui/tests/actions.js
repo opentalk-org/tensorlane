@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { actionBlocker } from '../actions.js'
+import { actionBlocker } from '../editor.js'
 
 const op = { kind: 'Compute', shape: 'Map1To1', tables: ['main.tlane:x'], keep: 'ops.py:f' }
 for (const shape of ['Once', 'Source', 'Map1To1', 'Expand1ToN', 'ManyToMany']) {

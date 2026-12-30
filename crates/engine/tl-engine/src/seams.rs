@@ -282,6 +282,10 @@ pub trait RunArchive: Send + Sync {
     async fn pack(&self, run: &GitRun) -> Result<Option<SourcePack>>;
     /// Compile the source of an earlier run again. `KEEP` needs it.
     async fn compile(&self, run: &GitRun) -> Result<Compilation>;
+    /// The lines of a diff between the sources of two runs, or `None` if this archive cannot compare them.
+    async fn diff(&self, _before: &GitRun, _after: &GitRun) -> Result<Option<Vec<String>>> {
+        Ok(None)
+    }
     /// Give up the source of a run that no commit of the store needs any more.
     async fn release(&self, run_id: &str) -> Result<()>;
 }

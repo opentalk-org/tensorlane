@@ -13,10 +13,10 @@ export function render({ id }, root) {
   const open = sc.latest(async ({ active }) => {
     close()
     mount(root, loading('Opening view…'))
-    const { branch, commit, local } = sourceSnapshot()
+    const { branch, commit, at } = sourceSnapshot()
     const what = page ? { shown: page, title } : { view: id.slice('view:'.length) }
     try {
-      const opened = await openDocument(root, { key: id, branch, commit, local, active, ...what })
+      const opened = await openDocument(root, { key: id, branch, commit, at, active, ...what })
       if (active()) dispose = opened; else opened?.()
     } catch (error) { if (active()) mount(root, failure(error, open)) }
   })

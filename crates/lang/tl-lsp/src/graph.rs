@@ -7,6 +7,8 @@ use tl_graph::{Arg, Compilation, ComputeShape, InvocationScope, OpKind, OpNode};
 mod loops;
 mod node;
 
+pub use loops::loop_names;
+
 /// Keep invalid snapshots out of the graph. Use the same UTF-16 range as the
 /// diagnostic provider, including when the error is in a different module.
 pub(super) fn unavailable(

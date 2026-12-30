@@ -1,5 +1,6 @@
 //! `/screen/`: the open tabs of the Workbench, for `tl ui tabs|state|show`. Everything here needs a token, or a
 //! visitor of this machine where those may enter without one.
+mod client;
 mod pages;
 mod state;
 
@@ -78,7 +79,7 @@ async fn answer(server: &Server, credential: Credential, request: Request<Incomi
             "report" => screen.report(parse(&body)?, &credential, &seen, host),
             "poll" => Ok(screen.poll(parse(&body)?, principal, &seen, POLL).await),
             "tabs" => Ok(screen.tabs(&credential, &shown)),
-            "ask" => Ok(screen.ask(parse(&body)?, principal, &shown).await),
+            "ask" => Ok(screen.ask(parse(&body)?, &credential, &shown).await),
             "page" => {
                 let html = String::from_utf8(body.into()).map_err(|_| invalid("expected UTF-8 HTML"))?;
                 Ok(json!({ "page": screen.keep(html, &credential, shown)? }))

@@ -3,6 +3,9 @@
 // in load.js), so a 40 GB video costs only the ranges actually shown.
 import { h, icon } from '../lib/h.js'
 import { stream } from './load.js'
+import { downloadButton } from './download.js'
+import { onGone } from './lifetime.js'
+import { pause as pauseSound } from './sound.js'
 import { bytes } from '../lib/format.js'
 
 const RATES = [0.5, 1, 1.5, 2]
@@ -47,6 +50,7 @@ async function capture(v) {
     const seeked = once(el, 'seeked')
     el.currentTime = Number.isFinite(el.duration) ? Math.min(1, el.duration * 0.1) : 0
     await seeked
+    if (!el.videoWidth) throw Error('This video has no picture')
     const w = Math.min(POSTER_WIDTH, el.videoWidth), hgt = Math.round(w * el.videoHeight / el.videoWidth)
     const canvas = h('canvas', { width: w, height: hgt })
     canvas.getContext('2d').drawImage(el, 0, 0, w, hgt)
@@ -58,7 +62,7 @@ function poster(v) {
   let p = posters.get(v.media)
   if (p) return p
   p = capture(v)
-  p.catch(() => posters.delete(v.media))
+  p.catch(() => { if (posters.get(v.media) === p) posters.delete(v.media) })
   posters.set(v.media, p)
   if (posters.size > 200) {
     const [k, old] = posters.entries().next().value
@@ -80,24 +84,6 @@ export function videoCell(v) {
     dims.textContent = `${p.width}×${p.height}`
   }, e => { thumb.classList.add('bad'); el.title = e.message; badge.textContent = 'error' })
   return el
-}
-
-// Players unload when the record card drops them (row step, close): there is
-// no dispose hook, so one observer checks the live players on DOM changes.
-const live = new Set()                      // {el, ctrl, seen}
-let watcher = null
-function track(entry) {
-  live.add(entry)
-  watcher ??= new MutationObserver(() => {
-    for (const p of live) {
-      if (p.el.isConnected) { p.seen = true; continue }
-      if (!p.seen) continue
-      p.ctrl.abort()
-      live.delete(p)
-    }
-    if (!live.size) { watcher.disconnect(); watcher = null }
-  })
-  watcher.observe(document.body, { childList: true, subtree: true })
 }
 
 /** Record card player: click or space plays, ←/→ step, drag the scrubber to seek. */
@@ -124,11 +110,12 @@ export function videoPlayer(v) {
   const full = button('Fullscreen (f)', () => fullscreen(), icon('fit'))
   const info = h('span.faint', `${v.mime}, ${bytes(v.length)}`)
   const el = h('div.vp', { tabIndex: 0, dataset: { video: v.media } },
-    stage, h('div.vp-bar', play, time, scrub, rate, mute, full), h('div.vp-meta', info))
+    stage, h('div.vp-bar', play, time, scrub, rate, mute, downloadButton(v, 'vp-btn', { tabIndex: -1 }), full), h('div.vp-meta', info))
 
   const toggle = () => video.paused || video.ended ? video.play().catch(fail) : video.pause()
   const seek = t => { if (Number.isFinite(video.duration)) video.currentTime = Math.min(video.duration, Math.max(0, t)) }
-  const fullscreen = () => document.fullscreenElement === el ? document.exitFullscreen() : el.requestFullscreen()
+  // The browser may refuse, e.g. in a frame without the permission.
+  const fullscreen = () => (document.fullscreenElement === el ? document.exitFullscreen() : el.requestFullscreen()).catch(() => {})
   function fail(e) {
     el.classList.add('failed')
     msg.textContent = e?.message || video.error?.message || 'Cannot play this video'
@@ -148,6 +135,7 @@ export function videoPlayer(v) {
   }
   for (const e of ['loadedmetadata', 'timeupdate', 'progress', 'play', 'pause', 'ended', 'seeking', 'volumechange', 'ratechange', 'durationchange'])
     video.addEventListener(e, paint)
+  video.addEventListener('play', pauseSound)   // one thing plays at a time
   video.addEventListener('waiting', () => el.classList.add('waiting'))
   video.addEventListener('playing', () => el.classList.remove('waiting'))
   video.addEventListener('canplay', () => el.classList.remove('waiting'))
@@ -158,7 +146,7 @@ export function videoPlayer(v) {
   // Scrubber: drag seeks continuously; hover shows the time under the pointer.
   const at = e => {
     const r = scrub.getBoundingClientRect()
-    return Math.min(1, Math.max(0, (e.clientX - r.left) / r.width))
+    return r.width ? Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)) : 0
   }
   scrub.addEventListener('pointermove', e => {
     const f = at(e)
@@ -166,21 +154,22 @@ export function videoPlayer(v) {
     hover.style.left = f * 100 + '%'
   })
   scrub.addEventListener('pointerdown', e => {
+    if (e.button !== 0) return
     e.preventDefault()
     el.focus()
     scrub.setPointerCapture(e.pointerId)
     el.classList.add('dragging')
     seek(at(e) * video.duration)
     scrub.onpointermove = m => seek(at(m) * video.duration)
-    scrub.onpointerup = () => { scrub.onpointermove = null; el.classList.remove('dragging') }
+    scrub.onpointerup = scrub.onpointercancel = () => { scrub.onpointermove = scrub.onpointerup = scrub.onpointercancel = null; el.classList.remove('dragging') }
   })
 
   // ↑/↓, j/k and Esc belong to the record card (captured on window); these do not clash.
   el.addEventListener('keydown', e => {
     const act = {
-      ' ': toggle, ArrowLeft: () => seek(video.currentTime - STEP), ArrowRight: () => seek(video.currentTime + STEP),
+      ' ': toggle, arrowleft: () => seek(video.currentTime - STEP), arrowright: () => seek(video.currentTime + STEP),
       m: () => { video.muted = !video.muted }, f: fullscreen,
-    }[e.key]
+    }[e.key.toLowerCase()]
     if (!act || e.ctrlKey || e.metaKey || e.altKey) return
     e.preventDefault()
     e.stopPropagation()
@@ -192,7 +181,7 @@ export function videoPlayer(v) {
     info.textContent = `${p.width}×${p.height}, ${v.mime}, ${bytes(v.length)}`
   }, () => {})                              // the player reports its own decode errors
   stream(video, v, ctrl.signal).catch(fail)
-  track({ el, ctrl, seen: false })
+  onGone(el, () => { video.pause(); ctrl.abort() })
   paint()
   return el
 }

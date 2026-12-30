@@ -11,24 +11,24 @@ use bytes::Bytes;
 use futures::stream::{self, BoxStream};
 use futures::{StreamExt, TryStreamExt};
 use tl_api::{CommitDelta, Query, Reply, SubscribeRequest};
-use tl_core::{Error, Result, Set, invalid, runtime};
-use tl_engine::Engine;
+use tl_core::{Error, Result, Set, runtime};
 use tl_run::{Caller, CommitId, Scope};
 use tokio::time::sleep;
 
 use super::Task;
 use super::observe::PAUSES;
+use crate::engine::ProjectEngine;
 use crate::http::{Answer, line};
 
 /// Versions that are read at once, first and at most. Most watchers are one version behind.
 const PAGE: (usize, usize) = (8, 1000);
-/// Versions that one watcher may be behind.
+/// Versions among which the one is searched that a watcher names.
 const BEHIND: usize = 100_000;
-/// Versions that one watcher holds. It looks again for those after them.
+/// Versions that one watcher may be behind. After more, it is told that it missed some, and reads the table again.
 const WINDOW: usize = 4096;
 
 struct Feed {
-    engine: Arc<dyn Engine>,
+    engine: Arc<dyn ProjectEngine>,
     /// Finds the branch, with the limits that the token has. A tag of the same name is no branch that it allows.
     names: Caller,
     /// Sees nothing but the table, so its history has just the versions that changed that. It names versions of
@@ -42,8 +42,8 @@ struct Feed {
     seen: Option<CommitId>,
     /// The last version that was said or skipped.
     last: Option<CommitId>,
-    /// Versions to say with those before them, the oldest first.
-    ready: VecDeque<(CommitId, Option<CommitId>)>,
+    /// Versions to say, the oldest first.
+    ready: VecDeque<Step>,
     pause: Duration,
 }
 
@@ -56,36 +56,46 @@ fn kept(rows: u64, added: u64, deleted: u64) -> u64 {
     rows.saturating_sub(added).saturating_sub(deleted)
 }
 
-/// Versions from the newest one back, of which only the oldest stay.
-#[derive(Default)]
-struct Window {
-    held: VecDeque<(CommitId, Option<CommitId>)>,
-    count: usize,
+/// A version to say.
+#[derive(Debug, PartialEq, Eq)]
+struct Step {
+    commit: CommitId,
+    /// The version to compare it with.
+    parent: Option<CommitId>,
+    /// Versions between these two are left out.
+    lagged: bool,
 }
 
-impl Window {
-    /// A page starts with the last version of the one before.
-    fn add(&mut self, commit: CommitId, parent: Option<CommitId>) {
-        if self.held.back().is_some_and(|(last, _)| *last == commit) {
-            return;
+/// Versions from the newest one back.
+#[derive(Default)]
+struct Backlog(Vec<(CommitId, Option<CommitId>)>);
+
+impl Backlog {
+    /// A page starts with the last version of the one before. Returns whether there are too many now.
+    fn add(&mut self, commit: CommitId, parent: Option<CommitId>) -> bool {
+        if self.0.last().is_none_or(|(last, _)| *last != commit) {
+            self.0.push((commit, parent));
         }
-        self.held.push_back((commit, parent));
-        self.count += 1;
-        if self.held.len() > WINDOW {
-            self.held.pop_front();
-        }
+        self.0.len() > WINDOW
     }
 
-    /// The oldest first.
-    fn ready(self) -> VecDeque<(CommitId, Option<CommitId>)> {
-        self.held.into_iter().rev().collect()
+    /// The oldest first, or one step to the newest from the one that was said last if there are too many.
+    fn steps(self, said: Option<&CommitId>) -> VecDeque<Step> {
+        if self.0.len() > WINDOW {
+            let newest = self.0.into_iter().next();
+            let step = |(commit, _)| Step { commit, parent: said.cloned(), lagged: true };
+            return newest.map(step).into_iter().collect();
+        }
+        self.0.into_iter().rev().map(|(commit, parent)| Step { commit, parent, lagged: false }).collect()
     }
 }
 
 impl Task {
-    pub(super) fn subscribe(&self, caller: &Caller, ask: SubscribeRequest) -> Answer {
-        let deltas = self.deltas(caller, ask);
-        Answer::Lines(deltas.map(|delta| line(&Reply::Delta(Box::new(delta?))).map(Bytes::from)).boxed())
+    /// The answer begins once the table is found, not with its first change.
+    pub(super) async fn subscribe(&self, caller: &Caller, ask: SubscribeRequest) -> Result<Answer> {
+        let deltas = self.open_deltas(caller, ask).await?;
+        let lines = deltas.map(|delta| line(&Reply::Delta(Box::new(delta?))).map(Bytes::from));
+        Ok(Answer::Live(lines.boxed()))
     }
 
     /// Each change after `since`, or else from the first one of the table on, and then those to come.
@@ -94,6 +104,14 @@ impl Task {
         caller: &Caller,
         ask: SubscribeRequest,
     ) -> BoxStream<'static, Result<CommitDelta>> {
+        stream::once(self.open_deltas(caller, ask)).try_flatten().boxed()
+    }
+
+    fn open_deltas(
+        &self,
+        caller: &Caller,
+        ask: SubscribeRequest,
+    ) -> impl Future<Output = Result<BoxStream<'static, Result<CommitDelta>>>> + Send + use<> {
         let SubscribeRequest { branch, table, since } = ask;
         let allowed = caller.scope.branch(&branch).and_then(|()| caller.scope.table(&table));
         // Versions have to be named here, which a token for some branches may not do. They come only from the
@@ -115,15 +133,13 @@ impl Task {
             ready: VecDeque::new(),
             pause: PAUSES.0,
         };
-        let opened = async move {
+        async move {
             allowed?;
             let feed = feed.open(since).await?;
             // Reads nothing more once its client has left, because nobody asks this stream then.
-            Ok::<_, Error>(stream::try_unfold(feed, |mut feed| async move {
-                Ok(Some((feed.next().await?, feed)))
-            }))
-        };
-        stream::once(opened).try_flatten().boxed()
+            let next = |mut feed: Feed| async move { Ok(Some((feed.next().await?, feed))) };
+            Ok(stream::try_unfold(feed, next).boxed())
+        }
     }
 }
 
@@ -181,9 +197,9 @@ impl Feed {
 
     async fn next(&mut self) -> Result<CommitDelta> {
         loop {
-            if let Some((commit, parent)) = self.ready.pop_front() {
-                let delta = self.delta(&commit, parent).await?;
-                self.last = Some(commit);
+            if let Some(step) = self.ready.pop_front() {
+                let delta = self.delta(&step).await?;
+                self.last = Some(step.commit);
                 return Ok(delta);
             }
             let head = self.head().await?;
@@ -201,32 +217,32 @@ impl Feed {
         }
     }
 
-    /// Find the versions after the last one up to `head`, or the oldest of them if there are many.
+    /// Find the versions after the last one up to `head`.
     async fn catch_up(&mut self, head: CommitId) -> Result<()> {
-        let mut found = Window::default();
+        let mut found = Backlog::default();
         let (mut from, mut limit) = (head, PAGE.0);
         loop {
-            let known = found.count;
+            let known = found.0.len();
             for entry in self.engine.log(&self.caller, &from, limit).await? {
                 if self.last.as_ref() == Some(&entry.commit) {
-                    self.ready = found.ready();
+                    self.ready = found.steps(self.last.as_ref());
                     return Ok(());
                 }
-                found.add(entry.commit, entry.parent);
+                if found.add(entry.commit, entry.parent) {
+                    self.ready = found.steps(self.last.as_ref());
+                    return Ok(());
+                }
             }
-            match found.held.back() {
-                Some((last, _)) if found.count > known => from.clone_from(last),
+            match found.0.last() {
+                Some((last, _)) if found.0.len() > known => from.clone_from(last),
                 _ => break,
-            }
-            if found.count > BEHIND {
-                return Err(invalid(format!("more than {BEHIND} changes, name a later version in since")));
             }
             limit = (limit * 4).min(PAGE.1);
         }
         if let Some(last) = &self.last {
             return Err(self.gone(last));
         }
-        self.ready = found.ready();
+        self.ready = found.steps(None);
         Ok(())
     }
 
@@ -288,16 +304,16 @@ impl Feed {
         Ok([added, all(differ).await?.saturating_sub(added), deleted])
     }
 
-    async fn delta(&self, commit: &CommitId, parent: Option<CommitId>) -> Result<CommitDelta> {
+    async fn delta(&self, Step { commit, parent, lagged }: &Step) -> Result<CommitDelta> {
         let [rows_added, rows_updated, rows_deleted] = self.counts(commit, parent.as_deref()).await?;
         Ok(CommitDelta {
             commit_id: commit.clone(),
-            parent_commit_id: parent,
+            parent_commit_id: parent.clone(),
             table: self.table.clone(),
             rows_added,
             rows_updated,
             rows_deleted,
-            lagged: false,
+            lagged: *lagged,
         })
     }
 }
@@ -306,23 +322,28 @@ impl Feed {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_watcher_far_behind_holds_only_the_next_versions() {
-        let mut window = Window::default();
-        for version in (0..3 * WINDOW).rev() {
+    fn backlog(versions: usize) -> Backlog {
+        let mut backlog = Backlog::default();
+        for version in (0..versions).rev() {
             let commit = CommitId::from(version.to_string());
-            window.add(commit.clone(), version.checked_sub(1).map(|parent| parent.to_string()));
+            backlog.add(commit.clone(), version.checked_sub(1).map(|parent| parent.to_string()));
             // The first of the next page.
-            window.add(commit, None);
+            backlog.add(commit, None);
         }
-        assert_eq!(window.count, 3 * WINDOW);
-        let ready = window.ready();
-        assert_eq!(ready.len(), WINDOW);
-        assert_eq!(
-            (ready[0].0.to_string(), ready[WINDOW - 1].0.to_string()),
-            ("0".into(), (WINDOW - 1).to_string())
-        );
-        assert_eq!(ready[1].1.as_deref(), Some("0"));
+        backlog
+    }
+
+    #[test]
+    fn a_watcher_hears_every_version_or_that_it_missed_some() {
+        let steps = backlog(WINDOW).steps(None);
+        assert_eq!(steps.len(), WINDOW);
+        assert_eq!((&*steps[0].commit, &*steps[WINDOW - 1].commit), ("0", &*(WINDOW - 1).to_string()));
+        assert_eq!(steps[1].parent.as_deref(), Some("0"));
+        assert!(steps.iter().all(|step| !step.lagged));
+
+        let said = CommitId::from("said");
+        let (commit, parent) = (WINDOW.to_string(), Some(said.clone()));
+        assert_eq!(backlog(WINDOW + 1).steps(Some(&said)), [Step { commit, parent, lagged: true }]);
     }
 
     #[test]

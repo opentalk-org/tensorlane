@@ -6,11 +6,11 @@ use serde_json::{Value, json};
 use tl_api::{EditorRequest, Json, Revision, Source};
 use tl_core::{Error, Map, Result, invalid, repo_path, runtime};
 use tl_engine::{Engine, source_pins};
-use tl_graph::Schema;
+use tl_graph::{Compilation, Schema};
 use tl_lang::Frontend;
 use tl_lsp::{Editor, TEXT_LIMIT};
 use tl_repo::{Dependency, GitRepository, GitVfs};
-use tl_run::{Caller, Preview};
+use tl_run::{Caller, CommitId, Preview};
 use tl_source::Vfs;
 
 use super::HostOperations;
@@ -34,13 +34,23 @@ pub(super) enum Code {
     Frozen(Preview, Map<String, Preview>),
 }
 
+/// Code with the version of the data that it was named by, if there is one.
+pub(super) type Found = (Code, Option<CommitId>);
+
 /// The code of a version, or of the last one before it that has any.
-async fn recorded(project: &Project, caller: &Caller, reference: &str) -> Result<Option<Code>> {
-    let versions = Engine::log(&project.engine, caller, reference, VERSIONS).await?.into_iter();
-    Ok(versions.map(|version| version.git_sha).find(|sha| !sha.is_empty()).map(Code::Recorded))
+async fn recorded(project: &Project, caller: &Caller, reference: &str) -> Result<Option<Found>> {
+    let versions = Engine::log(&project.engine, caller, reference, VERSIONS).await?;
+    let named = versions.first().map(|version| version.commit.clone());
+    let sha = versions.into_iter().map(|version| version.git_sha).find(|sha| !sha.is_empty());
+    Ok(sha.map(|sha| (Code::Recorded(sha), named)))
 }
 
-pub(super) async fn find(host: &HostOperations, caller: &Caller, branch: &str, at: Revision) -> Result<Code> {
+pub(super) async fn find(
+    host: &HostOperations,
+    caller: &Caller,
+    branch: &str,
+    at: Revision,
+) -> Result<Found> {
     caller.scope.branch(branch)?;
     let project = &*host.project;
     match at {
@@ -49,25 +59,28 @@ pub(super) async fn find(host: &HostOperations, caller: &Caller, branch: &str, a
         Revision::Proposed(..) if host.fixed().await? => {
             Err(invalid("a hosted project has no local changes, name one of its versions"))
         }
-        Revision::Proposed(source, overrides) => Ok(Code::Frozen(source, overrides)),
+        Revision::Proposed(source, overrides) => Ok((Code::Frozen(source, overrides), None)),
         Revision::Commit(id) => recorded(project, caller, &id)
             .await?
             .ok_or_else(|| Error::NotFound(format!("version {id} has no source of its own"))),
         Revision::Head => match recorded(project, caller, branch).await {
-            Ok(Some(code)) => Ok(code),
-            Ok(None) => checkout(host, branch).await,
+            Ok(Some(found)) => Ok(found),
+            Ok(None) => Ok((checkout(host, caller, branch).await?, None)),
             // A name that is wrong must not pass for a project that never ran.
             Err(Error::NotFound(_)) if Engine::branches(&project.engine, caller).await?.is_empty() => {
-                checkout(host, branch).await
+                Ok((checkout(host, caller, branch).await?, None))
             }
             Err(error) => Err(error),
         },
-        Revision::Checkout => checkout(host, branch).await,
+        Revision::Checkout => Ok((checkout(host, caller, branch).await?, None)),
     }
 }
 
-/// The checkout, or the newest code that somebody committed to a hosted project.
-async fn checkout(host: &HostOperations, branch: &str) -> Result<Code> {
+/// The checkout, or the newest code that somebody committed to a hosted project. Both may be of any branch.
+async fn checkout(host: &HostOperations, caller: &Caller, branch: &str) -> Result<Code> {
+    if caller.scope.branches.is_some() {
+        return Err(Error::NotFound(format!("branch {branch} has no code yet that this token may read")));
+    }
     if !host.fixed().await? {
         return Ok(Code::Checkout);
     }
@@ -127,13 +140,38 @@ pub(super) async fn answer(
     if requests.len() > REQUESTS {
         return Err(invalid(format!("up to {REQUESTS} editor requests at once")));
     }
-    let (code, root) = (find(host, caller, branch, at).await?, host.project.root.clone());
+    answer_from(host, find(host, caller, branch, at).await?.0, requests).await
+}
+
+/// The same for code that was found already.
+pub(super) async fn answer_from(
+    host: &HostOperations,
+    code: Code,
+    requests: Vec<EditorRequest>,
+) -> Result<Vec<Json>> {
+    let root = host.project.root.clone();
     blocking(move || {
         let view = code.view(&repository(&root)?)?;
         let mut batch = Batch::new(&view);
         let answers =
             requests.iter().map(|request| serde_json::from_value(batch.answer(request)).map_err(runtime));
         answers.collect()
+    })
+    .await
+}
+
+/// Compile code within the limits of a batch, and ask about it while its files can be read.
+pub(super) async fn compiled<T: Send + 'static>(
+    host: &HostOperations,
+    code: Code,
+    ask: impl FnOnce(&Compilation, &dyn Vfs) -> T + Send + 'static,
+) -> Result<T> {
+    let root = host.project.root.clone();
+    blocking(move || {
+        let view = code.view(&repository(&root)?)?;
+        let mut batch = Batch::new(&view);
+        batch.measure()?;
+        Ok(ask(&batch.frontend.compile(&view)?, &view))
     })
     .await
 }

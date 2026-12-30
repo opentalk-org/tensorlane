@@ -2,7 +2,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use tl_core::{Error, Result, invalid, runtime};
@@ -20,7 +20,8 @@ use crate::exec::{Blobs, Host, Limits, StageRun, UnitReport, plan};
 use crate::fusion::{FusedStage, MAX_BYTES, MAX_ROWS, MicroBatch, link};
 use crate::gate::{Gate, Place};
 use crate::lease::{Lease, Reserved};
-use crate::metrics::{MetricCollector, WorkerMetrics};
+use crate::metrics::{MetricCollector, WorkerMetrics, micros};
+use crate::process::Sampler;
 use crate::queue::{Admitted, Planned};
 use crate::runs::{ActiveUnit, OwnerPulse, Runs, Stop};
 use crate::stage::StageResolver;
@@ -33,6 +34,8 @@ struct Running {
     active: Option<ActiveUnit>,
     tasks: JoinSet<Result<(usize, UnitReport)>>,
     reserved: Option<(Arc<Reserved>, oneshot::Receiver<()>)>,
+    /// When somebody asked for the chain.
+    queued: Instant,
 }
 
 /// Who tells this worker that owners are alive, and the task that listens.
@@ -80,6 +83,7 @@ impl LocalWorker {
             mesh: None,
             scratch: scratch.into(),
             metrics: MetricCollector::default(),
+            gpu: Sampler::default(),
             limits: Limits::default(),
         };
         let (host, runs, watch) = (Arc::new(host), Runs::default(), Mutex::default());
@@ -200,8 +204,13 @@ impl LocalWorker {
         let active = self.runs.enter(&run_id);
         let metrics: Vec<_> = units.iter().map(|_| self.host.metrics.start_unit()).collect();
         let mut stop = active.stop.clone();
-        let mut running =
-            Running { _place: None, active: Some(active), tasks: JoinSet::new(), reserved: None };
+        let mut running = Running {
+            _place: None,
+            active: Some(active),
+            tasks: JoinSet::new(),
+            reserved: None,
+            queued: Instant::now(),
+        };
         let reports = tokio::select! {
             biased;
             () = stop.wait() => Err(Stop::error()),
@@ -265,22 +274,23 @@ impl LocalWorker {
             None => None,
         };
 
-        let count = planned.len();
+        let (count, waited_us) = (planned.len(), micros(running.queued));
         let mut upstream = None;
         for (index, (Planned { unit, spec, budget }, warm)) in planned.into_iter().zip(warm).enumerate() {
             let input = upstream.take();
-            let blobs = Blobs::of_stage(&self.host, &unit, &spec, input.as_ref(), &budget)?;
+            let host = self.host.for_unit();
+            let blobs = Blobs::of_stage(&host, &unit, &spec, input.as_ref(), &budget)?;
             let mut next = None;
             if index + 1 < count {
                 let (port, schema) = spec.operation.outputs.first_key_value().ok_or(Error::PlanStale)?;
                 let port = (!port.is_empty()).then(|| port.clone());
                 let target = TargetPort { node: spec.operation.id.clone(), port };
-                let metrics = self.host.metrics.clone();
+                let metrics = host.metrics.clone();
                 let (link, end) = link(target, schema.clone(), blobs.clone(), limit, metrics)?;
                 (next, upstream) = (Some(link), Some(end));
             }
             let stage = StageRun {
-                host: self.host.clone(),
+                host,
                 unit,
                 spec,
                 budget,
@@ -290,6 +300,8 @@ impl LocalWorker {
                 next,
                 prefetched: prefetched.take(),
                 stop: stop.clone(),
+                waited_us,
+                started: Instant::now(),
             };
             running.tasks.spawn(Tally::carry(async move { Ok((index, stage.run(warm).await?)) }));
         }

@@ -10,7 +10,10 @@ use futures::future::BoxFuture;
 use reqwest::Client;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 pub struct Server {
     http: Client,
@@ -45,6 +48,26 @@ fn with(address: &str, tokens: Vec<Option<String>>, ca: Option<&[u8]>) -> Result
     Ok(server)
 }
 
+/// Whether `one` says what `known`, of another token, could not: its upstream (`to`), or an answer where that one failed.
+fn better(one: &Value, known: &Value) -> bool {
+    let says = |value: &Value, field: &str| value.get(field).is_some_and(|said| !said.is_null());
+    !says(known, "to") && says(one, "to") || says(known, "error") && !says(one, "error")
+}
+
+/// The list `field` of several answers as one, each entry once. The first stays unless a later one is better.
+fn union(answers: &mut [Value], field: &str, key: impl Fn(&Value) -> String) -> Vec<Value> {
+    let (mut found, mut places) = (Vec::<Value>::new(), HashMap::new());
+    for one in answers.iter_mut().filter_map(|answer| answer[field].as_array_mut()).flat_map(std::mem::take) {
+        let place = *places.entry(key(&one)).or_insert(found.len());
+        match found.get_mut(place) {
+            None => found.push(one),
+            Some(known) if better(&one, known) => *known = one,
+            Some(_) => {}
+        }
+    }
+    found
+}
+
 impl Server {
     fn wire(&self, project: &str, token: Option<String>) -> Wire {
         let (http, url, project) = (self.http.clone(), self.address.clone(), project.to_owned());
@@ -56,6 +79,14 @@ impl Server {
     }
     async fn ask<T: DeserializeOwned>(&self, wire: &Wire, route: &str, body: Value) -> Result<T> {
         wire.send(route, body.to_string(), READ).await?.whole().await
+    }
+    /// What each token is told, in their order.
+    async fn each(&self, route: &str, body: Value) -> Result<Vec<Value>> {
+        let mut all = Vec::with_capacity(self.wires.len());
+        for wire in &self.wires {
+            all.push(self.ask(wire, route, body.clone()).await?);
+        }
+        Ok(all)
     }
     /// Await it, after `.fingerprints()` to compare checkouts too.
     pub fn projects(&self) -> Projects<'_> {
@@ -81,14 +112,54 @@ impl Server {
     }
     /// Tables, columns and operations by name. `pending` projects are not indexed yet: ask again.
     pub async fn search(&self, query: &str) -> Result<Value> {
-        self.ask(&self.wires[0], "search", json!({ "query": query })).await
+        let mut all = self.each("search", json!({ "query": query })).await?;
+        if all.len() == 1 {
+            return Ok(all.remove(0));
+        }
+        // An answer only counts its projects. Their names tell which of them several tokens see.
+        let listed = self.projects().await?;
+        let projects = listed.iter().filter_map(|one| one["name"].as_str()).collect::<HashSet<_>>().len();
+        // An answer lists only its best results. Those left out are counted once where no project is
+        // shared, and else at least.
+        let apart = projects == listed.len();
+        let total = |count: &str| {
+            let counts = all.iter().filter_map(|one| one[count].as_u64());
+            if apart { counts.sum::<u64>() } else { counts.max().unwrap_or_default() }
+        };
+        let (matches, pending) = (total("matches"), total("pending"));
+        let results = union(&mut all, "results", Value::to_string);
+        let matches = matches.max(results.len() as u64);
+        let failed = union(&mut all, "failed", |one| one["project"].to_string());
+        Ok(
+            json!({ "results": results, "failed": failed, "matches": matches, "projects": projects, "pending": pending }),
+        )
     }
     pub async fn dependencies(&self) -> Result<Value> {
-        self.ask(&self.wires[0], "dependencies", json!({})).await
+        let mut all = self.each("dependencies", json!({})).await?;
+        let projects = union(&mut all, "projects", |one| one["name"].to_string());
+        let edges = union(&mut all, "edges", |one| json!([one["from"], one["alias"]]).to_string());
+        Ok(json!({ "projects": projects, "edges": edges }))
     }
     /// What the checkout of `project` would recompute in the projects that use it.
     pub async fn impact(&self, project: &str) -> Result<Value> {
-        self.ask(&self.wires[0], "impact", json!({ "project": project })).await
+        let (mut known, mut refused) = (Vec::new(), None);
+        for wire in &self.wires {
+            match self.ask::<Value>(wire, "impact", json!({ "project": project })).await {
+                Ok(answer) => known.push(answer),
+                // This token does not open the project.
+                Err(error) if matches!(error.kind, Kind::PermissionDenied | Kind::NotFound) => {
+                    refused.get_or_insert(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if known.is_empty() {
+            return Err(refused.unwrap_or_else(|| missing("a token")));
+        }
+        let projects = union(&mut known, "projects", |one| one["project"].to_string());
+        let mut answer = known.remove(0);
+        answer["projects"] = projects.into();
+        Ok(answer)
     }
 
     pub fn screen(&self) -> Screen<'_> {
@@ -111,9 +182,7 @@ impl<'a> Projects<'a> {
     }
     async fn ask(self) -> Result<Vec<Value>> {
         let mut all = Vec::new();
-        for wire in &self.server.wires {
-            let ask = json!({ "fingerprints": self.fingerprints });
-            let mut answer: Value = self.server.ask(wire, "", ask).await?;
+        for mut answer in self.server.each("", json!({ "fingerprints": self.fingerprints })).await? {
             all.extend(serde_json::from_value::<Vec<Value>>(answer["projects"].take())?);
         }
         Ok(all)

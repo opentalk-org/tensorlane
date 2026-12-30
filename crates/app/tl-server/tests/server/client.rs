@@ -80,7 +80,10 @@ async fn tour(host: Host) {
     let log = db.log(None, 10).await.unwrap();
     assert_eq!((log[0].commit.clone(), log[0].run_message.as_str()), (commit.clone(), "two rows"));
     assert_eq!(log.last().unwrap().commit, before);
-    assert_eq!(db.diff(&before, &commit).await.unwrap().len(), 3);
+    let changes = db.diff(&before, &commit).await.unwrap();
+    let outputs = changes.iter().filter(|change| matches!(change, Change::Output { .. })).count();
+    assert_eq!(outputs, 3, "{changes:?}");
+    assert!(changes.iter().any(|change| matches!(change, Change::Metrics { .. })), "{changes:?}");
     db.tag("good", &run).await.unwrap();
     assert_eq!(db.tags(None).await.unwrap().entries[0].commit, commit);
     assert_eq!(db.sql(A).at("good").all::<Row>().await.unwrap(), rows(&[2, 4]));

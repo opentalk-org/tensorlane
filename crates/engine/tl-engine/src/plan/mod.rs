@@ -1,19 +1,23 @@
 //! Planning: one read of the branch, one probe, and the pure planner in between.
+mod costs;
 mod head;
 mod probe;
 mod seed;
 mod summary;
 mod targets;
 
+use tl_api::Permission;
 use tl_core::{Error, Hash, Map, Result, Set};
 use tl_graph::{Compilation, NodeId, SourceMap};
 use tl_plan::{Plan, PlanRequest, Pricing, RetrySpec, derive_keys, finalize_plan};
+use tl_run::{Caller, StoreId};
 use tl_types::{AutoDropRecord, NodeState, TargetKey, Unkept};
 
 use crate::PlanOutcome;
-use crate::access::Access;
+use crate::access::{self, Access};
 use crate::engine::LocalEngine;
 
+pub(crate) use costs::{Costs, Recorded};
 pub(crate) use head::{
     Head, REMOTE, Resolved, attach, is_commit_id, key, origin_of, port, self_contained, writable,
 };
@@ -36,6 +40,8 @@ pub(crate) struct Order<'a> {
     pub cache: Option<&'a str>,
     pub expected: Option<&'a Hash>,
     pub retry: Option<&'a Retry>,
+    /// Whether somebody reads what the plan expects to cost. A run only does if that decides what it keeps.
+    pub estimate: bool,
 }
 
 /// What a failed run left for its retry.
@@ -62,10 +68,21 @@ pub(crate) struct Prepared {
     pub names: SourceMap,
     pub paths: Vec<String>,
     pub given: Given,
+    /// Prices, and what earlier runs measured.
+    pub pricing: Pricing,
+    pub store: StoreId,
 }
 
 impl LocalEngine {
     pub(crate) async fn prepare(&self, order: Order<'_>) -> Result<Prepared> {
+        // The caller names nodes of the source. Binding a version gives those that read it another ID.
+        let targets::Targets { paths, keys } =
+            targets::select(&order.compilation.names, order.targets, order.access.limit());
+        // A limited caller plans only its own tables, and learns nothing before that is clear. A whole file is more.
+        order.access.selects(&paths)?;
+        if !keys.is_empty() {
+            order.access.unnamed()?;
+        }
         let head = self.seeded(order.branch, order.from, order.replaces).await?;
         let base = head.base();
         let snapshot = head.snapshot(&base);
@@ -73,12 +90,6 @@ impl LocalEngine {
             (true, Some(_)) => Some(self.earlier(&head).await?),
             _ => None,
         };
-        // The caller names nodes of the source. Binding a version gives those that read it another ID.
-        let targets::Targets { paths, keys } =
-            targets::select(&order.compilation.names, order.targets, order.access.limit());
-        if !keys.is_empty() {
-            order.access.unnamed()?;
-        }
         let bind = |compilation: Compilation, cache: Option<&str>| -> Result<PlanRequest> {
             let mut request = if paths.is_empty() && cache.is_none() {
                 PlanRequest {
@@ -104,21 +115,68 @@ impl LocalEngine {
         }
         let (graph, mut names) = (compilation.graph.clone(), compilation.names.clone());
         let mut request = bind(compilation, order.cache)?;
-        request.expected_plan_hash = order.expected.cloned();
         request.retry = order.retry.map(|retry| retry.spec.clone());
+        let mut pricing = self.services().pricing.clone();
+        let decides = pricing.store_pricing.is_some() || !pricing.policies.is_empty();
+        let drafts = order.retry.is_none() && (order.estimate || decides);
+        // Costs may still change what a draft keeps, so only the plan itself is held to what the caller expects.
+        request.expected_plan_hash = order.expected.filter(|_| !drafts).cloned();
         let (keys, spec) = derive_keys(&request, &snapshot)?;
         keys.resolve_names(&graph, &mut names)?;
         let none = Map::new();
         let accepted = order.retry.map_or(&none, |retry| &retry.accepted);
         let (probe, given) = self.probe(&keys, &spec, &head, accepted).await?;
         head.same_sources(&given)?;
-        let retry_drops = order
+        pricing.retry_drops = order
             .retry
             .map(|retry| retry.drops.iter().map(|drop| (drop.node.clone(), drop.op_hash.clone())).collect());
-        let pricing = Pricing { retry_drops, ..self.services().pricing.clone() };
-        let plan = finalize_plan(keys, &probe, &Map::new(), &pricing)?;
+        let mut plan = finalize_plan(keys, &probe, &given.snapshots, &pricing)?;
+        if drafts {
+            // Which operations run decides whose measurements are read, and those which results are worth keeping.
+            let costs = self.costs(&head, &plan, &pricing).await?;
+            if !costs.is_empty() {
+                pricing.history.extend(costs);
+                request.expected_plan_hash = order.expected.cloned();
+                let keys = derive_keys(&request, &snapshot)?.0;
+                plan = finalize_plan(keys, &probe, &given.snapshots, &pricing)?;
+            } else if order.expected.is_some_and(|expected| expected != plan.plan_hash()) {
+                return Err(Error::PlanStale);
+            }
+        }
         plan.check_selections()?;
-        Ok(Prepared { head, plan, names, paths, given })
+        Ok(Prepared { head, plan, names, paths, given, pricing, store: self.config().store_id.clone() })
+    }
+
+    /// The plan of a run that starts from the version `from_ref` instead of the head of its branch.
+    pub async fn plan_with_from(
+        &self,
+        caller: &Caller,
+        compilation: &Compilation,
+        branch: &str,
+        targets: &[TargetKey],
+        cache: Option<&str>,
+        from_ref: Option<&str>,
+    ) -> Result<PlanOutcome> {
+        let access = access::enter(&self.config().store_id, caller, Permission::Read)?;
+        access.branch(branch)?;
+        let from = match from_ref {
+            Some(reference) => Some(self.resolve_for(&access, reference).await?.id),
+            None => None,
+        };
+        let order = Order {
+            access: &access,
+            compilation,
+            branch,
+            targets,
+            cache,
+            from: from.as_deref(),
+            replaces: false,
+            expected: None,
+            retry: None,
+            estimate: true,
+        };
+        let prepared = self.prepare(order).await?;
+        prepared.outcome(branch)
     }
 
     /// The compilation that produced a branch.

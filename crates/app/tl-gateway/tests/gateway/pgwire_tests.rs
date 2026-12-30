@@ -38,7 +38,7 @@ async fn select_types_probes_and_ssl_decline() {
     let types =
         [("ok", 16), ("id", 20), ("score", 701), ("branch", 25), ("note", 25), ("raw", 17), ("ts", 1114)];
     assert_eq!(columns(&frames[0]), types.map(|(name, oid)| (name.to_owned(), oid)));
-    let first = ["true", "42", "1.5", "exp/v2", "hello", "\\xdeadbeef", "1970-01-01T00:00:00"];
+    let first = ["t", "42", "1.5", "exp/v2", "hello", "\\xdeadbeef", "1970-01-01 00:00:00"];
     assert_eq!(row(&frames[1]), first.map(|cell| Some(cell.to_owned())));
     let second = row(&frames[2]);
     assert_eq!((&second[4], second[5].as_deref()), (&None, Some("\\x00ff")));
@@ -111,11 +111,11 @@ async fn text_that_is_larger_than_its_budget_fails_after_whole_rows() {
     let backend = Scripted::with([("owner", GatewaySession { quotas, ..session() })]);
     let server = backend.serve().await;
     let mut client = Client::sign_in(server.local_addr(), "demo", "owner").await;
-    // 8 MB of text from 150 KB of Arrow.
+    // 5 MB of text from 150 KB of Arrow.
     let frames = client.query("SELECT * FROM wide_table").await;
     let [description, rows @ .., failure, ready] = &frames[..] else { panic!("{}", frames.len()) };
     assert_eq!((columns(description).len(), sqlstate(failure).as_str(), ready.0), (100, "54000", b'Z'));
-    assert!(rows.iter().all(|frame| row(frame) == vec![Some("true".to_owned()); 100]));
+    assert!(rows.iter().all(|frame| row(frame) == vec![Some("t".to_owned()); 100]));
     let sent: usize = rows.iter().map(|(_, body)| body.len() + 5).sum();
     assert!(!rows.is_empty() && sent as u64 <= limit, "{sent}");
     assert_eq!(client.query("SELECT 1").await[0].0, b'T');

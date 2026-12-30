@@ -163,8 +163,8 @@ the checkout for every request. Set `graphCommand` in the same object to enable 
 lenses that invoke `tensorlane.graph` with the table key, node ID and temporary-output flag.
 
 [protocol.py](tests/protocol.py) is a standalone stdio client. For JavaScript hosts,
-[editor.js](../ui/editor.js) shares the authenticated Workbench client. Call
-`workbench(origin, token, project)`, then `refresh(branch)`. Use `live()` and `verified`
+[editor.js](../ui/editor.js) is an authenticated client over the [SDK](../sdks/js/README.md). Call
+`workbench(origin, token, project)`, without `project` where only one is served, then `refresh(branch)`. Use `live()` and `verified`
 before displaying status, `preview(target, text, signal)` for opt-in rows and `cancel()`
 on invalidation. Discard replies when the document, connection or selection changes.
 Keep credentials in the trusted host. A webview reaches the owner only through

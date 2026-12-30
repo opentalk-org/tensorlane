@@ -233,6 +233,11 @@ pub enum Operation {
     BlobPut(BlobPutRequest),
     /// Issue a blind, short-lived HTTP Range media ticket for an authorized blob descriptor.
     BlobSign(BlobSignRequest),
+    /// A link to a file of this version, which no branch has to have any more.
+    BlobSignAt {
+        request: BlobSignRequest,
+        commit: CommitId,
+    },
     /// Event-driven debounced continuous incremental runner.
     RunContinuous(Box<ContinuousRun<Source>>),
     /// Read runtime, service, and recent loop telemetry snapshots.
@@ -367,7 +372,7 @@ pub enum Reply {
 mod telemetry;
 pub use telemetry::{NodeCapacity, OpProgress, OpState, Progress, Recovery};
 mod maintenance;
-pub use maintenance::{Change, Consumer, Gc, Maintenance, Removal, RemovalPreview};
+pub use maintenance::{Change, CollectionMode, Consumer, Gc, Maintenance, Removal, RemovalPreview};
 mod failures;
 mod inspection;
 pub use failures::{About, Failure, FailureEntry, FailurePage, Fault};

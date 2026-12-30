@@ -3,8 +3,21 @@ export const reasons = {
   OpCodeChanged: 'Operation code changed', ArgsOrSqlChanged: 'Arguments or SQL changed',
   UpstreamChanged: 'Upstream changed', NewInputChunks: 'New input chunks',
   RefreshSlice: 'Refresh requested', PriorFailures: 'Previous failures',
-  NonDeterministicActor: 'Nondeterministic actor', Evicted: 'Stored data evicted'
+  NonDeterministicActor: 'Nondeterministic actor', VolatileSql: 'Volatile SQL', RuntimeSecret: 'Reads a runtime secret',
+  Evicted: 'Stored data evicted'
 }
+// `tl plan` says states in lowercase and reasons in words. Every view compares these names.
+const STATES = { cached: 'Cached', completed: 'Cached', new: 'New', partial: 'Partial', stale: 'Stale' }
+const CAUSES = {
+  'code changed': 'OpCodeChanged', 'arguments or sql changed': 'ArgsOrSqlChanged', 'upstream changed': 'UpstreamChanged',
+  'new input': 'NewInputChunks', refresh: 'RefreshSlice', 'earlier failures': 'PriorFailures',
+  'nondeterministic actor': 'NonDeterministicActor', 'volatile sql': 'VolatileSql', evicted: 'Evicted', secret: 'RuntimeSecret'
+}
+/** A planner decision with the names above; one that is not known stays as it was said. */
+export const decided = node => ({ ...node, state: STATES[node.state?.toLowerCase()] ?? node.state,
+  reasons: (node.reasons || []).map(text => CAUSES[text.toLowerCase()] ?? text) })
+/** A plan whose decisions all have those names. */
+export const decidedPlan = plan => ({ ...plan, nodes: (plan.nodes || []).map(decided) })
 export function reason(node,localOnly=false) {
   const text=[...new Set(node?.reasons)].filter(k=>!localOnly || k!=='UpstreamChanged').map(k=>reasons[k]||k)
   if(node?.failure) text.unshift('Run '+node.failure.slice(0,10)+' failed')

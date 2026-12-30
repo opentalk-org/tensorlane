@@ -25,6 +25,7 @@ const SIGN: &[u8] = b" ";
 /// The token of one connected app.
 struct Held {
     server: Arc<Server>,
+    project: String,
     access: Access,
     lease: Lease,
     renewed: Instant,
@@ -37,9 +38,14 @@ impl Held {
             return Ok(());
         }
         let asked = Instant::now();
-        match self.server.registry.renew(&self.lease, &self.access, now_s() + LEASE_S).await {
+        let renewed = async {
+            // A removal lets nobody write to the store, also not this.
+            let _admitted = self.server.enter(&self.project)?;
+            self.server.registry.renew(&self.lease, &self.access, now_s() + LEASE_S).await
+        };
+        match renewed.await {
             Ok(()) => self.renewed = asked,
-            Err(error @ Error::PermissionDenied(_)) => return Err(error),
+            Err(error @ (Error::PermissionDenied(_) | Error::NotFound(_))) => return Err(error),
             Err(error) if self.renewed.elapsed().as_secs() >= LEASE_S => return Err(error),
             Err(_later) => {}
         }
@@ -48,11 +54,14 @@ impl Held {
 }
 
 impl Drop for Held {
-    /// The app is gone. If this fails, the lease runs out.
+    /// The app is gone. If this fails, the lease runs out, and a removal takes it along with the rest.
     fn drop(&mut self) {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        // Taken here, so that a removal that begins now waits for this.
+        let Ok(admitted) = self.server.enter(&self.project) else { return };
         let (server, lease) = (self.server.clone(), self.lease.clone());
         runtime.spawn(async move {
+            let _admitted = admitted;
             let _expires = server.registry.release(&lease).await;
         });
     }
@@ -68,8 +77,8 @@ pub(crate) async fn attach(task: Task, request: AppRequest) -> Result<Answer> {
     let (name, secret, renewed) = (format!("app:{}", request.name), request.token.as_deref(), Instant::now());
     let store = &task.entry.project.store;
     let lease = server.registry.lease(store, &name, &access, secret, now_s() + LEASE_S).await?;
-    let held = Held { server, access, lease, renewed };
     let project = task.entry.project.name.clone();
+    let held = Held { server, project: project.clone(), access, lease, renewed };
     let token = held.lease.secret.clone();
     let first: Bytes = line(&Reply::App(Box::new(AppAccess { url: task.address, project, token })))?.into();
     let rest = stream::unfold(held, |mut held| async move {

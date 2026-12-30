@@ -19,7 +19,7 @@ pub use cbor::{decode_cbor, decode_cbor_compact, encode_cbor, encode_cbor_compac
 pub use exec::{
     ActorCheckpoint, Completion, FailedRunRecord, GcMode, GcReport, InboxEntry, Journal, LogLine,
     LoopCheckpoint, PackReceipt, ParentOffset, PeerId, PeerInfo, PortCompletion, PortOutput, PortRoutes,
-    RouteRun, RunRecord, RunStatus, ShareSpec, StageId, UnitDetails, UnitKey, WorkUnit,
+    RouteRun, RunRecord, RunStatus, ShareSpec, StageId, UnitDetails, UnitKey, UnitUsage, WorkUnit,
 };
 pub use handle::TableHandle;
 pub use meta::{CommitMeta, Emitted, Gaps, NodeResult, NodeState, Read, RowOrigin, RowSource, Unkept};

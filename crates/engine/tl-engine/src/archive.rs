@@ -15,6 +15,9 @@ use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use crate::engine::compile;
 use crate::seams::{RunArchive, SourcePack};
 
+/// Lines of one diff that stay in memory.
+const DIFF_LINES: usize = 20_000;
+
 /// The dependencies of one project as its lock pins them.
 pub fn source_pins(view: &dyn Vfs) -> Result<Map<String, Dependency>> {
     let (_, pins) = tl_lang::project_pins(view, false)?;
@@ -126,6 +129,31 @@ impl RunArchive for GitArchive {
             compile(&archived_source(&GitRepository::open(&dir)?, &sha)?)
         });
         compiled.await.map_err(runtime)?
+    }
+
+    async fn diff(&self, before: &GitRun, after: &GitRun) -> Result<Option<Vec<String>>> {
+        if before.git_sha.is_empty() || after.git_sha.is_empty() {
+            return Ok(None);
+        }
+        let (dir, shas) = (self.dir.clone(), [before.git_sha.clone(), after.git_sha.clone()]);
+        let lines = tokio::task::spawn_blocking(move || {
+            let repo = GitRepository::open(&dir)?;
+            let [before, after] = shas.map(|sha| repo.source_tree(&repo.run_source("", &sha)?));
+            let (mut lines, mut left) = (Vec::new(), 0_u64);
+            repo.compare_revisions([before?, after?], &repo, |line| {
+                if lines.len() < DIFF_LINES {
+                    lines.push(line)
+                } else {
+                    left += 1
+                }
+                Ok(())
+            })?;
+            if left > 0 {
+                lines.push(format!("the diff has {left} more lines"));
+            }
+            Ok(Some(lines))
+        });
+        lines.await.map_err(runtime)?
     }
 
     async fn release(&self, run_id: &str) -> Result<()> {

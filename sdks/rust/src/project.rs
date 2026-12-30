@@ -295,14 +295,23 @@ impl Storage {
         let ask = Operation::Storage(Used::Evicted { commit: self.0.pinned(at).await? });
         self.0.wire.read(&ask, "Storage").await
     }
-    /// Free space. A dry run only says what would go, in `Change::Collection`.
+    /// Free space, and say how much in `Change::Collection`. A dry run only says what would go.
     pub async fn collect(&self, gc: Gc) -> Result<Option<Change>> {
-        let (read, branch) = (gc.dry_run, self.0.at().await?);
-        Ok(self.0.maintain(Maintenance::Gc(Gc { brief: true, branch, ..gc }), read).await?.pop())
+        let changes = self.collected(Gc { brief: true, ..gc }).await?;
+        Ok(changes.into_iter().find(|change| matches!(change, Change::Collection { .. })))
+    }
+    /// The same with all that the server says: after the `Change::Collection`, a dry run that is not
+    /// `brief` has a `Change::Candidate` for each stored output that the policy considers. Without a
+    /// `branch` it is this project's.
+    pub async fn collected(&self, mut gc: Gc) -> Result<Vec<Change>> {
+        if gc.branch.is_empty() {
+            gc.branch = self.0.at().await?;
+        }
+        let read = gc.dry_run;
+        self.0.maintain(Maintenance::Gc(gc), read).await
     }
     pub async fn candidates(&self) -> Result<Vec<Change>> {
-        let gc = Gc { dry_run: true, branch: self.0.at().await?, ..Gc::default() };
-        let mut found = self.0.maintain(Maintenance::Gc(gc), true).await?;
+        let mut found = self.collected(Gc { dry_run: true, ..Gc::default() }).await?;
         found.retain(|change| matches!(change, Change::Candidate { .. }));
         Ok(found)
     }

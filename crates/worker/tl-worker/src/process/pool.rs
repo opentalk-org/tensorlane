@@ -64,9 +64,11 @@ impl Warm {
         self.child.hold(Some(lease));
     }
 
-    /// The memory that stays reserved for the process while it is idle. `None` if it is not worth that.
-    pub(super) fn retire(&mut self) -> Option<AdmissionGuard> {
-        let bytes = self.child.resident().ok().filter(|bytes| *bytes <= IDLE_BYTES)?;
+    /// Reserve what the process has for as long as it is idle. `None` if it is not worth that.
+    pub(super) fn retire(&mut self, bytes: u64) -> Option<AdmissionGuard> {
+        if bytes > IDLE_BYTES {
+            return None;
+        }
         // Whatever is left there belonged to the unit.
         self.child.mounts.as_mut().map_or(Ok(()), Mounts::clear).ok()?;
         self.child.lease()?.keep(bytes)

@@ -5,6 +5,7 @@ mod adopt;
 mod blobs;
 mod blocks;
 mod bundle;
+mod cache_parts;
 mod commit;
 mod edit;
 mod filter;
@@ -41,7 +42,7 @@ pub use blobs::{BlobRefs, BlobValue, blob_len};
 pub use blocks::{Chunk, encode_chunk};
 pub use commit::{CommitRef, HeadRef, PinKind, PinRef, table_version, unchanged};
 pub use edit::overlay::Replacement;
-pub use gc::{GitRef, git_pack_keys, is_committed};
+pub use gc::{GitRef, RunCost, RunHooks, git_pack_keys, is_committed};
 pub use manifest::entry::{is_metadata, pack_scope};
 pub use manifest::rows::{BlockRows, RowIndex, RowRun, column_roots};
 pub use manifest::spans::BlockPage;
@@ -50,6 +51,7 @@ pub use reuse::{CacheRef, ReuseSegment, reuse_segments};
 pub use share::ShareRef;
 pub use store::TableStore;
 pub use tl_types::{decode_cbor, encode_cbor};
+pub use walk::Parts;
 pub use write::WriteContext;
 
 /// Stream of decoded Arrow record batches.

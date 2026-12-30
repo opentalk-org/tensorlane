@@ -2,17 +2,32 @@
 use tl_core::{Error, Map, Result, Set, invalid, runtime};
 use tl_graph::{NodeId, OpKind, OpNode, PortId};
 use tl_objects::Tally;
-use tl_plan::{NodePlanState, Reason, StageCompletion};
+use tl_plan::{NodePlanState, Plan, Reason, StageCompletion};
 use tl_types::{Gaps, MaskSpec, NodeState, TargetKey, WorkKind};
 use tokio::task::JoinSet;
 use tokio::time::{MissedTickBehavior, interval};
 
 use super::Run;
+use super::cluster::aided;
 use super::follow::moves::Span;
 use super::fuse::{ChainEnd, End};
 use super::stage::StageEnd;
 use super::units::{UnitRun, cancelled, driver, fatal, stopped};
+use crate::progress::Outline;
 use crate::sql::RowIds;
+
+/// What a plan has left to do, without the operations that failed.
+pub(super) fn outline(plan: &Plan, failed: &Map<NodeId, String>) -> Outline {
+    let mut outline = Outline { cached: plan.report().cached, ..Outline::default() };
+    for stage in plan.stages() {
+        let state = plan.resolved().nodes.get(&stage.node_id).map(|node| &node.state);
+        let done = matches!(state, Some(NodePlanState::Cached | NodePlanState::Completed));
+        if !done && !failed.contains_key(&stage.node_id) && !plan.hidden().contains(&stage.node_id) {
+            outline.add(&stage.volume);
+        }
+    }
+    outline
+}
 
 impl Run {
     /// Take over what planning brought back: results of a failed run, and those from before a REFRESH. The plan finds
@@ -58,6 +73,8 @@ impl Run {
         beat.set_missed_tick_behavior(MissedTickBehavior::Delay);
         beat.reset();
         let mut stop = self.stop.clone();
+        let services = self.engine.services();
+        let peers = services.cluster.clone().filter(|_| services.executor.fuses());
         loop {
             let ready: Vec<_> = (0..self.prepared.plan.stages().len())
                 .filter(|index| !started.contains(index) && self.ready(*index))
@@ -76,11 +93,20 @@ impl Run {
                 // A record that does not fit is only a miss.
                 if self.complete(index, node, Map::new()).is_ok() {
                     started.insert(index);
+                    self.live.complete(&self.operation(index).id, true, self.outline());
                 }
             }
+            // Where other peers take units, a chain would only keep this process busy.
+            let here = match &peers {
+                Some(cluster) if others.iter().any(|index| !started.contains(index)) => {
+                    !aided(cluster).await?
+                }
+                Some(_) => false,
+                None => true,
+            };
             for index in others {
                 if started.insert(index) {
-                    let chain = self.chain(index);
+                    let chain = self.chain(index, here);
                     if chain.len() > 1 {
                         started.extend(&chain);
                         let chain = self.fuse(chain)?;
@@ -126,6 +152,10 @@ impl Run {
             }
         }
         self.check_end()
+    }
+
+    pub(super) fn outline(&self) -> Outline {
+        outline(&self.prepared.plan, &self.failed)
     }
 
     pub(super) fn operation(&self, index: usize) -> &OpNode {
@@ -259,7 +289,10 @@ impl Run {
         }
         match result {
             Ok(mut node) => match &node.gaps {
-                None => self.complete(index, node, kept).map_err(|error| error.context(&name))?,
+                None => {
+                    self.complete(index, node, kept).map_err(|error| error.context(&name))?;
+                    self.live.complete(&op.id, false, self.outline());
+                }
                 Some(gaps) => {
                     let message = format!("{name}: {} rows failed: {}", gaps.rows.len(), gaps.message);
                     self.failed.insert(op.id.clone(), message);
@@ -273,7 +306,7 @@ impl Run {
                         None => None,
                     };
                     self.log.gaps(&self.id, (&name, &op.id), gaps, &runs, ids.as_ref())?;
-                    self.partial.insert(op.id, node);
+                    self.partial.insert(op.id.clone(), node);
                 }
             },
             // A file outside the store changed while the run read it. Nothing that depends on it could be published.
@@ -285,6 +318,9 @@ impl Run {
                 self.failed.insert(op.id.clone(), format!("{name}: {error}"));
                 self.partial.insert(op.id.clone(), self.whole_gap(&op, &error, &runs));
             }
+        }
+        if self.failed.contains_key(&op.id) {
+            self.live.failed(&op.id, &name, self.outline());
         }
         Ok(())
     }

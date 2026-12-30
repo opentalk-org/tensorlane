@@ -26,7 +26,7 @@ use crate::plan::REMOTE;
 const PARALLEL: usize = 8;
 
 /// Commits of a history that are searched for a common one.
-const MAX_HISTORY: usize = 10_000;
+pub(crate) const MAX_HISTORY: usize = 10_000;
 
 /// A store whose branches are compared or moved.
 pub(crate) struct Side<'a> {
@@ -44,7 +44,7 @@ pub(crate) enum Relation {
     Behind,
 }
 
-fn rules(state: &RefState) -> Result<HeadRef> {
+pub(crate) fn rules(state: &RefState) -> Result<HeadRef> {
     Ok(state.body.as_ref().map(|body| decode_cbor(body)).transpose()?.unwrap_or_default())
 }
 
@@ -93,7 +93,7 @@ impl LocalEngine {
                 clean(&ours, &to, Some(&head), branch, &rules).await?;
             }
         }
-        match move_head(&*refs, branch, &state, &to).await? {
+        match move_head(&ours.tables, branch, &state, &to).await? {
             true => Ok(Some(to)),
             false => Err(Error::PlanStale),
         }
@@ -171,7 +171,7 @@ pub(crate) async fn clean(
 
 /// Point a branch at a commit that is there already.
 pub(crate) async fn move_head(
-    refs: &dyn Refs,
+    tables: &TableStore,
     branch: &str,
     state: &RefState,
     id: &CommitId,
@@ -179,5 +179,5 @@ pub(crate) async fn move_head(
     let known = state.body.as_ref().map(|body| decode_cbor::<HeadRef>(body)).transpose()?;
     let head = HeadRef { head: Some(id.clone()), ..known.unwrap_or_default() };
     let body = Bytes::from(encode_cbor(&head)?);
-    refs.cas(&RefKeys::head(branch), state.token.as_ref(), Some(body)).await
+    tables.keep(&RefKeys::head(branch), (state.token.as_ref(), state.body.clone()), body, id).await
 }

@@ -34,6 +34,7 @@ pub(crate) fn completion(key: UnitKey, node: &NodeState) -> Option<Completion> {
         counts: result.counts.clone(),
         routes: result.routes.clone(),
         created_ms: now_ms(),
+        op_hash: Some(node.op_hash.clone()),
         ..Completion::default()
     })
 }

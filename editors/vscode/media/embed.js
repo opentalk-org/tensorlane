@@ -17,10 +17,12 @@ const vscode = acquireVsCodeApi()
 const dist = new URL('./dist/', import.meta.url)
 
 // ---- transport ---------------------------------------------------------
-const pending = new Map(), streams = new Map()   // streams: events still arriving, by request id
+const pending = new Map(), streams = new Map()   // streams: answers still arriving, by request id
 let serial = 0
 /** fetch(url, init) over the extension host. Resolves to a real Response. */
-function transport(url, init = {}) {
+async function transport(url, init = {}) {
+  // A message carries text or bytes, not a Blob or a stream.
+  const given = init.body ?? null, body = given === null || typeof given === 'string' ? given : new Uint8Array(await new Response(given).arrayBuffer())
   const id = ++serial, signal = init.signal
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(signal.reason)
@@ -28,26 +30,49 @@ function transport(url, init = {}) {
     signal?.addEventListener('abort', () => {
       const stream = streams.get(id)
       if (!pending.delete(id) && !streams.delete(id)) return
-      stream?.error(signal.reason)
+      stream?.fail(signal.reason)
       vscode.postMessage({ type: 'abort', id })
       reject(signal.reason)
     }, { once: true })
     vscode.postMessage({ type: 'fetch', id, url, method: init.method || 'GET',
-      headers: Object.fromEntries(new Headers(init.headers)), body: init.body ?? null })
+      headers: Object.fromEntries(new Headers(init.headers)), body })
   })
+}
+/** The body of answer `id`. The host sends on only as its parts are read (src/workbench.js). */
+function arriving(id) {
+  const parts = []
+  let controller, ended = false, wake = () => {}
+  streams.set(id, {
+    add(part) { parts.push(part); wake() },
+    end() { ended = true; wake() },
+    fail(reason) { parts.length = 0; ended = true; controller.error(reason); wake() },
+  })
+  return new ReadableStream({
+    start(given) { controller = given },
+    async pull() {
+      while (!parts.length && !ended) await new Promise(resolve => { wake = resolve })
+      if (parts.length) {
+        controller.enqueue(parts.shift())
+        vscode.postMessage({ type: 'read', id })
+      } else if (streams.delete(id)) controller.close()
+    },
+    // Whoever read enough of it, such as the first rows, ends the request.
+    cancel() { if (streams.delete(id)) vscode.postMessage({ type: 'abort', id }) },
+  }, { highWaterMark: 0 })
 }
 function answer({ type, id, status, headers, body, error, streaming }) {
   const stream = streams.get(id)
   if (stream) {
-    if (type === 'chunk') return stream.enqueue(body)
+    if (type === 'chunk') return stream.add(body)
+    if (!error) return stream.end()
     streams.delete(id)
-    return error ? stream.error(Error(error)) : stream.close()
+    return stream.fail(Error(error))
   }
   const p = pending.get(id)
   if (!p) return
   pending.delete(id)
   if (error) return p.reject(Error(error))
-  if (streaming) body = new ReadableStream({ start(controller) { streams.set(id, controller) } })
+  if (streaming) body = arriving(id)
   p.resolve(new Response([204, 304].includes(status) ? null : body, { status, headers }))
 }
 
@@ -145,7 +170,7 @@ async function start() {
   followTheme()
   const mode = await (await transport('/mode.json')).json()
   const initial = JSON.parse(document.body.dataset.navigation || '{}')
-  await begin({ base: '/api/', token: null, address: mode.project, branch: initial.branch || mode.branch, commit: initial.commit })
+  await begin({ token: null, address: initial.project ?? mode.project, branch: initial.branch || mode.branch, commit: initial.commit })
   navigate(initial)
 }
 started = start()

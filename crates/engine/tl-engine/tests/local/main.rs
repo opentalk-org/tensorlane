@@ -12,6 +12,7 @@ mod migration;
 mod peers;
 mod refresh;
 mod remotes;
+mod reports;
 mod retry;
 mod runs;
 mod sharing;

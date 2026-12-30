@@ -90,7 +90,7 @@ async fn a_scan_serves_projects_that_have_a_store() {
     let mode =
         soon("the answer", reqwest::get(format!("{url}mode.json"))).await.unwrap().text().await.unwrap();
     assert_eq!(serde_json::from_str::<Value>(&mode).unwrap()["projects"], true, "{mode}");
-    for (project, status) in [("work", 200), ("other", 200), ("fresh", 401)] {
+    for (project, status) in [("work", 200), ("other", 200), ("fresh", 404)] {
         let asked = reqwest::Client::new().post(format!("{url}v1/{project}/Telemetry")).send();
         assert_eq!(soon("the answer", asked).await.unwrap().status(), status, "{project}");
     }

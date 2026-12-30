@@ -7,6 +7,8 @@
 //   an active run  what it is doing now (the owner's live map): `live`.
 // Each has its own status names, so a mark never means two things.
 
+import { decided } from '../ide/plan.js'
+
 const LEGEND = {
   history: [['stored', 'stored'], ['unstored', 'not stored'], ['evicted', 'evicted by GC'], ['failed', 'failed']],
   // Plan marks are what a run would do, so they read as intentions.
@@ -29,14 +31,18 @@ export const reasonText = code => REASON[code] || code
 const RANK = { failed: 9, running: 8, recompute: 7, partial: 6, new: 5, waiting: 4, unstored: 3, evicted: 3.5, done: 2, stored: 2, reuse: 1 }
 export const worst = list => list.filter(Boolean).sort((a, b) => (RANK[b] || 0) - (RANK[a] || 0))[0]
 
-/** Planner labels (`file:table`, `file:table.field`) → graph node ids of the same compilation. */
-function labels(tables) {
+/**
+ * Graph node IDs of the labels that plans and the `calls`, `logs` and `errors`
+ * system tables name operations by: `file:table`, `file:table.field`, or the ID
+ * itself of one that writes no table.
+ */
+export function nodeIds(tables = []) {
   const ids = new Map()
   for (const t of tables) {
     ids.set(t.name, t.row.node)
     for (const [field, r] of Object.entries(t.producers || {})) ids.set(`${t.name}.${field}`, r.node)
   }
-  return ids
+  return label => ids.get(label) ?? label
 }
 
 /**
@@ -45,13 +51,13 @@ function labels(tables) {
  * plans mention keeps its most expensive state.
  */
 export function applyPlan(data, plans) {
-  const ids = labels(data.tables), byId = new Map(data.nodes.map(n => [n.id, n]))
+  const idOf = nodeIds(data.tables), byId = new Map(data.nodes.map(n => [n.id, n]))
   for (const n of data.nodes) { n.status = null; n.plan = null }
-  for (const { summary } of plans) for (const p of summary?.nodes || []) {
+  for (const { summary } of plans) for (const p of (summary?.nodes || []).map(decided)) {
     const status = STATE[p.state]
     if (!status) continue
     for (const label of [p.name, ...p.outputs]) {
-      const n = byId.get(ids.get(label))
+      const n = byId.get(idOf(label))
       if (!n || (n.plan && worst([n.status, status]) === n.status)) continue
       n.status = status
       n.plan = { state: p.state, reasons: p.reasons, pending: p.pending }

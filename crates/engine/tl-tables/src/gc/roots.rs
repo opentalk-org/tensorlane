@@ -1,23 +1,27 @@
 //! What keeps objects alive.
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use tl_core::{Error, Map, Result, Set, invalid, runtime};
 use tl_objects::ObjectEntry;
-use tl_refs::{RefKeys, RefListEntry};
+use tl_refs::{RefKeys, RefListEntry, RefState};
 use tl_run::{CommitId, Eviction, RunId};
 use tl_types::{
     ActorCheckpoint, Commit, FailedRunRecord, InboxEntry, InboxWatermark, RunRecord, RunStatus, decode_cbor,
     encode_cbor,
 };
 
-use super::{PAGE, Run, unknown_ref};
+use super::pages::Pages;
+use super::recheck::ROOTS;
+use super::{COMMITS, Run, unknown_ref};
 use crate::commit::{CommitRef, HeadRef, PinRef};
 use crate::manifest::entry::blob_extent;
 use crate::pending::PendingBlob;
 use crate::share::{ShareRef, share_prefix};
 use crate::walk::{Reach, commit_id, commit_key, missing_commit};
 
+/// Refs that are listed at once.
+const PAGE: usize = 1000;
 /// A run whose record was not written for this long has lost its owner.
 const STALE_MS: u64 = 30_000;
 
@@ -40,12 +44,18 @@ pub(super) struct Marks {
     pub objects: HashSet<String>,
     pub git_packs: Set<String>,
     /// Runs behind live commits.
-    runs: Set<RunId>,
-    walked: HashSet<CommitId>,
+    pub runs: Set<RunId>,
+    /// The refs that may name commits, as they were when their commits were marked.
+    pub seen: HashMap<String, RefState>,
+    /// What the store has of runs that nothing alive came from, as far as the marks tell.
+    pub unused: Vec<RefListEntry>,
+    pub walked: HashSet<CommitId>,
     /// Revisions whose own history is marked, by protection.
-    history: HashSet<(CommitId, bool)>,
+    pub history: HashSet<(CommitId, bool)>,
+    /// Commits whose history from there on goes by its price.
+    pub expiring: Vec<Commit>,
     /// When each commit was stored, by the clock of the store.
-    stored: Map<CommitId, u64>,
+    pub stored: Map<CommitId, u64>,
     /// What the head of each branch took in from the inbox.
     folded: Map<String, Vec<InboxWatermark>>,
 }
@@ -57,7 +67,7 @@ impl Marks {
     }
 
     /// Keep the sources of the runs that made a commit.
-    fn credit(&mut self, commit: &Commit) {
+    pub fn credit(&mut self, commit: &Commit) {
         self.runs.insert(commit.git.run_id.clone());
         self.runs.extend(commit.inbox_watermarks.iter().flat_map(|mark| &mark.accepted_runs).cloned());
     }
@@ -69,17 +79,25 @@ pub(super) fn decode<T: serde::de::DeserializeOwned>(entry: &RefListEntry) -> Re
     decode_cbor(body).map_err(|e| e.context(&entry.key))
 }
 
+/// The run that a ref is about.
+pub(super) fn run_of(entry: &RefListEntry) -> &str {
+    entry.key.rsplit('/').next().unwrap_or_default()
+}
+
 impl Run<'_> {
     /// Mark from all current roots.
     pub(super) async fn mark(&mut self) -> Result<()> {
-        for entry in self.objects("commits/").await? {
-            if let Some(id) = commit_id(&entry.key) {
-                self.marks.stored.insert(id.to_owned(), entry.modified_ms);
-            }
+        let mut commits = Pages::new(COMMITS);
+        while let Some(page) = commits.next(&**self.store.local()).await? {
+            let known = page.iter().filter_map(|entry| Some((commit_id(&entry.key)?, entry.modified_ms)));
+            self.marks.stored.extend(known.map(|(id, modified_ms)| (id.to_owned(), modified_ms)));
         }
         let (mut git, mut cache) = (Vec::new(), None);
-        for entry in self.refs().await? {
+        for entry in self.refs("refs/").await? {
             let name = entry.key.strip_prefix("refs/").ok_or_else(|| unknown_ref(&entry.key))?;
+            if ROOTS.iter().any(|kind| entry.key.starts_with(kind())) {
+                self.marks.seen.insert(entry.key.clone(), entry.state.clone());
+            }
             match name.split_once('/') {
                 _ if entry.key == RefKeys::migrated_to() => {
                     return Err(invalid("the refs of this store were migrated to another backend"));
@@ -115,17 +133,19 @@ impl Run<'_> {
             }
         }
         self.inbox().await?;
+        self.price_history().await?;
+        self.recent().await?;
         if let Some(cache) = cache {
             self.cache(&cache).await?;
         }
-        self.git_runs(git).await
+        self.unused_runs(git)
     }
 
-    async fn refs(&self) -> Result<Vec<RefListEntry>> {
+    pub(super) async fn refs(&self, prefix: &str) -> Result<Vec<RefListEntry>> {
         let mut entries: Vec<RefListEntry> = Vec::new();
         loop {
             let after = entries.last().map(|entry| entry.key.clone());
-            let page = self.store.refs.list("refs/", after.as_deref(), PAGE).await?;
+            let page = self.store.refs.list(prefix, after.as_deref(), PAGE).await?;
             let last = page.len() < PAGE;
             entries.extend(page);
             if last {
@@ -134,31 +154,18 @@ impl Run<'_> {
         }
     }
 
-    async fn objects(&self, prefix: &str) -> Result<Vec<ObjectEntry>> {
-        let mut entries: Vec<ObjectEntry> = Vec::new();
-        loop {
-            let after = entries.last().map(|entry| entry.key.clone());
-            let page = self.store.local().list(prefix, after.as_deref(), PAGE).await?;
-            let last = page.len() < PAGE;
-            entries.extend(page);
-            if last {
-                return Ok(entries);
-            }
-        }
-    }
-
-    async fn commit(&self, id: &CommitId) -> Result<Commit> {
+    pub(super) async fn commit(&self, id: &CommitId) -> Result<Commit> {
         self.store.stored_commit(0, id).await?.ok_or_else(|| missing_commit(id))
     }
 
     /// Mark a commit that somebody names. It must exist.
-    async fn root(&mut self, id: &CommitId) -> Result<Commit> {
+    pub(super) async fn root(&mut self, id: &CommitId) -> Result<Commit> {
         let commit = self.commit(id).await?;
         self.pin(id, &commit).await?;
         Ok(commit)
     }
 
-    async fn pin(&mut self, id: &CommitId, commit: &Commit) -> Result<()> {
+    pub(super) async fn pin(&mut self, id: &CommitId, commit: &Commit) -> Result<()> {
         if self.marks.walked.insert(id.clone()) {
             self.store.reach_commit(id, commit, &mut self.marks.pinned).await?;
             self.marks.credit(commit);
@@ -188,11 +195,21 @@ impl Run<'_> {
     }
 
     /// Mark the revisions before a marked one. History ends where an earlier collection dropped it.
-    async fn history(&mut self, mut id: CommitId, mut child: Commit, protected: bool) -> Result<()> {
+    pub(super) async fn history(
+        &mut self,
+        mut id: CommitId,
+        mut child: Commit,
+        protected: bool,
+    ) -> Result<()> {
         while let Some(parent) = child.parent.clone() {
             // A commit that is not listed yet is new.
             let replaced_ms = self.marks.stored.get(&id).copied().unwrap_or(self.now);
             if self.expired(replaced_ms, protected) {
+                break;
+            }
+            if self.prices().is_some() && !protected && self.now.saturating_sub(replaced_ms) > self.keep_ms(0)
+            {
+                self.marks.expiring.push(child);
                 break;
             }
             let Some(commit) = self.store.stored_commit(0, &parent).await? else { break };
@@ -212,7 +229,12 @@ impl Run<'_> {
 
     /// Keep a revision that compaction replaced as a link to older ones, and its data for readers that may
     /// still use it.
-    async fn superseded(&mut self, id: &CommitId, commit: &Commit, replaced_ms: u64) -> Result<()> {
+    pub(super) async fn superseded(
+        &mut self,
+        id: &CommitId,
+        commit: &Commit,
+        replaced_ms: u64,
+    ) -> Result<()> {
         self.marks.objects.insert(commit_key(id));
         self.marks.credit(commit);
         if self.old(replaced_ms) {
@@ -278,6 +300,7 @@ impl Run<'_> {
         if keep_ms.is_some_and(|keep| self.now.saturating_sub(entry.modified_ms) > keep)
             && self.delete_ref(entry).await?
         {
+            self.report.expired_failures += 1;
             return Ok(());
         }
         self.marks.runs.insert(failed.run_id);
@@ -310,38 +333,39 @@ impl Run<'_> {
     /// Candidate commits wait here until a commit of their branch says that it took them in. Nobody will do
     /// that for a deleted branch.
     async fn inbox(&mut self) -> Result<()> {
-        for ObjectEntry { key, modified_ms, .. } in self.objects("inbox/").await? {
-            let Some((body, _)) = self.store.local().get(&key).await? else { continue };
-            let entry: InboxEntry = decode_cbor(&body).map_err(|e| e.context(&key))?;
-            let waits = match self.marks.folded.get(&entry.branch) {
-                Some(marks) => !marks.iter().any(|m| m.peer_id == entry.peer_id && m.seq >= entry.seq),
-                None => !self.old(modified_ms),
-            };
-            if waits {
-                self.marks.objects.insert(key);
-                self.marks.runs.insert(entry.run_id);
-                self.root(&entry.commit).await?;
+        let mut pages = Pages::new(RefKeys::inboxes());
+        while let Some(page) = pages.next(&**self.store.local()).await? {
+            for ObjectEntry { key, modified_ms, .. } in page {
+                let Some((body, _)) = self.store.local().get(&key).await? else { continue };
+                let entry: InboxEntry = decode_cbor(&body).map_err(|e| e.context(&key))?;
+                let waits = match self.marks.folded.get(&entry.branch) {
+                    Some(marks) => !marks.iter().any(|m| m.peer_id == entry.peer_id && m.seq >= entry.seq),
+                    None => !self.old(modified_ms),
+                };
+                if waits {
+                    self.marks.objects.insert(key);
+                    self.marks.runs.insert(entry.run_id);
+                    self.root(&entry.commit).await?;
+                }
             }
         }
         Ok(())
     }
 
-    /// Keep the sources of runs that anything alive came from.
-    async fn git_runs(&mut self, refs: Vec<RefListEntry>) -> Result<()> {
+    /// Keep the sources of runs that anything alive came from, and note the others.
+    fn unused_runs(&mut self, refs: Vec<RefListEntry>) -> Result<()> {
         for entry in refs {
-            let run = entry.key.rsplit('/').next().unwrap_or_default().to_owned();
-            let used = self.marks.runs.contains(&run) || !self.old(entry.modified_ms);
-            if used || !self.delete_ref(&entry).await? {
+            if self.marks.runs.contains(run_of(&entry)) || !self.old(entry.modified_ms) {
                 self.marks.git_packs.extend(decode::<GitRef>(&entry)?.pack_hashes);
             } else {
-                self.report.released_git_runs.push(run);
+                self.marks.unused.push(entry);
             }
         }
         Ok(())
     }
 
     /// Delete a ref, or return `false` if it changed since it was listed. A dry run only says what it would.
-    async fn delete_ref(&self, entry: &RefListEntry) -> Result<bool> {
+    pub(super) async fn delete_ref(&self, entry: &RefListEntry) -> Result<bool> {
         Ok(self.dry_run || self.store.refs.cas(&entry.key, entry.state.token.as_ref(), None).await?)
     }
 }

@@ -254,3 +254,18 @@ async fn an_iterator_fails_on_another_peer() {
     assert_eq!(*REPEATED.lock().unwrap(), [Emitted::default(), left()]);
     assert_eq!(server.rig.ints("SELECT value FROM \"a.tlane:sum\"").await, [6]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_without_peers_still_passes_rows_on_in_memory() {
+    let node = single(|worker| worker).await;
+    let source = compile(
+        &node.rig.engine,
+        "external numbers: { x: int }\ntemp let a = double(numbers.x)\nstore let b = inc(a.value)\n",
+    );
+    soon(node.rig.run(&source)).await;
+    node.rig.append(&target(&source, "numbers"), [1, 2]).await;
+    node.rig.calls.chains();
+    assert_eq!(soon(node.rig.run(&source)).await.status, RunStatus::Succeeded);
+    let chains = node.rig.calls.chains();
+    assert_eq!((chains.len(), chains[0].len()), (1, 2));
+}

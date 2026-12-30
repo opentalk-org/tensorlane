@@ -28,7 +28,7 @@ use crate::withdraw::WITHDRAWN;
 pub(crate) use history::{made, status_name, status_of};
 pub use labels::RowLabels;
 pub(crate) use labels::{Labelled, RowIds, Wanted, call_id, identity, lineage};
-pub(crate) use records::JobRecord;
+pub(crate) use records::{CostRecords, JobRecord, Work};
 pub(crate) use relation::{Relation, StoredView, VIEWS, View, names_column, views_table};
 pub(crate) use schema::{CallRow, ErrorRow, JobRow, LogRow, SystemRow, Time, schema};
 pub(crate) use system::{decode, known};

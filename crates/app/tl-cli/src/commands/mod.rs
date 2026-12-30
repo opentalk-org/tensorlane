@@ -22,4 +22,4 @@ pub(crate) use run::{cancel, hand_over, hands_over, plan, retry, run, status, wa
 pub(crate) use scratch::scratch;
 pub(crate) use services::{join, server, tune, workbench};
 pub(crate) use store::{Store, gc, remove};
-pub(crate) use transfer::{fetch, migrate, pull, push, revoke, share};
+pub(crate) use transfer::{fetch, migrate, pull, push, push_from, revoke, share};

@@ -53,7 +53,7 @@ Rows, edits and actor values are any type of yours with `serde`. `at` is a branc
 | Sharing | `db.share(table, at, columns, filter)`, `db.revoke_share(id)`, `db.transfer(Transfer::Fetch \| Pull \| Push, remote, url, branch, slice)`, `db.migrate_refs("object" \| "postgres")` |
 | `db.code()` | `files()`, `read(path)`, `check()`, `format(path)`, `types(language)`, `editor(requests)`, after `.at(version)` for another version |
 | `db.apps()` | `list()`, `views()`, `start(name)`, `stop(name)`, `status(name)` |
-| `db.storage()` | `usage()`, `evicted(at)`, `collect(gc)`, `candidates()`, `policy()`, `set_policy(policy)` |
+| `db.storage()` | `usage()`, `evicted(at)`, `collect(gc)`, `collected(gc)`, `candidates()`, `policy()`, `set_policy(policy)` |
 | `db.secrets()` | `list()`, `get(name)`, `set(name, value)`, `remove(name)` |
 | `db.tokens()` | `list()`, `create(name, preset, access)`, `revoke(token)` |
 | Operate | `db.health()`, `db.resources()`, `db.doctor()`, `db.telemetry()`, `db.permissions()`, `db.services()`, `db.service(name)`: `scale(workers)`, `drain()`; `db.delete(confirm, force)` |

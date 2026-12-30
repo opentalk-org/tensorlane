@@ -112,12 +112,25 @@ async fn serve(
     };
     let (project, credential) = match found {
         Ok((Slot::Open(project), credential)) => (project, credential),
+        Ok((Slot::Listed(listed), credential)) if matches!(name, "Program" | "Remove") => {
+            let (operation, ..) =
+                request::operation(name, request.into_body(), &credential.access, |_| Ok(())).await?;
+            return crate::neighbours::own(server, &listed, &credential, operation).await;
+        }
         Ok((Slot::Listed(listed), credential)) => {
-            return crate::neighbours::forward(&listed, &credential.access, name, request).await;
+            return crate::neighbours::forward(server, &listed, &credential, name, request).await;
         }
         Err(refusal) => {
             drain(request.into_body()).await;
             return Err(refusal);
+        }
+    };
+    // A removal waits for everybody who is in, so it is not one of them.
+    let admitted = match (name != "Remove").then(|| server.enter(&project.name)).transpose() {
+        Ok(admitted) => admitted.map(Arc::new),
+        Err(error) => {
+            drain(request.into_body()).await;
+            return Err(error.into());
         }
     };
     let entry = Entry { project, principal: credential.principal, access: credential.access };
@@ -143,7 +156,7 @@ async fn serve(
     }
     let address = address(server, &parts.headers, way.encrypted);
     let page = foreign(&parts.headers, way.encrypted, server.url.as_deref()).map(str::to_owned);
-    let task = Task { server: server.clone(), entry, key, address, page };
+    let task = Task { server: server.clone(), entry, key, address, page, admitted };
     if !name.starts_with(|first: char| first.is_ascii_uppercase()) {
         let ask = crate::ops::needs(name).ok_or_else(missing);
         if let Err(error) = ask.and_then(|ask| task.entry.allow(&Ask::Whole(ask))) {

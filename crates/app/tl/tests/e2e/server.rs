@@ -56,6 +56,21 @@ async fn a_remote_project_answers_like_a_local_one() {
 
     let text = metrics(&server).await;
     assert!(text.contains("tensorlane_active_runs 0"), "{text}");
+
+    // The tokens of the server are those of the gateway, for as long as nobody revokes them.
+    let make =
+        |more: &str| desk.tl(&format!("--json auth --name c token create {more} --store c:audio")).json();
+    let (all, limited) = (make("viewer --preset viewer"), make("raw --role viewer --only-branch exp/*"));
+    let secret = |made: &serde_json::Value| made["token"].as_str().unwrap().to_owned();
+    let mut reader = soon("the answer", Client::sign_in(sql, "audio", &secret(&all))).await;
+    let reply = soon("the answer", reader.query("SELECT m FROM \"q.tlane:big\"")).await;
+    assert!(reply.iter().any(|(tag, _)| *tag == b'D'), "{reply:?}");
+    let mut refused = soon("the answer", Client::knock(sql, "audio", &secret(&limited))).await;
+    assert_eq!(soon("the answer", refused.frame()).await.0, b'E', "main is not for it");
+    let id = all["id"].as_str().unwrap_or_else(|| panic!("no ID: {:?}", all.as_object().unwrap().keys()));
+    desk.tl(&format!("auth --name c token revoke {id} --store c:audio")).ok();
+    let refused = soon("the answer", reader.query("SELECT m FROM \"q.tlane:big\"")).await;
+    assert!(!refused.iter().any(|(tag, _)| *tag == b'D'), "an open connection ends with its token");
     assert_eq!(server.stop(), Some(0));
 }
 

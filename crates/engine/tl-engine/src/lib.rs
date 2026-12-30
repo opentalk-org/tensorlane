@@ -12,8 +12,10 @@ mod meter;
 mod migrate;
 mod peer;
 mod plan;
+mod progress;
 mod publish;
 mod refs;
+mod report;
 mod requests;
 mod rows;
 mod run;
@@ -42,6 +44,11 @@ pub use archive::{GitArchive, archived_source, source_pins};
 pub use engine::{EngineBuilder, LocalEngine};
 pub use files::with_files;
 pub use plan::resolve as resolve_target;
+pub use progress::RunEvents;
+pub use report::{
+    Collection, CommitComparison, EvictedOutput, Keeper, OutputChange, OutputSize, StorageBreakdown,
+    StorageCachedOp, StorageIntermediate, StorageOther, StoredTable, StoredVersion,
+};
 pub use requests::{
     ActiveRun, ActorInvoke, ActorReply, EditSource, MigrateRefsResult, PlanOutcome, RetryRequest, RunDetails,
     RunOptions, RunOutcome, RunSubmission, ShareRequest, TableDiff, TransferOutcome, TransferRequest,

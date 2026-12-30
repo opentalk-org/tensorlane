@@ -1,7 +1,7 @@
 // What this tab shows, for `tl ui tabs` and `tl ui state`. The page's own
 // part (lib/screen.js) adds what the store and the URL do not hold.
 import { state } from '../lib/store.js'
-import { partOf, clip } from '../lib/screen.js'
+import { partOf, clip, redacted, HIDDEN } from '../lib/screen.js'
 import { model } from '../graph/model.js'
 import { projectName, runStatus, revisionOf, LOCAL } from '../host.js'
 import { rows } from '../views/runs/commits.js'
@@ -29,8 +29,16 @@ export function summary() {
 const seen = el => el.checkVisibility?.({ visibilityProperty: true }) ?? el.offsetParent !== null
 const find = selector => [...document.querySelectorAll(selector)].filter(seen)
 /** An error panel's words, without its buttons. */
-const reason = el => [...el.querySelectorAll('strong, p')].map(textOf).filter(t => t && t !== 'Could not load').join(': ') || textOf(el)
+const reason = el => [...el.querySelectorAll('strong, p')].map(openText).filter(t => t && t !== 'Could not load').join(': ') || openText(el)
 const textOf = el => el.innerText.replace(/\n{3,}/g, '\n\n').trim()
+
+/** The words of an element, without what any element marked `data-secret` shows. Null without an element. */
+const openText = el => el && [...document.querySelectorAll('[data-secret]')].map(textOf).filter(Boolean)
+  .reduce((text, secret) => text.replaceAll(secret, HIDDEN), textOf(el))
+const words = (el, limit) => el && clip(openText(el), limit)
+
+/** The characters shown of one error in the list. */
+export const ERROR = 500
 
 /** Whether the page on screen is still being read or drawn. */
 const loading = part => site === 'workbench' && !['ready', 'error'].includes(state.conn.status)
@@ -41,7 +49,7 @@ export const busy = async () => loading(await partOf(keyOf())?.describe(false)) 
 const drawer = full => site === 'workbench' && state.view === 'run' && state.layout.bottomOpen ? partOf('drawer')?.describe(full) : null
 
 /** The error a page, or the drawer `below` it, shows in place of its content. */
-export const blocked = below => find(below ? '#drawer .state.error' : '#stagewrap .state.error, .site .state.error, body > .state.error').map(reason)[0] ?? null
+export const blocked = below => find(below ? '#drawer .state.error' : '#stagewrap .state.error, .site .state.error, body > .state.error').map(el => redacted(reason(el)))[0] ?? null
 
 function run() {
   const d = state.data
@@ -59,8 +67,10 @@ function selection() {
 /** Text the person marked, in the page or in a field. */
 function highlighted(limit) {
   const field = /** @type {any} */ (document.activeElement)
+  const marked = getSelection(), secret = [...document.querySelectorAll('[data-secret], input[type=password]')]
+  if (secret.some(el => field && el.contains(field) || (marked?.rangeCount && !marked.isCollapsed && marked.containsNode(el, true)))) return HIDDEN
   const typed = field?.matches?.('textarea, input') && field.type !== 'checkbox' ? field.value.slice(field.selectionStart ?? 0, field.selectionEnd ?? 0) : ''
-  const text = typed || String(getSelection() ?? '')
+  const text = typed || String(marked ?? '')
   return text.trim() ? clip(text, limit) : null
 }
 
@@ -71,12 +81,12 @@ export async function describe(full = false) {
   const modal = find('dialog.modal[open]')[0]
   const below = drawer(full)
   const open = site !== 'workbench' ? [] : [...state.files, ...state.tables, ...state.queries.map(n => `SQL ${n}`), ...state.pages.map(id => id.replace(/^page:\d+\//, 'page:'))]
-  const errors = [...new Set(find('.state.error, .err:not(details), .toast.error, .src-errors, .top-bad').map(el => clip(reason(el), 500)).filter(Boolean))]
-  const whole = full && !part.rows && !part.text ? find('#stage .page:not([hidden]), .site-page:not([hidden])').map(textOf).join('\n') : null
-  return { ...summary(), run: site === 'workbench' ? run() : null, open, selection: site === 'workbench' && !part.selected ? selection() : null,
-    highlighted: highlighted(limit), dialog: modal && { title: textOf(modal.querySelector('strong')), text: clip(textOf(modal.querySelector('.dbody')), limit) },
+  const errors = [...new Set(find('.state.error, .err:not(details), .toast.error, .src-errors, .top-bad').map(el => clip(reason(el), ERROR)).filter(Boolean))]
+  const whole = full && !part.rows && !part.text ? find('#stage .page:not([hidden]), .site-page:not([hidden])').map(openText).join('\n') : null
+  return redacted({ ...summary(), run: site === 'workbench' ? run() : null, open, selection: site === 'workbench' && !part.selected ? selection() : null,
+    highlighted: highlighted(limit), dialog: modal && { title: words(modal.querySelector('strong'), limit), text: words(modal.querySelector('.dbody'), limit) },
     drawer: below, ...(whole ? { text: clip(whole, limit) } : {}),
-    ...part, errors: [...new Set([...errors, ...part.errors ?? []])], loading: loading(part) || Boolean(below?.loading) }
+    ...part, errors: [...new Set([...errors, ...part.errors ?? []])], loading: loading(part) || Boolean(below?.loading) })
 }
 
 /** Table names, operations and files a target can name. */

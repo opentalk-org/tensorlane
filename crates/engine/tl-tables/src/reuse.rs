@@ -1,9 +1,12 @@
 //! Reuse of equal values across runs. Entries are split by hash into 256 buckets of sorted segments, whose
 //! filters and fences live in the unit cache tree, so that a miss reads no segment at all.
+#[cfg(test)]
+mod tests;
+
 use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use serde::{Deserialize, Serialize};
-use tl_core::{Map, Result, digest, raw_hash, runtime};
+use tl_core::{Hash, Map, Result, digest, raw_hash, runtime};
 use tl_refs::{RefKeys, RefState};
 use tl_storage::{SlabTier, Storage, TreeEdit};
 use tl_types::{Extent, PagePtr, RawHash, decode_cbor, encode_cbor};
@@ -48,6 +51,10 @@ pub(crate) struct Segment {
     #[serde(serialize_with = "as_bytes")]
     filter: Vec<u8>,
     fences: Vec<Fence>,
+    /// The operation that computed all of its values. Fields that are not there cost a byte each, and segments from
+    /// before they were have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    op_hash: Option<Hash>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -63,6 +70,16 @@ struct Page {
     extents: Vec<Extent>,
     /// Key, extent number and row, sorted by key.
     entries: Vec<(RawHash, u32, u64)>,
+    /// The operation behind each extent, if those of the segment differ.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    extent_ops: Vec<Option<Hash>>,
+}
+
+/// Where a value is, and the operation that computed it.
+struct Entry {
+    extent: Extent,
+    row: u64,
+    op_hash: Option<Hash>,
 }
 
 /// Encode as a byte string even when empty.
@@ -83,20 +100,29 @@ fn probes(key: &RawHash, bits: u64) -> impl Iterator<Item = u64> {
 }
 
 impl Segment {
-    fn build(entries: &[(RawHash, (Extent, u64))]) -> Result<(Self, Bytes)> {
+    fn build(entries: &[(RawHash, Entry)]) -> Result<(Self, Bytes)> {
         let mut filter = vec![0; (entries.len() * FILTER_BITS).div_ceil(8)];
         for (key, _) in entries {
             for bit in probes(key, filter.len() as u64 * 8) {
                 filter[bit as usize / 8] |= 1 << (bit % 8);
             }
         }
+        let op_hash = entries.first().and_then(|(_, entry)| entry.op_hash.clone());
+        let mixed = entries.iter().any(|(_, entry)| entry.op_hash != op_hash);
         let (mut data, mut fences) = (Vec::new(), Vec::new());
         for chunk in entries.chunks(FENCE_ENTRIES) {
             let mut page = Page::default();
-            for (key, (extent, row)) in chunk {
-                let known = page.extents.iter().position(|known| known == extent);
+            for (key, Entry { extent, row, op_hash }) in chunk {
+                let same = |i: &usize| {
+                    page.extents[*i] == *extent
+                        && page.extent_ops.get(*i).is_none_or(|known| known == op_hash)
+                };
+                let known = (0..page.extents.len()).find(same);
                 let number = known.unwrap_or_else(|| {
                     page.extents.push(extent.clone());
+                    if mixed {
+                        page.extent_ops.push(op_hash.clone());
+                    }
                     page.extents.len() - 1
                 });
                 page.entries.push((*key, number as u32, *row));
@@ -106,7 +132,8 @@ impl Segment {
             fences.push(Fence { first: chunk[0].0, offset, len, hash: raw_hash(&page) });
             data.extend_from_slice(&page);
         }
-        Ok((Self { object: Extent::default(), filter, fences }, data.into()))
+        let op_hash = op_hash.filter(|_| !mixed);
+        Ok((Self { object: Extent::default(), filter, fences, op_hash }, data.into()))
     }
 
     /// The page that holds `key` if any does.
@@ -116,6 +143,11 @@ impl Segment {
         let known = !self.filter.is_empty() && probes(key, self.filter.len() as u64 * 8).all(set);
         let fence = self.fences.get(after.checked_sub(1)?)?;
         known.then(|| self.page(fence))
+    }
+
+    /// The operation behind an extent of one of its pages.
+    fn op_hash(&self, page: &Page, extent: usize) -> Option<Hash> {
+        self.op_hash.clone().or_else(|| page.extent_ops.get(extent).cloned().flatten())
     }
 
     fn page(&self, fence: &Fence) -> Extent {
@@ -133,6 +165,12 @@ pub struct ReuseSegment {
 }
 
 impl ReuseSegment {
+    /// Name the operation, for a caller whose keys stand for more than that.
+    pub fn computed_by(mut self, op_hash: &str) -> Self {
+        self.segment.op_hash = Some(op_hash.to_owned());
+        self
+    }
+
     fn listed(self, object: Extent) -> Result<TreeEdit> {
         put(self.key, &Segment { object, ..self.segment })
     }
@@ -142,12 +180,13 @@ impl ReuseSegment {
 pub fn reuse_segments(op_hash: &str, answer_mark: &str, hits: &[ReuseHit]) -> Result<Vec<ReuseSegment>> {
     let mut entries = Map::new();
     for ReuseHit { input_hash, extent, row_idx } in hits {
-        entries.insert(entry_key(op_hash, answer_mark, input_hash)?, (extent.clone(), *row_idx));
+        let entry = Entry { extent: extent.clone(), row: *row_idx, op_hash: Some(op_hash.to_owned()) };
+        entries.insert(entry_key(op_hash, answer_mark, input_hash)?, entry);
     }
     build_segments(entries)
 }
 
-fn build_segments(entries: Map<RawHash, (Extent, u64)>) -> Result<Vec<ReuseSegment>> {
+fn build_segments(entries: Map<RawHash, Entry>) -> Result<Vec<ReuseSegment>> {
     let entries: Vec<_> = entries.into_iter().collect();
     let id = Uuid::now_v7().as_u128();
     let mut segments = Vec::new();
@@ -218,6 +257,7 @@ impl TableStore {
     /// Join the segments of the buckets in `edits` that have too many.
     async fn merge_buckets(&self, scope: &str, root: &PagePtr, edits: &[TreeEdit]) -> Result<Vec<TreeEdit>> {
         let mut buckets: Vec<_> = edits.iter().map(|edit| edit.key[1]).collect();
+        buckets.sort_unstable();
         buckets.dedup();
         let mut found =
             stream::iter(buckets.into_iter().map(|b| self.segments(root, b, b)).collect::<Vec<_>>())
@@ -230,11 +270,11 @@ impl TableStore {
             // Oldest first, so that newer entries win.
             for (key, segment) in segments {
                 for page in self.segment_pages(&segment, SlabTier::Demand).await? {
-                    let extents = page.extents;
-                    let entry = |(key, i, row): (RawHash, u32, u64)| {
-                        Some((key, (extents.get(i as usize)?.clone(), row)))
+                    let entry = |&(key, i, row): &(RawHash, u32, u64)| {
+                        let extent = page.extents.get(i as usize)?.clone();
+                        Some((key, Entry { extent, row, op_hash: segment.op_hash(&page, i as usize) }))
                     };
-                    merged.extend(page.entries.into_iter().filter_map(entry));
+                    merged.extend(page.entries.iter().filter_map(entry));
                 }
                 old.push(TreeEdit { key: key.into(), value: None });
             }
@@ -264,20 +304,26 @@ impl TableStore {
         self.storage.read_with_tier(&pages, tier).await?.iter().map(|page| decode(page)).collect()
     }
 
-    /// Data that a reuse segment in the unit cache tree keeps alive. `None` for entries of other kinds.
+    /// Data that a reuse segment in the unit cache tree keeps alive, with the operation that computed it. `None` for
+    /// entries of other kinds.
     pub(crate) async fn reuse_extents(
         &self,
         key: &[u8],
         value: &[u8],
         tier: SlabTier,
-    ) -> Result<Option<Vec<Extent>>> {
+    ) -> Result<Option<Vec<(Extent, Option<Hash>)>>> {
         if !is_segment(key) {
             return Ok(None);
         }
         let segment: Segment = decode(value)?;
         let pages = self.segment_pages(&segment, tier).await?;
-        let mut extents: Vec<_> = pages.into_iter().flat_map(|page| page.extents).collect();
-        extents.push(segment.object);
+        let mut extents = Vec::new();
+        for mut page in pages {
+            for (i, extent) in std::mem::take(&mut page.extents).into_iter().enumerate() {
+                extents.push((extent, segment.op_hash(&page, i)));
+            }
+        }
+        extents.push((segment.object, segment.op_hash));
         Ok(Some(extents))
     }
 

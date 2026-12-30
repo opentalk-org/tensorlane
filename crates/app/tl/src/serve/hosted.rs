@@ -6,11 +6,9 @@ use std::sync::Arc;
 
 use tl_core::{Map, Result, invalid, runtime};
 use tl_engine::{InputPlace, ProjectStore, RefsBackend};
-use tl_gateway::{AppGateway, GatewayHandles, config_from_env};
 use tl_mesh::{PeerListener, Relay};
 use tl_repo::GitRepository;
-use tl_run::Caller;
-use tl_server::{Admission, Door, Server, ServerConfig, Tls, random_token};
+use tl_server::{Admission, Door, Server, ServerConfig, random_token};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
@@ -19,11 +17,13 @@ use super::cluster::{
     Cluster, Clusters, Joined, Part, address, join, location, peer_id, renewal, shared_inputs,
 };
 use super::config::{Config, ProjectConfig};
+use super::gateways::{Gateways, gateways};
 use super::{offer, stopped};
 use crate::extension::HostOperations;
 use crate::keys::{kek, registry};
 use crate::paths::{private_dir, private_file};
 use crate::project::{Project, Setup};
+use crate::source::Siblings;
 use crate::store::{Remotes, open};
 
 /// The code of a project, in a repository of its own unless the configuration names one.
@@ -114,33 +114,6 @@ async fn cluster(
     Ok((Clustered { joined, _relay: relay, renewing }, cluster))
 }
 
-/// The gateways that the environment asks for. They serve one project.
-async fn gateways(
-    projects: &Map<String, (Arc<Project>, String)>,
-    token: &str,
-    tls: Option<Tls>,
-) -> Result<Option<GatewayHandles>> {
-    let config = config_from_env();
-    if config.sql.is_none() && config.metrics.is_none() && config.otlp.is_none() {
-        return Ok(None);
-    }
-    let named = std::env::var("TL_PROJECT").ok().filter(|name| !name.is_empty());
-    let (name, (project, branch)) = match &named {
-        Some(name) => projects.get_key_value(name),
-        None => projects.iter().next().filter(|_| projects.len() == 1),
-    }
-    .ok_or_else(|| invalid("gateways serve one project, name it in TL_PROJECT"))?;
-    let app = AppGateway {
-        engine: Arc::new(project.engine.clone()),
-        telemetry: Arc::new(HostOperations { project: project.clone(), name: name.clone(), hosted: true }),
-        project: name.clone(),
-        caller: Caller::unlimited("gateway", project.store.id.clone()),
-        token: token.to_owned(),
-        branch: branch.clone(),
-    };
-    tl_gateway::start(config, app, tls.map(|tls| tls.acceptor())).await
-}
-
 pub async fn serve(path: &Path, listen: Option<SocketAddr>, json: bool) -> Result<()> {
     let config = Config::read(path)?;
     let listen = listen.unwrap_or(config.listen);
@@ -161,8 +134,13 @@ pub async fn serve(path: &Path, listen: Option<SocketAddr>, json: bool) -> Resul
     }
     let (mut projects, mut offered) = (Map::new(), Vec::new());
     let (mut members, mut clusters) = (Vec::new(), Map::new());
+    let mut roots = Vec::new();
     for (name, entry) in &config.project {
-        let (root, store) = (source(&config, name, entry)?, store(&config, name, entry).await?);
+        roots.push((name.clone(), source(&config, name, entry)?));
+    }
+    let siblings = Siblings::new(roots.clone());
+    for ((name, entry), (_, root)) in config.project.iter().zip(roots) {
+        let store = store(&config, name, entry).await?;
         let inputs = config.inputs(entry)?;
         let project = if meets {
             let (member, cluster) = cluster(&root, store, peers, inputs, &config).await?;
@@ -175,7 +153,8 @@ pub async fn serve(path: &Path, listen: Option<SocketAddr>, json: bool) -> Resul
             Arc::new(Project::open(&root, store, setup)?)
         };
         let branch = entry.branch.clone().unwrap_or_else(|| "main".into());
-        offered.push(offer(&project, name.clone(), branch.clone(), true)?);
+        let extension = HostOperations::new(project.clone(), name.clone(), true);
+        offered.push(offer(extension, branch.clone(), siblings.clone())?);
         projects.insert(name.clone(), (project, branch));
     }
     let control = open(config.control()?).await?;
@@ -191,7 +170,7 @@ pub async fn serve(path: &Path, listen: Option<SocketAddr>, json: bool) -> Resul
         assets: super::workbench::assets().ok(),
         url: config.public_url.clone(),
     })?;
-    let gateways = gateways(&projects, &token, tls.clone()).await?;
+    let gateways = gateways(&projects, &server, &token, tls.clone()).await?;
 
     let address = listener.local_addr().map_err(runtime)?;
     let scheme = if tls.is_some() { "https" } else { "http" };
@@ -211,7 +190,7 @@ pub async fn serve(path: &Path, listen: Option<SocketAddr>, json: bool) -> Resul
     ended.and(left)
 }
 
-fn say(url: &str, gateways: Option<&GatewayHandles>, json: bool) -> Result<()> {
+fn say(url: &str, gateways: Option<&Gateways>, json: bool) -> Result<()> {
     let sql = gateways.and_then(|open| open.pgwire.as_ref()).map(|open| open.local_addr());
     let metrics = gateways.and_then(|open| open.metrics.as_ref()).map(|open| open.local_addr());
     let mut out = std::io::stdout().lock();

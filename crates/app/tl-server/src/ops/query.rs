@@ -1,7 +1,8 @@
 //! Queries and the schema of a branch.
 use futures::{StreamExt, stream};
 use tl_api::{
-    BranchHead, Inspection, ProjectSchema, Query, Reply, SchemaActor, SchemaColumn, SchemaTable, Source,
+    Access, BranchHead, Inspection, Permission, ProjectSchema, Query, Reply, SchemaActor, SchemaColumn,
+    SchemaTable, Source,
 };
 use tl_core::{Error, Map, Result};
 use tl_engine::BatchStream;
@@ -78,9 +79,8 @@ impl Task {
     }
 
     fn rows(&self, caller: &Caller, batches: BatchStream, arrow: bool) -> Answer {
-        let open = self.server.queries.get(&self.entry.project.name).cloned();
+        let open = self.server.query(&self.entry.project.name);
         let limits = caller.scope.limits;
-        // The count of open queries is that of these references.
         let batches = batches.map(move |batch| {
             let _open = &open;
             batch
@@ -134,7 +134,8 @@ impl Task {
         };
         let actors = names.actors.keys().filter(|name| scope.offers(name));
         let actors = actors.map(|name| SchemaActor { target: name.clone(), methods: methods(name) });
-        let apps = frozen.apps.iter().filter(|app| within(scope, app)).cloned();
+        let apps = frozen.apps.iter().filter(|app| within(scope, app));
+        let apps = apps.map(|app| shown_app(&self.entry.access, app));
         let schema = ProjectSchema {
             branches: heads.into_iter().map(|head| head.name).collect(),
             tables: tables.collect(),
@@ -145,6 +146,18 @@ impl Task {
         };
         Answer::one(Reply::Schema(Box::new(schema)))
     }
+}
+
+/// An app without the names of actors and secrets that a caller could do nothing with.
+fn shown_app(access: &Access, app: &tl_api::SchemaApp) -> tl_api::SchemaApp {
+    use Permission::{Call, ReadSecret, Secrets, UseSecret};
+    let mut app = app.clone();
+    app.actors.retain(|name| access.require(Call, Some(name)).is_ok());
+    app.secrets.retain(|name| {
+        access.require(Secrets, None).is_ok()
+            || [UseSecret, ReadSecret].iter().any(|may| access.require(*may, Some(name)).is_ok())
+    });
+    app
 }
 
 /// Whether a caller may learn about an app: only if it sees all tables that the app names.

@@ -1,7 +1,7 @@
 //! One stage as units, and running them here.
 use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use futures_util::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
@@ -13,11 +13,12 @@ use tl_types::{
     CasToken, Emitted, LogLine, PackReceipt, RowFilter, StageWork, TargetKey, UnitKey, WorkKind, WorkUnit,
     WorkVolume,
 };
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 
 use super::follow::align::{side_by_side, within};
 use super::follow::moves::Span;
 use crate::engine::LocalEngine;
+use crate::progress::Live;
 use crate::seams::{EarlierResult, SecretGrants, UnitInput, UnitLogs, UnitRequest};
 
 /// Rows below which splitting costs more than it gains, and the most units of a stage.
@@ -57,6 +58,9 @@ pub(crate) struct Job {
     /// What the operation declares. It never becomes part of the assignment, which is stored.
     pub secrets: Arc<SecretGrants>,
     pub stop: watch::Receiver<bool>,
+    pub live: Arc<Live>,
+    /// Units of the run that may be at work at once, if it has a limit of its own.
+    pub limit: Option<Arc<Semaphore>>,
 }
 
 /// What became of a unit.
@@ -69,13 +73,33 @@ pub(crate) struct UnitRun {
     pub outcome: Result<PackReceipt>,
     /// Receipts of earlier attempts that finished other calls, the newest first.
     pub earlier: Vec<PackReceipt>,
-    /// Seconds that it ran and that it waited for a slot, where this process measured them.
+    /// Seconds that it ran and that it waited for its resources, as far as anybody measured them.
     pub worker_s: Option<f64>,
     pub wait_s: Option<f64>,
     /// What the calls wrote.
     pub logs: Vec<LogLine>,
     /// What a call left that failed.
     pub emitted: Option<Emitted>,
+}
+
+pub(crate) fn seconds(micros: u64) -> f64 {
+    Duration::from_micros(micros).as_secs_f64()
+}
+
+/// Rows and failed calls of a unit, for whoever follows the run.
+pub(crate) fn tally(outcome: &Result<PackReceipt>, rows: Option<&Range<u64>>) -> (u64, u64) {
+    match outcome {
+        Ok(receipt) => (receipt.rows, receipt.details.failures.len() as u64),
+        Err(_) => (0, rows.map_or(1, |rows| rows.end - rows.start)),
+    }
+}
+
+/// Seconds that a unit ran and waited. The worker knows best how much of its time was which.
+pub(crate) fn times(outcome: &Result<PackReceipt>, (ran, waited): (f64, f64)) -> (Option<f64>, Option<f64>) {
+    let usage = outcome.as_ref().ok().and_then(|receipt| receipt.details.usage.as_ref());
+    let own = usage.and_then(|usage| usage.worker_us).map_or(ran, seconds);
+    let queued = usage.and_then(|usage| usage.wait_us).map_or(0.0, seconds);
+    (Some(own), Some(waited + queued))
 }
 
 pub(crate) fn take(logs: &UnitLogs) -> Vec<LogLine> {
@@ -276,18 +300,24 @@ impl Job {
         let WorkUnit { partition, attempt, .. } = request.unit;
         let call_key = self.call_key(&request.unit);
         let (logs, evidence) = (request.logs.clone(), request.evidence.clone());
-        let (outcome, worker_s, wait_s) =
-            self.in_slot(self.engine.services().executor.execute(request)).await?;
+        let (node, worker) = (request.unit.node.clone(), self.engine.peer_id());
+        let work = async {
+            let unit = self.live.assigned(&node, worker);
+            (self.engine.services().executor.execute(request).await, unit)
+        };
+        let ((outcome, unit), ran, waited) = self.in_slot(work).await?;
+        unit.sealed(&node, tally(&outcome, rows.as_ref()), Duration::from_secs_f64(ran));
+        let (worker_s, wait_s) = times(&outcome, (ran, waited));
         Ok(UnitRun {
             partition,
             attempt,
-            worker: self.engine.peer_id().to_owned(),
+            worker: worker.to_owned(),
             rows,
             call_key,
             outcome,
             earlier: Vec::new(),
-            worker_s: Some(worker_s),
-            wait_s: Some(wait_s),
+            worker_s,
+            wait_s,
             logs: take(&logs),
             emitted: evidence.map(|left| left.lock().unwrap_or_else(PoisonError::into_inner).clone()),
         })
@@ -298,8 +328,16 @@ impl Job {
     pub async fn in_slot<T>(&self, work: impl Future<Output = T>) -> Result<(T, f64, f64)> {
         let queued = Instant::now();
         let mut stop = self.stop.clone();
+        let slot = async {
+            // First the limit of the run, so that it never holds a slot that it cannot use.
+            let own = match &self.limit {
+                Some(limit) => Some(limit.acquire().await.map_err(runtime)?),
+                None => None,
+            };
+            Ok::<_, Error>((own, self.engine.services().slots.acquire().await.map_err(runtime)?))
+        };
         let _slot = tokio::select! {
-            slot = self.engine.services().slots.clone().acquire_owned() => slot.map_err(runtime)?,
+            slot = slot => slot?,
             () = stopped(&mut stop) => return Err(cancelled()),
         };
         let started = Instant::now();

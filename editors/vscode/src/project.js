@@ -79,7 +79,7 @@ exports.project = function(v,context,root,lsp,binary,ide,notify,report) {
     return item.request
   }
   function decorate(item,plan) {
-    if(plan) plan=ide.withExecution(item.graph,plan,project?.status)
+    if(plan) plan=ide.withExecution(item.graph,ide.decidedPlan(plan),project?.status)
     item.plan=plan
     item.time=Date.now()
     item.index=ide.indexPlan(plan)
@@ -208,7 +208,7 @@ exports.project = function(v,context,root,lsp,binary,ide,notify,report) {
     const plan=await reader.plan(target,{cache})
     const verb=action==='run'?'Run':'Refresh'
     const choice=await window.showWarningMessage(`${verb} ${target} on ${plan.branch}?`,
-      {modal:true,detail:[message, cache,ide.indexPlan(plan).summary,...plan.warnings].filter(Boolean).join('\n')},verb)
+      {modal:true,detail:[message, cache,ide.indexPlan(ide.decidedPlan(plan)).summary,...plan.warnings].filter(Boolean).join('\n')},verb)
     if(choice!==verb || seq!==generation || dirty() || !available() || pinned) return
     const result=await reader.execute('run',[target,'--plan',plan.plan_hash,'--detach',
       ...(message?['--message='+message]:[]),...(cache?['--cache',cache]:[])])
@@ -247,7 +247,7 @@ exports.project = function(v,context,root,lsp,binary,ide,notify,report) {
           copy=await ide.scratch(binary,root.fsPath,store,target,ctrl.signal,{branch:data.branch,commit:base?.commit})
           ctrl.signal.throwIfAborted()
           const choice=await window.showWarningMessage('Preview '+ide.bindingName(target)+' in a temporary store?',
-            {modal:true,detail:[target,ide.indexPlan(copy.plan).summary,
+            {modal:true,detail:[target,ide.indexPlan(ide.decidedPlan(copy.plan)).summary,
               copy.source && 'Editable inputs from '+copy.source.branch+' @ '+copy.source.commit.slice(0,8),
               'Takes up to 5 rows per input. Results can differ from a full run. Your data branch stays unchanged.',
               'Runs project code for up to 30 seconds. Calls to files and external services can have lasting effects.',
@@ -283,7 +283,7 @@ exports.project = function(v,context,root,lsp,binary,ide,notify,report) {
     get project(){return project},get pinned(){return pinned},get problem(){return problem},
     get store(){return store},get checked(){return lastCheck},get enabled(){return available()},
     start(){enabled=true;schedule()},
-    /** A hosted Workbench `client`, and `{origin, token, prefix}` for the embedded Workbench. */
+    /** A hosted Workbench `client`, and `{origin, token, project}` for the embedded Workbench. */
     connect(client,credentials){remote=client;hosted=client&&credentials;invalidate()},
     invalidate,
     dispose(){disposed=true;invalidate();reader.close();for(const l of listeners) l.dispose()},

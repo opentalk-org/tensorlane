@@ -1,7 +1,7 @@
 // The Tensorlane client for browsers and Node. Its calls are
 // listed in sdks/js/README.md. Permissions, limits and all logic are the server's.
 import { Actor } from './actor.js'
-import { DefinitionError, ExecutionError, NotFound } from './errors.js'
+import { DefinitionError, ExecutionError, NotFound, SchemaError } from './errors.js'
 import { Files, Table, inspect, sql } from './data.js'
 import { Run, again, isCommit, recorded, target } from './runs.js'
 import { parseExact } from './values.js'
@@ -59,7 +59,10 @@ const READS = {
     return { branch, limit, ...commit && { start: commit } }
   }],
 }
-const revision = at => at === null ? 'Empty' : at === undefined || typeof at === 'object' ? at?.checkout ? 'Checkout' : at ?? 'Head' : { Commit: at }
+const CHECKOUT = 'Checkout'
+const revision = at => at === null ? 'Empty' : at === CHECKOUT || at?.checkout ? CHECKOUT : at === undefined || typeof at === 'object' ? at ?? 'Head' : { Commit: at }
+/** The most requests that a server takes for one version at once. */
+const EDITOR_REQUESTS = 512
 
 export class Project {
   constructor(wire, branch, commit) {
@@ -71,9 +74,15 @@ export class Project {
     this.commit = commit
     this.files = new Files(this)
     this.code = {
-      editor: (requests, { at, signal } = {}) => {
-        const { branch, commit } = this.place(at)
-        return this.one('Editor', 'Editor', { branch, at: revision(commit), requests }, { signal })
+      editor: async (requests, { at, signal } = {}) => {
+        const { branch, commit } = this.place(at), answers = []
+        for (let from = 0; from < requests.length; from += EDITOR_REQUESTS) {
+          const asked = requests.slice(from, from + EDITOR_REQUESTS)
+          const found = await this.one('Editor', 'Editor', { branch, at: revision(commit), requests: asked }, { signal })
+          if (found?.length !== asked.length) throw new SchemaError(`the server answered ${found?.length ?? 0} of ${asked.length} editor requests`, { code: 'Schema' })
+          answers.push(...found)
+        }
+        return answers
       },
       ask: async (method, path, params, options) => {
         const [{ result, error }] = await this.code.editor([{ path, method, params }], options)
@@ -85,7 +94,7 @@ export class Project {
       /** `[{ path, diagnostics }]` for each pipeline that has any. */
       check: async options => {
         const paths = (await this.code.files(options)).filter(path => path.endsWith('.tlane'))
-        const answers = paths.length ? await this.code.editor(paths.map(path => ({ path, method: 'textDocument/diagnostic', params: {} })), options) : []
+        const answers = await this.code.editor(paths.map(path => ({ path, method: 'textDocument/diagnostic', params: {} })), options)
         return answers.map(({ result, error }, i) => ({ path: paths[i], diagnostics: error ? [{ message: error }] : result.items })).filter(one => one.diagnostics.length)
       },
       types: (language, options) => this.code.ask('tensorlane/types', '', { language }, options),
@@ -108,10 +117,13 @@ export class Project {
     this.storage = {
       usage: () => this.one('Storage', 'Storage', { Usage: { branch: this.at } }),
       evicted: async ({ at } = {}) => this.one('Storage', 'Storage', { Evicted: { commit: (await this.pinned(at)).commit } }),
-      collect: async ({ dryRun = false, drop = null, policy = null, stamp = null } = {}) => (await this.one('Maintenance', ['Change'],
-        { Gc: { dry_run: dryRun, drop, policy: policy && JSON.stringify(policy), stamp, brief: true, branch: this.at } }, { read: dryRun })).at(-1).Collection,
-      candidates: async () => (await this.one('Maintenance', ['Change'], { Gc: { dry_run: true, drop: null, branch: this.at } }, { read: true }))
-        .flatMap(change => change.Candidate ?? []),
+      collect: async ({ dryRun = false, drop = null, policy = null, stamp = null, candidates = false } = {}) => {
+        const changes = await this.one('Maintenance', ['Change'],
+          { Gc: { dry_run: dryRun, drop, policy: policy && JSON.stringify(policy), stamp, brief: !candidates, branch: this.at } }, { read: dryRun })
+        const { Collection: found } = changes.find(change => change.Collection)
+        return candidates ? { ...found, candidates: changes.flatMap(change => change.Candidate ?? []) } : found
+      },
+      candidates: async () => (await this.storage.collect({ dryRun: true, candidates: true })).candidates,
       policy: async () => (await this.one('Maintenance', 'Change', { Policy: null })).Policy,
       setPolicy: async policy => (await this.one('Maintenance', 'Change', { Policy: JSON.stringify(policy) }, { read: false })).Policy,
     }
@@ -163,7 +175,7 @@ export class Project {
   /** A branch or tag by its name, a commit by its ID, or the `source` of a plan. */
   place(at) {
     if (at === undefined && this.commit) return { branch: this.at, commit: this.commit }
-    return typeof at === 'object' || isCommit(at) ? { branch: this.at, commit: at } : { branch: at ?? this.at }
+    return typeof at === 'object' || at === CHECKOUT || isCommit(at) ? { branch: this.at, commit: at } : { branch: at ?? this.at }
   }
   async pinned(at) {
     const { branch, commit } = this.place(at)

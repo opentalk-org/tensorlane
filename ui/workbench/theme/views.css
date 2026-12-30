@@ -295,8 +295,42 @@ table.fleet-nodes .fleet-sub td { height: 28px; padding: 0 24px 0 0; }
 .fleet-svc-actions { display: inline-flex; gap: 6px; }
 .cont-form { display: flex; flex-direction: column; gap: 10px; min-width: 320px; }
 .cont-form label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--fg-2); }
-.sql-connect-block { display: flex; flex-direction: column; gap: 6px; margin-top: 12px; }
-.sql-connect-uri { padding: 8px 10px; background: var(--bg-0); border: 1px solid var(--line); border-radius: var(--radius); font-size: 11.5px; }
+/* How to connect a SQL client (views/sql/view.js). */
+dialog.modal:has(.sqlc) { width: min(560px, 94vw); }
+.sqlc, .sqlc section { display: flex; flex-direction: column; min-width: 0; }
+.sqlc { position: relative; gap: 14px; }
+.sqlc section { gap: 6px; }
+.sqlc svg.i { width: 13px; height: 13px; }
+.sqlc-meta { display: flex; flex-wrap: wrap; gap: 6px; }
+.sqlc-meta .pill { height: 22px; padding: 0 9px 0 7px; border-radius: 11px; }
+.sqlc-meta .pill svg.i { width: 12px; height: 12px; }
+.sqlc-line { display: flex; align-items: center; height: 34px; padding-right: 5px; border: 1px solid var(--line-strong); border-radius: var(--radius); background: var(--bg-1); }
+.sqlc-line > code { flex: 1; min-width: 0; padding: 0 18px 0 10px; overflow-x: auto; scrollbar-width: none; white-space: nowrap; line-height: 32px; font-size: 11.5px;
+  mask-image: linear-gradient(90deg, black calc(100% - 18px), transparent); }
+.sqlc-copy { flex: none; }
+.sqlc-marks, .sqlc-words { display: inline-grid; }
+:is(.sqlc-marks, .sqlc-words) > * { grid-area: 1 / 1; }
+:is(.sqlc-marks, .sqlc-words) > :last-child, .copied > :is(.sqlc-marks, .sqlc-words) > :first-child { visibility: hidden; }
+.copied > :is(.sqlc-marks, .sqlc-words) > :last-child { visibility: visible; }
+.sqlc .copied:not(.primary) :is(.sqlc-marks, .sqlc-words) { color: var(--ok); }
+.sqlc-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 1px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--line); overflow: hidden; }
+.sqlc-fields button { display: grid; grid-template-columns: 62px minmax(0, 1fr) auto; align-items: center; gap: 8px; height: 32px; padding: 0 10px; border: 0; background: var(--bg-2); text-align: left; cursor: pointer; }
+.sqlc-fields button:hover { background: var(--bg-3); }
+.sqlc-fields code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sqlc-fields .sqlc-marks { color: var(--fg-3); opacity: 0; }
+.sqlc-fields button:is(:hover, :focus-visible, .copied) .sqlc-marks { opacity: 1; }
+.sqlc-pick { display: flex; align-items: center; justify-content: space-between; }
+.sqlc section > .faint, .sqlc-note { margin: 0; font-size: 11.5px; color: var(--fg-3); }
+.sqlc-note code { font-size: 11px; color: var(--fg-1); }
+.sqlc-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; padding-top: 14px; border-top: 1px solid var(--line); color: var(--fg-1); font-size: var(--fs-sm); }
+.sqlc-mint { height: 28px; min-width: 212px; justify-content: center; }
+.sqlc-mint:disabled { opacity: .75; }
+.sqlc-mint .spinner { width: 13px; height: 13px; border-color: color-mix(in srgb, var(--accent-fg) 35%, transparent); border-top-color: var(--accent-fg); }
+.sqlc-status { display: flex; gap: 8px; color: var(--fail); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+.sqlc-status:empty { display: none; }
+.sqlc-status svg.i { margin-top: 2px; }
+.sqlc-status code { display: block; margin-top: 4px; color: var(--fg-0); user-select: all; }
+.sqlc-offscreen { position: absolute; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; }
 @media (max-width: 900px) { .stg-page { grid-template-columns: 1fr; } }
 .app-frame { display: block; flex: 1; width: 100%; min-height: 0; border: 0; background: white; }
 .app-output { max-width: 900px; max-height: 50vh; overflow: auto; text-align: left; white-space: pre-wrap; }

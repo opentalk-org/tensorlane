@@ -11,7 +11,7 @@ use tl_mesh::{LocalRunOwner, PeerMesh};
 use tl_repo::GitRepository;
 use tl_worker::HostCapacity;
 
-use crate::executor::{Executor, gpus};
+use crate::executor::{Executor, usable_gpus};
 use crate::paths::Scratch;
 use crate::source::{Catalog, ProjectSources};
 use crate::store::Remotes;
@@ -49,14 +49,15 @@ pub struct Project {
     pub engine: LocalEngine,
     pub executor: Arc<Executor>,
     pub catalog: Arc<Catalog>,
-    clustered: bool,
+    /// Its part of a cluster.
+    pub member: Option<Member>,
 }
 
 impl Project {
     pub fn open(root: &Path, store: ProjectStore, setup: Setup) -> Result<Self> {
         let Setup { mut inputs, compute, member, remotes } = setup;
         let scratch = Scratch::new()?;
-        let capacity = HostCapacity::sample(scratch.path(), gpus())?;
+        let capacity = HostCapacity::sample(scratch.path(), usable_gpus())?;
         let bare = GitRepository::open(root).is_ok_and(|repo| repo.bare());
         // A bare repository has no files that a pipeline could read.
         if !bare {
@@ -85,16 +86,15 @@ impl Project {
             .archive(archive)
             .mirrors(store.place.origins())
             .parallelism(units);
-        let clustered = member.is_some();
-        if let Some(Member { mesh, owner, .. }) = member {
-            builder = builder.cluster(mesh, owner);
+        if let Some(Member { mesh, owner, .. }) = &member {
+            builder = builder.cluster(mesh.clone(), owner.clone());
         }
         let engine = builder.build()?;
-        Ok(Self { root: root.to_owned(), store, engine, executor, catalog, clustered })
+        Ok(Self { root: root.to_owned(), store, engine, executor, catalog, member })
     }
 
     pub fn sources(&self) -> ProjectSources {
-        let shared = self.clustered.then(|| self.store.clone());
+        let shared = self.member.is_some().then(|| self.store.clone());
         ProjectSources::new(self.root.clone(), self.engine.clone(), self.catalog.clone(), shared)
     }
 }

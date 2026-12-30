@@ -75,7 +75,7 @@ exports.overlay=function(v,project,lsp) {
         let plan=item.plan, index=item.index
         const name=target.key
         if(!ide.liveTarget(index,item.graph,target) || Date.now()-project.checked>5000) {
-          plan=await reader.plan(name)
+          plan=ide.decidedPlan(await reader.plan(name))
           if(plan.destination!==item.plan?.destination || plan.branch!==item.plan?.branch) {
             project.schedule()
             return

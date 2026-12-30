@@ -1,3 +1,5 @@
+use tl_run::Preview;
+
 use super::*;
 use crate::{Operation, Parameters, Query, SubscribeRequest};
 
@@ -133,5 +135,104 @@ fn cleaning_up_and_pinning_need_more_than_reading() -> Result<()> {
     branches.allows(&pin())?;
     branches.allows(&unpin())?;
     assert!(branches.allows(&gc(true)).is_err());
+    Ok(())
+}
+
+#[test]
+fn code_by_its_git_name_needs_the_right_to_all_code() -> Result<()> {
+    use crate::{EditAction, EditRequest, Program, ProgramChange, Revision, Source};
+    let sha = || tl_run::GitRevision::parse(&"1".repeat(40)).unwrap();
+    let plan = |source: Source| Plan {
+        source,
+        overrides: Default::default(),
+        selection: crate::Selection {
+            target: crate::Target::Preset("quick".into()),
+            from_ref: None,
+            cache: None,
+        },
+        branch: Some("main".into()),
+        local_branch: None,
+        user_branch: None,
+        locked: false,
+    };
+    let edit = |source: Source| EditRequest {
+        source,
+        path: "a.tlane".into(),
+        name: "numbers".into(),
+        branch: Some("main".into()),
+        local_branch: None,
+        user_branch: None,
+        locked: false,
+        action: EditAction::Append,
+        data_only: true,
+        coalesce_ms: None,
+    };
+    let open = |source: Source| crate::OpenActor {
+        name: "counter".into(),
+        source,
+        branch: Some("main".into()),
+        lifetime: "x".into(),
+        resume: None,
+        user_branch: None,
+        locked: false,
+    };
+    let with = |source: &Source| {
+        [
+            Operation::Plan(Box::new(plan(source.clone()))),
+            Operation::PlanInputs(Box::new(plan(source.clone()))),
+            Operation::Edit(Box::new(edit(source.clone()))),
+            Operation::OpenActor(Box::new(open(source.clone()))),
+        ]
+    };
+    let proposed = |preview| {
+        let at = Revision::Proposed(preview, Default::default());
+        let editor = Operation::Editor { branch: "main".into(), at: at.clone(), requests: Vec::new() };
+        let between = |from, to| {
+            Operation::Changes(Box::new(crate::ChangesRequest {
+                branch: "main".into(),
+                from,
+                to,
+                file: None,
+            }))
+        };
+        [editor, between(at.clone(), Revision::Head), between(Revision::Head, at)]
+    };
+    let mut access = Access::default();
+    for permission in [Permission::Read, Permission::Edit, Permission::Call, Permission::Run] {
+        access.grant(permission, None);
+    }
+    let mut coder = access.clone();
+    coder.grant(Permission::Code, None);
+    let mut limited = coder.clone();
+    limited.branches = Some(Set::from(["main".into()]));
+
+    let mut overridden = plan(Source::Current);
+    overridden.overrides.insert("lib".into(), Preview::Commit(sha()));
+    let more = [
+        Operation::Plan(Box::new(overridden.clone())),
+        Operation::PlanInputs(Box::new(overridden)),
+        Operation::StageSource(Preview::Commit(sha())),
+        Operation::StageSource(Preview::Tree(sha())),
+    ];
+    let named =
+        [Source::Commit(sha()), Source::Tree(sha())].iter().flat_map(with).chain(more).collect::<Vec<_>>();
+    let sent = [Preview::Commit(sha()), Preview::Tree(sha())].map(proposed).into_iter().flatten();
+    for (at, operation) in named.into_iter().chain(sent).enumerate() {
+        coder.allows(&operation)?;
+        for refused in [&access, &limited] {
+            let denied = refused.allows(&operation);
+            assert!(matches!(denied, Err(Error::PermissionDenied(_))), "{at}: {denied:?}");
+        }
+    }
+    for operation in with(&Source::Current) {
+        access.allows(&operation)?;
+        limited.allows(&operation)?;
+    }
+    // Where an app answers is enough to use it.
+    for change in [ProgramChange::Status, ProgramChange::Start, ProgramChange::Stop] {
+        let program = Operation::Program(Program { branch: "main".into(), name: "page".into(), change });
+        assert!(coder.allows(&program).is_err(), "{change:?}");
+        Access::everything().allows(&program)?;
+    }
     Ok(())
 }

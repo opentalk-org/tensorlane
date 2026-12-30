@@ -3,9 +3,11 @@
 // single clip at a time. Views hold no state of their own (grid cells are
 // rebuilt on every scroll frame); they read everything here by ticket.
 import { whole } from './load.js'
+import { limiter } from './limit.js'
+import { onScreen } from './lifetime.js'
 
 const BUCKETS = 2048        // envelope resolution per clip; views reduce it to their bar count
-const DECODERS = 2          // decodes in flight; waiting ones run newest first
+const slot = limiter(2)     // decodes in flight
 const KEEP_PCM = 8          // decoded clips kept for instant playback
 const KEEP_INFO = 2000      // envelopes kept (16 KiB each)
 
@@ -67,29 +69,38 @@ function keep(ticket, buffer) {
   if (pcm.size > KEEP_PCM) pcm.delete(pcm.keys().next().value)
 }
 
-let decoding = 0
-const waiting = []
+const decoding = new Map()  // ticket → Promise<{buffer, head}>
 const shown = ticket => !!document.querySelector(`[data-audio="${CSS.escape(ticket)}"]`)
 
-/** Decode once per ticket, at most DECODERS at a time, skipping clips no longer on the page. */
+/** Decode a clip, once for everyone who asks meanwhile, unless it left the page before its turn. */
+function load(v) {
+  const running = decoding.get(v.media)
+  if (running) return running
+  const p = slot(async () => {
+    if (!shown(v.media)) throw new Gone('Clip left the page before decoding')
+    const found = await decode(await whole(v))
+    keep(v.media, found.buffer)
+    return found
+  })
+  const done = () => decoding.delete(v.media)
+  p.then(done, done)
+  decoding.set(v.media, p)
+  return p
+}
+
+/** The envelope of a clip, computed once per ticket. */
 export function analyse(v) {
   let p = pending.get(v.media)
   if (p) return p
   p = (async () => {
     await new Promise(requestAnimationFrame)          // views are built before they are attached
-    while (decoding >= DECODERS) await new Promise(r => waiting.push(r))
-    decoding++
-    try {
-      if (!shown(v.media)) throw new Gone('Clip left the page before decoding')
-      const { buffer, head } = await decode(await whole(v))
-      keep(v.media, buffer)
-      const info = { ...envelope(buffer), duration: buffer.duration,
-        rate: head?.rate ?? null, channels: head?.channels ?? buffer.numberOfChannels, bits: head?.bits ?? null }
-      ready.set(v.media, info)
-      return info
-    } finally { decoding--; waiting.pop()?.() }
+    const { buffer, head } = await load(v)
+    const info = { ...envelope(buffer), duration: buffer.duration,
+      rate: head?.rate ?? null, channels: head?.channels ?? buffer.numberOfChannels, bits: head?.bits ?? null }
+    ready.set(v.media, info)
+    return info
   })()
-  p.catch(() => pending.delete(v.media))
+  p.catch(() => { if (pending.get(v.media) === p) pending.delete(v.media) })
   pending.set(v.media, p)
   if (pending.size > KEEP_INFO) {
     const old = pending.keys().next().value
@@ -102,14 +113,14 @@ export function analyse(v) {
 async function pcmOf(v) {
   const hit = pcm.get(v.media)
   if (hit) { keep(v.media, hit); return hit }
-  const { buffer } = await decode(await whole(v))
-  keep(v.media, buffer)
-  return buffer
+  return (await load(v)).buffer
 }
 
 // Engine. `seq` cancels a play still awaiting bytes when a newer action arrives,
 // so two quick clicks never leave two sources running.
-let ctx = null, seq = 0
+// `wanted` is the clip of the newest play.
+let ctx = null, gain = null, seq = 0, wanted = null
+// `started` is the context time at which `offset` seconds of the clip had played.
 const now = { ticket: null, source: null, started: 0, offset: 0, playing: false, duration: 0 }
 let changed = () => {}
 /** Called after every play, pause, seek and end. */
@@ -117,10 +128,56 @@ export const onChange = fn => { changed = fn }
 export const currentTicket = () => now.ticket
 export const isPlaying = ticket => now.playing && now.ticket === ticket
 
+// Playback settings apply to every clip and outlive the tab.
+export const RATES = [0.5, 0.75, 1, 1.25, 1.5, 2]
+const STORED = 'tl-audio'
+/** Read here, change with `setPrefs`. */
+export const prefs = { rate: 1, loop: false, volume: 1, muted: false }
+try {
+  const { rate, loop, volume, muted } = JSON.parse(localStorage.getItem(STORED)) ?? {}
+  if (RATES.includes(rate)) prefs.rate = rate
+  if (Number.isFinite(volume)) prefs.volume = Math.min(1, Math.max(0, volume))
+  prefs.loop = loop === true
+  prefs.muted = muted === true
+} catch { /* no storage in this host, or not ours */ }
+
+export function setPrefs(change) {
+  Object.assign(prefs, change)
+  try { localStorage.setItem(STORED, JSON.stringify(prefs)) } catch { /* they last as long as the page */ }
+  if (gain) gain.gain.setTargetAtTime(loudness(), ctx.currentTime, 0.01)   // a step would click
+  if (now.source) tune()
+  changed()
+}
+const loudness = () => prefs.muted ? 0 : prefs.volume ** 2    // about even steps to the ear
+// Only the record card has a loop button, so only a clip with an open card repeats.
+const carded = ticket => [...document.querySelectorAll(`.au-card[data-audio="${CSS.escape(ticket)}"]`)].some(onScreen)
+const loops = ticket => prefs.loop && carded(ticket)
+
+/** Give the playing source the current settings, counting time anew from here. */
+function tune() {
+  now.offset = position(now.ticket)
+  now.started = ctx.currentTime
+  now.source.playbackRate.value = prefs.rate
+  now.source.loop = loops(now.ticket)
+}
+/** Called on every frame of playback: opening the card of a clip that plays in the grid may loop it. */
+export function follow() { if (now.source && now.source.loop !== loops(now.ticket)) tune() }
+
+/** A card of `ticket` closed: end its sound and any play still loading, unless a rebuilt card took over. */
+export function release(ticket) {
+  if (carded(ticket)) return
+  if (wanted === ticket) seq++
+  if (!isPlaying(ticket)) return
+  halt()
+  changed()
+}
+
 /** Seconds into `ticket`; 0 for any clip but the current one. */
 export function position(ticket) {
   if (ticket !== now.ticket) return 0
-  return now.playing ? Math.min(now.duration, now.offset + ctx.currentTime - now.started) : now.offset
+  if (!now.playing) return now.offset
+  const at = now.offset + (ctx.currentTime - now.started) * now.source.playbackRate.value
+  return now.source.loop && now.duration > 0 ? at % now.duration : Math.min(now.duration, at)
 }
 
 function halt() {
@@ -135,9 +192,15 @@ function halt() {
 
 export async function play(v, from) {
   const token = ++seq
+  wanted = v.media
   const info = await analyse(v)
   const buffer = await pcmOf(v)
-  ctx ??= new AudioContext()
+  if (!ctx) {
+    ctx = new AudioContext()
+    gain = ctx.createGain()
+    gain.gain.value = loudness()
+    gain.connect(ctx.destination)
+  }
   if (ctx.state !== 'running') await ctx.resume()
   if (token !== seq) return
   halt()
@@ -145,7 +208,9 @@ export async function play(v, from) {
   const at = from ?? (now.ticket === v.media && now.offset < info.duration - 0.02 ? now.offset : 0)
   const source = ctx.createBufferSource()
   source.buffer = buffer
-  source.connect(ctx.destination)
+  source.playbackRate.value = prefs.rate
+  source.loop = loops(v.media)
+  source.connect(gain)
   source.onended = () => {
     if (now.source !== source) return
     Object.assign(now, { source: null, playing: false, offset: 0 })

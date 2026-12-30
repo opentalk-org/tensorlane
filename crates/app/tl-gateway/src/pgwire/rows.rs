@@ -1,13 +1,15 @@
-//! Arrow results as PostgreSQL text.
+//! Arrow results as rows of PostgreSQL.
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, BooleanArray, RecordBatch};
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
-use arrow_schema::DataType;
+use arrow_schema::{DataType, SchemaRef};
 use bytes::{BufMut, BytesMut};
 use tl_core::{Error, Result, invalid, runtime};
 
+use super::binary;
 use super::codec::{self, TEXT, frame};
 
 /// Clients read the length of a message as a signed number.
@@ -39,14 +41,15 @@ struct Column<'a> {
     valid: Option<BooleanArray>,
     /// `None` for bytes, which PostgreSQL shows in its own way.
     format: Option<ArrayFormatter<'a>>,
+    binary: bool,
 }
 
 impl<'a> Column<'a> {
-    fn new(array: &'a dyn Array, options: &FormatOptions<'a>) -> Result<Self> {
+    fn new(array: &'a dyn Array, binary: bool, options: &FormatOptions<'a>) -> Result<Self> {
         let bytes = pg_type(array.data_type()) == pg_type(&DataType::Binary);
         let format = (!bytes).then(|| ArrayFormatter::try_new(array, options).map_err(runtime));
         let valid = array.logical_nulls().map(|nulls| nulls.into_inner().into());
-        Ok(Self { array, valid, format: format.transpose()? })
+        Ok(Self { array, valid, format: format.transpose()?, binary })
     }
 
     /// Append a value, or as much of it as fits before `end`.
@@ -56,9 +59,16 @@ impl<'a> Column<'a> {
             return Ok(());
         }
         codec::cell(out, |out| {
+            if self.binary && binary::put(out, self.array, row)? {
+                return Ok(());
+            }
             let mut text = Text { out, end, full: false };
             let written = match &self.format {
+                Some(_) if *self.array.data_type() == DataType::Boolean => {
+                    text.write_str(if self.array.as_boolean().value(row) { "t" } else { "f" })
+                }
                 Some(format) => write!(text, "{}", format.value(row)),
+                None if self.binary => text.raw(self.bytes(row)),
                 None => text.hex(self.bytes(row)),
             };
             if text.full {
@@ -95,6 +105,12 @@ impl Text<'_> {
         if self.full { Err(std::fmt::Error) } else { Ok(()) }
     }
 
+    fn raw(&mut self, bytes: &[u8]) -> std::fmt::Result {
+        self.fits(bytes.len())?;
+        self.out.put_slice(bytes);
+        Ok(())
+    }
+
     fn hex(&mut self, bytes: &[u8]) -> std::fmt::Result {
         let length = 2 + 2 * bytes.len();
         self.fits(length)?;
@@ -110,44 +126,83 @@ impl Text<'_> {
 
 impl std::fmt::Write for Text<'_> {
     fn write_str(&mut self, text: &str) -> std::fmt::Result {
-        self.fits(text.len())?;
-        self.out.put_slice(text.as_bytes());
-        Ok(())
+        self.raw(text.as_bytes())
     }
 }
 
 /// A result as messages. Text can be much larger than Arrow, so it is written piece by piece.
-pub(super) struct Reply<'a> {
-    batches: &'a [RecordBatch],
+pub(super) struct Rows {
+    schema: SchemaRef,
+    /// What is left. A batch goes as soon as all of it is written.
+    batches: VecDeque<RecordBatch>,
+    /// Whether the values of each column are binary.
+    binary: Vec<bool>,
     /// Rows of the first batch that are written.
     row: usize,
+    /// Rows since the client last asked for some.
     rows: usize,
     /// Bytes that all rows together may still take.
     left: usize,
 }
 
-impl<'a> Reply<'a> {
-    /// Append the columns. Zero means no limit for `max_bytes`.
-    pub fn start(out: &mut BytesMut, batches: &'a [RecordBatch], max_bytes: u64) -> Result<Self> {
-        if let Some(first) = batches.first() {
-            let schema = first.schema_ref();
-            let fields = schema.fields().iter();
-            codec::columns(out, fields.map(|field| (field.name().as_str(), pg_type(field.data_type()))))?;
-        }
+impl Rows {
+    /// `binary` has an entry for each column, or one for all of them, or none if all are text. Zero means no limit
+    /// for `max_bytes`.
+    pub fn new(batches: Vec<RecordBatch>, binary: &[bool], max_bytes: u64) -> Result<Self> {
+        let schema = batches.first().ok_or_else(|| runtime("the result has no columns"))?.schema();
+        let count = schema.fields().len();
+        let binary = match binary {
+            [] => vec![false; count],
+            [all] => vec![*all; count],
+            each if each.len() == count => each.to_vec(),
+            each => return Err(invalid(format!("{} result formats for {count} columns", each.len()))),
+        };
         let left = if max_bytes == 0 { usize::MAX } else { usize::try_from(max_bytes).unwrap_or(usize::MAX) };
-        Ok(Self { batches, row: 0, rows: 0, left })
+        Ok(Self { schema, batches: batches.into(), binary, row: 0, rows: 0, left })
     }
 
-    /// Append rows until `out` holds `enough` bytes, or everything that is left. Returns whether there is more.
-    /// An error comes after whole rows only.
-    pub fn write(&mut self, out: &mut BytesMut, enough: usize) -> Result<bool> {
-        let options = FormatOptions::default();
-        while let [batch, rest @ ..] = self.batches {
+    /// Append the columns.
+    pub fn describe(&self, out: &mut BytesMut) -> Result<()> {
+        let columns = self.schema.fields().iter().zip(&self.binary);
+        codec::columns(
+            out,
+            columns.map(|(field, binary)| (field.name().as_str(), pg_type(field.data_type()), *binary)),
+        )
+    }
+
+    /// PostgreSQL types of the columns.
+    pub fn types(&self) -> Vec<u32> {
+        self.schema.fields().iter().map(|field| pg_type(field.data_type()).0).collect()
+    }
+
+    /// Memory of what is left.
+    pub fn held(&self) -> u64 {
+        self.batches.iter().map(|batch| batch.get_array_memory_size() as u64).sum()
+    }
+
+    /// Memory of what is kept for the columns for as long as this exists.
+    pub fn columns_held(&self) -> usize {
+        self.binary.len() + self.schema.fields().size()
+    }
+
+    /// Append rows until `out` holds `enough` bytes, or `max_rows` that the client asked for, or everything that is
+    /// left. Zero means all. Returns whether to go on. An error comes after whole rows only.
+    pub fn write(&mut self, out: &mut BytesMut, enough: usize, max_rows: usize) -> Result<bool> {
+        let options = FormatOptions::default()
+            .with_timestamp_format(Some("%Y-%m-%d %H:%M:%S%.f"))
+            .with_timestamp_tz_format(Some("%Y-%m-%d %H:%M:%S%.f%:z"));
+        while let Some(batch) = self.batches.front().cloned() {
             let count =
                 i16::try_from(batch.num_columns()).map_err(|_| invalid("too many columns in result"))?;
-            let columns = batch.columns().iter().map(|array| Column::new(array.as_ref(), &options));
+            let columns = batch.columns().iter().zip(&self.binary);
+            let columns = columns.map(|(array, binary)| Column::new(array.as_ref(), *binary, &options));
             let columns = columns.collect::<Result<Vec<_>>>()?;
             while self.row < batch.num_rows() {
+                if max_rows > 0 && self.rows == max_rows {
+                    self.rows = 0;
+                    codec::signal(out, b's')?;
+                    return Ok(false);
+                }
                 if out.len() >= enough {
                     return Ok(true);
                 }
@@ -162,9 +217,10 @@ impl<'a> Reply<'a> {
                 self.row += 1;
                 self.rows += 1;
             }
-            (self.batches, self.row) = (rest, 0);
+            self.batches.pop_front();
+            self.row = 0;
         }
-        codec::selected(out, self.rows)?;
+        codec::selected(out, std::mem::take(&mut self.rows))?;
         Ok(false)
     }
 }

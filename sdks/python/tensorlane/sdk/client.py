@@ -7,7 +7,7 @@ import time
 from .actor import Actor
 from .admin import Part, Secrets, Storage, Tokens
 from .data import Files, Rows, Table
-from .errors import ConnectionLost, DefinitionError, ExecutionError, NotFound, failure
+from .errors import ConnectionLost, DefinitionError, ExecutionError, NotFound, SchemaError, failure
 from .runs import COMMIT, Run, Runs, recorded, target
 from .sharing import Sharing
 from .values import encode, parameters
@@ -15,6 +15,7 @@ from .wire import Wire, current, find, new_key
 
 CHANGES = {"Run", "RunContinuous", "Retry", "CancelRun", "ChangeBranch", "ChangeTag", "Service", "Secrets", "Tokens", "Program", "Remove"}
 CHECKOUT = {"checkout": True}
+EDITOR_REQUESTS = 512  # the most that a server takes for one version at once
 
 
 def default(given, name):
@@ -32,7 +33,7 @@ def connect(address=None, *, token=None, branch=None, commit=None, project=None,
 
 def revision(at):
     """`None` is the newest version, "" the empty one, and a dict the `source` of a plan or `CHECKOUT`."""
-    return "Head" if at is None else "Empty" if at == "" else "Checkout" if at == CHECKOUT else at if isinstance(at, dict) else {"Commit": at}
+    return "Head" if at is None else "Empty" if at == "" else "Checkout" if at in (CHECKOUT, "Checkout") else at if isinstance(at, dict) else {"Commit": at}
 
 
 class Project(Sharing):
@@ -64,7 +65,7 @@ class Project(Sharing):
     def _place(self, at=None):
         """A branch or tag by its name, a commit by its ID, or the `source` of a plan."""
         at = self.commit if at is None else at
-        if isinstance(at, dict) or at and COMMIT.fullmatch(at):
+        if isinstance(at, dict) or at == "Checkout" or at and COMMIT.fullmatch(at):
             return self.at, at
         return at or self.at, None
 
@@ -276,7 +277,14 @@ class Code(Part):
     def editor(self, requests, *, at=None):
         """Any request of `tl lsp`, as `{"path", "method", "params"}`."""
         branch, commit = self._db._place(at)
-        return self._db.one("Editor", "Editor", {"branch": branch, "at": revision(commit), "requests": requests})
+        requests, answers = list(requests), []
+        for start in range(0, len(requests), EDITOR_REQUESTS):
+            asked = requests[start:start + EDITOR_REQUESTS]
+            found = self._db.one("Editor", "Editor", {"branch": branch, "at": revision(commit), "requests": asked}) or []
+            if len(found) != len(asked):
+                raise SchemaError(f"the server answered {len(found)} of {len(asked)} editor requests", code="Schema")
+            answers += found
+        return answers
 
     def _ask(self, method, path="", params=None, at=None):
         (answer,) = self.editor([{"path": path, "method": method, "params": params or {}}], at=at)
@@ -295,7 +303,7 @@ class Code(Part):
         paths = [path for path in self.files(at=at) if path.endswith(".tlane")]
         asked = [{"path": path, "method": "textDocument/diagnostic", "params": {}} for path in paths]
         found = [(path, [{"message": answer["error"]}] if answer.get("error") else answer["result"]["items"])
-                 for path, answer in zip(paths, self.editor(asked, at=at) if asked else [])]
+                 for path, answer in zip(paths, self.editor(asked, at=at), strict=True)]
         return [{"path": path, "diagnostics": diagnostics} for path, diagnostics in found if diagnostics]
 
     def format(self, path, *, at=None):

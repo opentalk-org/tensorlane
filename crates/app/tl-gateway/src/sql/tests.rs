@@ -1,9 +1,10 @@
 //! What the read-only guard lets through, and what tokens may name.
+use tl_api::{Parameters, Scalar};
 use tl_core::Set;
 use tl_run::Scope;
 
 use super::guard::{SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_READ_ONLY, SQLSTATE_SYNTAX_ERROR};
-use super::{SqlAction, analyze};
+use super::{Setup, SqlAction, SqlGuardError, casts, guard, statements, without_rows};
 use crate::session::{GatewaySession, Quotas};
 
 const PIN: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
@@ -19,6 +20,11 @@ fn session() -> GatewaySession {
         scope: Scope::everything(),
         quotas: Quotas::default(),
     }
+}
+
+/// Check a statement that has no parameters.
+fn analyze(sql: &str, session: &GatewaySession) -> Result<SqlAction, SqlGuardError> {
+    guard::analyze(sql, &Parameters::default(), session)
 }
 
 fn scoped_session(tables: &[&str], pinned: Option<&str>) -> GatewaySession {
@@ -54,7 +60,7 @@ fn allows_read_only_queries_and_probes() {
     assert_eq!(analyze("   -- just a comment\n /* block */ ; ", &s).unwrap(), SqlAction::Empty);
     for (sql, column, value) in [
         ("SHOW server_version", "server_version", "16.0 (Tensorlane)"),
-        ("SHOW transaction_isolation;", "transaction_isolation", "repeatable read"),
+        ("SHOW transaction_isolation;", "transaction_isolation", "read committed"),
         ("SELECT version()", "version", "PostgreSQL 16.0 (Tensorlane read-only SQL gateway)"),
         ("SELECT current_schema()", "current_schema", "public"),
         ("SELECT current_database()", "current_database", "demo@main"),
@@ -90,7 +96,16 @@ fn rejects_all_ddl_dml_and_multi_statement_injections() {
         "COPY users TO '/tmp/out'",
         "GRANT ALL ON users TO public",
         "REVOKE SELECT ON users FROM public",
-        "SET work_mem = '1GB'",
+        "SET work_mem = (SELECT 1)",
+        "SET ROLE postgres",
+        "SET SESSION AUTHORIZATION postgres",
+        "BEGIN READ WRITE",
+        "BEGIN; DROP TABLE users",
+        "ROLLBACK TO SAVEPOINT a",
+        "COMMIT PREPARED 'a'",
+        "SAVEPOINT a",
+        "DISCARD PLANS",
+        "PREPARE a AS SELECT 1",
         "VACUUM users",
         "/* leading comment */ DROP TABLE users",
         "WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d",
@@ -210,4 +225,111 @@ fn rejects_all_nine_verifier1_sql_scope_bypasses() {
         &pinned,
         SQLSTATE_INSUFFICIENT_PRIVILEGE,
     );
+}
+
+#[test]
+fn parameters_are_numbered_and_never_read_as_sql() {
+    let found = casts("SELECT $2::Int8, '$9', \"$8\" -- $7\n WHERE x = $1 AND y$6 = $$ $5 $$").unwrap();
+    assert_eq!(found, [None, Some("Int8")]);
+    assert!(casts("SELECT 1").unwrap().is_empty());
+    let times =
+        "SELECT $1::timestamp with time zone, $2::TIMESTAMP(3) WITH TIME ZONE, $3::timestamp, $4::date";
+    assert_eq!(casts(times).unwrap(), ["timestamptz", "timestamptz", "timestamp", "date"].map(Some));
+    for bad in ["SELECT $0", "SELECT $65536", "SELECT $99999999999999999999999"] {
+        assert_eq!(casts(bad).unwrap_err().sqlstate, "42P02", "{bad}");
+    }
+
+    let s = scoped_session(&["a.tlane:t"], None);
+    let bound = |sql: &str, values: &[&str]| {
+        let positional = values.iter().map(|value| Scalar::from(*value)).collect();
+        guard::analyze(sql, &Parameters { positional, ..Default::default() }, &s)
+    };
+    let sql = "SELECT * FROM \"a.tlane:t\" WHERE x = $1";
+    let hostile = "'; DROP TABLE x; SELECT * FROM \"b.tlane:t\" --";
+    assert_eq!(bound(sql, &[hostile]).unwrap(), SqlAction::Query { statement: sql.into() });
+    for (sql, values) in [(sql, &[][..]), (sql, &["a", "b"]), ("SELECT ?", &[]), ("SELECT $2", &["a", "b"])] {
+        assert_eq!(bound(sql, values).unwrap_err().sqlstate, "42P02", "{sql} {values:?}");
+    }
+    // A parameter cannot name a table.
+    assert!(bound("SELECT * FROM $1", &["b.tlane:t"]).is_err());
+}
+
+#[test]
+fn a_statement_without_its_rows_is_still_one_query() {
+    let s = session();
+    for sql in [
+        "SELECT x FROM \"a.tlane:t\" ORDER BY x LIMIT 5; -- all",
+        "WITH a AS (SELECT 1 AS x) SELECT x AS y, x AS y FROM a -- end",
+        "(SELECT 1) UNION ALL SELECT 2",
+    ] {
+        let empty = without_rows(sql).unwrap();
+        assert!(empty.ends_with("LIMIT 0"), "{empty}");
+        runs(&empty, &s);
+    }
+    assert_eq!(without_rows("EXPLAIN SELECT 1").unwrap(), "EXPLAIN SELECT 1");
+}
+
+#[test]
+fn sessions_may_be_set_up_but_not_changed() {
+    let s = scoped_session(&[], Some(PIN));
+    for (sql, setup) in [
+        ("BEGIN", Setup::Begin),
+        ("begin transaction isolation level read committed read only;", Setup::Begin),
+        ("BEGIN READ ONLY", Setup::Begin),
+        ("BEGIN ISOLATION LEVEL READ UNCOMMITTED, READ ONLY, NOT DEFERRABLE", Setup::Begin),
+        ("SET TRANSACTION ISOLATION LEVEL READ COMMITTED", Setup::Set),
+        ("SET default_transaction_isolation = 'read committed'", Setup::Set),
+        ("START TRANSACTION READ ONLY", Setup::Start),
+        ("COMMIT /* all */", Setup::Commit),
+        ("END TRANSACTION", Setup::Commit),
+        ("ROLLBACK WORK", Setup::Rollback),
+        ("ABORT", Setup::Rollback),
+        ("SET work_mem = '1GB'", Setup::Set),
+        ("SET LOCAL TimeZone = 'UTC'", Setup::Set),
+        ("SET SESSION statement_timeout TO -1", Setup::Set),
+        ("SET my.setting TO DEFAULT", Setup::Set),
+        ("SET TIME ZONE 'Europe/Berlin'", Setup::Set),
+        ("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY", Setup::Set),
+        ("SET default_transaction_read_only = on", Setup::Set),
+        ("SET NAMES 'UTF8'", Setup::Set),
+        ("SET DateStyle = 'ISO, MDY'", Setup::Set),
+        ("SET search_path TO \"$user\", public", Setup::Set),
+        ("RESET ALL", Setup::Reset),
+        ("DISCARD ALL", Setup::Discard),
+    ] {
+        assert_eq!(analyze(sql, &s).unwrap(), SqlAction::Session(setup), "{sql}");
+    }
+    for (sql, state) in [
+        ("SET TRANSACTION READ WRITE", "25006"),
+        ("SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE", "25006"),
+        ("SET transaction_read_only = off", "25006"),
+        ("SET \"default_transaction_read_only\" TO 'false'", "25006"),
+        ("SET role = admin", "25006"),
+        ("SET session_authorization TO 'admin'", "25006"),
+        ("BEGIN ISOLATION LEVEL REPEATABLE READ", "0A000"),
+        ("BEGIN READ ONLY, ISOLATION LEVEL SERIALIZABLE", "0A000"),
+        ("START TRANSACTION ISOLATION LEVEL SERIALIZABLE", "0A000"),
+        ("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY", "0A000"),
+        ("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL SERIALIZABLE", "0A000"),
+        ("SET transaction_isolation = 'repeatable read'", "0A000"),
+        ("SET default_transaction_isolation TO 'serializable'", "0A000"),
+        ("SET client_encoding = 'LATIN1'", "0A000"),
+        ("SET standard_conforming_strings = off", "0A000"),
+        ("SET DateStyle = 'German'", "0A000"),
+        ("SET search_path = other", "0A000"),
+        ("SET bytea_output = escape", "0A000"),
+        ("BEGIN READ ONLY,", "42601"),
+        ("BEGIN ISOLATION LEVEL CHAOS", "42601"),
+        ("SET a = b c", "25006"),
+        ("SET a", "25006"),
+    ] {
+        refused(sql, &s, state);
+    }
+}
+
+#[test]
+fn semicolons_end_statements_only_outside_of_text() {
+    let sql = ";; SET a = ';' ; -- one; two\n SELECT $$;$$, \";\" /* ; */ ; ";
+    assert_eq!(statements(sql).unwrap(), ["SET a = ';'", "SELECT $$;$$, \";\""]);
+    assert!(statements(" ; /* ; */ ;").unwrap().is_empty());
 }

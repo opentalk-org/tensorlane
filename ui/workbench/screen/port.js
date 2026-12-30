@@ -1,5 +1,6 @@
 // This tab's end of the browser's connection, and who the browser belongs to.
 import { randomId } from './id.js'
+import { redacted } from '../lib/screen.js'
 
 const TAB = 'tensorlane.tab', USED = 'tensorlane.used', ME = 'tensorlane.me'
 /** @type {MessagePort | null} */
@@ -38,9 +39,10 @@ export function hello() {
   if (!port || left) return
   const focused = document.hasFocus()
   if (focused) touch()
-  port.postMessage({ me: me(), hello: { ...about(), id: sessionStorage.getItem(TAB), used, focused, visible: !document.hidden } })
+  port.postMessage({ me: redacted(me()), hello: { ...redacted(about()), id: sessionStorage.getItem(TAB), used, focused, visible: !document.hidden } })
 }
-export const answer = (id, value) => port?.postMessage({ answer: [id, value] })
+/** Whatever leaves this tab passes here or in `hello`, and neither lets a token through. */
+export const answer = (id, value) => port?.postMessage({ answer: [id, redacted(value)] })
 
 /** Resolve after `ms`, also in a hidden tab. */
 export const tick = ms => new Promise(resolve => {

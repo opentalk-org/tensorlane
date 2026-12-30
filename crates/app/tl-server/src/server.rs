@@ -6,10 +6,13 @@ use tl_api::{Access, Visitors};
 use tl_core::{Map, Result, Set};
 
 use crate::auth::Meters;
+use crate::counts::Counts;
 use crate::http::Repeats;
+use crate::lifecycle::Lifecycle;
 use crate::listen::Visits;
 use crate::neighbours::{Listed, Looks, Slot, slots};
 use crate::ops::{Continuous, Feeds};
+use crate::projects::Codes;
 use crate::registry::Registry;
 use crate::screen::Screen;
 use crate::sealing::Kek;
@@ -40,6 +43,10 @@ pub struct Server {
     pub(crate) registry: Registry,
     pub(crate) projects: Map<String, Slot>,
     pub(crate) looks: Looks,
+    /// Code that searches read lately.
+    pub(crate) codes: Codes,
+    /// By project. Whether it takes work, also from those who only want its owner.
+    pub(crate) lives: Map<String, Arc<Lifecycle>>,
     pub(crate) admission: Option<Arc<dyn Admission>>,
     pub(crate) visits: Visits,
     pub(crate) visitors: Option<(Arc<Access>, Set<String>)>,
@@ -48,9 +55,9 @@ pub struct Server {
     pub(crate) meters: Meters,
     pub(crate) repeats: Repeats,
     pub(crate) screen: Screen,
-    /// By project. Has one reference more than there are open queries.
-    pub(crate) queries: Map<String, Arc<()>>,
-    pub(crate) continuous: Continuous,
+    /// By project.
+    pub(crate) counts: Map<String, Arc<Counts>>,
+    pub(crate) continuous: Arc<Continuous>,
     pub(crate) feeds: Feeds,
     /// By project. Collections of one project run one after another here.
     pub(crate) collections: Map<String, tokio::sync::Mutex<()>>,
@@ -60,8 +67,9 @@ impl Server {
     pub fn new(config: ServerConfig) -> Result<Arc<Self>> {
         let ServerConfig { kek, registry, projects, listed, admission, visitors, assets, url } = config;
         let named = slots(projects, listed)?;
-        let queries = named.keys().map(|name| (name.clone(), Arc::default())).collect();
+        let counts = named.keys().map(|name| (name.clone(), Arc::default())).collect();
         let collections = named.keys().map(|name| (name.clone(), Default::default())).collect();
+        let lives = named.keys().map(|name| (name.clone(), Arc::default())).collect();
         let visitors =
             visitors.map(|given| Ok::<_, tl_core::Error>((Arc::new(given.access()?), given.hosts)));
         Ok(Arc::new(Self {
@@ -69,6 +77,8 @@ impl Server {
             registry,
             projects: named,
             looks: Looks::default(),
+            codes: Codes::default(),
+            lives,
             admission,
             visits: Visits::default(),
             visitors: visitors.transpose()?,
@@ -77,8 +87,8 @@ impl Server {
             meters: Meters::default(),
             repeats: Repeats::default(),
             screen: Screen::default(),
-            queries,
-            continuous: Continuous::default(),
+            counts,
+            continuous: Arc::default(),
             feeds: Feeds::new()?,
             collections,
         }))
@@ -94,7 +104,7 @@ impl Assets {
     pub fn of(ui: &Path) -> Self {
         let built = ui.join("dist");
         if built.is_dir() {
-            return Self { root: built, sdk: None, grammar: None, lists: false };
+            return Self { root: built, sdk: None, grammar: None, lists: false, apps: false };
         }
         let beside = |path| ui.parent().map(|repository| repository.join(path));
         Self {
@@ -102,6 +112,7 @@ impl Assets {
             sdk: beside("sdks/js"),
             grammar: beside("editors/tree-sitter-tlane/queries"),
             lists: false,
+            apps: false,
         }
     }
 }

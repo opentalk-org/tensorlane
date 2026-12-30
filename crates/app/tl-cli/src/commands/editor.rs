@@ -5,21 +5,21 @@ use std::io::{self, BufRead, Read};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tl_api::{HistoryEntry, Inspection};
-use tl_core::{Error, Map, Result, invalid, repo_path, runtime};
-use tl_repo::{GitRepository, Repository};
-use tl_run::GitRevision;
-use tl_source::Vfs;
+use tl_core::{Error, Result, invalid, runtime};
 use tokio::sync::mpsc;
 
 use super::run::order;
-use crate::{args::SelectionArgs, output::emit, place::Place, settings::Selected, source::blocking};
+use crate::{
+    args::SelectionArgs,
+    output::emit,
+    place::{Place, Wanted, shown},
+    settings::Selected,
+};
 
 /// Of one request.
 const MAX_LINE: u64 = 1 << 20;
-const MAX_FILE: u64 = 1 << 20;
-/// Versions of a branch, and files of a version, in one answer.
+/// Versions and branches in one answer.
 const HISTORY: u32 = 40;
-const FILES: usize = 256;
 const BRANCHES: usize = 256;
 
 #[derive(Deserialize)]
@@ -54,41 +54,14 @@ struct Source {
     failure: bool,
 }
 
-/// What an editor shows. Sources of dependencies are in their own projects.
-fn shown(path: &str) -> bool {
-    let kinds = [".tlane", ".py", ".pyi", ".rs"];
-    !path.starts_with('@') && repo_path(path).is_ok() && kinds.iter().any(|kind| path.ends_with(kind))
-}
-
-async fn source(place: &dyn Place, selected: &Selected, ask: Source) -> Result<Value> {
-    let Source { run, file, after, failure } = ask;
-    let mixed = file.is_some() && after.is_some() || failure && (file.is_some() || after.is_some());
-    if mixed || file.as_deref().is_some_and(|file| !shown(file)) {
-        return Err(invalid("expected a pipeline or operator source file"));
-    }
-    let info = place.run_info(Some(&run)).await?;
-    let root = selected.root.clone();
-    blocking(move || {
-        let sha = GitRevision::parse(&info.git_sha)?;
-        let view = GitRepository::open(&root)?.at_commit(&sha, &Map::new())?;
-        if failure {
-            let Some(node) = info.failed_node else { return Ok(Value::Null) };
-            let mut frontend = tl_lang::Frontend::new(tl_sql::validate_view);
-            let ask = json!({ "node": node });
-            return tl_lsp::Editor::default().request(&mut frontend, &view, "", "tensorlane/operation", &ask);
-        }
-        if let Some(file) = file {
-            let mut text = Vec::new();
-            view.copy_file(&file, MAX_FILE, &mut text)?;
-            return Ok(String::from_utf8(text).map_err(|_| invalid(format!("{file} is not UTF-8")))?.into());
-        }
-        let paths = view.paths().into_iter();
-        let mut rest = paths.filter(|path| shown(path) && after.as_ref().is_none_or(|after| path > after));
-        let files: Vec<_> = rest.by_ref().take(FILES).collect();
-        let next = rest.next().and_then(|_| files.last());
-        Ok(json!({ "files": files, "next": next }))
-    })
-    .await
+async fn source(place: &dyn Place, ask: Source) -> Result<Value> {
+    let wanted = match ask {
+        Source { file: None, after: None, failure: true, .. } => Wanted::Failure,
+        Source { file: Some(file), after: None, failure: false, .. } if shown(&file) => Wanted::File(file),
+        Source { file: None, after, failure: false, .. } => Wanted::Files { after },
+        _ => return Err(invalid("expected a pipeline or operator source file")),
+    };
+    place.source(&ask.run, wanted).await
 }
 
 /// The parts of a version that a comparison of branches shows.
@@ -146,7 +119,7 @@ async fn answer(place: &dyn Place, selected: &Selected, request: Request) -> Res
             json!(place.plan(order(selected, args, false).await?).await?)
         }
         Request::Status { run } => json!(place.run_info(run.as_deref()).await?),
-        Request::Source(ask) => source(place, selected, ask).await?,
+        Request::Source(ask) => source(place, ask).await?,
         Request::Inspect { statement, read } => {
             let found = place.inspect(statement, read).await?;
             let columns = found.columns.iter().map(|(name, ty)| json!({ "name": name, "type": ty }));

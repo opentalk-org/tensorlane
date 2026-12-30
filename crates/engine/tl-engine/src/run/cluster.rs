@@ -1,26 +1,33 @@
 //! Units that other peers run. The stage travels as one stored value, and receipts tell everything about results.
-use std::sync::PoisonError;
+use std::collections::VecDeque;
+use std::sync::{Arc, PoisonError};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::StreamExt;
 use serde::Serialize;
-use tl_core::{Error, Map, Result, invalid, raw_hash, runtime};
+use tl_core::{Error, Map, Result, Set, invalid, raw_hash, runtime};
 use tl_graph::OpNode;
-use tl_mesh::{Mesh, OwnerEvent, RunOwner};
+use tl_mesh::{LocalRunOwner, Mesh, OwnerEvent, RunOwner};
 use tl_storage::Storage;
 use tl_tables::{decode_cbor, encode_cbor};
 use tl_types::{
     Completion, Emitted, Extent, Journal, LogLine, PackReceipt, ParentOffset, PeerInfo, PortOutput,
-    PortRoutes, RunStatus, UnitDetails, UnitKey, WorkUnit,
+    PortRoutes, RunStatus, UnitDetails, UnitKey, UnitUsage, WorkUnit,
 };
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::{MissedTickBehavior, interval};
 
-use super::units::{Assignment, Job, UnitRun, cancelled, fatal, stopped, take};
+use super::units::{Assignment, Job, UnitRun, cancelled, fatal, seconds, stopped, take, tally};
 use crate::engine::{Cluster, LocalEngine};
+use crate::progress::Assigned;
 
 /// Actor states above this size are stored, since a receipt has to fit into one message.
 const MAX_INLINE: usize = 256 << 10;
 /// Output of user code that a receipt carries.
 const MAX_LOGS: usize = 64 << 10;
+/// Who ran a unit whose way nobody saw.
+const UNKNOWN: &str = "unknown";
 
 /// The first lines that fit into so many bytes.
 fn within(mut logs: Vec<LogLine>, bytes: usize) -> Vec<LogLine> {
@@ -94,6 +101,7 @@ pub(crate) async fn serve(engine: &LocalEngine, unit: WorkUnit) -> Result<PackRe
     let unit = WorkUnit { inputs: Vec::new(), ..unit };
     let request = assignment.request(unit.clone())?;
     let (logs, evidence) = (request.logs.clone(), request.evidence.clone());
+    let started = Instant::now();
     let mut receipt = match engine.services().executor.execute(request).await {
         Ok(receipt) => receipt,
         Err(error) => {
@@ -106,6 +114,10 @@ pub(crate) async fn serve(engine: &LocalEngine, unit: WorkUnit) -> Result<PackRe
             }
         }
     };
+    // An executor that measures more has done so for this as well.
+    let ran = u64::try_from(started.elapsed().as_micros()).ok();
+    let usage = receipt.details.usage.get_or_insert_with(UnitUsage::default);
+    usage.worker_us = usage.worker_us.or(ran);
     receipt.details.logs = within(take(&logs), MAX_LOGS);
     if let Some(Journal::Inline(states)) = &mut receipt.details.journal
         && states.len() > MAX_INLINE
@@ -132,6 +144,50 @@ fn no_worker(op: &OpNode) -> Error {
 async fn staffed(cluster: &Cluster) -> Result<bool> {
     let works = |peers: Vec<PeerInfo>| peers.iter().any(|peer| peer.cpu_millis > 0);
     Ok(works(cluster.mesh.peers().await?) || works(cluster.mesh.peers_now().await?))
+}
+
+/// Whether a peer other than this one takes work. Missing one that just joined only keeps a chain of stages here.
+pub(super) async fn aided(cluster: &Cluster) -> Result<bool> {
+    let own = cluster.mesh.peer_id();
+    Ok(cluster.mesh.peers().await?.iter().any(|peer| peer.cpu_millis > 0 && peer.peer_id != own))
+}
+
+type Permit = OwnedSemaphorePermit;
+
+/// The units of one stage while peers have them.
+struct Crew {
+    keys: Map<u32, UnitKey>,
+    since: Instant,
+    /// How long each unit waited until some peer got it.
+    waits: Map<UnitKey, Duration>,
+    /// Whoever got a unit last.
+    workers: Map<UnitKey, String>,
+    at_work: Map<UnitKey, Assigned>,
+    /// Units without a receipt.
+    open: Set<UnitKey>,
+    done: Set<u32>,
+}
+
+impl Crew {
+    fn new(units: &[WorkUnit]) -> Self {
+        Self {
+            keys: units.iter().map(|unit| (unit.partition, unit.unit_key.clone())).collect(),
+            since: Instant::now(),
+            waits: Map::new(),
+            workers: Map::new(),
+            at_work: Map::new(),
+            open: units.iter().map(|unit| unit.unit_key.clone()).collect(),
+            done: Set::new(),
+        }
+    }
+}
+
+/// A part of the limit of a run. Never comes without one.
+async fn permit(limit: Option<&Arc<Semaphore>>) -> Result<Permit> {
+    match limit {
+        Some(limit) => limit.clone().acquire_owned().await.map_err(runtime),
+        None => std::future::pending().await,
+    }
 }
 
 impl Job {
@@ -164,17 +220,47 @@ impl Job {
         let ports: Vec<_> = self.assignment.operation.outputs.keys().cloned().collect();
         owner.declare_ports(run_id, &self.stage, if ports.len() == 1 { &[] } else { &ports })?;
         let mut events = owner.subscribe(run_id)?;
-        owner.enqueue(run_id, units.clone())?;
+        let mut waiting = VecDeque::from(units.clone());
+        // A unit has its part of the limit until its receipt is there.
+        let mut permits = Vec::new();
+        if self.limit.is_none() {
+            owner.enqueue(run_id, waiting.drain(..).collect())?;
+        }
         let mut stop = self.stop.clone();
-        let mut workers = Map::<UnitKey, String>::new();
-        let mut open = units.len();
-        while open > 0 {
+        let mut crew = Crew::new(&units);
+        // Events can get lost, receipts cannot.
+        let mut lost = interval(self.engine.services().heartbeat);
+        lost.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        while crew.done.len() < units.len() {
             let event = tokio::select! {
+                _ = lost.tick() => {
+                    self.catch_up(owner, &mut crew, &mut permits)?;
+                    continue;
+                }
                 event = events.next() => event,
+                permit = permit(self.limit.as_ref()), if !waiting.is_empty() => {
+                    permits.push(permit?);
+                    owner.enqueue(run_id, waiting.pop_front().into_iter().collect())?;
+                    continue;
+                }
                 () = stopped(&mut stop) => return Err(cancelled()),
             };
             match event {
-                Some(OwnerEvent::Dispatched { unit, peer }) => drop(workers.insert(unit, peer)),
+                // Other stages of the run have the same owner.
+                Some(OwnerEvent::Dispatched { unit, peer }) => {
+                    if crew.open.contains(&unit) {
+                        let assigned = self.live.assigned(&self.assignment.operation.id, &peer);
+                        crew.waits.entry(unit.clone()).or_insert_with(|| crew.since.elapsed());
+                        crew.at_work.insert(unit.clone(), assigned);
+                        crew.workers.insert(unit, peer);
+                    }
+                }
+                Some(OwnerEvent::Receipt(receipt)) => {
+                    if receipt.stage == self.stage {
+                        self.note(*receipt, &mut crew, &mut permits)?;
+                    }
+                }
+                Some(OwnerEvent::Progress { .. }) => {}
                 Some(OwnerEvent::Cancelled | OwnerEvent::Finished { status: RunStatus::Cancelled, .. }) => {
                     // Somebody asked the owner. The rest of the run has to know before this stage ends.
                     self.engine.stop_here(run_id).await?;
@@ -190,11 +276,8 @@ impl Job {
                     let error = owner.last_error(run_id)?;
                     return Err(error.unwrap_or_else(|| runtime("the run stopped early")));
                 }
-                // Events can get lost, receipts cannot.
-                Some(_) => {
-                    let receipts = owner.accepted_receipts(run_id, &self.stage)?;
-                    let known: tl_core::Set<_> = receipts.iter().map(|receipt| receipt.partition).collect();
-                    open = units.iter().filter(|unit| !known.contains(&unit.partition)).count();
+                Some(OwnerEvent::StallDetected { .. } | OwnerEvent::PeerLost(_)) => {
+                    self.catch_up(owner, &mut crew, &mut permits)?;
                 }
             }
         }
@@ -208,10 +291,34 @@ impl Job {
         owner.seal_stage(run_id, &self.stage)?;
         let run = |unit: WorkUnit| {
             let attempts = attempts.remove(&unit.partition).unwrap_or_default();
-            let worker = workers.remove(&unit.unit_key);
-            self.received(&unit, attempts, completions.get(&unit.unit_key), worker)
+            let place = (crew.workers.remove(&unit.unit_key), crew.waits.remove(&unit.unit_key));
+            self.received(&unit, attempts, completions.get(&unit.unit_key), place)
         };
         units.into_iter().map(run).collect()
+    }
+
+    /// Look for receipts whose event got lost.
+    fn catch_up(&self, owner: &LocalRunOwner, crew: &mut Crew, permits: &mut Vec<Permit>) -> Result<()> {
+        let receipts = owner.accepted_receipts(&self.run_id, &self.stage)?;
+        receipts.into_iter().try_for_each(|receipt| self.note(receipt, crew, permits))
+    }
+
+    /// Note that a peer finished a unit, and tell whoever follows the run.
+    fn note(&self, receipt: PackReceipt, crew: &mut Crew, permits: &mut Vec<Permit>) -> Result<()> {
+        if !crew.done.insert(receipt.partition) {
+            return Ok(());
+        }
+        permits.pop();
+        let node = &self.assignment.operation.id;
+        let rows = self.assignment.rows(receipt.partition)?;
+        let took = receipt.details.usage.as_ref().and_then(|usage| usage.worker_us).unwrap_or_default();
+        let assigned = crew.keys.get(&receipt.partition).and_then(|unit| {
+            crew.open.remove(unit);
+            crew.at_work.remove(unit)
+        });
+        let assigned = assigned.unwrap_or_else(|| self.live.assigned(node, UNKNOWN));
+        assigned.sealed(node, tally(&Ok(receipt), rows.as_ref()), Duration::from_micros(took));
+        Ok(())
     }
 
     /// What the attempts of a unit left together, as its owner counts them.
@@ -220,7 +327,7 @@ impl Job {
         unit: &WorkUnit,
         mut attempts: Vec<PackReceipt>,
         completion: Option<&Completion>,
-        worker: Option<String>,
+        (worker, waited): (Option<String>, Option<Duration>),
     ) -> Result<UnitRun> {
         // The next stage may run anywhere, so rows that only one peer has are no result.
         attempts.retain(|receipt| receipt.durable || !self.persist.durable());
@@ -230,6 +337,11 @@ impl Job {
         let mut outcome = newest.ok_or_else(|| {
             invalid(format!("unit {} reported a result that is not stored in full", unit.partition))
         });
+        let usage = outcome.as_ref().ok().and_then(|receipt| receipt.details.usage.clone());
+        let usage = usage.unwrap_or_default();
+        // First for this peer to send it, and then for the resources of the one that got it.
+        let queued = usage.wait_us.map(Duration::from_micros);
+        let wait = [waited, queued].into_iter().flatten().reduce(|waited, queued| waited + queued);
         let logs = outcome.as_ref().map(|receipt| receipt.details.logs.clone()).unwrap_or_default();
         let attempt = outcome.as_ref().map_or(unit.attempt, |receipt| receipt.attempt);
         // What was known before stays, unless the call failed again.
@@ -247,13 +359,13 @@ impl Job {
             emitted,
             partition: unit.partition,
             attempt,
-            worker: worker.unwrap_or_else(|| "unknown".into()),
+            worker: worker.unwrap_or_else(|| UNKNOWN.into()),
             rows: self.assignment.rows(unit.partition)?,
             call_key: self.call_key(unit),
             outcome,
             earlier: attempts.collect(),
-            worker_s: None,
-            wait_s: None,
+            worker_s: usage.worker_us.map(seconds),
+            wait_s: wait.map(|wait| wait.as_secs_f64()),
         })
     }
 }

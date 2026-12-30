@@ -1,5 +1,5 @@
 //! Refs that fail on demand.
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -45,7 +45,7 @@ impl FaultyRefs {
 
     /// Decide about every request from now on.
     pub fn rule(&self, rule: impl FnMut(Verb, &str) -> Fault + Send + 'static) {
-        *self.rule.lock().unwrap() = Box::new(rule);
+        *self.rule.lock().unwrap_or_else(PoisonError::into_inner) = Box::new(rule);
     }
 
     /// Requests for keys with this prefix since the last question.
@@ -56,7 +56,8 @@ impl FaultyRefs {
 
     fn ask(&self, verb: Verb, key: &str) -> Result<Fault> {
         self.seen.lock().unwrap().push((verb, key.to_owned()));
-        match (self.rule.lock().unwrap())(verb, key) {
+        // A rule may panic to take down whoever asked, and the others go on.
+        match (self.rule.lock().unwrap_or_else(PoisonError::into_inner))(verb, key) {
             Fault::Refuse => Err(unreachable()),
             fault => Ok(fault),
         }

@@ -29,6 +29,19 @@ pub struct Gc {
     /// Leave the single candidates out of the answer.
     #[serde(default)]
     pub brief: bool,
+    #[serde(default)]
+    pub mode: CollectionMode,
+}
+
+/// How much a collection does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CollectionMode {
+    #[default]
+    Manual,
+    Auto,
+    Compact,
+    Full,
 }
 
 impl Change {

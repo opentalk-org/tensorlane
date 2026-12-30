@@ -11,6 +11,8 @@ use super::soon;
 pub const SSL_REQUEST: u32 = 80_877_103;
 pub const GSS_ENCRYPTION_REQUEST: u32 = 80_877_104;
 
+pub const CANCEL_REQUEST: u32 = 80_877_102;
+
 /// Tag and body of a message.
 pub type Frame = (u8, Vec<u8>);
 
@@ -93,6 +95,42 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
         self.reply().await
     }
 
+    /// Prepare a statement. A type of zero is left to the server.
+    pub async fn parse(&mut self, name: &str, sql: &str, types: &[u32]) {
+        let mut body = BytesMut::from(format!("{name}\0{sql}\0").as_bytes());
+        body.put_u16(types.len() as u16);
+        types.iter().for_each(|oid| body.put_u32(*oid));
+        self.send(b'P', &body).await;
+    }
+
+    /// Bind values that are all text or all binary, and ask for results in the same format.
+    pub async fn bind(&mut self, portal: &str, statement: &str, binary: bool, values: &[Option<&[u8]>]) {
+        let mut body = BytesMut::from(format!("{portal}\0{statement}\0").as_bytes());
+        body.put_slice(&[0, 1, 0, binary.into()]);
+        body.put_u16(values.len() as u16);
+        for value in values {
+            body.put_i32(value.map_or(-1, |value| value.len() as i32));
+            body.put_slice(value.unwrap_or_default());
+        }
+        body.put_slice(&[0, 1, 0, binary.into()]);
+        self.send(b'B', &body).await;
+    }
+
+    /// Describe with `D` or close with `C` a statement `S` or a portal `P`.
+    pub async fn target(&mut self, tag: u8, kind: char, name: &str) {
+        self.send(tag, format!("{kind}{name}\0").as_bytes()).await;
+    }
+
+    pub async fn execute(&mut self, portal: &str, max_rows: u32) {
+        self.send(b'E', &[portal.as_bytes(), &[0], &max_rows.to_be_bytes()].concat()).await;
+    }
+
+    /// End a pipeline. Returns the replies to all of it.
+    pub async fn sync(&mut self) -> Vec<Frame> {
+        self.send(b'S', &[]).await;
+        self.reply().await
+    }
+
     /// SQLSTATE of a query that has to fail.
     pub async fn refused(&mut self, sql: &str) -> String {
         let frames = self.query(sql).await;
@@ -126,6 +164,11 @@ pub fn error((tag, body): &Frame) -> Map<char, String> {
 
 pub fn sqlstate(frame: &Frame) -> String {
     error(frame).remove(&'C').unwrap()
+}
+
+/// Tags of messages.
+pub fn tags(frames: &[Frame]) -> String {
+    frames.iter().map(|(tag, _)| *tag as char).collect()
 }
 
 /// Names and type OIDs of a RowDescription.

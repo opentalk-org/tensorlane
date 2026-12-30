@@ -16,8 +16,7 @@
     "types/**/*.d.ts",
     "workbench/**/*.js",
     "session.js",
-    "actions.js",
-    "presentation.js",
+    "editor.js",
     "syntax.js"
   ],
   "exclude": [

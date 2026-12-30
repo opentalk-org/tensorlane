@@ -34,9 +34,10 @@ pub async fn serve_metrics<B: GatewayBackend>(
     tls: Option<TlsAcceptor>,
     backend: Arc<B>,
 ) -> Result<GatewayServer> {
-    listen(addr, MAX_CONNECTIONS, move |stream| {
+    listen(addr, MAX_CONNECTIONS, move |stream, permit| {
         let (tls, backend) = (tls.clone(), backend.clone());
         async move {
+            let _permit = permit;
             match tls {
                 Some(tls) => {
                     if let Ok(Ok(stream)) = timeout(HANDSHAKE_TIMEOUT, tls.accept(stream)).await {

@@ -6,11 +6,12 @@ use bytes::Bytes;
 use futures::stream::BoxStream;
 use serde::Serialize;
 use tl_api::{Operation, Reply, SchemaApp, Source};
-use tl_core::{Map, Result};
-use tl_engine::{Engine, ProjectStore};
+use tl_core::{Map, Result, Set, invalid};
+use tl_engine::ProjectStore;
 use tl_graph::Compilation;
 use tl_run::{Caller, GcPolicy, GitRun, Preview, StoreId};
 
+use crate::engine::ProjectEngine;
 use crate::secrets::Vault;
 
 /// A `[run.*]` entry of `tl.toml`.
@@ -31,15 +32,49 @@ pub struct Method {
     pub yields: bool,
 }
 
+/// What stands behind the name of a dependency.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DependencyKind {
+    /// A commit of a repository that is no project of this server.
+    #[default]
+    Git,
+    /// A commit of a project of this server.
+    Pin,
+    /// A checkout that `tl.local.toml` puts in place of the commit.
+    Dev,
+}
+
+/// How a pinned commit compares with the checkout of its project.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Lag {
+    Current,
+    Behind,
+    /// Each has commits that the other lacks.
+    Diverged,
+    #[default]
+    Unknown,
+}
+
 /// A dependency as `tl.lock` pins it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Dependency {
     pub alias: String,
     pub git: String,
     pub rev: String,
+    /// The locked commit. Empty without one.
     pub sha: String,
     /// The project of this server that it is.
     pub project: Option<String>,
+    pub kind: DependencyKind,
+    /// It reads the data of the other project, not only its code.
+    pub store: bool,
+    pub lag: Lag,
+    /// Commits of the other project that the pin lacks.
+    pub newer: Option<u64>,
+    /// Commits under which the history of the other project knows the pinned code.
+    pub runs: Vec<String>,
 }
 
 /// Code that a run is about to use.
@@ -48,6 +83,9 @@ pub trait Held: Send + Sync {
     /// Keep it for as long as the run needs it, and say where it is. The run ID and the message stay empty.
     async fn keep(&self) -> Result<GitRun>;
 }
+
+/// The text of a file by its path, as the compiler names it.
+pub type ReadFile = Arc<dyn Fn(&str) -> Result<String> + Send + Sync>;
 
 /// One version of the code of a project. It leaves nothing behind unless a run keeps it.
 #[derive(Clone)]
@@ -63,6 +101,8 @@ pub struct Frozen {
     /// Methods of each actor by its name in the source.
     pub actors: Map<String, Map<String, Method>>,
     pub dependencies: Vec<Dependency>,
+    /// Reads a file of it. That blocks.
+    pub file: ReadFile,
 }
 
 /// The code of a project.
@@ -72,6 +112,24 @@ pub trait Sources: Send + Sync {
     /// refuses a commit that the project does not have.
     async fn freeze(&self, branch: &str, source: &Source, overrides: &Map<String, Preview>)
     -> Result<Frozen>;
+
+    /// What the current code depends on. Hosts that know it without compiling say so faster. Of projects that are not
+    /// among `visible` they read nothing.
+    async fn dependencies(&self, branch: &str, _visible: &Set<String>) -> Result<Vec<Dependency>> {
+        Ok(self.freeze(branch, &Source::Current, &Map::new()).await?.dependencies)
+    }
+
+    /// The current code with `aliases` replaced by the current code of another project, which `new` names.
+    async fn against(
+        &self,
+        branch: &str,
+        aliases: &[String],
+        _project: &str,
+        new: &Preview,
+    ) -> Result<Frozen> {
+        let replaced = aliases.iter().map(|alias| (alias.clone(), new.clone())).collect();
+        self.freeze(branch, &Source::Current, &replaced).await
+    }
 }
 
 /// Operations that need more of the host than its engine, such as a checkout, a language server or the
@@ -80,6 +138,12 @@ pub trait Sources: Send + Sync {
 pub trait Extension: Send + Sync {
     /// The records of a complete answer, or `None` for an operation that the host does not have either.
     async fn answer(&self, caller: &Caller, operation: Operation) -> Result<Option<Vec<Reply>>>;
+
+    /// Whether the host still needs the Git pack of a source. With a `pack` it keeps that for later requests, which
+    /// changes no branch and replaces nothing that is there.
+    async fn stage(&self, _source: Preview, _pack: Option<Bytes>) -> Result<bool> {
+        Err(invalid("source staging is not available on this server"))
+    }
 }
 
 /// Objects of a project for workers without storage credentials, and for stores that fetch from it. Keys are checked before they get here.
@@ -141,7 +205,7 @@ pub struct Project {
     /// Used where a request names no branch.
     pub branch: String,
     pub store: StoreId,
-    pub engine: Arc<dyn Engine>,
+    pub engine: Arc<dyn ProjectEngine>,
     pub sources: Arc<dyn Sources>,
     pub vault: Vault,
     /// What collection keeps, unless a request says otherwise.

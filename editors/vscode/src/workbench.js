@@ -17,6 +17,9 @@ function policy(source) {
 }
 exports.policy = policy
 
+/** Bytes of a stream on their way to a page that has not read them. */
+const WINDOW = 1 << 20
+
 const escape = text => text.replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`)
 
 /** The webview page: the Workbench's own stylesheets and the embedding entry. */
@@ -39,6 +42,7 @@ ${css.map(file => `<link rel="stylesheet" href="${asset(file)}">`).join('\n')}
 async function receive(message, { forward, inflight, send, editor }) {
   const { type, id } = message || {}
   if (type === 'abort') return inflight.get(id)?.abort()
+  if (type === 'read') return inflight.get(id)?.read?.()
   if (type === 'open') return editor.open(message.path, message.line)
   if (type === 'view') return editor.view(String(message.query))
   if (type !== 'fetch') return
@@ -51,7 +55,19 @@ async function receive(message, { forward, inflight, send, editor }) {
     const { stream, ...head } = answer
     send({ type: 'response', id, ...head, ...(stream ? { streaming: true } : {}) })
     if (!stream) return
-    for await (const body of stream) send({ type: 'chunk', id, body })
+    // A message is delivered long before its part is read. Parts wait while the page has too many of them.
+    const parts = []
+    let unread = 0, wake = () => {}
+    ctrl.read = () => { unread -= parts.shift() ?? 0; wake() }
+    ctrl.signal.addEventListener('abort', () => wake(), { once: true })
+    for await (const body of stream) {
+      if (ctrl.signal.aborted) return
+      parts.push(body.length)
+      unread += body.length
+      await send({ type: 'chunk', id, body })
+      while (unread >= WINDOW && !ctrl.signal.aborted) await new Promise(resolve => { wake = resolve })
+    }
+    if (ctrl.signal.aborted) return
     send({ type: 'end', id })
   } catch (e) {
     if (!ctrl.signal.aborted) send({ type: 'response', id, error: e.message || String(e) })
@@ -85,7 +101,9 @@ exports.workbenches = function (v, context, project, binary, report) {
     const web = panel.webview
     let forwarder = owner(where), closed = false
     const inflight = new Map()
-    const send = message => { if (!closed) web.postMessage(message).then(undefined, report) }
+    const send = async message => { if (!closed) await web.postMessage(message).then(undefined, report) }
+    // A server of several projects does not say which one this connection is for.
+    const html = (where, navigation) => page(v, web, media, { ...navigation, project: where.project })
     const subscriptions = [web.onDidReceiveMessage(message => {
       if (message?.type === 'failed') return report(Error('Workbench failed to start. ' + message.message))
       receive(message, { forward: (m, s) => forwarder.forward(m, s), inflight, send,
@@ -107,7 +125,7 @@ exports.workbenches = function (v, context, project, binary, report) {
         if (doc.uri.scheme === 'file' && !path.relative(project.root.fsPath, doc.uri.fsPath).startsWith('..')) send({ type: 'saved' })
       }), { dispose: () => clearTimeout(timer) })
     }
-    web.html = page(v, web, media, navigation)
+    web.html = html(where, navigation)
     panel.onDidDispose(() => {
       closed = true
       for (const ctrl of inflight.values()) ctrl.abort()
@@ -123,7 +141,7 @@ exports.workbenches = function (v, context, project, binary, report) {
         for (const ctrl of inflight.values()) ctrl.abort()
         forwarder.close()
         forwarder = owner(where)
-        web.html = page(v, web, media, navigation)
+        web.html = html(where, navigation)
       },
     }
   }

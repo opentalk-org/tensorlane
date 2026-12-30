@@ -21,6 +21,7 @@ mod values;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use tl_core::{Error, Result, invalid};
 use tl_exec::{Earlier, Output, Task, WorkerCall, execute, replay_groups, retry_rows};
@@ -44,7 +45,7 @@ use crate::WorkerConfig;
 use crate::fusion::{Link, Upstream};
 use crate::lease::Reserved;
 use crate::metrics::MetricCollector;
-use crate::process::{Session, Supplies, Warm};
+use crate::process::{Sampler, Session, Supplies, Warm};
 use crate::runs::Stop;
 use crate::stage::{InputSource, Operator, StageSpec};
 
@@ -58,6 +59,7 @@ pub(crate) use self::pack::Limits;
 pub(crate) use self::source::Prefetched;
 
 /// What every stage of a worker shares.
+#[derive(Clone)]
 pub(crate) struct Host {
     pub config: WorkerConfig,
     pub tables: TableStore,
@@ -66,7 +68,16 @@ pub(crate) struct Host {
     pub mesh: Option<Arc<PeerMesh>>,
     pub scratch: PathBuf,
     pub metrics: MetricCollector,
+    /// Watches the GPU memory of all processes.
+    pub gpu: Sampler,
     pub limits: Limits,
+}
+
+impl Host {
+    /// The same host, whose metrics also tell what one unit took.
+    pub fn for_unit(&self) -> Arc<Self> {
+        Arc::new(Self { metrics: self.metrics.of_unit(), ..self.clone() })
+    }
 }
 
 /// Fetch the input chunks of a unit that waits for its turn. `None` if they are not listed in the unit.
@@ -101,6 +112,9 @@ pub(crate) struct StageRun {
     pub next: Option<Link>,
     pub prefetched: Option<Prefetched>,
     pub stop: Stop,
+    /// Microseconds that the unit waited, and when that ended.
+    pub waited_us: u64,
+    pub started: Instant,
 }
 
 /// How the driver ended.
@@ -141,7 +155,8 @@ impl StageRun {
         let reuses = targets.tee.as_ref().filter(|_| self.spec.work.value_policy.is_some());
         let values = reuses.map(|tee| {
             let (host, scope) = (&self.host, self.spec.scope.clone());
-            StoredValues::new(host.tables.clone(), host.store, scope, tee.extras(), self.budget.tee.ram / 4)
+            let (op_hash, ram) = (self.spec.operation.op_hash.clone(), self.budget.tee.ram / 4);
+            StoredValues::new(host.tables.clone(), host.store, scope, op_hash, tee.extras(), ram)
         });
         let given = Given {
             upstream: self.upstream.take(),
@@ -246,6 +261,8 @@ impl StageRun {
                     lease: Some(self.reserved.clone()),
                     blobs: self.blobs.clone(),
                     logs: self.spec.logs.clone(),
+                    metrics: Some(self.host.metrics.clone()),
+                    gpu: (self.budget.reserved.gpu_millis > 0).then(|| self.host.gpu.clone()),
                 };
                 Runner::Process(Session::new(process, supplies)?.into())
             }

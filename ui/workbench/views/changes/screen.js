@@ -9,10 +9,10 @@ const side = commit => { const n = nameOf(commit); return [n.title, commit].filt
 export function describeChanges(view, sel, asList, full) {
   if (!view) return { loading: false }
   const ops = (view.ops || []).filter(op => moved(op) && isListed(op)), tables = (view.tables || []).filter(t => t.changed)
-  const picked = sel && { [sel.kind === 'op' ? 'operation' : sel.kind]: sel.kind === 'op' ? view.ops?.find(o => o.id === sel.id)?.name : sel.id }
+  const picked = sel?.kind === 'all' ? { files: 'all' } : sel && { [sel.kind === 'op' ? 'operation' : sel.kind]: sel.kind === 'op' ? view.ops?.find(o => o.id === sel.id)?.name : sel.id }
   const op = o => full ? { operation: o.name, status: o.status, because: o.reasons, reads: o.run?.rows_in, wrote: o.run?.rows_out } : `${o.name}: ${o.status}`
   const table = t => full ? { table: t.name, status: t.status, rows: t.rows, columns: t.columns.filter(c => c.status !== 'same') } : t.name
-  return { before: side(view.a), after: side(view.b), view: asList ? 'list' : 'graph', selected: picked,
+  return { before: side(view.a), after: side(view.b), view: sel?.kind === 'all' ? 'full diff' : asList ? 'list' : 'graph', selected: picked,
     files: view.files.map(f => `${f.path} +${f.added ?? 0} -${f.removed ?? 0}`), operations: ops.map(op), tables: tables.map(table), loading: !view.ops }
 }
 

@@ -2,12 +2,13 @@
 // run view icons on the right) over the active page; global views fill the stage.
 // Pages load lazily and stay alive while hidden, so scroll and state survive.
 import { h, icon, mount, loading, failure } from '../lib/h.js'
-import { state, set, on, go, replacing } from '../lib/store.js'
+import { state, set, on, replacing } from '../lib/store.js'
 import { fileIcon } from '../lib/fileicons.js'
 import { tableSymbol } from '../lib/symbols.js'
 import { model } from '../graph/model.js'
 import { tableName } from '../lib/format.js'
 import { forget, textOf } from '../views/sql/tabs.js'
+import { contextMenu } from './menu.js'
 import { runNote } from './runs.js'
 import { load } from '../host.js'
 
@@ -40,7 +41,7 @@ function target(key) {
 
 export function stage() {
   const bar = h('div#tabsbar')
-  const tabs = h('div.tabs', { role: 'tablist', 'aria-label': 'Open files' })
+  const tabs = h('div.tabs', { role: 'tablist', 'aria-label': 'Open files', tabindex: -1 })
   const tools = h('div.editor-tools')
   const host = h('div#stage')
   // A first load that failed (for example a busy project) has no data for
@@ -56,7 +57,9 @@ export function stage() {
   let opened = JSON.parse(sessionStorage.getItem(KEY) || '["lineage"]')
   const cards = () => state.data ? model(state.data).cards.filter(c => c.type === 'table') : []
   const current = () => state.tab !== 'data' ? state.tab : state.sql ? 'sql:' + state.sql : 'tbl:' + (state.table ?? '')
-  const activate = id => id.startsWith('tbl:') ? go.data(id.slice(4)) : id.startsWith('sql:') ? set({ view: 'run', tab: 'data', sql: Number(id.slice(4)) }) : set({ tab: id })
+  /** The state that shows tab `id`. @returns {Partial<import('../lib/types.js').WorkbenchState>} */
+  const showing = id => id.startsWith('tbl:') ? { tab: 'data', sql: false, table: id.slice(4) } : id.startsWith('sql:') ? { tab: 'data', sql: Number(id.slice(4)) } : { tab: id }
+  const activate = id => set({ view: 'run', ...showing(id) })
   function sync() {
     const query = state.sql
     if (state.tab === 'data' && query && !state.queries.includes(query)) replacing(() => set({ queries: [...state.queries, query] }))
@@ -70,18 +73,44 @@ export function stage() {
     for (const id of [...keep]) if (!opened.includes(id) && (id === at || id.includes(':'))) opened.push(id)
     sessionStorage.setItem(KEY, JSON.stringify(opened))
   }
-  /** Close a tab; closing the shown one shows its neighbour. */
-  function close(id) {
-    const next = current() === id ? opened[opened.indexOf(id) - 1] ?? opened[opened.indexOf(id) + 1] ?? 'empty' : null
-    replacing(() => {
-      if (next) activate(next)
-      opened = opened.filter(x => x !== id)
-      if (id.startsWith('src:')) set({ files: state.files.filter(p => p !== id.slice(4)) })
-      else if (id.startsWith('sql:')) { forget(id.slice(4)); set({ queries: state.queries.filter(q => 'sql:' + q !== id) }) }
-      else if (id.startsWith('tbl:')) set({ tables: state.tables.filter(t => t !== id.slice(4)) })
-      else set({ pages: state.pages.filter(p => p !== id) })
-    })
-    renderTabs(); show()
+  /** What takes the focus of tab `id`: its element as drawn now, else the shown tab, else the empty bar. @returns {HTMLElement} */
+  const focusFor = id => tabs.querySelector(`[data-tab="${CSS.escape(id)}"]`) ?? tabs.querySelector('.active') ?? tabs
+  /** Close tabs in one step. Closing the shown one shows the nearest tab left of it, else right of it. */
+  function closeMany(ids) {
+    const gone = new Set(ids), at = opened.indexOf(current()), stays = id => !gone.has(id)
+    const left = (list, prefix) => list.every(x => stays(prefix + x)) ? list : list.filter(x => stays(prefix + x))
+    const next = gone.has(current()) ? opened.slice(0, at).findLast(stays) ?? opened.slice(at + 1).find(stays) ?? 'empty' : null
+    opened = opened.filter(stays)
+    for (const id of ids) if (id.startsWith('sql:')) forget(id.slice(4))
+    const tables = left(state.tables, 'tbl:')
+    /** @type {Partial<import('../lib/types.js').WorkbenchState>} */
+    const patch = {
+      files: left(state.files, 'src:'), queries: left(state.queries, 'sql:'), tables, pages: left(state.pages, ''),
+      // A closed table or query is not what `go.data()` or `go.sql()` returns to.
+      ...(state.table && gone.has('tbl:' + state.table) ? { table: tables.at(-1) ?? null } : {}),
+      ...(gone.has('sql:' + state.sql) ? { sql: false } : {}),
+      ...(state.seed && gone.has('sql:' + state.seed.id) ? { seed: null } : {}),
+      ...(next ? showing(next) : {}),
+    }
+    // One update: between two, `sync` would open a shown table or query again. It draws the tabs,
+    // unless only `opened` changed (a hidden Lineage, Views or Apps tab).
+    if (Object.keys(patch).some(k => patch[k] !== state[k])) replacing(() => set(patch))
+    else { renderTabs(); show() }
+  }
+  const close = id => closeMany([id])
+  /** The tab's menu. What each item closes is fixed here: a tab opened or closed meanwhile changes nothing. */
+  function tabMenu(x, y, t) {
+    const at = opened.indexOf(t.id)
+    if (at < 0) return
+    const others = opened.filter(id => id !== t.id), before = opened.slice(0, at), after = opened.slice(at + 1), all = [...opened]
+    contextMenu(x, y, [
+      { label: 'Close', disabled: !t.close, run: () => close(t.id) },
+      { label: 'Close Others', disabled: !others.length, run: () => closeMany(others) },
+      { label: 'Close to the Right', disabled: !after.length, run: () => closeMany(after) },
+      { label: 'Close to the Left', disabled: !before.length, run: () => closeMany(before) },
+      '-',
+      { label: 'Close All', run: () => closeMany(all) },
+    ], () => focusFor(t.id))
   }
   function describeTab(id, list) {
     if (id.startsWith('src:')) return { id, label: id.split('/').at(-1).replace('src:', ''), title: id.slice(4), icon: fileIcon(id.slice(4)), close: true }
@@ -92,14 +121,17 @@ export function stage() {
     return { id, label: PAGE[id].label, title: PAGE[id].label, icon: icon(PAGE[id].icon), close: true }
   }
 
-  /** Arrows, Home and End move the focus; Enter or Space opens the tab; Delete closes a file. */
+  /** Arrows, Home and End move the focus; Enter or Space opens the tab; Delete closes it; the menu key or Shift+F10 opens its menu. */
   function tabKey(e, t) {
     const all = [...e.currentTarget.parentElement.children], at = all.indexOf(e.currentTarget)
     const to = { ArrowRight: (at + 1) % all.length, ArrowLeft: (at - 1 + all.length) % all.length, Home: 0, End: all.length - 1 }[e.key]
     if (to != null) all[to].focus()
     else if (e.key === 'Enter' || e.key === ' ') activate(t.id)
     else if (e.key === 'Delete' && t.close) close(t.id)
-    else return
+    else if (e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey)) {
+      const r = e.currentTarget.getBoundingClientRect()
+      tabMenu(r.left, r.bottom, t)
+    } else return
     e.preventDefault()
   }
 
@@ -113,13 +145,14 @@ export function stage() {
       tabindex: at === t.id || (i === 0 && !list.some(x => x.id === at)) ? '0' : '-1',
       title: t.title, onClick: () => activate(t.id), onKeydown: e => tabKey(e, t),
       onAuxclick: e => { if (e.button === 1 && t.close) close(t.id) },
+      onContextmenu: e => { e.preventDefault(); e.stopPropagation(); tabMenu(e.clientX, e.clientY, t) },
     }, t.icon, h('span.tab-name', t.label), t.close && h('span.tab-close', { title: 'Close', onClick: e => { e.stopPropagation(); close(t.id) } }, icon('x')))
     // Drawing the tabs again keeps the keyboard's place.
     const focused = /** @type {HTMLElement | null} */ (bar.contains(document.activeElement) ? document.activeElement : null)?.dataset.tab
     mount(tabs, opened.map(id => describeTab(id, list)).map(tab),
     )
     tabs.querySelector('.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
-    if (focused) /** @type {HTMLElement | null} */ (bar.querySelector(`[data-tab="${CSS.escape(focused)}"]`))?.focus()
+    if (focused) focusFor(focused).focus()
   }
 
   function show() {
@@ -137,8 +170,10 @@ export function stage() {
         e => mount(el, failure(e)))
     }
     mount(tools, slots.get(key))
-    // Closed source, app and view tabs release their page.
-    for (const [k, p] of pages) if (k.startsWith('src:') ? !state.files.includes(k.slice(4)) : opening(k) && !state.pages.includes(k)) { p.dispose?.(); p.el.remove(); pages.delete(k); slots.delete(k) }
+    // Closed source, app and view tabs release their page, and the last table or query the Data page.
+    const closed = k => k.startsWith('src:') ? !state.files.includes(k.slice(4)) : k === 'data' ? k !== key && !state.tables.length && !state.queries.length
+      : opening(k) && !state.pages.includes(k)
+    for (const [k, p] of pages) if (closed(k)) { p.dispose?.(); p.el.remove(); pages.delete(k); slots.delete(k) }
   }
   on(['tab', 'files', 'pages', 'tables', 'table', 'sql', 'queries', 'data', 'view'], () => { renderTabs(); show() })
   function guard() {

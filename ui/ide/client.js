@@ -5,7 +5,14 @@ import { promisify } from 'node:util'
 import { createInterface } from 'node:readline'
 export { commitPage } from './archive/commits.js'
 
-import { decode } from '../session.js'
+/** JSON of the owner, with integers beyond 2^53 as their digits. */
+function decode(text) {
+  return JSON.parse(text, (_key,value,context) => {
+    if (typeof value !== 'number' || !Number.isInteger(value) || Number.isSafeInteger(value)) return value
+    if (context?.source) return context.source
+    throw Error('This host cannot display large integers losslessly')
+  })
+}
 function ownerError(message) {
   if(/^(?:error: )?(?:early eof|unexpected host protocol|peer cancelled stream|host disconnected)$/i.test(message))
     return Error('The local owner disconnected. Refresh to reconnect. After a CLI upgrade, finish active runs and close clients for this store for 60 seconds before reopening. Check run history before retrying.')

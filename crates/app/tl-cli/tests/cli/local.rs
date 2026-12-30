@@ -135,6 +135,7 @@ fn branches_move_between_two_stores() {
     assert_eq!(up.sql("SELECT count(*) AS n FROM \"a.tlane:numbers\""), json!([{"n": 3}]));
 
     assert!(here.tl(&format!("push main --to {url} --branch stage")).failed().contains("keeps its name"));
+    assert!(here.tl(&format!("push remote:x/main --to {url}")).failed().contains("alias:project/branch"));
     assert!(here.tl("fetch nobody:demo").failed().contains("no saved login"));
 }
 
@@ -166,7 +167,28 @@ fn a_store_says_what_it_has() {
 
     let health = desk.tl("--json doctor").json();
     assert_eq!(health["ok"], true, "{health}");
+    // The rig says nothing about recovery, and that is no reason to call it fine.
+    let checks = health["checks"].as_array().unwrap();
+    let stale = checks.iter().find(|check| check["name"] == "stale_commits").unwrap();
+    assert_eq!(stale["status"], "untested", "{health}");
     assert!(desk.tl("doctor").ok().contains("payload_access"));
+    let secrets = |said: &crate::tl::Said| {
+        let health: Value = serde_json::from_str(&said.out).unwrap();
+        let check = health["checks"].as_array().unwrap().iter().find(|check| check["name"] == "secrets");
+        (check.unwrap()["status"].as_str().unwrap().to_owned(), said.out.clone())
+    };
+    desk.feed("secret set GOOD", "value\n").ok();
+    let opened = desk.tl("--json doctor");
+    assert_eq!((opened.code, secrets(&opened).0.as_str()), (0, "ok"));
+    // One that is still listed, but was sealed with another key.
+    desk.feed("secret set LOST", "sealed").ok();
+    let failed = desk.tl("--json doctor");
+    let (status, report) = secrets(&failed);
+    assert_eq!((failed.code, status.as_str()), (1, "fail"));
+    assert!(report.contains("1 of 2 do not open") && !report.contains("LOST"), "{report}");
+    for name in ["GOOD", "LOST"] {
+        desk.tl(&format!("secret rm {name}")).ok();
+    }
     let api = desk.tl("--branch dev api").json();
     assert_eq!((&api["project"], &api["branch"]), (&json!("work"), &json!("dev")));
     assert!(text(&api["url"]).starts_with("unix:/"));
@@ -177,7 +199,6 @@ fn a_store_says_what_it_has() {
     assert_eq!(desk.tl("--json secret rm KEY").json(), json!({ "applied": true }));
     assert_eq!(desk.tl("--json secret ls").json(), json!([]));
     assert_eq!(desk.tl("--json auth token ls").json(), json!([]));
-    assert!(desk.tl("watch a.tlane:a").failed().contains("not available"));
 }
 
 #[test]

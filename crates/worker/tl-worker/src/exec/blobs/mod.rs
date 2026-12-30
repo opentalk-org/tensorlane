@@ -25,6 +25,7 @@ use tokio::task::JoinSet;
 use super::Host;
 use super::budget::{Budget, Share, has_blobs};
 use crate::fusion::Upstream;
+use crate::metrics::MetricCollector;
 use crate::stage::{InputSource, StageSpec};
 
 pub(crate) type Descriptor = [u8; 52];
@@ -54,6 +55,7 @@ struct BlobConfig {
     pub sources: Vec<(SlotKey, Source)>,
     pub dir: PathBuf,
     pub share: Share,
+    pub metrics: MetricCollector,
 }
 
 pub(crate) struct Blobs {
@@ -162,6 +164,7 @@ impl Blobs {
             sources,
             dir: host.scratch.clone(),
             share: budget.blobs,
+            metrics: host.metrics.clone(),
         }))))
     }
 

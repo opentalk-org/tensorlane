@@ -7,7 +7,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use async_trait::async_trait;
-use tl_api::TelemetryReport;
+use tl_api::{Query, Scalar, TelemetryReport};
 use tl_core::{Error, Map, Result};
 use tl_gateway::{
     GatewayBackend, GatewayServer, GatewaySession, PgWireConfig, QueryPermit, parse_database_target,
@@ -21,7 +21,7 @@ use super::{anywhere, report::sample_report, soon};
 pub struct Scripted {
     sessions: Mutex<Map<String, GatewaySession>>,
     /// Statements that reached this backend.
-    executed: watch::Sender<Vec<String>>,
+    executed: watch::Sender<Vec<Query>>,
     /// How many queries of `slow_table` may still end.
     slow: Semaphore,
     telemetry_token: Option<String>,
@@ -47,6 +47,11 @@ impl Scripted {
         serve_pgwire(anywhere(), None, self.clone(), PgWireConfig::default()).await.unwrap()
     }
 
+    /// Change what a token may read.
+    pub fn grant(&self, token: &str, session: GatewaySession) {
+        self.sessions.lock().unwrap().insert(token.to_owned(), session).unwrap();
+    }
+
     pub fn revoke(&self, token: &str) {
         self.sessions.lock().unwrap().remove(token).unwrap();
     }
@@ -57,7 +62,12 @@ impl Scripted {
     }
 
     pub fn last(&self) -> String {
-        self.executed.borrow().last().unwrap().clone()
+        self.executed.borrow().last().unwrap().statement.clone()
+    }
+
+    /// Values of the last query.
+    pub fn values(&self) -> Vec<Scalar> {
+        self.executed.borrow().last().unwrap().parameters.positional.clone()
     }
 
     /// Wait until this many queries reached this backend.
@@ -86,21 +96,26 @@ impl GatewayBackend for Scripted {
     async fn execute_sql(
         &self,
         session: &GatewaySession,
-        sql: &str,
+        query: &Query,
         _permit: QueryPermit,
     ) -> Result<Vec<RecordBatch>> {
-        self.executed.send_modify(|all| all.push(sql.to_owned()));
+        self.executed.send_modify(|all| all.push(query.clone()));
+        let sql = &*query.statement;
         if sql.contains("slow_table") {
             self.slow.acquire().await.unwrap().forget();
         }
         if sql.contains("wide_table") {
             return Ok(vec![flags(100, 10_000)]);
         }
+        if sql.contains("many_columns") {
+            return Ok(vec![flags(10_000, 1)]);
+        }
         if sql.contains("odd_name") {
             let column = Arc::new(Int64Array::from(vec![1]));
             return Ok(vec![RecordBatch::try_from_iter([("a\0b", column as _)]).unwrap()]);
         }
-        if sql.contains("big_table") {
+        // Its columns change between the description and the query.
+        if sql.contains("big_table") || sql.contains("new_table") && sql.ends_with("LIMIT 0") {
             return Ok(vec![numbers([1, 2, 3, 4, 5])]);
         }
         Ok(vec![every_type(&session.branch)])
@@ -120,7 +135,7 @@ pub fn numbers(values: impl IntoIterator<Item = i64>) -> RecordBatch {
     RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from_iter_values(values))]).unwrap()
 }
 
-/// Columns of flags, which take 1 bit in Arrow and 8 bytes as text.
+/// Columns of flags, which take 1 bit in Arrow and 5 bytes as text.
 fn flags(columns: usize, rows: usize) -> RecordBatch {
     let column: ArrayRef = Arc::new(BooleanArray::from(vec![true; rows]));
     RecordBatch::try_from_iter((0..columns).map(|i| (format!("f{i}"), column.clone()))).unwrap()

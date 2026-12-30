@@ -34,13 +34,18 @@ fn graph(source: &str) -> Value {
     graph
 }
 
-fn request(source: &str) -> tl_core::Result<Value> {
+fn files(source: &str) -> InMemoryVfs {
     let mut fs = InMemoryVfs::default();
     fs.add(
         "ops.py",
         "def largest(xs: list[int]) -> int: return max(xs)\ndef double(x: int) -> int: return 2 * x\n",
     );
     fs.add("main.tlane", source);
+    fs
+}
+
+fn request(source: &str) -> tl_core::Result<Value> {
+    let fs = files(source);
     let params =
         json!({"textDocument":{"uri":"file:///workspace/main.tlane"},"position":{"line":0,"character":0}});
     tl_lsp::Editor::default().request(
@@ -145,4 +150,14 @@ fn resolved(nodes: &Value, enclosing: &[String]) {
             }
         }
     }
+}
+
+#[test]
+fn body_names_come_only_from_a_source_with_as_many() {
+    let code = Frontend::new(fixtures::no_sql).compile(&files(SOURCE)).unwrap();
+    let ramp = &code.names.tables["main.tlane:ramp"].row.node;
+    let names = |text: &str| tl_lsp::loop_names(&code, &|_| Ok(text.to_owned()), ramp).unwrap();
+    assert_eq!(names(SOURCE).into_values().collect::<Vec<_>>(), ["state", "current", "next_val"]);
+    let changed = SOURCE.replace("  let state", "  let extra = double(start.value)\n  let state");
+    assert!(names(&changed).is_empty(), "each name would stand for the result before it");
 }

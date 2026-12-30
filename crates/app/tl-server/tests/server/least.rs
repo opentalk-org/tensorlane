@@ -134,7 +134,11 @@ async fn branches_alone_moves_names_and_pins() {
     let after = db.log(None, 1).await.unwrap()[0].commit.clone();
     let token = host.token(only(Permission::Branches, &[])).await;
     let limited = host.client(&token).await;
-    let pin = limited.pin("a.tlane:a", Some("main")).await.unwrap();
+    // Without the right to read it learns nothing of a table, not even whether there is one.
+    for name in ["a.tlane:a", "a.tlane:unknown"] {
+        assert_eq!(limited.pin(name, Some("main")).await.unwrap_err().kind, Kind::PermissionDenied);
+    }
+    let pin = limited.pin("main", None).await.unwrap();
     let [Change::Pin { id, commit, .. }] = &pin[..] else { panic!("{pin:?}") };
     assert_eq!(*commit, after);
     limited.unpin(id).await.unwrap();

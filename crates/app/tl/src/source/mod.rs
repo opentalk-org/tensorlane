@@ -3,6 +3,7 @@ mod catalog;
 mod server;
 mod shared;
 mod tree;
+mod upstreams;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -16,8 +17,9 @@ use tl_run::Preview;
 use tl_source::Vfs;
 
 pub use catalog::Catalog;
-pub use server::ProjectSources;
+pub use server::{ProjectSources, STAGED, uncommitted};
 pub use tree::Tree;
+pub use upstreams::{Siblings, on_disk};
 
 /// One version of the code with its dependencies mounted.
 pub struct Version {
@@ -26,9 +28,15 @@ pub struct Version {
     pub compilation: Arc<Compilation>,
 }
 
-fn mount(repo: &GitRepository, view: GitVfs, overrides: &Map<String, Preview>) -> Result<GitVfs> {
+/// `archive` has the code of `overrides`, unless that is in checkouts.
+fn mount(
+    repo: &GitRepository,
+    view: GitVfs,
+    overrides: &Map<String, Preview>,
+    archive: Option<&Path>,
+) -> Result<GitVfs> {
     let direct = source_pins(&view)?;
-    repo.mount_sources(view, &direct, overrides, None, |_, view| source_pins(view))
+    repo.mount_sources(view, &direct, overrides, archive, |_, view| source_pins(view))
 }
 
 impl Version {
@@ -42,7 +50,7 @@ impl Version {
     pub fn checkout(repo: &GitRepository) -> Result<Self> {
         let view = repo.working_tree(&Map::new())?;
         let overrides = overrides(repo, &view)?;
-        Self::compile(mount(repo, view, &overrides)?)
+        Self::compile(mount(repo, view, &overrides, None)?)
     }
 
     pub fn archived(repo: &GitRepository, sha: &str) -> Result<Self> {

@@ -17,6 +17,7 @@ mod secret;
 mod service;
 mod session;
 mod turn;
+mod vram;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -48,8 +49,9 @@ pub(crate) use self::output::{deliver, record_gaps};
 pub(crate) use self::pool::Warm;
 pub(crate) use self::project::Projected;
 pub(crate) use self::replay::{RETAINED, Replay};
-pub(crate) use self::session::{Call, Failure, Session, Supplies};
-pub(crate) use self::turn::is_out_of_memory;
+pub(crate) use self::session::{Call, Session, Supplies};
+pub(crate) use self::turn::{Failure, is_out_of_memory};
+pub(crate) use self::vram::Sampler;
 
 /// One operator and how to run it.
 #[derive(Clone, Debug)]
@@ -164,10 +166,10 @@ impl SubprocessOp {
         self.idle.put(warm, guard);
     }
 
-    /// Keep the process of a unit that is done, with a reservation of its own.
-    fn keep(&self, mut warm: Warm) {
+    /// Keep the process of a unit that is done, with a reservation of its own for the `bytes` that it has.
+    fn keep(&self, mut warm: Warm, bytes: u64) {
         // Otherwise dropping it kills and reaps it.
-        if let Some(guard) = warm.retire() {
+        if let Some(guard) = warm.retire(bytes) {
             guard.controller().watch(&self.idle);
             self.idle.put(warm, guard);
         }

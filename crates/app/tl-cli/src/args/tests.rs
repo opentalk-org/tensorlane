@@ -80,6 +80,7 @@ fn every_documented_command_parses() {
         "tl ui show pipeline.tlane:samples --where x --sort score --desc",
         "tl ui link anna",
         "tl app list",
+        "tl app run rater --sql 127.0.0.1:0 --metrics [::1]:0 --otlp http://127.0.0.1:4318",
         "tl api",
         "tl edit a.tlane:t upsert",
         "tl sql SELECT --params [1] --format csv",
@@ -96,6 +97,7 @@ fn contradictions_are_refused() {
         "tl run a.tlane:t --try 5 --plan h",
         "tl run a.tlane:t --try 0",
         "tl run a.tlane:t --continuous --detach",
+        "tl run a.tlane:t --continuous --from main",
         "tl branch dev",
         "tl branch -d dev --fast-forward main",
         "tl tag v1 -d v1",
@@ -106,6 +108,7 @@ fn contradictions_are_refused() {
         "tl sql SELECT --format xml",
         "tl edit a.tlane:t replace",
         "tl wait --timeout 20",
+        "tl app run rater --sql 5432",
         "tl push",
     ] {
         assert!(parse(line).is_err(), "{line}");

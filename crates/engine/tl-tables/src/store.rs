@@ -153,7 +153,7 @@ impl Tables for TableStore {
     }
 
     async fn gc(&self, mode: GcMode, dry_run: bool, policy: &GcPolicy) -> Result<GcReport> {
-        self.collect(mode, dry_run, policy).await
+        self.collect(mode, dry_run, policy, None).await
     }
 }
 

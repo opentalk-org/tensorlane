@@ -67,8 +67,12 @@ pub(super) async fn open(
         }
     };
     let pages = if identified { identify(table, pages)? } else { pages };
-    let metrics = host.metrics.clone();
-    Ok(pages.inspect_ok(move |page| metrics.record_bytes_in(visible_bytes(page) as u64)).boxed())
+    let measured = stream::unfold((pages, host.metrics.clone()), |(mut pages, metrics)| async move {
+        let page = metrics.transfer(pages.next()).await?;
+        page.iter().for_each(|page| metrics.record_bytes_in(visible_bytes(page) as u64));
+        Some((page, (pages, metrics)))
+    });
+    Ok(measured.boxed())
 }
 
 /// Append the identities of consecutive table rows.

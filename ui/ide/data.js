@@ -35,7 +35,6 @@ function rich(value) {
 }
 
 export function inspection(client,commit,live=false) {
-  const values = new Map()
   const read=(statement,opts,signal) => client.inspect(statement,{commit,live,...opts},signal)
   async function rows(q,signal) {
     const {table, filter, jump, desc, sort} = q
@@ -74,15 +73,11 @@ export function inspection(client,commit,live=false) {
     const next=more?{block:info.block,pos:position(last._pos),value:sort?last[sort]:undefined,
       type:sort?page.columns.find(c=>c.name===sort)?.type:undefined}:
       info.next<info.blocks?{block:info.next}:null
-    // Media handles expire with the visible page.
-    if(!q.continuation) values.clear()
     const schema=page.columns.map(c=>{
       if (c.type.includes('Binary')) for(const row of rows) {
         const v=row[c.name], mime=rich(v)
-        if (!mime) continue
-        const media=crypto.randomUUID()
-        values.set(media,v)
-        row[c.name]={media,mime,length:v.length/2}
+        // The bytes of a file are no text to show.
+        if (mime) row[c.name]={mime,length:v.length/2}
       }
       const field=info.columns[c.name]
       return {...c,type:field?.display_type||c.type,node:field?.producer??info.producer,version:field?.version,key:field?.key}
@@ -93,11 +88,6 @@ export function inspection(client,commit,live=false) {
     async request(route,body,signal) {
       if(route==='rows') return rows(body,signal)
       if(route==='trace') return lineage(read,commit,body,signal)
-      if(route==='media') {
-        const hex=values.get(body.ticket)
-        if (!hex) throw Error('Reopen the row for a fresh media preview')
-        return hex.slice(body.start*2,(body.end+1)*2)
-      }
       if(route!=='sql') throw Error('Unknown inspection method')
       const result=await read(body.sql,{},signal)
       // Every stored table the pinned query read, as the owner bound it.

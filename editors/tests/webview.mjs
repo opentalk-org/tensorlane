@@ -17,16 +17,23 @@ const { policy, receive, workbenches } = require('../vscode/src/workbench.js')
 
 // ---- request checks: the webview names a route, never a URL or credential
 const post = (url, body = '{}') => ({ url, method: 'POST', headers: { 'content-type': 'application/json' }, body })
-assert.deepEqual(check(post('/v1/p/Sql')), { route: '/v1/p/Sql', project: 'p', stream: false, method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })
+assert.deepEqual(check(post('/v1/p/Sql')), { route: '/v1/p/Sql', project: 'p', stream: 'rows', method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })
 assert.equal(check({ url: '/v1/p/File/0a1b', method: 'GET', headers: { Range: 'bytes=0-9' } }).headers.range, 'bytes=0-9')
 assert.equal(check({ url: '/mode.json', method: 'GET' }).route, null)
-assert.equal(check(post('/v1/p/Watch')).stream, true)
+for (const lasting of ['Watch', 'Observe', 'Run', 'RunContinuous']) assert.equal(check(post('/v1/p/' + lasting)).stream, 'lasting')
+assert.equal(check(post('/v1/p/Log')).stream, null)
+// A signed ticket is 157 bytes in hex, and an edit or a file may take 64 MiB, also as bytes.
+assert.equal(check({ url: '/v1/p/File/' + 'ab'.repeat(157), method: 'GET' }).project, 'p')
+assert.equal(check(post('/v1/p/Edit', 'x'.repeat(2 << 20))).body.length, 2 << 20)
+assert.deepEqual(check(post('/v1/p/BlobPut', new Uint8Array([0, 255]))).body, new Uint8Array([0, 255]))
 assert.equal(check(post('/v1/my%20team.v2/Sql')).project, 'my%20team.v2')
 for (const bad of [post('/v1/p/../Sql'), post('/v1/../Sql'), post('/v1/%2e%2e/Sql'), post('/v1/./Sql'), post('/v1/p/Sql/extra'), post('/v1/p/Sql?x=1'), post('/v1/p/Sql#x'),
   post('http://evil/v1/p/Sql'), post('/projects'), post('/api/state'), post('/v1/p/ui/state'), post('/v1/p/sql'), { url: '/v1/p/Sql', method: 'GET' },
   { url: '/v1/p/File/x', method: 'POST' }, { url: '/v1/p/File/x', method: 'GET', body: 'x' }, { url: '/v1/p/File/../x', method: 'GET' },
-  post('/v1/p/Sql', 'x'.repeat((1 << 20) + 1)), post('/v1/p/File/a.b')])
-  assert.throws(() => check(bad), /route|method|body|exceeds/, JSON.stringify(bad).slice(0, 80))
+  post('/v1/p/Sql', new Uint8Array((64 << 20) + 1)), post('/v1/p/Sql', { size: 1 }), { url: '/v1/p/File/' + 'a'.repeat(1025), method: 'GET' }, post('/v1/p/File/a.b'),
+  post('/v1/a%2fb/Sql'), post('/v1/a%2Fb/Sql'), post('/v1/a%5cb/Sql'), post('/v1/a%00/Sql'), post('/v1/..%2f..%2fx/Sql'), post('/v1/%2e./Sql'), post('/v1/%zz/Sql'),
+  { url: '/v1/a%2f..%2fb/File/0a1b', method: 'GET' }, post('/v1/p/Slow'), post('/v1/p/Delegate'), post('/v1/p/StepDown'), post('/v1/p/Constructor')])
+  assert.throws(() => check(bad), /route|method|body|exceeds/, String(bad.url))
 const stripped = check({ ...post('/v1/team/Log'), headers: { Authorization: 'Bearer stolen', Cookie: 'x', Accept: 'application/json' } })
 assert.deepEqual(stripped.headers, { accept: 'application/json' })
 
@@ -45,7 +52,11 @@ const server = createServer(async (req, res) => {
     const bytes = Buffer.from(Array.from({ length: b - a + 1 }, (_, i) => (+a + i) % 256))
     return res.writeHead(206, { 'content-type': 'audio/wav', 'content-range': `bytes ${a}-${b}/4096`, 'set-cookie': 'x=1' }).end(bytes)
   }
-  if (req.url === '/v1/team/Slow') {
+  if (req.url === '/v1/team/Sql' || req.url === '/v1/team/Watch') {
+    res.writeHead(200).write('one\n')
+    return setTimeout(() => res.end('two\n'), 40)
+  }
+  if (req.url === '/v1/team/Schema') {
     concurrent++; peak = Math.max(peak, concurrent)
     await new Promise(r => setTimeout(r, 40))
     concurrent--
@@ -56,7 +67,7 @@ const server = createServer(async (req, res) => {
 server.listen(0, '127.0.0.1')
 await once(server, 'listening')
 const origin = `http://127.0.0.1:${server.address().port}`
-const hosted = owner({ origin, token: 'secret', prefix: '/v1/team/ui/' })
+const hosted = owner({ origin, token: 'secret', project: 'team' })
 const state = await hosted.forward(post('/v1/team/Log', '{"branch":"main"}'))
 assert.equal(state.status, 200)
 assert.equal(Buffer.from(state.body).toString(), '{"rows":[[9007199254740993]]}')
@@ -69,15 +80,36 @@ assert.equal(range.status, 206)
 assert.deepEqual(range.headers, { 'content-type': 'audio/wav', 'content-range': 'bytes 100-163/4096' })
 assert.deepEqual([...range.body.slice(0, 3)], [100, 101, 102])
 // Requests are bounded below the owner's 16 connections and all complete.
-await Promise.all(Array.from({ length: 30 }, () => hosted.forward(post('/v1/team/Slow'))))
+await Promise.all(Array.from({ length: 30 }, () => hosted.forward(post('/v1/team/Schema'))))
 assert.equal(peak, 8)
 const aborted = new AbortController()
-const pendingSlow = hosted.forward(post('/v1/team/Slow'), aborted.signal)
+const pendingSlow = hosted.forward(post('/v1/team/Schema'), aborted.signal)
 aborted.abort()
 await assert.rejects(pendingSlow, { name: 'AbortError' })
-const prefixed = owner({ origin, token: 'secret', prefix: '/v1/team/ui/' })
-await prefixed.forward(post('/v1/team/Sql'))
-assert.equal(seen.at(-1).url, '/v1/team/Sql')
+const prefixed = owner({ origin, token: 'secret', project: 'team' })
+// Rows arrive in parts and hold their turn until the last one; what only follows holds none.
+const read = async ({ stream }) => { let text = ''; for await (const part of stream) text += Buffer.from(part); return text }
+const following = await Promise.all(Array.from({ length: 9 }, () => prefixed.forward(post('/v1/team/Watch'))))
+const queries = await Promise.all(Array.from({ length: 8 }, () => prefixed.forward(post('/v1/team/Sql'))))
+let ninth = false
+const waiting = prefixed.forward(post('/v1/team/Log')).then(() => { ninth = true })
+await new Promise(done => setTimeout(done, 10))
+assert.equal(ninth, false)
+assert.deepEqual([await read(queries[0]), await read(following[0])], ['one\ntwo\n', 'one\ntwo\n'])
+await waiting
+await Promise.all([...queries.slice(1), ...following.slice(1)].map(read))
+{
+  // Bodies that wait or run take a bounded amount of memory, and so do requests that last. Both give their place back.
+  const body = new Uint8Array(64 << 20), big = Array.from({ length: 4 }, () => prefixed.forward(post('/v1/team/BlobPut', body)))
+  await assert.rejects(prefixed.forward(post('/v1/team/Log')), /exceed 256 MiB/)
+  await Promise.all(big)
+  const open = await Promise.all(Array.from({ length: 64 }, () => prefixed.forward(post('/v1/team/Watch'))))
+  await assert.rejects(prefixed.forward(post('/v1/team/Watch')), /Too many Workbench subscriptions/)
+  await Promise.all(open.map(read))
+  await read(await prefixed.forward(post('/v1/team/Watch')))
+}
+await prefixed.forward(post('/v1/team/Edit', new Uint8Array([104, 105])))
+assert.deepEqual([seen.at(-1).url, seen.at(-1).body], ['/v1/team/Edit', 'hi'])
 const before = seen.length
 await assert.rejects(prefixed.forward(post('/v1/other/Sql')), /project/)
 assert.equal(seen.length, before, 'the token never leaves for another project')
@@ -144,6 +176,26 @@ server.close()
     forward: async () => ({ status: 200, headers: {}, stream: (async function* () { yield 'a'; yield 'b' })() }) })
   assert.deepEqual(sent.splice(0), [{ type: 'response', id: 4, status: 200, headers: {}, streaming: true },
     { type: 'chunk', id: 4, body: 'a' }, { type: 'chunk', id: 4, body: 'b' }, { type: 'end', id: 4 }])
+  // A page that does not read holds the stream back after 1 MiB, until it reads or gives up.
+  const settle = () => new Promise(done => setImmediate(done)), half = new Uint8Array(512 << 10)
+  const follow = id => receive({ type: 'fetch', id, url: '/v1/team/Sql', method: 'POST' }, { ...ctx,
+    forward: async () => ({ status: 200, headers: {}, stream: (async function* () { for (let i = 0; i < 4; i++) yield half })() }) })
+  const chunks = () => sent.filter(m => m.type === 'chunk').length
+  const reading = follow(5)
+  await settle()
+  assert.equal(chunks(), 2)
+  await receive({ type: 'read', id: 5 }, ctx)
+  await settle()
+  assert.equal(chunks(), 3)
+  for (let i = 0; i < 3; i++) await receive({ type: 'read', id: 5 }, ctx)
+  await reading
+  assert.deepEqual([chunks(), sent.at(-1)], [4, { type: 'end', id: 5 }])
+  sent.length = 0
+  const stopped = follow(6)
+  await settle()
+  await receive({ type: 'abort', id: 6 }, ctx)
+  await stopped
+  assert.deepEqual([chunks(), inflight.size, sent.some(m => m.type === 'end')], [2, 0, false])
 }
 
 // ---- CSP: packaged scripts only, no eval, workers from blobs, no network
@@ -203,6 +255,8 @@ assert(!policy('x').includes("'unsafe-eval'") && !/script-src[^;]*'unsafe-inline
   wb.graph(v.Uri.joinPath(extensionUri, 'data.tlane'), { groupId: 0 })
   assert.equal(panels.length, 2, 'a closed Workbench reopens')
   assert.match(panels[1].webview.html, /data-navigation="\{&#34;tab&#34;:&#34;lineage&#34;\}"/, 'a title button names no table')
+  workbenches(v, { extensionUri }, { ...project, hosted: { origin, token: 't', project: 'team' } }, '/bin/tl', e => { throw e }).show()
+  assert.match(panels[2].webview.html, /&#34;project&#34;:&#34;team&#34;/, 'a hosted page knows its project')
   await assert.rejects(Promise.resolve().then(() => workbenches({ ...v, workspace: { ...v.workspace, isTrusted: false } },
     { extensionUri }, project, '/bin/tl', () => {}).show()), /Trust/)
 }

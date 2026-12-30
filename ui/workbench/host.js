@@ -1,16 +1,18 @@
 // The one place that talks to the owner, through the SDK: the connection, the
 // run poller and request ordering stay here.
 import { send } from '../session.js'
-import { NotFound, Project, Server, Wire } from './sdk/index.js'
+import { NotFound, PermissionDenied, Project, Server, Wire } from './sdk/index.js'
 import { state, set, on, replacing } from './lib/store.js'
-import { editor, program } from './program.js'
+import { program } from './program.js'
 import { applyPlan, applyLive } from './modes.js'
 import { inspection } from '../ide/data.js'
-import { bounded, inspect, query } from './inspect.js'
+import { METADATA_BYTES, bounded, inspect, inspectWhole, query, queryWhole } from './inspect.js'
 import { applyEvicted } from './views/storage/evicted.js'
 
-let serial = 0, poller, runBranch = null, authBase = '/api/', authToken = null, address = null
-let wire, reads, granted = null
+let serial = 0, poller, runBranch = null, authToken = null, address = null
+/** @typedef {InstanceType<typeof Project>} Opened */
+let wire, reads, metadata, granted = null
+/** @type {Map<string | null | undefined, Opened>} */
 const opened = new Map()
 /** The project through the SDK (docs/sdk.md), on the selected branch. What one branch watches shares a connection. */
 export function db(branch = state.branch) {
@@ -21,13 +23,13 @@ const fetcher = (url, init) => send(url, { ...init, redirect: 'error' })
 const wireOf = (project, token, fetch = fetcher) => new Wire(() => ({ url: '', project, token, fetch }))
 /** The calls of this window that span projects. */
 export const site = (token = authToken) => new Server(token => ({ url: '', token, fetch: fetcher }), [token])
-/** Another project of this window, on its own branch. */
+/** Another project of this window, on its own branch.
+    @returns {Opened} */
 export const otherProject = (name, branch, token = authToken) => new Project(wireOf(name, token), branch)
 
-/** `project` is the project's name in the shared API. */
-export function connect(base, token, project = null) {
+/** `project` is the project's name in the API. */
+export function connect(token, project = null) {
   address = project
-  authBase = base
   authToken = token
   opened.clear()
   // Another project may have the same branches, and even the same commits.
@@ -36,25 +38,32 @@ export function connect(base, token, project = null) {
   fixed = false
   wire = wireOf(project, token)
   reads = wireOf(project, token, bounded(fetcher))
+  metadata = wireOf(project, token, bounded(fetcher, METADATA_BYTES))
 }
-export const connectionMeta = () => ({ base: authBase, hasToken: Boolean(authToken) })
 export const sessionToken = () => authToken
 export const projectName = () => address
 
 /** Reads of one commit as the grid pages, traces and queries them. */
 const readerOf = ({ branch, commit, head }) => inspection(
   { inspect: (statement, read, signal) => inspect(new Project(reads, branch), statement, read, signal) }, commit, commit === head)
-const reader = () => readerOf({ ...state.data, branch: state.branch })
+/** Reads of the shown version, or of `at`: a `{ branch, commit, head }` that was shown before or came after. */
+const reader = at => readerOf({ ...state.data, branch: state.branch, ...at })
 const sqlAt = (data, statement, signal) => readerOf(data).request('sql', { sql: statement }, signal)
-/** A page of a table, or its columns' statistics. */
-export const tableRows = (request, signal) => reader().request('rows', request, signal)
+/** A page of a table, or its columns' statistics. `at` pins the version, as in `reader`. */
+export const tableRows = (request, signal, at = null) => reader(at).request('rows', request, signal)
 export const trace = (target, signal) => reader().request('trace', target, signal)
-/** SQL over the shown commit or, with `latest`, over the branch head, where the system tables of all runs are. */
-export async function sql(statement, { latest = false, branch = state.branch, signal = /** @type {AbortSignal} */ (undefined) } = {}) {
+/** SQL over the shown commit or, with `latest`, over the branch head, where the system tables of all runs are.
+    An answer of one row for each operation is read `whole`, or fails. */
+export async function sql(statement, { latest = false, whole = false, branch = state.branch, signal = /** @type {AbortSignal} */ (undefined) } = {}) {
   if (!latest) return sqlAt({ ...state.data, branch }, statement, signal)
-  const { columns, rows, truncated } = await query(new Project(reads, branch), statement, signal)
+  const { columns, rows, truncated } = whole ? await queryWhole(new Project(metadata, branch), statement, signal)
+    : await query(new Project(reads, branch), statement, signal)
   return { columns: columns.map(c => c.name), types: columns.map(c => c.type), rows, truncated }
 }
+
+// Metadata is read whole or not at all: marks drawn from a part of it would be wrong.
+const metadataAt = ({ branch, commit, head }, statement) => inspectWhole(new Project(metadata, branch), statement, { commit, live: commit === head })
+const metadataNow = (branch, statement) => queryWhole(new Project(metadata, branch), statement)
 
 /**
  * The Local changes revision: the checkout, frozen as `tl plan` freezes it
@@ -66,13 +75,23 @@ export async function sql(statement, { latest = false, branch = state.branch, si
  */
 export const LOCAL = 'local'
 /** The files on disk now, as the SDK names them. They need not compile. */
-export const CHECKOUT = { checkout: true }
+export const CHECKOUT = /** @type {const} */ ({ checkout: true })
+/** The checkout as the owner last froze it, for one branch and until its fingerprint moves (`noteLocal`).
+    @type {{ branch: string, fingerprint: string, source: any } | null} */
 let localSource = null
-const frozen = async () => localSource ?? (localSource = (await db().planFiles()).source)
+async function frozen() {
+  const { branch } = state
+  if (localSource?.branch === branch) return localSource.source
+  const { source, fingerprint } = await db(branch).planFiles()
+  if (state.branch === branch) localSource = { branch, fingerprint, source }
+  return source
+}
 /** A revision as the SDK names a version: null is before the first run. */
 export const versionOf = async rev => rev === LOCAL ? frozen() : rev ?? null
-/** Editor requests at the commit the workspace shows. */
-export const ask = (requests, signal) => editor(db(), requests, { at: state.data?.commit ?? undefined, signal })
+/** The version whose code the workspace shows: what the owner froze for its plan or run, or else the commit. */
+export const codeOf = data => data?.source ?? data?.commit ?? undefined
+/** Editor requests at that version. */
+export const ask = (requests, signal) => db().code.editor(requests, { at: codeOf(state.data), signal })
 
 /** The revision the workspace shows: a commit, or `LOCAL`. */
 export const revisionOf = d => d?.checkout && state.local ? LOCAL : d?.commit
@@ -88,7 +107,7 @@ export function sourceSnapshot() {
   const query = new URLSearchParams({ branch: d.branch })
   if (local) query.set('local', '1')
   else if (d.commit) query.set('commit', d.commit)
-  return { branch: d.branch, commit: d.commit, local, query: '?' + query, at: local ? CHECKOUT : d.commit,
+  return { branch: d.branch, commit: d.commit, local, query: '?' + query, at: local ? d.source : d.commit,
     fingerprint: local ? d.fingerprint : null }
 }
 
@@ -116,13 +135,13 @@ function cached(key, loader) {
 }
 function programAt(data) {
   return cached(data.branch + '@' + data.commit, () => data.commit
-    ? program(requests => editor(db(data.branch), requests, { at: data.commit }), statement => sqlAt(data, statement)) : Promise.resolve({ files: [], legend: [], tables: [], nodes: [] }))
+    ? program(requests => db(data.branch).code.editor(requests, { at: data.commit }), statement => metadataAt(data, statement)) : Promise.resolve({ files: [], legend: [], tables: [], nodes: [] }))
 }
 // A plan and an active run read the source the owner froze for the plan, and stored
 // row counts at the branch head (unpinned, like `tl sql`).
 function programOfSource(branch, source) {
   return cached(branch + '#' + JSON.stringify(source), () => program(
-    requests => editor(db(branch), requests, { at: source }), statement => sql(statement, { latest: true, branch }).catch(unborn({ rows: [] }))))
+    requests => db(branch).code.editor(requests, { at: source }), statement => metadataNow(branch, statement).catch(unborn({ rows: [] }))))
 }
 
 /** The program of another revision, from the same cache as the selected one. */
@@ -135,14 +154,17 @@ const permissions = () => granted ??= db().permissions().then(names => new Set(n
 /** `fallback` for what a branch without a version does not have yet. */
 const unborn = fallback => error => { if (error instanceof NotFound) return fallback; throw error }
 
+/** `fallback` for what this token may not see. The rest of the page does not need it. */
+const withheld = fallback => error => { if (error instanceof PermissionDenied) return fallback; throw error }
+
 /** The commit to show, or the head, with what the frame lists beside it. `evicted` is still on its way. */
 async function version(branch, picked) {
   const project = db(branch)
   const [[newest], [entry], branches, resources, run, may] = await Promise.all([
-    project.log({ limit: 1 }).catch(unborn([])), picked ? project.log({ at: picked, limit: 1 }) : [], project.branches(), project.resources(),
+    project.log({ limit: 1 }).catch(unborn([])), picked ? project.log({ at: picked, limit: 1 }) : [], project.branches(), project.resources().catch(withheld(null)),
     project.runs.latest().then(latest => latest.info, unborn(null)), permissions()])
   const shown = picked ? entry : newest, commit = shown?.commit ?? null
-  const evicted = commit ? project.storage.evicted({ at: commit }).then(answer => answer.evicted) : null
+  const evicted = commit ? project.storage.evicted({ at: commit }).then(answer => answer.evicted, withheld(null)) : null
   evicted?.catch(() => {})   // reported where it is awaited
   return { branch, commit, head: newest?.commit ?? null, git_sha: shown?.git_sha ?? null, run_id: shown?.run_id ?? null, branches, resources, run, evicted,
     can_collect: may.has('storage'), can_manage: may.has('storage'), can_edit: may.has('branches') }
@@ -182,18 +204,19 @@ export async function load({ quiet = false } = {}) {
       // Without a commit the owner plans the checkout, which an active run froze too.
       // Edits made since an active run started may not compile; the run is then
       // drawn on the head's graph.
+      /** @type {Partial<Awaited<ReturnType<Opened['planFiles']>>> & { replanError?: string }} */
       const planned = await db(meta.branch).planFiles({ commit: again ? meta.commit : undefined }).catch(error => {
         if (mode !== 'live') throw error
         return { plans: [], source: null, replanError: error.message }
       })
-      if (!again) localSource = planned.source
       const loaded = planned.source ? await programOfSource(meta.branch, planned.source) : await programAt(meta)
-      data = { ...meta, ...loaded, evicted: await evicted, mode, checkout: local, plans: planned.plans, hosted: planned.hosted, replanError: planned.replanError,
+      data = { ...meta, ...loaded, evicted: await evicted, mode, checkout: local, source: planned.source, plans: planned.plans, hosted: planned.hosted, replanError: planned.replanError,
         fingerprint: planned.fingerprint, nodes: loaded.nodes.map(n => ({ ...n })) }
       applyPlan(data, planned.plans)
       if (mode === 'live') applyLive(data, { ops: run.live?.ops, failures: run.failures })
     }
     if (id !== serial) return
+    if (data.source && !again) localSource = { branch: data.branch, fingerprint: data.fingerprint, source: data.source }
     runBranch = data.branch
     data.project = address
     set({ data, branch: data.branch, conn: { status: 'ready', error: null }, run })
@@ -236,6 +259,8 @@ export function follow(now = false) {
 
 /** Keep whether the checkout differs from the head, as the owner just answered. */
 function noteLocal(answer) {
+  // An edit since: what was frozen is no longer the checkout.
+  if (localSource?.fingerprint !== answer.fingerprint) localSource = null
   // Before the first run there is no head to differ from: the checkout is all there is.
   const local = answer.local || !answer.head ? { fingerprint: answer.fingerprint, head: answer.head } : null
   if (local?.fingerprint !== state.local?.fingerprint || local?.head !== state.local?.head) set({ local })
@@ -298,10 +323,12 @@ function watch() {
   clearTimeout(poller)
   const run = state.run
   if (!live(run)) return
+  // A try or a run of an earlier version writes to a branch of its own.
+  const branch = run.branch ?? state.branch
   poller = setTimeout(async () => {
     try {
-      const { info: next } = await db().runs.get(run.progress.run)
-      if (next.branch !== state.branch) return watch()   // the page has just left that branch
+      const { info: next } = await db(branch).runs.get(run.progress.run)
+      if (state.run !== run) return   // the page has just left that branch or shows another run
       set({ run: next })
       if (!live(next)) {
         // The finished run now reads as what it stored; a picked commit stays, and learns the new head.
@@ -314,7 +341,13 @@ function watch() {
         set({ data })
       }
       watch()
-    } catch { watch() }
+    } catch (error) {
+      if (state.run !== run) return
+      if (!(error instanceof NotFound || error instanceof PermissionDenied)) return watch()
+      // It will never answer: show what the branch says.
+      runBranch = null
+      load()
+    }
   }, document.hidden ? 6000 : 1500)
 }
 
@@ -327,9 +360,9 @@ export async function startRun({ target, commit = state.data.commit, keep = null
   const earlier = commit !== state.data.head
   if (earlier && (!to || to === state.branch)) throw Error('An earlier version runs into another branch. Name one')
   const cache = keep ? `KEEP ${keep}` : null
-  const { id } = await db().run(target, { ...earlier && { commit, from: commit, branch: to }, cache, tryRows: rows ?? null,
+  const { id, branch } = await db().run(target, { ...earlier && { commit, from: commit, branch: to }, cache, tryRows: rows ?? null,
     message: cache ?? (rows ? '' : `run ${target.split(':')[1]}`) })
-  set({ run: { progress: { run: id, state: 'Queued', completed_rows: 0 }, run_message: target } })
+  set({ run: { branch, progress: { run: id, state: 'Queued', completed_rows: 0 }, run_message: target } })
   runBranch = state.branch
   // Follow the branch: it shows the started run.
   show(null)
@@ -337,17 +370,17 @@ export async function startRun({ target, commit = state.data.commit, keep = null
 }
 
 export async function startContinuousRun({ target, debounce_ms = 500 }) {
-  const { id } = await db().run(target, { message: `continuous ${target}`, continuous: true, debounceMs: debounce_ms, idleTtlS: 300 })
+  const { id, branch } = await db().run(target, { message: `continuous ${target}`, continuous: true, debounceMs: debounce_ms, idleTtlS: 300 })
   const info = { run_id: id, target, debounce_ms, started_at: Date.now() }
   set({ continuous: info })
-  set({ run: { progress: { run: id, state: 'Running', completed_rows: 0 }, run_message: `${target} (continuous)` } })
+  set({ run: { branch, progress: { run: id, state: 'Running', completed_rows: 0 }, run_message: `${target} (continuous)` } })
   runBranch = state.branch
   show(null)
   return info
 }
 
 /** Stop a run. False when it was already ending. */
-export const cancelRun = id => db().one('CancelRun', 'Cancelled', id)
+export const cancelRun = id => db().runs.cancel(id)
 
 export async function stopContinuousRun() {
   const active = state.continuous

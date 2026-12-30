@@ -1,5 +1,9 @@
 //! Options that belong to one command.
-use std::{net::IpAddr, num::NonZeroU64, time::Duration};
+use std::{
+    net::{IpAddr, SocketAddr},
+    num::NonZeroU64,
+    time::Duration,
+};
 
 use clap::{Args, Subcommand, ValueEnum};
 
@@ -32,7 +36,7 @@ pub struct RunFlags {
     #[arg(long = "try", value_name = "ROWS", conflicts_with_all = ["from", "cache", "plan", "continuous"])]
     pub try_rows: Option<NonZeroU64>,
     /// Keep running incrementally whenever upstream external tables advance.
-    #[arg(long, conflicts_with_all = ["plan", "detach", "try_rows"])]
+    #[arg(long, conflicts_with_all = ["plan", "detach", "try_rows", "from"])]
     pub continuous: bool,
     /// How long `--continuous` collects changes, such as `500ms` or `2s`. A bare number is in milliseconds.
     #[arg(long, value_parser = debounce, value_name = "TIME", requires = "continuous", default_value = "500ms")]
@@ -122,7 +126,23 @@ pub enum AppCommand {
         /// Stop once standard input closes. The Workbench runs apps with it.
         #[arg(long, hide = true)]
         until_stdin_closes: bool,
+        #[command(flatten)]
+        gateways: GatewayArgs,
     },
+}
+
+/// Gateways beside an app. `TL_GATEWAY_TOKEN` is a token for them that reads everything.
+#[derive(Args)]
+pub struct GatewayArgs {
+    /// Answer SQL clients of PostgreSQL at this address (`TL_SQL_WIRE_LISTEN`).
+    #[arg(long, value_name = "IP:PORT")]
+    pub sql: Option<SocketAddr>,
+    /// Serve Prometheus metrics at this address (`TL_METRICS_LISTEN`).
+    #[arg(long, value_name = "IP:PORT")]
+    pub metrics: Option<SocketAddr>,
+    /// Send metrics to this OpenTelemetry collector (`TL_OTLP_ENDPOINT`).
+    #[arg(long, value_name = "URL")]
+    pub otlp: Option<String>,
 }
 
 /// Who may use a `tl ui` address without a token.

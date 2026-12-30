@@ -1,6 +1,7 @@
 // Bytes with no viewer: a hex dump of the first 4 KiB, read with one range request.
 import { h, mount, loading, failure } from '../lib/h.js'
 import { range } from './load.js'
+import { downloadButton } from './download.js'
 import { bytes } from '../lib/format.js'
 
 const HEAD = 4096
@@ -14,7 +15,8 @@ export function hexViewer(v) {
         h('span.hex-bytes', line.map(x => x.toString(16).padStart(2, '0')).join(' ')),
         h('span.hex-asc', line.map(x => x >= 32 && x < 127 ? String.fromCharCode(x) : '.').join(''))))
     }
-    mount(body, rows, v.length > HEAD && h('div.faint.hex-more', `First ${bytes(HEAD)} of ${bytes(v.length)}`))
+    mount(body, rows)
   }, e => mount(body, failure(e)))
-  return body
+  return h('div', body, h('div.hex-more',
+    h('span.faint', v.length > HEAD ? `First ${bytes(HEAD)} of ${bytes(v.length)}` : bytes(v.length)), downloadButton(v, 'btn ghost small')))
 }

@@ -29,6 +29,8 @@ pub(crate) type Lines = BoxStream<'static, Result<Bytes>>;
 pub(crate) enum Answer {
     /// Records, after which it is done.
     Lines(Lines),
+    /// The same, but the answer begins at once, because the first record may take as long as it likes.
+    Live(Lines),
     /// Records that end with `Continue`.
     Open(Lines),
     Arrow(Lines),
@@ -91,14 +93,16 @@ fn set(response: &mut Response<Body>, name: impl IntoHeaderName, value: &'static
     response.headers_mut().insert(name, HeaderValue::from_static(value));
 }
 
-/// Wait for the first record, so that an early error still has a status, and send the rest as it comes.
+/// Wait for the first record unless the answer is live, so that an early error still has a status, and send the rest
+/// as it comes.
 pub(crate) async fn finish(answer: Answer) -> Result<Response<Body>> {
+    let live = matches!(answer, Answer::Live(_));
     let (mut said, end, kind) = match answer {
-        Answer::Lines(said) => (said, Some(DONE), LINES),
+        Answer::Lines(said) | Answer::Live(said) => (said, Some(DONE), LINES),
         Answer::Open(said) => (said, None, LINES),
         Answer::Arrow(said) => (said, None, ARROW),
     };
-    let first = said.next().await.transpose()?;
+    let first = if live { None } else { said.next().await.transpose()? };
     let rest = stream::iter(first.map(Ok)).chain(said).chain(stream::iter(end.map(|end| Ok(end.into()))));
     // After a failure nothing follows, not even the end.
     let mut ended = false;

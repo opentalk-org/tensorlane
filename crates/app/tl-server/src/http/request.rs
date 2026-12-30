@@ -131,11 +131,16 @@ pub(super) async fn operation(
         drain(body).await;
         return Err(missing());
     }
-    let upload = matches!(name, "Edit" | "BlobPut");
+    let needed = match name {
+        "Edit" | "BlobPut" => Some((Permission::Edit, "edit")),
+        "StageSource" => Some((Permission::Code, "code")),
+        _ => None,
+    };
+    let upload = needed.is_some();
     // Which table it names stands in the request. Nobody without the right to any gets to send that much.
-    if upload && !access.allow.contains_key(&Permission::Edit) {
+    if let Some((_, right)) = needed.filter(|(permission, _)| !access.allow.contains_key(permission)) {
         drain(body).await;
-        return Err(Error::PermissionDenied("this token does not allow edit".into()));
+        return Err(Error::PermissionDenied(format!("this token does not allow {right}")));
     }
     let whole =
         if upload { read_metered(body, MAX_EDIT, meter).await? } else { read(body, MAX_JSON).await? };

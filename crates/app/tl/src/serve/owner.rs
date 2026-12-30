@@ -356,7 +356,7 @@ async fn own(asked: &str) -> Result<()> {
     let server = Server::new(ServerConfig {
         kek,
         registry,
-        projects: vec![served(&project, name.clone(), branch).await?],
+        projects: vec![served(&project, name.clone(), branch, Arc::default(), None)?],
         listed: Vec::new(),
         admission: None,
         visitors: None,

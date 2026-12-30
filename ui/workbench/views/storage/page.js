@@ -68,7 +68,7 @@ function freeUp(ctx) {
 /** The rule in words, what it never touches, and when it runs. */
 function rule(ctx) {
   const { policy, auto, can_delete, stored, free } = ctx.answer
-  const kept = ['main', ...policy.protect_branches.filter(b => b !== 'main'), 'branch heads', 'pins', 'tags']
+  const kept = ['main', ...(policy.protect_branches ?? []).filter(b => b !== 'main'), 'branch heads', 'pins', 'tags']
   const text = ruleText(policy)
   const cost = priced(policy) ? stored / 1e9 * policy.gc_pricing.storage_usd_per_gb_day * 30 : null
   return h('div.fleet-strip',
@@ -76,7 +76,8 @@ function rule(ctx) {
     fact('Always keeps', h('span', kept.join(', '))),
     policy.keep_failed != null && fact('Failed runs', h('span', `kept ${until(policy.keep_failed)}`), free?.failed_runs > 0 && h('span.sto-free', `${count(free.failed_runs)} expired`)),
     can_delete && text && fact('Runs', auto
-      ? h('span', { title: when(auto.next_at) }, 'every day, ', auto.next_at * 1000 > Date.now() ? `next in ${until(auto.next_at - Date.now() / 1000)}` : 'due now')
+      // Some servers say only that it is on.
+      ? h('span', auto.next_at && { title: when(auto.next_at) }, 'every day', auto.next_at && (auto.next_at * 1000 > Date.now() ? `, next in ${until(auto.next_at - Date.now() / 1000)}` : ', due now'))
       : h('span.faint', 'only when started here'),
       auto?.error && h('span.bad', { title: auto.error }, icon('alert'), 'last try failed')),
     // A very large store lists a part of its versions.
@@ -86,12 +87,16 @@ function rule(ctx) {
 
 const BY = { ttl: 'by age', budget: 'by size limit', break_even: 'by cost', manual: 'failed runs' }
 
+/** What a cleanup removed. A deleted table is only withdrawn, so it says what a cleanup could free from then on. */
+const freed = c => c.target && !c.deleted_bytes && c.reclaimable_bytes
+  ? h('td.num.faint', { title: 'Withdrawn. A cleanup frees it' }, `${bytes(c.reclaimable_bytes)} can go`) : h('td.num', bytes(c.deleted_bytes))
+
 /** Past cleanups, newest first (the owner keeps the last 64), in the columns
  *  of the tables above: what was freed stands under what can be. */
 function history(log) {
   if (!log.length) return null
   return grid(['Past cleanups', '', 'Freed', 'Versions', 'Failed runs', 'Started by', 'When', ''], log.map(c => h('tr',
-    h('td', c.target ? `Deleted ${c.target.split(':').at(-1)}` : 'Rule, ' + BY[c.mode], c.error && h('span.warn', { title: c.error }, ' (stopped early)')),
-    h('td'), h('td.num', bytes(c.reclaimable_bytes)), h('td.num', count(c.selected)), h('td.num', count(c.expired_failures)),
+    h('td', c.target ? `Deleted ${c.target.split(':').at(-1)}` : BY[c.mode] ? 'Rule, ' + BY[c.mode] : 'Cleanup', c.error && h('span.warn', { title: c.error }, ' (stopped early)')),
+    h('td'), freed(c), h('td.num', count(c.selected)), h('td.num', count(c.expired_failures)),
     h('td', c.principal), h('td', { title: when(c.at) }, ago(c.at)), h('td'))))
 }

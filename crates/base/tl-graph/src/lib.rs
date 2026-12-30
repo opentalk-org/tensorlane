@@ -6,7 +6,7 @@ use tl_core::{Error, Hash, Map, Result, Set, digest};
 mod bindings;
 pub use bindings::OpSource;
 mod iteration;
-pub use iteration::{Iteration, LoopStage, UNTIL_COLUMN, iteration, last_calls};
+pub use iteration::{Iteration, LoopStage, UNTIL_COLUMN, iteration, last_calls, until_hash};
 mod schema;
 pub use schema::{
     ROW_COLUMNS, SYSTEM_COLUMNS, TENSOR_ELEMENTS, TensorLayout, can_widen, check_stored, schema_hash,

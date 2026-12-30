@@ -10,7 +10,7 @@ import { TYPES, CAPTURES, role } from '../../ui/workbench/lib/tokens.js'
 
 const read = path => readFileSync(new URL(path, import.meta.url), 'utf8')
 
-const semantic = read('../../crates/tl-lsp/src/semantic.rs')
+const semantic = read('../../crates/lang/tl-lsp/src/semantic.rs')
 const legend = [...semantic.match(/const LEGEND: &\[&str\] = &\[([^\]]*)\]/)[1].matchAll(/"([A-Za-z]+)"/g)].map(m => m[1])
 assert(legend.length > 10, 'the LSP legend parses')
 for (const kind of legend) assert(kind in TYPES, `LSP token ${kind} has a standard type`)

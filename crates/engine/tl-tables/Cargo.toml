@@ -25,7 +25,7 @@ tl-refs.workspace = true
 tl-run.workspace = true
 tl-storage.workspace = true
 tl-types.workspace = true
-tokio = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["rt", "time"] }
 uuid = { version = "1", features = ["v7"] }
 
 [dev-dependencies]

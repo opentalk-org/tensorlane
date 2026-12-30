@@ -188,6 +188,133 @@ try {
   await back({ view: 'run', tab: 'lineage' })
   assert.equal(await page.locator('[data-tab="src:pipeline.tlane"]').count(), 0)
 
+  // A tab's menu closes several tabs in one step.
+  const tabs = await browser.newPage({ viewport: { width: 1440, height: 900 } })
+  tabs.on('pageerror', e => errors.push(e.message))
+  const [lineage, nums, more, src, sql] = ['lineage', 'tbl:pipeline.tlane:nums', 'tbl:pipeline.tlane:more', 'src:pipeline.tlane', 'sql:1']
+  const fill = async () => {
+    await tabs.evaluate(async () => {
+      const { go } = await import('/workbench/lib/store.js')
+      go.lineage(); go.data('pipeline.tlane:nums'); go.data('pipeline.tlane:more'); go.source('pipeline.tlane'); go.sql('SELECT 41', false)
+    })
+    await holds([lineage, nums, more, src, sql], sql)
+  }
+  const holds = (ids, active) => until(tabs, want => JSON.stringify([...document.querySelectorAll('#tabsbar .tab')].map(t => [t.dataset.tab, t.ariaSelected === 'true'])) === want,
+    JSON.stringify(ids.map(id => [id, id === active])))
+  const at = id => tabs.locator(`#tabsbar [data-tab="${id}"]`), menu = tabs.locator('.menu')
+  const pick = async (id, label) => { await at(id).click({ button: 'right' }); await menu.getByRole('menuitem', { name: label, exact: true }).click(); assert.equal(await menu.count(), 0) }
+  const disabled = () => menu.locator('button:disabled').allInnerTexts()
+  const focused = () => tabs.evaluate(() => document.activeElement.dataset.tab ?? document.activeElement.textContent)
+  await tabs.goto(origin + '/?project=orchard&branch=main')
+  await tabs.locator('.graph .card').first().waitFor()
+
+  await at(lineage).click({ button: 'right' })
+  assert.deepEqual(await menu.getByRole('menuitem').allInnerTexts(), ['Close', 'Close Others', 'Close to the Right', 'Close to the Left', 'Close All'])
+  assert.deepEqual(await disabled(), ['Close Others', 'Close to the Right', 'Close to the Left'])
+  await tabs.keyboard.press('Escape')
+  await fill()
+  await at(lineage).click({ button: 'right' })
+  assert.deepEqual(await disabled(), ['Close to the Left'])
+  await at(sql).click({ button: 'right' })   // a second menu replaces the first
+  assert.equal(await menu.count(), 1)
+  assert.deepEqual(await disabled(), ['Close to the Right'])
+  // Arrows skip disabled items and wrap; Escape returns the focus to the tab.
+  const steps = []
+  for (const key of ['ArrowDown', 'ArrowDown', 'ArrowDown', 'ArrowDown', 'ArrowUp', 'Home', 'End']) { await tabs.keyboard.press(key); steps.push(await focused()) }
+  assert.deepEqual(steps, ['Close Others', 'Close to the Left', 'Close All', 'Close', 'Close All', 'Close', 'Close All'])
+  await tabs.keyboard.press('Escape')
+  assert.equal(await menu.count(), 0)
+  assert.equal(await focused(), sql)
+  for (const key of ['Shift+F10', 'ContextMenu']) {
+    await tabs.keyboard.press(key)
+    assert.equal(await focused(), 'Close')
+    await tabs.keyboard.press('Tab')
+    assert.equal(await menu.count(), 0)
+    await at(sql).focus()
+  }
+  // Near the corner the menu stays inside the window; a press elsewhere and a resize close it.
+  await tabs.evaluate(async () => (await import('/workbench/shell/menu.js')).contextMenu(innerWidth - 2, innerHeight - 2, [{ label: 'One', run() {} }]))
+  const box = await menu.boundingBox()
+  assert(box.x + box.width <= 1432 && box.y + box.height <= 892, JSON.stringify(box))
+  await tabs.mouse.click(700, 500)
+  assert.equal(await menu.count(), 0)
+  await at(sql).click({ button: 'right' })
+  await tabs.setViewportSize({ width: 1400, height: 900 })
+  await menu.waitFor({ state: 'detached' })
+
+  // An item that keeps the menu open changes in place: same element, scroll and focus. Only checkboxes toggle.
+  await tabs.evaluate(async () => {
+    const { contextMenu } = await import('/workbench/shell/menu.js')
+    contextMenu(300, 100, Array.from({ length: 60 }, (_, i) => ({ label: `Item ${i}`, keep: true, run() {}, ...(i === 50 ? { check: false } : {}) })))
+  })
+  const kept = await menu.elementHandle(), box50 = menu.getByRole('menuitemcheckbox', { name: 'Item 50' })
+  await box50.scrollIntoViewIfNeeded()
+  const scrolled = await menu.evaluate(el => el.scrollTop)
+  assert(scrolled > 0)
+  for (const on of [true, false, true]) {
+    await box50.click()
+    assert.equal(await box50.getAttribute('aria-checked'), String(on))
+    assert.equal(await box50.locator('.check svg').count(), Number(on))
+  }
+  await menu.getByRole('menuitem', { name: 'Item 49' }).click()
+  assert.equal(await menu.getByRole('menuitemcheckbox').count(), 1)
+  assert.equal(await menu.evaluate((el, was) => el === was, kept), true)
+  assert.equal(await menu.evaluate(el => el.scrollTop), scrolled)
+  assert.equal(await focused(), 'Item 49')
+  await tabs.keyboard.press('Escape')
+
+  // The shown tab gives way to the nearest one that stays: left of it, else right of it.
+  await pick(nums, 'Close to the Right')
+  await holds([lineage, nums], nums)
+  assert.equal(await tabs.evaluate(async () => (await import('/workbench/views/sql/tabs.js')).textOf(1)), undefined)
+  await fill()
+  await at(more).click()
+  await pick(src, 'Close to the Left')
+  await holds([src, sql], src)
+  await pick(sql, 'Close Others')
+  await holds([sql], sql)
+  await pick(sql, 'Close')
+  await holds([], null)
+  assert.equal(await tabs.evaluate(() => document.activeElement.getAttribute('role')), 'tablist')
+  // The closed query is gone: a new query tab starts without its text.
+  await tabs.evaluate(async () => (await import('/workbench/lib/store.js')).go.sql())
+  await holds([sql], sql)
+  await tabs.locator('.sqlview:visible textarea.sqlin').waitFor()
+  assert.notEqual(await tabs.locator('.sqlview:visible textarea.sqlin').inputValue(), 'SELECT 41')
+  assert.equal(await tabs.evaluate(async () => (await import('/workbench/lib/store.js')).state.seed), null)
+  await pick(sql, 'Close')
+  await fill()
+  await at(more).click()
+  // Enter and Space choose; the focus goes to the tab as drawn now, or to the shown tab once it closed.
+  await at(more).click({ button: 'right' })
+  await tabs.evaluate(async () => { const { state, set } = await import('/workbench/lib/store.js'); set({ files: [...state.files] }) })
+  await tabs.keyboard.press('Escape')
+  assert.equal(await focused(), more)
+  await at(lineage).focus()
+  await tabs.keyboard.press('Shift+F10')
+  await tabs.keyboard.press('Enter')
+  await holds([nums, more, src, sql], more)
+  assert.equal(await focused(), more)
+  await tabs.keyboard.press('Shift+F10')
+  await tabs.keyboard.press('Space')
+  await holds([nums, src, sql], nums)
+  assert.equal(await focused(), nums)
+  await tabs.evaluate(async () => { const { state, go } = await import('/workbench/lib/store.js'); go.lineage(); go.data(state.table) })
+  await holds([nums, src, sql, lineage], nums)
+  // With every tab closed none comes back, not even after a reload, and only the empty page is kept.
+  await pick(src, 'Close All')
+  await holds([], null)
+  await tabs.getByText('Open a file or table from the sidebar').waitFor()
+  assert.equal(await tabs.locator('.sourceview, .sqlview, .dgrid').count(), 0)
+  assert.equal(await tabs.evaluate(() => sessionStorage.getItem('tensorlane.tabs.orchard')), '[]')
+  assert.equal(await tabs.evaluate(async () => (await import('/workbench/lib/store.js')).state.table), null)
+  assert.equal(new URLSearchParams(new URL(tabs.url()).hash.slice(1)).has('t'), false)
+  await tabs.reload()
+  await tabs.getByText('Open a file or table from the sidebar').waitFor()
+  await until(tabs, async () => (await import('/workbench/lib/store.js')).state.conn.status === 'ready')
+  await holds([], null)
+  await tabs.close()
+
   // A bare project link gains its branch without a second entry.
   const bare = await browser.newPage()
   await bare.goto(origin + '/?project=orchard')
@@ -206,7 +333,7 @@ try {
   await page.locator('.pj-row').filter({ hasText: 'orchard' }).waitFor()
 
   assert.deepEqual(errors, [])
-  console.log('Workbench Back, Forward, search return and reload passed')
+  console.log('Workbench Back, Forward, search return, reload and tab menu passed')
 } finally {
   await browser?.close()
   session?.kill()

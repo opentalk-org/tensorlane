@@ -69,8 +69,9 @@ pub(crate) struct Credential {
 }
 
 impl Credential {
-    pub fn covers(&self, store: &StoreId) -> bool {
-        self.project.as_ref().is_none_or(|project| project == store)
+    /// Whether it is for the project with this store. One without a store is only for the operator.
+    pub fn covers(&self, store: Option<&StoreId>) -> bool {
+        self.project.as_ref().is_none_or(|project| Some(project) == store)
     }
 }
 
@@ -138,6 +139,14 @@ impl Registry {
             access: Arc::new(record.token.access.clone()),
             objects: record.objects.clone(),
         }))
+    }
+
+    /// Who presents a secret and what they may do in this project, for other protocols that this process serves.
+    /// Nothing for a token that is unknown, revoked, expired, of another project or for objects only.
+    pub async fn access(&self, project: &StoreId, secret: &str) -> Result<Option<(String, Arc<Access>)>> {
+        let known = self.admit(secret).await?;
+        let known = known.filter(|known| known.objects.is_none() && known.covers(Some(project)));
+        Ok(known.map(|known| (known.principal, known.access)))
     }
 
     /// What a principal may do in this project now, or nothing without a valid token.
@@ -241,16 +250,21 @@ impl Registry {
         self.tokens.update(extend).await
     }
 
-    /// Withdraw a lease, unless another connection has it by now.
+    /// Withdraw a lease, unless another connection has it by now. One that is gone changes nothing in the store, which
+    /// may be gone as well.
     pub(crate) async fn release(&self, lease: &Lease) -> Result<()> {
         let remove = |tokens: &mut Map<String, Record>| {
             let held = tokens.get(&lease.id).is_some_and(|it| it.lease.as_ref() == Some(&lease.generation));
-            if held {
-                tokens.remove(&lease.id);
+            if !held {
+                return Err(Error::NotFound("this lease is over".into()));
             }
+            tokens.remove(&lease.id);
             Ok(())
         };
-        self.tokens.update(remove).await
+        match self.tokens.update(remove).await {
+            Err(Error::NotFound(_)) => Ok(()),
+            done => done,
+        }
     }
 
     fn record(&self, project: &StoreId, name: &str, access: Access, secret: &str) -> Result<Record> {
@@ -356,5 +370,13 @@ mod tests {
         denied(b.renew(&second, &access, later).await);
         assert!(!known(&replica(), &second.secret).await);
         b.release(&second).await.unwrap();
+
+        // Whoever leaves late does not bring the document of a removed store back.
+        let third = a.lease(&project, "app:x", &access, None, later).await.unwrap();
+        let empty = (0, None);
+        *store.0.lock().unwrap() = empty.clone();
+        a.release(&third).await.unwrap();
+        denied(a.renew(&third, &access, later).await);
+        assert_eq!(*store.0.lock().unwrap(), empty);
     }
 }

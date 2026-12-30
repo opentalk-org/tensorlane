@@ -1,7 +1,8 @@
 //! A plan as clients see it.
-use tl_api::{PlanNode, PlanStage, PlanSummary, Volume};
-use tl_graph::NodeId;
-use tl_plan::{NodePlanState, Reason};
+use tl_api::{PlanNode, PlanOrigin, PlanStage, PlanSummary, Volume};
+use tl_core::Map;
+use tl_graph::{NodeId, PortId};
+use tl_plan::{HistoricalInput, NodePlanState, Reason, ResolvedTable};
 use tl_types::{WorkKind, WorkVolume};
 
 use super::{Prepared, label, name};
@@ -49,13 +50,39 @@ impl Prepared {
         label(&self.names, id, ports.cloned())
     }
 
+    /// The version of a table that the source names, and the store behind it.
+    fn origin(
+        &self,
+        id: &NodeId,
+        version: &HistoricalInput,
+        tables: &Map<PortId, ResolvedTable>,
+    ) -> PlanOrigin {
+        let fields = |table: &ResolvedTable| table.schema.iter().map(|field| field.name.clone()).collect();
+        PlanOrigin {
+            store: self.given.upstream.get(id).unwrap_or(&self.store).clone(),
+            commit: version.commit.clone(),
+            ports: tables.iter().map(|(port, table)| (port.clone(), fields(table))).collect(),
+        }
+    }
+
+    /// The money that the plan is expected to cost. The planner takes the time of a worker without a price for free.
+    fn est_usd(&self) -> Option<f64> {
+        let nodes = &self.plan.graph().nodes;
+        let unpriced = self.plan.stages().iter().filter_map(|stage| nodes.get(&stage.node_id)).any(|node| {
+            let measured = self.pricing.history.get(&node.op_hash);
+            !node.hints.contains_key("cost_per_1k_rows") && measured.is_some_and(|cost| cost.sample.usd <= 0.)
+        });
+        let priced = self.pricing.store_pricing.is_some() || !unpriced;
+        self.plan.report().est_usd.filter(|_| priced)
+    }
+
     pub(super) fn summary(&self, branch: &str) -> PlanSummary {
         let (plan, report) = (&self.plan, self.plan.report());
         let nodes = plan.graph().nodes.iter().filter_map(|(id, node)| {
             let resolved = plan.resolved().nodes.get(id)?;
             let (state, reasons) = state(&resolved.state);
             Some(PlanNode {
-                origin: None,
+                origin: resolved.version.as_ref().map(|version| self.origin(id, version, &resolved.tables)),
                 name: self.label(id),
                 outputs: node.outputs.keys().cloned().collect(),
                 state: state.into(),
@@ -94,7 +121,7 @@ impl Prepared {
             warnings: report.warnings.clone(),
             refused: report.refused.clone(),
             est_worker_s: report.est_worker_s,
-            est_usd: report.est_usd,
+            est_usd: self.est_usd(),
         }
     }
 }

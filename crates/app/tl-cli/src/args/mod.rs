@@ -22,8 +22,8 @@ mod tests;
 
 use flags::duration;
 pub(crate) use flags::{
-    AppCommand, EditKind, FetchArgs, MigrateArgs, RunFlags, SchemaArgs, SelectionArgs, ShareArgs,
-    VisitorArgs, WatchArgs, WatchFormat,
+    AppCommand, EditKind, FetchArgs, GatewayArgs, MigrateArgs, RunFlags, SchemaArgs, SelectionArgs,
+    ShareArgs, VisitorArgs, WatchArgs, WatchFormat,
 };
 pub(crate) use hidden::Hidden;
 

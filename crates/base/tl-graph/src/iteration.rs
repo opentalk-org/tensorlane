@@ -204,12 +204,17 @@ pub fn iteration(op: &OpNode, previous: Option<&Iteration>) -> Result<Iteration>
     Ok(Iteration { number, ids: binder.ids, nodes, order, exports, until })
 }
 
+/// The hash of the operation that decides whether another iteration follows.
+pub fn until_hash(condition: &str) -> Hash {
+    digest("loop-until", [condition])
+}
+
 fn until(condition: &str, binder: &Binder<'_>) -> Result<OpNode> {
     let mut stop = Map::new();
     for (slot, r) in &binder.bindings.stop_inputs {
         stop.insert(slot.clone(), binder.bind(r)?.0);
     }
-    let op_hash = digest("loop-until", [condition]);
+    let op_hash = until_hash(condition);
     let id = lineage(&op_hash, &stop);
     Ok(OpNode {
         id,

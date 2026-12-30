@@ -2,25 +2,29 @@
 //   - the shown run's changes (A = its parent), followed until A or B is picked;
 //   - Compare, any A → B picked above.
 // B may be Local changes (the checkout). Files come first, Source Control
-// style, each opening a diff editor; below them what recomputed and which
-// tables changed, cross-linked with the code that caused it.
+// style, each opening a diff editor, and all of them stacked in the full
+// diff; below them what recomputed and which tables changed, cross-linked
+// with the code that caused it.
 import { h, icon, mount, loading, empty, failure } from '../../lib/h.js'
 import { state, set, go } from '../../lib/store.js'
 import { scope, isAbort } from '../../lib/life.js'
 import { LOCAL, revisionOf } from '../../host.js'
 import { ago, count } from '../../lib/format.js'
 import { rows, subscribe, openRun } from '../runs/commits.js'
+import { finished } from '../runs/graph.js'
 import { switcher } from '../runs/switcher.js'
 import { nameOf, parentOf, listOf, programAt, runOf, planOf } from './model.js'
 import { operations, tables, totals, moved } from './impact.js'
-import { fileTree } from './files.js'
+import { fileTree, lineCounts } from './files.js'
 import { diffEditor } from './editor.js'
+import { fullDiff } from './all.js'
 import { changeMap } from './map.js'
 import { dataList, opDetail, tableDetail, overview } from './data.js'
 import { describes } from '../../lib/screen.js'
 import { describeChanges, itemOf } from './screen.js'
 
 const LIST = 'tensorlane.changes.list'
+const ALL = '/'   // the open "file" of the full diff, in the URL too; no file has this path
 
 /** Open Compare on `a → b` (b defaults to the shown revision), optionally at a file. */
 export function openChanges(a, b = revisionOf(state.data), file = null) {
@@ -66,24 +70,32 @@ export function render(_arg, root) {
     return { a, b }
   }
 
+  /** No comparison is shown: only `el`. What the last one still loads finds its view gone. */
+  function blank(el) {
+    shown = null; view = null
+    closeEditor()
+    mount(side); mount(main, el)
+  }
+
   const paint = sc.latest(async ({ active }) => {
-    if (!state.data) return mount(main, loading())
+    if (!state.data) return blank(loading())
     let p
     try { p = await pair() } catch (error) {
-      if (active()) mount(main, failure(error, paint))
+      if (active()) blank(failure(error, paint))
       return
     }
     if (!active()) return
-    if (!p) return mount(main, empty('No commits'))
+    if (!p) return blank(empty('No commits'))
     const key = `${p.a}>${p.b}>${p.b === LOCAL ? state.local?.fingerprint : ''}`
     paintBar(p, view && shown === key ? view : null)
     // The URL names the open file: follow it when it changes (Back, or another file's Changes).
     const file = state.changes?.file ?? null
-    if (shown !== key || file !== asked) sel = file ? { kind: 'file', id: file } : null
+    if (shown !== key || file !== asked) sel = file === ALL ? { kind: 'all' } : file ? { kind: 'file', id: file } : null
     asked = file
     if (shown === key && view) return draw()
-    shown = key; view = null
-    mount(side, loading()); mount(main, loading('Comparing…'))
+    blank(loading('Comparing…'))
+    shown = key
+    mount(side, loading())
     // Opening a file repaints this same comparison: its data half keeps loading.
     let mine = null
     const current = () => mine ? view === mine : active()
@@ -94,7 +106,7 @@ export function render(_arg, root) {
       draw()
       await details(mine, current)
     } catch (e) {
-      if (!isAbort(e) && current()) { shown = null; view = null; mount(main, failure(e, paint)); mount(side) }
+      if (!isAbort(e) && current()) blank(failure(e, paint))
     }
   })
 
@@ -120,39 +132,38 @@ export function render(_arg, root) {
       const { title: name, branch, at, status, detail } = sides[which]
       return h('button.chg-pick', { 'aria-haspopup': 'listbox', title: [title, detail].filter(Boolean).join('\n'), onClick: e => choose(e.currentTarget, which, p) },
         branches && branch && h('span.chg-branch', branch), h('span.chg-run', name),
-        status && status !== 'complete' && h('span.mo-status.' + status, h('i.dot.' + status), status),
+        status && !finished(status) && h('span.mo-status.' + status, h('i.dot.' + status), status),
         at && h('span.chg-when', ago(at)), icon('down', 'small'))
     }
     const t = v ? totals(v.files) : null
     mount(bar, pick('A', 'Before'), h('span.chg-to', '→'), pick('B', 'After'),
       h('button.btn.ghost.icon', { title: 'Swap before and after', 'aria-label': 'Swap before and after', disabled: p.a == null || p.b === LOCAL,
-        onClick: () => openChanges(p.b, p.a) }, '⇄'),
+        onClick: () => openChanges(p.b, p.a, sel?.kind === 'all' ? ALL : null) }, '⇄'),
       h('span.grow'),
-      t && h('span.chg-sum', t.files > 0 && h('span', `${count(t.files)} ${t.files === 1 ? 'file' : 'files'}`), (t.added || t.removed) > 0 && h('span.chg-nums', t.added > 0 && h('span.d-add', '+' + count(t.added)), t.removed > 0 && h('span.d-del', '−' + count(t.removed))),
+      t && h('span.chg-sum', t.files > 0 && h('span', `${count(t.files)} ${t.files === 1 ? 'file' : 'files'}`), lineCounts(t),
         v.ops && !v.ops.some(moved) && !v.tables.some(x => x.changed) && h('span', 'same results')),
       h('button.btn.ghost.icon', { title: asList ? 'Show as graph' : 'Show as list', 'aria-label': asList ? 'Show as graph' : 'Show as list', onClick: () => {
         asList = !asList
         localStorage.setItem(LIST, asList ? 'on' : 'off')
         paintBar(p, v)
-        pickItem(sel?.kind === 'file' ? null : sel)
+        pickItem(sel?.kind === 'file' || sel?.kind === 'all' ? null : sel)
       } }, icon(asList ? 'graph' : 'list')))
   }
 
   function choose(anchor, which, p) {
     switcher(anchor, { current: which === 'A' ? p.a : p.b,
       items: () => which === 'B' ? rows().filter(c => !c.active) : [...rows().filter(c => !c.local && !c.active), { commit: null, title: 'Before the first run' }],
-      pick: c => openChanges(which === 'A' ? c.commit : p.a, which === 'B' ? c.commit : p.b, null) })
+      pick: c => openChanges(which === 'A' ? c.commit : p.a, which === 'B' ? c.commit : p.b, sel?.kind === 'all' ? ALL : null) })
   }
 
   const pickItem = item => {
+    if (!view) return   // still loading: nothing to pick in
     sel = item
-    if (!item && state.changes?.file) {
-      asked = null
-      set({ changes: following() ? null : { a: view.a, b: view.b } })
-    }
-    if (item?.kind === 'file') {
-      asked = item.id
-      set({ changes: following() ? { file: item.id } : { a: view.a, b: view.b, file: item.id } })
+    const file = item?.kind === 'all' ? ALL : item?.kind === 'file' ? item.id : null
+    if (file || state.changes?.file) {
+      asked = file
+      const open = file ? { file } : {}
+      set({ changes: !following() ? { a: view.a, b: view.b, ...open } : file ? open : null })
     }
     draw()
   }
@@ -170,27 +181,45 @@ export function render(_arg, root) {
     },
   })
 
+  function closeEditor() {
+    editor?.el.dispose()
+    editor = null
+  }
+  /** The open file's diff or the full one. A repaint of the same selection keeps it, and what it has loaded. */
+  function openEditor(make) {
+    if (editor?.view === view && editor.sel === sel) return
+    closeEditor()
+    editor = { view, sel, el: make() }
+    mount(main, editor.el)
+  }
+  /** A page of its own above the file list: the overview, or the full diff. */
+  const pageItem = (item, glyph, name, ...more) => {
+    const active = (sel?.kind ?? null) === (item?.kind ?? null)
+    return h('button.chg-item.chg-home', { class: active ? 'active' : '', 'aria-current': active ? 'page' : null, dataset: { key: 'page:' + (item?.kind ?? 'overview') },
+      onClick: () => { if (!active) pickItem(item) } }, icon(glyph), h('span.name', name), ...more)
+  }
+
   function draw() {
     if (!view) return
     const files = view.files
+    if (sel?.kind === 'all' && !files.length) sel = null   // nothing to stack: the overview says so
     const selected = sel?.kind === 'file' ? sel.id : null
+    const focused = side.contains(document.activeElement) && /** @type {HTMLElement} */ (document.activeElement).dataset.key
     mount(side,
-      view.ops && h('div.group.chg-item.chg-home', { role: 'treeitem', 'aria-selected': String(!sel), onClick: () => pickItem(null) }, icon('layers'), h('span.name', 'What changes')),
+      view.ops && pageItem(null, 'layers', 'What changes'),
+      files.length > 0 && pageItem({ kind: 'all' }, 'diff', 'Full diff', h('span.grow'), h('span.chg-count', count(files.length))),
       h('div.chg-sec', 'Files', h('span.chg-count', count(files.length)),
         view.list.truncated && h('span.chg-tag', { title: 'More files changed than one comparison lists' }, 'more not shown')),
       files.length ? fileTree(files, { selected, pick: f => pickItem({ kind: 'file', id: f.path }), closed,
         toggle: path => { closed.has(path) ? closed.delete(path) : closed.add(path); draw() } })
         : h('div.chg-none', 'No file changed'),
       view.ops && dataList(view, { selected: sel, pick: pickItem }))
-    editor?.dispose?.()
-    editor = null
-    if (sel?.kind === 'file') {
-      const file = files.find(f => f.path === sel.id)
-      if (file) {
-        editor = diffEditor({ a: view.a, b: view.b, file, line: sel.line })
-        return mount(main, editor)
-      }
-    }
+    if (focused) /** @type {HTMLElement | null} */ (side.querySelector(`[data-key="${CSS.escape(focused)}"]`))?.focus({ preventScroll: true })
+    const { a, b } = view
+    if (sel?.kind === 'all') return openEditor(() => fullDiff({ a, b, files, truncated: view.list.truncated, pick: f => pickItem({ kind: 'file', id: f.path }) }))
+    const file = sel?.kind === 'file' && files.find(f => f.path === sel.id)
+    if (file) return openEditor(() => diffEditor({ a, b, file, line: sel.line }))
+    closeEditor()
     if (!view.ops) return mount(main, loading('Reading what recomputed…'))
     const c = ctx()
     const op = sel?.kind === 'op' && view.ops.find(o => o.id === sel.id)
@@ -229,7 +258,7 @@ export function render(_arg, root) {
   sc.add(describes('compare', { describe: full => describeChanges(view, sel, asList, full), open: at => pickItem(itemOf(at, view)) }))
   sc.on(['data', 'changes', 'local'], paint)
   sc.add(subscribe(() => view && paintBar(view, view)))
-  sc.add(() => { editor?.dispose?.(); view = null; map?.dispose(); map = null })
+  sc.add(() => { closeEditor(); view = null; map?.dispose(); map = null })
   paint()
   return sc.dispose
 }

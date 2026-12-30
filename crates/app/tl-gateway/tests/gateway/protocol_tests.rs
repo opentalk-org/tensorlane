@@ -1,32 +1,87 @@
 //! Messages that are out of place, malformed or beyond what the server speaks.
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use tl_gateway::{PgWireConfig, serve_pgwire};
 use tokio::io::AsyncWriteExt;
 
 use crate::support::scripted::Scripted;
-use crate::support::wire::{Client, GSS_ENCRYPTION_REQUEST, SSL_REQUEST, error, sqlstate};
+use crate::support::wire::{
+    CANCEL_REQUEST, Client, GSS_ENCRYPTION_REQUEST, SSL_REQUEST, error, sqlstate, tags,
+};
 use crate::support::{anywhere, session};
 
+/// Ask to cancel what a connection runs. The server only closes.
+async fn cancel(addr: SocketAddr, key: &[u8]) {
+    let mut client = Client::connect(addr).await;
+    let request = [&16u32.to_be_bytes()[..], &CANCEL_REQUEST.to_be_bytes(), key].concat();
+    client.io.write_all(&request).await.unwrap();
+    assert!(client.closed().await);
+}
+
 #[tokio::test]
-async fn extended_queries_fail_once_until_the_client_syncs() {
+async fn a_client_cancels_its_own_query_only() {
     let backend = Scripted::with([("owner", session())]);
     let server = backend.serve().await;
-    let mut client = Client::sign_in(server.local_addr(), "demo", "owner").await;
-    for (tag, body) in [(b'P', &b"\0SELECT 1\0\0\0"[..]), (b'B', b"\0\0\0\0\0\0\0\0"), (b'E', b"\0\0\0\0\0")]
-    {
-        client.send(tag, body).await;
+    let addr = server.local_addr();
+    let mut keys = Vec::new();
+    let mut clients = Vec::new();
+    for _ in 0..2 {
+        let mut client = Client::knock(addr, "demo", "owner").await;
+        let greeting = client.reply().await;
+        keys.push(greeting.into_iter().find(|(tag, _)| *tag == b'K').unwrap().1);
+        clients.push(client);
     }
-    client.send(b'S', &[]).await;
-    let reply = client.reply().await;
-    assert_eq!((reply.len(), sqlstate(&reply[0]).as_str()), (2, "0A000"));
-    assert_eq!(client.query("SELECT 1").await[0].0, b'T');
+    let [one, two] = &mut clients[..] else { unreachable!() };
+    assert!(keys[0][..4] != keys[1][..4] && keys.iter().all(|key| key.len() == 8 && key[4..] != [0; 4]));
 
-    // Without a Sync, a simple query still gets its answer.
-    client.send(b'P', b"\0SELECT 1\0\0\0").await;
-    client.send(b'Q', b"SELECT 1\0").await;
-    let reply = client.reply().await;
-    assert_eq!((sqlstate(&reply[0]).as_str(), reply[1].0), ("0A000", b'T'));
+    // One that comes while nothing runs does not hit the next query.
+    cancel(addr, &keys[0]).await;
+    one.send(b'Q', b"SELECT * FROM slow_table\0").await;
+    two.parse("", "SELECT * FROM slow_table", &[]).await;
+    two.bind("", "", false, &[]).await;
+    two.execute("", 0).await;
+    two.send(b'S', &[]).await;
+    backend.reached(2).await;
+    let mut wrong = keys[0].clone();
+    wrong[7] ^= 1;
+    cancel(addr, &wrong).await;
+    cancel(addr, &keys[0]).await;
+    let failure = one.reply().await;
+    let fields = error(&failure[0]);
+    assert_eq!((tags(&failure).as_str(), fields[&'C'].as_str()), ("EZ", "57014"));
+    assert!(fields[&'M'].contains("user request"), "{fields:?}");
+    assert_eq!(one.query("SELECT 1").await[0].0, b'T');
+
+    // The other one still runs, and is cancelled the same way.
+    cancel(addr, &keys[1]).await;
+    let failure = two.reply().await;
+    assert_eq!((tags(&failure).as_str(), sqlstate(&failure[2]).as_str()), ("12EZ", "57014"));
+    // The key of a connection that is gone means nothing.
+    clients.clear();
+    cancel(addr, &keys[0]).await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_query_can_be_cancelled_when_all_places_are_taken() {
+    let config = PgWireConfig { max_connections: 1, ..Default::default() };
+    let backend = Scripted::with([("owner", session())]);
+    let server = serve_pgwire(anywhere(), None, backend.clone(), config).await.unwrap();
+    let addr = server.local_addr();
+    let mut only = Client::knock(addr, "demo", "owner").await;
+    let key = only.reply().await.into_iter().find(|(tag, _)| *tag == b'K').unwrap().1;
+    only.send(b'Q', b"SELECT * FROM slow_table\0").await;
+    backend.reached(1).await;
+    // Some that say nothing do not matter, and one more client is told why it has to wait.
+    let _silent = [Client::connect(addr).await, Client::connect(addr).await];
+    let mut second = Client::connect(addr).await;
+    second.startup("demo").await;
+    assert_eq!(sqlstate(&second.frame().await), "53300");
+    assert!(second.closed().await);
+    cancel(addr, &key).await;
+    assert_eq!(sqlstate(&only.reply().await[0]), "57014");
+    assert_eq!(tags(&only.query("SELECT 1").await), "TDDCZ");
     server.shutdown().await;
 }
 
@@ -81,6 +136,20 @@ async fn closes_on_malformed_and_unknown_startups() {
     let mut client = Client::sign_in(server.local_addr(), "demo", "owner").await;
     client.send(b'Q', b"SELECT 1").await;
     assert!(client.closed().await);
+    // Extended messages that end too early, go on after their end, or have an unknown format or target.
+    for (tag, body) in [
+        (b'P', &b"\0SELECT 1\0\0\x01"[..]),
+        (b'P', b"\0SELECT 1\0\0\0\0"),
+        (b'B', b"\0\0\0\x01\0\x02\0\0\0\0"),
+        (b'B', b"\0\0\0\0\0\x01\0\0\0\x09a\0\0"),
+        (b'D', b"X\0"),
+        (b'E', b"\0\0"),
+        (b'H', b"\0"),
+    ] {
+        let mut client = Client::sign_in(server.local_addr(), "demo", "owner").await;
+        client.send(tag, body).await;
+        assert!(client.closed().await, "{body:?}");
+    }
     assert_eq!(backend.executed(), 0);
     server.shutdown().await;
 }
@@ -90,8 +159,7 @@ async fn zero_bytes_never_break_a_message() {
     let backend = Scripted::with([("owner", session())]);
     let server = backend.serve().await;
     let mut client = Client::knock(server.local_addr(), "demo", "owner").await;
-    let greeting = client.reply().await;
-    assert!(greeting.contains(&(b'K', vec![0; 8])), "the client learns nothing about the process");
+    client.reply().await;
     client.send(0, &[]).await;
     let unknown = error(&client.reply().await[0]);
     assert_eq!((unknown[&'C'].as_str(), unknown[&'M'].contains("0x00")), ("0A000", true), "{unknown:?}");

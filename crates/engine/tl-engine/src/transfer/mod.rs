@@ -213,7 +213,7 @@ impl LocalEngine {
         };
         let copied = self.stores().tables().transfer_vetted(source.origin, sink.origin, &from, &vet).await?;
         let copied = copied + self.copy_sources(source, sink, &from, to.as_ref()).await?;
-        if move_head(sink.refs, branch, &state, &from).await? {
+        if move_head(&sink.tables, branch, &state, &from).await? {
             return Ok((from, copied));
         }
         Err(Error::PlanStale)

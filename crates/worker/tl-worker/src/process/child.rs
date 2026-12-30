@@ -7,6 +7,7 @@ use std::os::unix::net::UnixStream as StdStream;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
 use futures_util::FutureExt;
@@ -65,6 +66,8 @@ pub(super) struct Child {
     /// Resolves once the process tree outgrows its memory or its scratch space. It runs on from turn to turn, so that many short
     /// ones are watched as well.
     pub outgrown: BoxFuture<'static, Error>,
+    /// The most memory that the process tree held when somebody looked.
+    peak: Arc<AtomicU64>,
     /// Blobs that the process sees as files in its scratch space.
     pub mounts: Option<Mounts>,
     /// Present if somebody wants to know what the process writes.
@@ -123,10 +126,11 @@ impl Child {
             command.spawn().map_err(|error| runtime(error).context("cannot start the worker"))?;
         let id = process.id().and_then(|id| i32::try_from(id).ok());
         let pid = id.and_then(Pid::from_raw).ok_or_else(|| runtime("the worker has no process ID"))?;
-        let outgrown = exceeds(pid, scratch.path().to_owned(), room.memory_bytes, room.scratch_bytes).boxed();
+        let (peak, limits) = (Arc::<AtomicU64>::default(), (room.memory_bytes, room.scratch_bytes));
+        let outgrown = exceeds(pid, scratch.path().to_owned(), limits, peak.clone()).boxed();
         let pipes = process.stdout.take().zip(process.stderr.take()).zip(room.logs);
         let (process, scratch, lease) = (Some(process), Some(scratch), room.lease);
-        let mut child = Self { process, pid, socket, outgrown, mounts, printer: None, scratch, lease };
+        let mut child = Self { process, pid, socket, outgrown, peak, mounts, printer: None, scratch, lease };
         if let Some(((stdout, stderr), redactor)) = pipes {
             let [stdout, stderr] = [stdout.into_owned_fd(), stderr.into_owned_fd()];
             let id = pid.as_raw_nonzero().to_string();
@@ -183,9 +187,24 @@ impl Child {
         matches!(waitid(WaitId::Pid(self.pid), options), Ok(None))
     }
 
-    /// Memory of the process and its descendants.
-    pub fn resident(&self) -> Result<u64> {
-        resident(self.pid.as_raw_nonzero().get().unsigned_abs())
+    /// Forget what the process tree took before.
+    pub fn reset_peak(&self) {
+        self.peak.store(0, Relaxed);
+    }
+
+    /// The most memory of the process tree since the last reset, and what it has now, if it still runs. Looks once more,
+    /// since the memory of a short call would be unknown otherwise.
+    pub fn measure(&self) -> impl Future<Output = (u64, Option<u64>)> + Send + use<> {
+        let (peak, pid) = (self.peak.clone(), self.pid.as_raw_nonzero().get().unsigned_abs());
+        async move {
+            let now = tokio::task::spawn_blocking(move || family(pid)).await;
+            let now = now.ok().and_then(Result::ok).map(|(bytes, _)| bytes);
+            (peak.swap(0, Relaxed).max(now.unwrap_or_default()), now)
+        }
+    }
+
+    pub fn pid(&self) -> Pid {
+        self.pid
     }
 }
 
@@ -203,11 +222,16 @@ async fn was_killed(pid: Pid) -> bool {
 
 /// Wait until the process tree holds more than `memory` bytes, or its files more than `disk`. Never returns
 /// otherwise.
-async fn exceeds(pid: Pid, scratch: PathBuf, memory: u64, disk: u64) -> Error {
+async fn exceeds(pid: Pid, scratch: PathBuf, (memory, disk): (u64, u64), peak: Arc<AtomicU64>) -> Error {
     let pid = pid.as_raw_nonzero().get().unsigned_abs();
     loop {
         let scratch = scratch.clone();
-        let used = move || Ok::<_, Error>((resident(pid)?, stored(&scratch, 0)?));
+        let peak = peak.clone();
+        let used = move || {
+            let (bytes, _) = family(pid)?;
+            peak.fetch_max(bytes, Relaxed);
+            Ok::<_, Error>((bytes, stored(&scratch, 0)?))
+        };
         match tokio::task::spawn_blocking(used).await {
             Ok(Ok((bytes, _))) if bytes > memory => {
                 return Error::Call("out of memory: the worker exceeded its reservation".into());
@@ -278,8 +302,8 @@ fn stored(dir: &Path, depth: u32) -> Result<u64> {
     Ok(bytes)
 }
 
-/// Memory of a process and all its descendants.
-fn resident(pid: u32) -> Result<u64> {
+/// Memory of a process and all its descendants, and which ones these are.
+pub(super) fn family(pid: u32) -> Result<(u64, Set<u32>)> {
     let (mut pending, mut seen, mut bytes) = (vec![pid], Set::new(), 0);
     while let Some(pid) = pending.pop() {
         if !seen.insert(pid) {
@@ -303,7 +327,7 @@ fn resident(pid: u32) -> Result<u64> {
             return Err(invalid("the worker started too many processes"));
         }
     }
-    Ok(bytes)
+    Ok((bytes, seen))
 }
 
 #[cfg(test)]
@@ -347,7 +371,7 @@ mod tests {
         let mut child = shell("read x", 0);
         let error = (&mut child.outgrown).await;
         assert!(error.to_string().contains("out of memory"));
-        assert!(child.is_running() && child.resident().unwrap() > 0);
+        assert!(child.is_running() && child.measure().await.1.unwrap() > 0);
         child.stop().await;
     }
 }

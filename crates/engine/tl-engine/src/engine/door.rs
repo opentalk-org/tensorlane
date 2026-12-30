@@ -16,7 +16,6 @@ use tl_tables::{BatchStream, EditOp, PinRef};
 use tl_types::{GcMode, GcReport, ShareSpec, TargetKey, WorkUnit};
 
 use super::LocalEngine;
-use crate::plan::Order;
 use crate::{
     ActiveRun, ActorInvoke, ActorReply, ByteStream, EditSource, Engine, Feed, MigrateRefsResult, PlanOutcome,
     RetryRequest, RunDetails, RunOptions, RunOutcome, RunSubmission, ShareRequest, TableDiff,
@@ -34,23 +33,7 @@ impl Engine for LocalEngine {
         targets: &[TargetKey],
         cache: Option<&str>,
     ) -> Result<PlanOutcome> {
-        let access = access::enter(&self.config().store_id, caller, Permission::Read)?;
-        access.branch(branch)?;
-        let order = Order {
-            access: &access,
-            compilation,
-            branch,
-            targets,
-            cache,
-            from: None,
-            replaces: false,
-            expected: None,
-            retry: None,
-        };
-        let prepared = self.prepare(order).await?;
-        // A caller limited to some tables plans only those. A whole file is more than that.
-        access.selects(&prepared.paths)?;
-        prepared.outcome(branch)
+        self.plan_with_from(caller, compilation, branch, targets, cache, None).await
     }
 
     async fn run(&self, sub: RunSubmission, compilation: &Compilation) -> Result<RunOutcome> {
@@ -67,7 +50,7 @@ impl Engine for LocalEngine {
     }
 
     async fn retry(&self, req: RetryRequest, compilation: &Compilation) -> Result<RunOutcome> {
-        Self::retry(self, req, compilation).await
+        self.retry_with(req, None, compilation).await
     }
 
     async fn ran(&self, caller: &Caller, branch: &str, git: &GitRun, commit: Option<&str>) -> Result<bool> {

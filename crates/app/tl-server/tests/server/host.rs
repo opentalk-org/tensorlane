@@ -13,8 +13,8 @@ use tl_engine::{ActorOutcome, ActorTurn, Feed, LocalEngine, SecretGrants, UnitEx
 use tl_refs::ObjectRefs;
 use tl_run::{GitRevision, GitRun, Preview, StoreId};
 use tl_server::{
-    Admission, Assets, ControlStore, Dependency, Door, Frozen, Held, Kek, Method, Preset, Project, Registry,
-    Server, ServerConfig, Sources, Stored, Tls, Vault,
+    Admission, Assets, ControlStore, Dependency, Door, Extension, Frozen, Held, Kek, Method, Preset, Project,
+    Registry, Server, ServerConfig, Sources, Stored, Tls, Vault,
 };
 use tl_types::PackReceipt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -175,6 +175,7 @@ pub struct Options {
     /// The address that clients use.
     pub url: Option<String>,
     pub hosted: bool,
+    pub extension: Option<Arc<dyn Extension>>,
 }
 
 pub struct Host {
@@ -202,8 +203,8 @@ pub fn demo() -> StoreId {
 }
 
 fn code(engine: &LocalEngine, more: &str) -> Frozen {
-    let compilation = compile_with(engine, &format!("{SOURCE}{more}"), &format!("{OPS}{COUNTER}"));
-    let compilation = Arc::new(compilation);
+    let source = format!("{SOURCE}{more}");
+    let compilation = compile_with(engine, &source, &format!("{OPS}{COUNTER}"));
     let method = |yields| Method { params: vec![("by".into(), "int".into(), None)], yields };
     let methods = Map::from([("add".into(), method(false)), ("up".into(), method(true))]);
     let actors = compilation.names.actors.keys().map(|name| (name.clone(), methods.clone())).collect();
@@ -211,7 +212,7 @@ fn code(engine: &LocalEngine, more: &str) -> Frozen {
     let nightly = Preset { branch: Some("exp/nightly".into()), ..preset.clone() };
     let shared = Dependency { alias: "lib".into(), project: Some("other".into()), ..Dependency::default() };
     Frozen {
-        compilation,
+        compilation: Arc::new(compilation),
         preview: Preview::Commit(GitRevision::parse(SHA).unwrap()),
         edited: false,
         held: Arc::new(Kept),
@@ -219,6 +220,7 @@ fn code(engine: &LocalEngine, more: &str) -> Frozen {
         apps: Vec::new(),
         actors,
         dependencies: vec![shared],
+        file: Arc::new(move |_| Ok(source.clone())),
     }
 }
 
@@ -250,14 +252,13 @@ impl Host {
     ) -> Self {
         let refs = Arc::new(ObjectRefs::new(objects(dir.path())));
         let stores = stores(dir.path(), objects(dir.path()), refs, None);
-        let granted = Arc::<Mutex<Vec<String>>>::default();
+        let [granted, frozen] = [(); 2].map(|()| Arc::<Mutex<Vec<String>>>::default());
         let worker = Worker::new("local", &stores, &calls, dir.path());
         let worker = Arc::new(Actors { worker, granted: granted.clone() });
         let engine = LocalEngine::builder(engine_config(), stores, worker).build().unwrap();
         let rig = Rig { dir, calls, engine };
-        let (shelf, reached) = (Arc::new(Shelf::default()), Arc::default());
-        let rules = Arc::new(Rules::default());
-        let frozen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (shelf, reached, rules) =
+            (Arc::new(Shelf::default()), Arc::default(), Arc::new(Rules::default()));
         let code = Arc::new(Mutex::new(code(&rig.engine, options.source)));
         let host = |tokens: &Arc<Memory>, secrets: &Arc<Memory>| {
             let project = |name: &str, store: StoreId, secrets: Arc<Memory>| Project {
@@ -269,7 +270,7 @@ impl Host {
                 store,
                 retention: rules.clone(),
                 hosted: options.hosted,
-                extension: None,
+                extension: options.extension.clone(),
                 objects: Some(shelf.clone()),
             };
             Server::new(ServerConfig {

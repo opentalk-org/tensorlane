@@ -21,7 +21,7 @@ pub(crate) enum Location {
 }
 
 impl Location {
-    fn parse(text: String, base: Option<&Path>) -> Result<Self> {
+    pub fn parse(text: String, base: Option<&Path>) -> Result<Self> {
         match text.split_once(':') {
             Some((alias, project)) if tl_run::remote_name(&text) => {
                 Ok(Self::Remote { alias: alias.into(), project: project.into() })

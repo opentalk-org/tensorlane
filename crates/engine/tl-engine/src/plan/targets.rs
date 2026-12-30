@@ -10,6 +10,7 @@ use tl_types::{Commit, TargetKey};
 use super::head::{Resolved, is_commit_id};
 use crate::access::Access;
 use crate::engine::LocalEngine;
+use crate::sql::names_column;
 
 /// Everything behind a table or column: its rows, and the columns that an `extend` keeps elsewhere.
 fn backing(names: &SourceMap, path: &str) -> Set<TargetKey> {
@@ -168,7 +169,10 @@ impl LocalEngine {
             // From here on the source names commits, which belong to no branch.
             let Resolved { id: commit_id, commit, .. } = self.resolve_for(access, &reference).await?;
             for (id, source) in inputs {
-                let port = archived(&commit, &names, &id, &source).ok_or_else(|| {
+                let port = archived(&commit, &names, &id, &source);
+                // Whether the table exists is already an answer.
+                access.reads_version(port.iter().flat_map(|port| table_names(&commit, port)))?;
+                let port = port.ok_or_else(|| {
                     Error::VersionGone(format!("this table does not exist at @{reference}"))
                 })?;
                 versions.insert(id, (port, commit_id.clone()));
@@ -206,6 +210,18 @@ fn archived(commit: &Commit, names: &SourceMap, id: &NodeId, source: &TargetPort
     let found = found.cloned().unwrap_or_else(|| TargetKey::from(source));
     let exists = commit.tables.contains_key(&found) && found.port == source.port;
     exists.then_some(TargetPort { node: found.node, port: found.port })
+}
+
+/// The tables that show a stored result in a commit. A column that is kept elsewhere belongs to its table, unless that
+/// only borrows it from another one.
+fn table_names(commit: &Commit, port: &TargetPort) -> Vec<String> {
+    let target = TargetKey { node: port.node.clone(), port: port.port.clone() };
+    let named = commit.names.iter().filter(|(_, of)| **of == target).map(|(name, _)| name);
+    let (columns, tables): (Vec<_>, Vec<_>) = named.partition(|name| names_column(commit, name));
+    if tables.is_empty() {
+        return columns.iter().filter_map(|name| Some(name.rsplit_once('.')?.0.to_owned())).collect();
+    }
+    tables.into_iter().cloned().collect()
 }
 
 pub(crate) fn has_versions(compilation: &Compilation) -> bool {

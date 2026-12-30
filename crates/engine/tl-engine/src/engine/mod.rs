@@ -18,6 +18,8 @@ use tokio::sync::{Mutex as AsyncMutex, Semaphore, watch};
 
 use crate::EngineConfig;
 use crate::actor::Actors;
+use crate::plan::Costs;
+use crate::progress::Live;
 use crate::seams::{RefsOpener, RemoteOpener, RunArchive, UnitExecutor};
 use crate::stores::EngineStores;
 
@@ -41,6 +43,7 @@ pub(crate) struct Services {
     pub actors: Actors,
     /// Runs that this process drives.
     pub runs: Mutex<Map<RunId, Active>>,
+    pub costs: Costs,
     /// Units of other peers whose owners do not know yet what became of them.
     pub guests: watch::Sender<usize>,
     /// Time between two signs of life of a run.
@@ -54,6 +57,7 @@ pub(crate) struct Services {
 pub(crate) struct Active {
     pub record: RunRecord,
     pub stop: watch::Sender<bool>,
+    pub live: Arc<Live>,
 }
 
 impl Active {
@@ -167,6 +171,7 @@ impl EngineBuilder {
             slots: Arc::new(Semaphore::new(self.limits.parallelism)),
             actors: Actors::default(),
             runs: Mutex::default(),
+            costs: Costs::default(),
             guests: watch::Sender::default(),
             heartbeat: self.heartbeat,
             compilations: Mutex::default(),

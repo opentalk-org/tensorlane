@@ -1,5 +1,6 @@
 //! The process of one app. Its environment holds only what it needs to run
 //! and its own token, never a secret or a login of whoever starts it.
+use rustix::process::{Pid, Signal, getpgrp, getpid, kill_current_process_group, kill_process_group};
 use std::{
     net::IpAddr,
     path::PathBuf,
@@ -17,10 +18,19 @@ pub(crate) struct AppRunSpec {
     pub branch: String,
     pub host: IpAddr,
     pub port: u16,
+    /// Keep the app in the process group of this launcher, which whoever started it ends as a whole.
+    pub joined: bool,
 }
 
 pub(crate) struct AppProcess {
     child: Child,
+    /// The group of the app, with every process that it starts. `None` if that is the one of this launcher.
+    group: Option<Pid>,
+}
+
+/// Whether this process leads its group, so that nobody else is in there.
+pub(crate) fn leads_group() -> bool {
+    getpgrp() == getpid()
 }
 
 impl AppProcess {
@@ -62,23 +72,29 @@ impl AppProcess {
             ("TL_PROJECT", project),
             ("TL_BRANCH", &spec.branch),
         ]);
-        Ok(AppProcess { child: cmd.spawn().map_err(runtime)? })
+        if !spec.joined {
+            cmd.process_group(0);
+        }
+        let child = cmd.spawn().map_err(runtime)?;
+        let leader = child.id().and_then(|pid| Pid::from_raw(pid.try_into().ok()?));
+        Ok(AppProcess { child, group: leader.filter(|_| !spec.joined) })
     }
 
     pub async fn wait(&mut self) -> Result<ExitStatus> {
         self.child.wait().await.map_err(runtime)
     }
 
-    /// Request graceful termination via SIGTERM, waiting up to `grace` before
-    /// escalating to SIGKILL.
+    /// Request graceful termination of the app and all that it started via
+    /// SIGTERM, waiting up to `grace` before escalating to SIGKILL.
     pub async fn shutdown(&mut self, grace: Duration) -> Result<ExitStatus> {
         if let Some(status) = self.child.try_wait().map_err(runtime)? {
             return Ok(status);
         }
-        let pid = self.child.id().and_then(|pid| rustix::process::Pid::from_raw(pid.try_into().ok()?));
-        if let Some(pid) = pid {
-            let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
-        }
+        let _ = match self.group {
+            Some(group) => kill_process_group(group, Signal::TERM),
+            // The launcher waits for this signal itself, so it survives its own.
+            None => kill_current_process_group(Signal::TERM),
+        };
         match tokio::time::timeout(grace, self.child.wait()).await {
             Ok(res) => res.map_err(runtime),
             Err(_) => {
@@ -89,9 +105,18 @@ impl AppProcess {
     }
 }
 
+impl Drop for AppProcess {
+    /// Nothing that the app started outlives it, also when it ended by itself.
+    fn drop(&mut self) {
+        let _ = self.group.map(|group| kill_process_group(group, Signal::KILL));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use rustix::process::{PidfdFlags, pidfd_open};
     use std::{fs, os::unix::process::ExitStatusExt, time::Instant};
 
     fn spec(folder: &std::path::Path, script: &str) -> AppRunSpec {
@@ -106,6 +131,7 @@ mod tests {
             branch: "main".into(),
             host: [127, 0, 0, 1].into(),
             port: 8088,
+            joined: false,
         }
     }
 
@@ -135,6 +161,35 @@ mod tests {
         let begun = Instant::now();
         let status = AppProcess::spawn(&app).unwrap().shutdown(Duration::from_secs(20)).await.unwrap();
         assert!(status.signal() == Some(15) && begun.elapsed() < Duration::from_secs(10), "{status}");
+
+        // Neither the end of an app nor a stop leaves what it started behind.
+        let parent = "import subprocess, sys, time\n\
+            child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n\
+            open('child', 'w').write(str(child.pid) + '\\n')\n";
+        for (end, stops) in [("", false), ("time.sleep(60)\n", true)] {
+            let _old = fs::remove_file(folder.join("child"));
+            let mut app = AppProcess::spawn(&spec(&folder, &format!("{parent}{end}"))).unwrap();
+            let child = loop {
+                let said = fs::read_to_string(folder.join("child")).unwrap_or_default();
+                if let Some(pid) = said.strip_suffix('\n') {
+                    break Pid::from_raw(pid.parse().unwrap()).unwrap();
+                }
+                tokio::task::yield_now().await;
+            };
+            let child = pidfd_open(child, PidfdFlags::empty()).unwrap();
+            if stops {
+                app.shutdown(Duration::from_secs(20)).await.unwrap();
+            } else {
+                assert!(app.wait().await.unwrap().success());
+            }
+            drop(app);
+            // It becomes readable once the process is gone.
+            let gone = tokio::task::spawn_blocking(move || {
+                let mut ends = [PollFd::new(&child, PollFlags::IN)];
+                poll(&mut ends, Some(&Timespec { tv_sec: 10, tv_nsec: 0 }))
+            });
+            assert_eq!(gone.await.unwrap(), Ok(1), "stopped: {stops}");
+        }
 
         for (url, token) in [("unix:/s/api.sock", ""), (&*format!("unix:/{}", "s".repeat(107)), "tl_secret")]
         {

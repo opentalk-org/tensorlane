@@ -1,7 +1,7 @@
 //! Collection, pins, comparisons, secrets and tokens.
-use tl_api::{Change, Gc, Maintenance, Reply, Secrets, Tokens};
+use tl_api::{Change, CollectionMode, Gc, Maintenance, Reply, Secrets, Tokens};
 use tl_core::{Error, Result, invalid, runtime};
-use tl_engine::{PinKind, PinRef, TableDiff};
+use tl_engine::{PinKind, PinRef};
 use tl_run::{Caller, GcPolicy};
 use tl_types::GcMode;
 
@@ -24,30 +24,21 @@ fn pinned((id, pin): (String, PinRef)) -> Reply {
         kind: kind.into(),
         id,
         path: pin.label.unwrap_or_default(),
-        canonical_path: None,
-        column: None,
-        port: None,
+        canonical_path: pin.canonical_path,
+        column: pin.column,
+        port: pin.port,
         commit: pin.commit,
         lineage: pin.lineage_hash,
         snapshot: pin.snapshot_hash,
     })
 }
 
-/// Tables whose rows differ between two versions. `port` is the name of the table.
+/// What differs between two versions: source, operations, results and what those took.
 async fn diff(project: &Project, caller: &Caller, range: &str) -> Result<Vec<Reply>> {
     let (before, after) =
         range.split_once("..").ok_or_else(|| invalid("a range has the form before..after"))?;
-    let tables = project.engine.diff(caller, before, after).await?.into_iter();
-    let output = |table: TableDiff| {
-        change(Change::Output {
-            lineage: table.target.node.0,
-            port: table.target.port.unwrap_or(table.name),
-            block: None,
-            before: table.before,
-            after: table.after,
-        })
-    };
-    Ok(tables.map(output).collect())
+    let compared = project.engine.compare_commits(caller, before, after).await?;
+    Ok(compared.changes.into_iter().map(change).collect())
 }
 
 fn policy(text: &str) -> Result<GcPolicy> {
@@ -60,20 +51,23 @@ async fn collect(server: &Server, project: &Project, caller: &Caller, gc: Gc) ->
         return Err(invalid("only a dry run takes another policy"));
     }
     let own = gc.policy.as_deref().map(policy).transpose()?;
+    let turn = server.collections.get(&project.name).ok_or_else(|| runtime("a project without a turn"))?;
+    let _turn = turn.lock().await;
+    // Everything else is read after this, so a change in between makes the stamp look old and never too new.
+    let state = project.engine.gc_stamp(caller).await?;
     let policy = match own {
         Some(own) => own,
         None => project.retention.policy().await?,
     };
     let policy = &policy;
-    let turn = server.collections.get(&project.name).ok_or_else(|| runtime("a project without a turn"))?;
-    let _turn = turn.lock().await;
-    // The engine takes no stamp. This is the last thing before it starts, but a branch, tag or pin that changes
-    // right after it, or on another replica, goes unnoticed. The engine itself never deletes what those need.
-    let state = project.engine.gc_stamp(caller).await?;
-    if gc.stamp.is_some_and(|seen| seen != state) {
-        return Err(Error::PlanStale);
-    }
     if let Some(table) = gc.drop {
+        // Withdrawing takes no stamp, so this asks again with the policy at hand. It never deletes what a branch,
+        // tag or pin needs, and fails if the branch moves.
+        if let Some(seen) = gc.stamp
+            && (seen != state || project.engine.gc_stamp(caller).await? != seen)
+        {
+            return Err(Error::PlanStale);
+        }
         let left = project.engine.withdraw(caller, &gc.branch, &table, gc.dry_run, policy).await?.candidate;
         return Ok(vec![change(Change::Collection {
             dry_run: gc.dry_run,
@@ -88,14 +82,23 @@ async fn collect(server: &Server, project: &Project, caller: &Caller, gc: Gc) ->
             stamp: state,
         })]);
     }
-    let done = project.engine.gc(caller, GcMode::Manual, gc.dry_run, policy).await?;
+    let mode = match gc.mode {
+        CollectionMode::Manual => GcMode::Manual,
+        CollectionMode::Auto => GcMode::Auto,
+        CollectionMode::Compact => GcMode::Compact,
+        CollectionMode::Full => GcMode::Full,
+    };
+    let done = project.engine.gc_with(caller, mode, gc.dry_run, policy, gc.stamp).await?;
+    if let Some(counts) = server.counts.get(&project.name).filter(|_| !gc.dry_run) {
+        counts.free(done.deleted_bytes);
+    }
     let bytes = |when: bool| if when { done.deleted_bytes } else { 0 };
     let mut changes = vec![change(Change::Collection {
         dry_run: gc.dry_run,
         target: None,
         protected: false,
         retired_bytes: 0,
-        expired_failures: 0,
+        expired_failures: done.expired_failures,
         reclaimable_bytes: bytes(gc.dry_run),
         deleted_bytes: bytes(!gc.dry_run),
         selected: done.deleted_objects,
@@ -184,7 +187,7 @@ impl Task {
                 let work = async move {
                     server.registry.create_once(&store, &name, access, caller.once.as_ref()).await
                 };
-                let (token, secret) = complete(work).await?;
+                let (token, secret) = complete(self.admitted(work)).await?;
                 Answer::one(Reply::Token { token: Box::new(token), secret })
             }
             Tokens::Revoke { token } => {

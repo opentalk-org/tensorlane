@@ -46,6 +46,7 @@ impl LocalEngine {
             expected: expected_plan_hash,
             detach,
             force: force_commit_on_hit,
+            max_workers: None,
             retry: None,
             parent_job: None,
             options: Map::new(),
@@ -136,6 +137,7 @@ impl LocalEngine {
             cache: request.cache.as_deref(),
             expected: None,
             retry: None,
+            estimate: false,
         };
         let prepared = self.prepare(order).await?;
         self.admit(access, request, &prepared).await?;
@@ -150,7 +152,7 @@ impl LocalEngine {
         prepared: &Prepared,
     ) -> Result<()> {
         let secrets = prepared.secrets();
-        access.selects(&prepared.paths)?.secrets(&secrets)?;
+        access.secrets(&secrets)?;
         request.secrets.retain(|name, _| secrets.contains(name));
         if let Some(name) = secrets.iter().find(|name| !request.secrets.contains_key(*name)) {
             return Err(Error::NotFound(format!("missing declared secret {name}")));

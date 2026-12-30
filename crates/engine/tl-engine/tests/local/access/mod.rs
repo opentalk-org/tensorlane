@@ -1,4 +1,6 @@
 //! What limited callers and protected branches refuse.
+mod scopes;
+
 use std::sync::Arc;
 
 use tl_api::{BranchChange, Permission, Query, TagChange};

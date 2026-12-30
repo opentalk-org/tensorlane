@@ -51,6 +51,8 @@ pub(super) struct StoredValues {
     scope: String,
     /// Names the store and the scope, whose units may share results in flight.
     flight: String,
+    /// The operation that computes the results. Their keys also stand for what all rows of a call share.
+    op_hash: Hash,
     extras: Extras,
     most_bytes: usize,
     buffer: Mutex<Buffer>,
@@ -103,10 +105,17 @@ fn cost_key() -> ValueKey {
 
 impl StoredValues {
     /// Up to `bytes` of results wait for a common chunk. `store` names the store within this process.
-    pub fn new(tables: TableStore, store: u64, scope: String, extras: Extras, bytes: u64) -> Self {
+    pub fn new(
+        tables: TableStore,
+        store: u64,
+        scope: String,
+        op_hash: Hash,
+        extras: Extras,
+        bytes: u64,
+    ) -> Self {
         let most_bytes = usize::try_from(bytes).unwrap_or(BUFFERED_BYTES).min(BUFFERED_BYTES);
         let flight = format!("{store}/{scope}");
-        Self { tables, scope, flight, extras, most_bytes, buffer: Mutex::default() }
+        Self { tables, scope, flight, op_hash, extras, most_bytes, buffer: Mutex::default() }
     }
 
     async fn add(&self, op_hash: &str, entries: &[ValueEntry], required: bool) -> Result<()> {
@@ -126,7 +135,7 @@ impl StoredValues {
     pub async fn flush(&self) -> Result<()> {
         let mut buffer = self.buffer.lock().await;
         self.place(&mut buffer).await?;
-        for (op_hash, chunks) in std::mem::take(&mut buffer.placed) {
+        for (key, chunks) in std::mem::take(&mut buffer.placed) {
             let mut hits = Vec::new();
             for (place, inputs) in chunks {
                 // Without a place the output has failed, which its end reports.
@@ -134,7 +143,8 @@ impl StoredValues {
                 let hit = |(row_idx, input_hash)| ReuseHit { input_hash, extent: extent.clone(), row_idx };
                 hits.extend((0..).zip(inputs).map(hit));
             }
-            for segment in reuse_segments(&op_hash, "", &hits)? {
+            for segment in reuse_segments(&key, "", &hits)? {
+                let segment = segment.computed_by(&self.op_hash);
                 let place = self.extras.push(segment.data.clone(), segment.hash).await;
                 buffer.listed.push((segment, place));
             }

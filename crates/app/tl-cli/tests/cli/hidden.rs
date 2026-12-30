@@ -110,6 +110,30 @@ fn an_editor_reads_a_project_over_one_process() {
 }
 
 #[test]
+fn an_editor_sees_small_blobs_and_the_addresses_of_stored_files() {
+    let desk = Desk::empty();
+    desk.tl("init").ok();
+    desk.write("a.tlane", "external files: { key id: str, body: blob }\n");
+    desk.tl("check --codegen --update-lock").ok();
+    desk.tl("run a.tlane:files").ok();
+    let row = json!({"id": "a", "body": "QUJD"});
+    let commit = desk.feed("--json edit a.tlane:files append", &format!("{row}\n")).json()["commit"].take();
+    // The address of a stored file has 52 bytes.
+    let address = "arrow_cast(arrow_cast(repeat('AB', 26), 'Binary'), 'FixedSizeBinary(52)')";
+    let sql =
+        format!("SELECT _pos, _id, body, {address} AS file FROM \"a.tlane:files\" ORDER BY _pos LIMIT 251");
+    let read = json!({"commit": commit, "live": false, "block": 0});
+    let answer = editor(&desk, &[json!({"method": "inspect", "statement": sql, "read": read})]).remove(0);
+    assert_eq!(answer["error"], Value::Null);
+    let page = &answer["result"];
+    assert_eq!(
+        (&page["rows"][0]["body"], &page["rows"][0]["file"]),
+        (&json!("414243"), &json!("4142".repeat(26)))
+    );
+    assert_eq!(page["columns"][3], json!({"name": "file", "type": "File"}), "{}", page["columns"]);
+}
+
+#[test]
 fn exactly_the_listed_tag_is_made_and_removed() {
     let desk = Desk::started();
     let ran = desk.tl("--json status").json();

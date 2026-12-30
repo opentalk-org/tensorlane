@@ -14,10 +14,10 @@ use tl_core::{Error, Result, runtime};
 use crate::http::{Body, decode, plain, streamed};
 use crate::server::Server;
 
-const POLICY: HeaderValue = HeaderValue::from_static(
-    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; \
-     img-src data: blob:; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'",
-);
+const RULES: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; \
+    style-src 'self' 'unsafe-inline'; img-src data: blob:; media-src 'self' blob:; frame-ancestors 'none'; \
+    base-uri 'none'";
+const POLICY: HeaderValue = HeaderValue::from_static(RULES);
 /// The frame for pages that a project defines. It has no origin, so its scripts reach nothing of ours.
 const FRAME: &str = "/workbench/views/custom/frame.html";
 const FRAME_POLICY: HeaderValue = HeaderValue::from_static(
@@ -38,6 +38,8 @@ pub struct Assets {
     pub grammar: Option<PathBuf>,
     /// The first page lists the projects, even if there is only one.
     pub lists: bool,
+    /// The host runs the apps of its projects on ports of their own, which the page then shows in frames.
+    pub apps: bool,
 }
 
 fn kind(name: &str) -> Option<&'static str> {
@@ -100,6 +102,31 @@ impl Found {
     }
 }
 
+/// What a page may load. With apps also frames of other ports of this machine, under the name that the browser
+/// used for it.
+fn policy(apps: bool, host: Option<&str>) -> HeaderValue {
+    if !apps {
+        return POLICY;
+    }
+    let mut sources = String::from("'self' http://localhost:* http://127.0.0.1:*");
+    let name = host.map(|host| match host.rsplit_once(':') {
+        Some((name, port)) if port.bytes().all(|byte| byte.is_ascii_digit()) => name,
+        _ => host,
+    });
+    // Anything else could end this directive and start another.
+    let plain = |name: &&str| {
+        // The only address of version 6 at which this machine runs apps.
+        *name == "[::1]"
+            || !name.is_empty()
+                && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b".-".contains(&byte))
+    };
+    if let Some(name) = name.filter(plain) {
+        sources.push_str(&format!(" http://{name}:*"));
+    }
+    let policy = format!("{RULES}; frame-src {sources}; connect-src {sources}");
+    HeaderValue::try_from(policy).unwrap_or(POLICY)
+}
+
 impl Assets {
     fn find(&self, path: &str) -> Result<Option<Found>> {
         if path.is_empty() || path == "index.html" {
@@ -125,9 +152,11 @@ impl Server {
         if path == "/mode.json" {
             return crate::http::json(200, &self.mode());
         }
+        let host = request.headers().get("host").and_then(|host| host.to_str().ok()).map(str::to_owned);
         let (Some(assets), Some(name)) = (self.assets.clone(), decode(path)) else {
             return plain(404, "text/plain", "");
         };
+        let apps = assets.apps;
         let file = name.trim_start_matches('/').to_owned();
         // Twice the slash is another path, not another way to write this one.
         if name.len() != file.len() + 1 {
@@ -148,7 +177,7 @@ impl Server {
                 }
                 headers.insert("cache-control", HeaderValue::from_static("no-cache"));
                 headers.extend(tag.ok().map(|tag| (hyper::header::ETAG, tag)));
-                let policy = if name == FRAME { FRAME_POLICY } else { POLICY };
+                let policy = if name == FRAME { FRAME_POLICY } else { policy(apps, host.as_deref()) };
                 headers.insert("content-security-policy", policy);
                 response
             }
@@ -164,6 +193,9 @@ impl Server {
             "branch": "main",
             "projects": true,
         });
+        if self.assets.as_ref().is_some_and(|assets| assets.apps) {
+            mode["apps"] = true.into();
+        }
         if let (Some(_), Some(only), 1) = (&self.visitors, self.projects.values().next(), self.projects.len())
         {
             mode["projects"] = self.assets.as_ref().is_some_and(|assets| assets.lists).into();
@@ -171,5 +203,23 @@ impl Server {
             mode["branch"] = only.branch().into();
         }
         mode
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pages_may_show_apps_of_this_machine_only_where_it_runs_them() {
+        let said = |apps, host| policy(apps, host).to_str().unwrap().to_owned();
+        assert!(!said(false, Some("localhost:80")).contains("frame-src"));
+        assert!(said(true, Some("127.0.0.1:80")).contains("frame-src 'self' http://localhost:*"));
+        assert!(said(true, Some("tl.lan:80")).contains(" http://tl.lan:*"));
+        assert!(said(true, Some("[::1]:80")).contains(" http://[::1]:*;"));
+        assert!(!FRAME_POLICY.to_str().unwrap().contains("http"), "a page of a project reaches nothing");
+        for bad in ["evil; script-src *", "a b", "*", "[::2]:80", "[::1];x", ""] {
+            assert_eq!(said(true, Some(bad)), said(true, None), "{bad}");
+        }
     }
 }

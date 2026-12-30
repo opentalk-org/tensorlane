@@ -15,7 +15,7 @@ use tl_types::{Commit, FailedRunRecord, Gaps, RunRecord, RunStatus};
 use super::{MAX_HISTORY, names, once};
 use crate::access::{self, Access};
 use crate::engine::{Active, LocalEngine, now_ms};
-use crate::run::{CALL, update_ref};
+use crate::run::{CACHED, CALL, FAILED_NODE, PLAN_HASH, update_ref};
 use crate::sql::{JobRecord, decode, made, status_of};
 use crate::{ActiveRun, RunDetails};
 
@@ -48,6 +48,17 @@ fn status(record: &RunRecord) -> RunStatus {
 
 fn going(record: &RunRecord) -> bool {
     matches!(record.status, RunStatus::Active | RunStatus::Cancelling)
+}
+
+/// Add what a run wrote down about itself.
+fn describe_job(job: Option<JobRecord>, info: &mut RunInfo) {
+    let Some(mut job) = job else { return };
+    info.retry_of = job.parent_job;
+    info.git_sha = job.git_sha.unwrap_or_default();
+    info.run_message = job.run_message.unwrap_or_default();
+    info.plan_hash = job.options.remove(PLAN_HASH).unwrap_or_default();
+    info.cached = job.options.get(CACHED).and_then(|count| count.parse().ok()).unwrap_or_default();
+    info.failed_node = job.options.remove(FAILED_NODE);
 }
 
 impl RunDetails {
@@ -284,6 +295,21 @@ impl LocalEngine {
                 let mut details = RunDetails::new(run, branch, status(&record), None);
                 details.info.git_sha = record.git.git_sha;
                 details.info.run_message = record.git.run_message;
+                let live = {
+                    let runs = self.services().runs.lock().unwrap_or_else(PoisonError::into_inner);
+                    runs.get(&details.info.progress.run).map(|run| run.live.clone())
+                };
+                match (live, record.partial_commit) {
+                    (Some(live), _) => live.describe(&mut details.info),
+                    // All that another peer lets anybody know is its last checkpoint.
+                    (None, Some(saved)) => {
+                        if let Some(commit) = self.find_commit(&saved).await? {
+                            describe_job(self.job_record(&commit).await?, &mut details.info);
+                            self.add_work(&commit, &mut details.info).await?;
+                        }
+                    }
+                    (None, None) => {}
+                }
                 return Ok(Some(details));
             }
             Trace::Failed(record) => (record.partial_commit, None, true),
@@ -302,22 +328,24 @@ impl LocalEngine {
         let status = if failed { lost_status(job.as_ref()) } else { RunStatus::Succeeded };
         let mut details = RunDetails::new(run, branch, status, Some(id));
         let info = &mut details.info;
-        if let Some(job) = job {
-            info.retry_of = job.parent_job;
-            info.git_sha = job.git_sha.unwrap_or_default();
-            info.run_message = job.run_message.unwrap_or_default();
-        }
+        describe_job(job, info);
         if let Some(commit) = &commit {
-            for (worker, work) in self.work_records(commit).await? {
-                info.leases += work.calls;
-                info.progress.completed_rows += work.rows;
-                info.workers.insert(worker, u32::try_from(work.calls).unwrap_or(u32::MAX));
-            }
+            self.add_work(commit, info).await?;
             if failed {
                 self.add_failures(commit, info).await?;
             }
         }
         Ok(Some(details))
+    }
+
+    /// Add what the workers of a run did.
+    async fn add_work(&self, commit: &Commit, info: &mut RunInfo) -> Result<()> {
+        for (worker, work) in self.work_records(commit).await? {
+            info.leases += work.calls;
+            info.progress.completed_rows += work.rows;
+            info.workers.insert(worker, u32::try_from(work.calls).unwrap_or(u32::MAX));
+        }
+        Ok(())
     }
 
     /// Add why a run failed.
@@ -327,6 +355,8 @@ impl LocalEngine {
             let gaps = meta.nodes.values().filter_map(|node| node.gaps.as_ref());
             info.progress.failed_rows = gaps.map(Gaps::failed_calls).sum();
         }
+        let calls = errors.iter().filter_map(|error| error.call.clone()).collect();
+        let workers = self.call_workers(commit, &calls).await?;
         // What broke the run says more than the calls that failed in it.
         let broken = errors.iter().find(|error| error.error_type != CALL);
         info.error = match (broken, errors.first()) {
@@ -341,8 +371,8 @@ impl LocalEngine {
                 Some(last) if last.call == error.call && error.call.is_some() => last.rows.push(line),
                 _ => of.push(Failure {
                     sequence,
+                    worker: error.call.as_ref().and_then(|call| workers.get(call)).cloned(),
                     call: error.call,
-                    worker: None,
                     attempts: Some(error.attempts),
                     error_type: Some(error.error_type),
                     rows: vec![line],

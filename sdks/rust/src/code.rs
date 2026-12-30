@@ -8,6 +8,9 @@ use crate::{
 use serde_json::Value;
 use tl_api::{EditorRequest, Operation, Program, ProgramChange, ProgramState, Revision};
 
+/// The most requests that a server takes for one version at once.
+const EDITOR_REQUESTS: usize = 512;
+
 /// The source of a version, without running it.
 pub struct Code {
     db: Project,
@@ -46,13 +49,26 @@ impl Code {
             Version::Exact(at) => Code { at, ..self },
         }
     }
-    /// Any request of `tl lsp`. Each answer has `result` or `error`.
+    /// Any request of `tl lsp`. Each request has one answer, with `result` or `error`.
     pub async fn editor(&self, requests: Vec<EditorRequest>) -> Result<Vec<Value>> {
         let branch = match &self.branch {
             Some(branch) => branch.clone(),
             None => self.db.at().await?,
         };
-        self.db.wire.read(&Operation::Editor { branch, at: self.at.clone(), requests }, "Editor").await
+        let mut answers = Vec::with_capacity(requests.len());
+        let mut rest = requests.into_iter();
+        while rest.len() > 0 {
+            let asked: Vec<_> = rest.by_ref().take(EDITOR_REQUESTS).collect();
+            let count = asked.len();
+            let ask = Operation::Editor { branch: branch.clone(), at: self.at.clone(), requests: asked };
+            let found: Vec<Value> = self.db.wire.read(&ask, "Editor").await?;
+            if found.len() != count {
+                let said = format!("the server answered {} of {count} editor requests", found.len());
+                return Err(Error::new(Kind::Schema, said));
+            }
+            answers.extend(found);
+        }
+        Ok(answers)
     }
     async fn ask(&self, method: &str, path: &str) -> Result<Value> {
         self.given(method, path, serde_json::json!({ "path": path })).await
@@ -60,7 +76,7 @@ impl Code {
     async fn given(&self, method: &str, path: &str, params: Value) -> Result<Value> {
         let params = serde_json::from_value(params)?;
         let asked = vec![EditorRequest { path: path.into(), method: method.into(), params }];
-        let mut answer = self.editor(asked).await?.pop().unwrap_or_default();
+        let mut answer = self.editor(asked).await?.remove(0);
         match answer["error"].as_str() {
             Some(error) => Err(Error::new(Kind::Definition, error)),
             None => Ok(answer["result"].take()),
@@ -75,9 +91,6 @@ impl Code {
     /// Each pipeline that has any diagnostics, with them.
     pub async fn check(&self) -> Result<Vec<(String, Vec<Value>)>> {
         let paths: Vec<_> = self.files().await?.into_iter().filter(|path| path.ends_with(".tlane")).collect();
-        if paths.is_empty() {
-            return Ok(Vec::new());
-        }
         let method = "textDocument/diagnostic";
         let ask = |path: &String| EditorRequest {
             path: path.clone(),
@@ -85,13 +98,17 @@ impl Code {
             params: Default::default(),
         };
         let answers = self.editor(paths.iter().map(ask).collect()).await?;
-        let found = paths.into_iter().zip(answers).map(|(path, mut answer)| match answer["error"].take() {
-            Value::Null => {
-                (path, answer["result"]["items"].as_array_mut().map(std::mem::take).unwrap_or_default())
+        let mut found = Vec::new();
+        for (path, mut answer) in paths.into_iter().zip(answers) {
+            let diagnostics = match answer.get_mut("error").map(Value::take) {
+                None | Some(Value::Null) => serde_json::from_value(answer["result"]["items"].take())?,
+                Some(error) => vec![serde_json::json!({ "message": error })],
+            };
+            if !diagnostics.is_empty() {
+                found.push((path, diagnostics));
             }
-            error => (path, vec![serde_json::json!({ "message": error })]),
-        });
-        Ok(found.filter(|(_, diagnostics)| !diagnostics.is_empty()).collect())
+        }
+        Ok(found)
     }
     pub async fn format(&self, path: &str) -> Result<Value> {
         self.ask("textDocument/formatting", path).await

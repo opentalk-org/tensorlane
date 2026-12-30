@@ -9,15 +9,17 @@ use tl_api::{
 };
 use tl_cli::{Endpoint, LocalHost, LocalProject, Opened, Service};
 use tl_core::{Error, Map, Result, Set, runtime};
-use tl_engine::{Engine, ProjectStore, SecretGrants};
+use tl_engine::{Engine, SecretGrants};
 use tl_run::{Caller, GcPolicy, NodeCapacity, NodeHealth, NodeUsage};
+use tl_types::PeerInfo;
 use tl_worker::HostCapacity;
 
-use crate::executor::gpus;
+use crate::executor::usable_gpus;
 use crate::keys::{registry, vault};
 use crate::paths::{cache, private_dir};
 use crate::project::{Project, Setup};
 use crate::serve::{hosted, node, owner, workbench};
+use crate::source::blocking;
 use crate::store::{self, removal};
 
 pub struct Host;
@@ -26,51 +28,98 @@ pub async fn project(local: &LocalProject) -> Result<Project> {
     Project::open(&local.root, store::of(local).await?, Setup::local()?)
 }
 
-/// What this machine offers now, as `Resources` describes a node.
-pub fn capacity() -> Result<NodeCapacity> {
+/// A share of the slots of a node, of which each has one CPU. A small node has one too.
+fn slots(cpu_millis: u32) -> usize {
+    if cpu_millis == 0 { 0 } else { (cpu_millis / 1000).max(1) as usize }
+}
+
+/// This process as a node: what its worker may use in all, and what no running work has reserved.
+fn this_node(project: &Project) -> Result<NodeCapacity> {
     // The cache itself may be open to others. What programs write to lies in private directories below it.
     let scratch = cache()?.join("scratch");
     private_dir(&scratch)?;
-    let HostCapacity { budget, resident_bytes, cpu_time_us, throttled_us } =
-        HostCapacity::sample(&scratch, gpus())?;
+    let sample = HostCapacity::sample(&scratch, usable_gpus())?;
+    let admission = project.executor.worker.admission();
+    let open = project.executor.open();
+    let (total, free) = if open { (admission.total(), admission.available()) } else { Default::default() };
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(runtime)?;
-    let slots = (budget.cpu_millis / 1000).max(1) as usize;
+    let slots = slots(total.cpu_millis);
+    // Reading an input takes a part of a CPU, which leaves the slot to others.
+    let available = (free.cpu_millis as usize * slots).div_ceil(total.cpu_millis.max(1) as usize);
     Ok(NodeCapacity {
         usage: NodeUsage {
-            resident_bytes,
-            available_ram_bytes: budget.ram_bytes,
-            free_disk_bytes: budget.disk_bytes,
-            cpu_time_us,
-            throttled_us,
+            resident_bytes: sample.resident_bytes,
+            available_ram_bytes: sample.budget.ram_bytes,
+            free_disk_bytes: sample.budget.disk_bytes,
+            cpu_time_us: sample.cpu_time_us,
+            throttled_us: sample.throttled_us,
             ..NodeUsage::default()
         },
-        cpu_millis: budget.cpu_millis,
-        ram_bytes: budget.ram_bytes,
-        disk_bytes: budget.disk_bytes,
-        gpu_millis: budget.gpu_millis,
-        gpus: budget.gpu_millis / 1000,
-        vram_bytes: (budget.gpu_millis > 0).then_some(budget.vram_bytes),
+        cpu_millis: total.cpu_millis,
+        ram_bytes: total.ram_bytes,
+        disk_bytes: total.disk_bytes,
+        gpu_millis: total.gpu_millis,
+        gpus: total.gpu_millis / 1000,
+        vram_bytes: (total.gpu_millis > 0).then_some(total.vram_bytes),
         slots,
-        available: slots,
+        available,
         last_seen_ms: u64::try_from(now.as_millis()).map_err(runtime)?,
-        health: NodeHealth::Ready,
+        health: NodeHealth::of(slots, available),
     })
 }
 
-/// Capacity of this machine. Fails if the payload storage does not answer.
-pub async fn resources(store: &ProjectStore, active_runs: usize) -> Result<Resources> {
-    store.check().await?;
-    let node = capacity()?;
-    let slots = node.slots;
-    let active = u32::try_from(active_runs).map_err(runtime)?;
+/// Another peer as it told the cluster. It says what it offers and not how much of that is in use.
+fn peer(info: PeerInfo) -> (String, NodeCapacity) {
+    let slots = slots(info.cpu_millis);
+    let node = NodeCapacity {
+        usage: NodeUsage {
+            available_ram_bytes: info.ram_bytes,
+            free_disk_bytes: info.free_disk_bytes,
+            ..NodeUsage::default()
+        },
+        cpu_millis: info.cpu_millis,
+        ram_bytes: info.ram_bytes,
+        disk_bytes: info.free_disk_bytes,
+        gpu_millis: info.gpu_millis,
+        gpus: info.gpu_millis / 1000,
+        vram_bytes: info.vram_bytes,
+        slots,
+        available: slots,
+        last_seen_ms: info.heartbeat_ms,
+        health: NodeHealth::of(slots, slots),
+    };
+    (info.peer_id, node)
+}
+
+/// The nodes that work for a project: the live peers of its cluster, or this process alone. Fails if the payload
+/// storage does not answer. The server knows how many queries are open.
+pub async fn resources(project: &Arc<Project>, caller: &Caller) -> Result<Resources> {
+    project.store.check().await?;
+    let active_runs = project.engine.active_runs(caller).await?.len();
+    let mut nodes = match &project.member {
+        Some(member) => member.mesh.peers_now().await?.into_iter().map(peer).collect(),
+        None => Map::new(),
+    };
+    let name = project.member.as_ref().map_or_else(|| "local".to_owned(), |member| member.peer.clone());
+    let own = project.clone();
+    nodes.insert(name, blocking(move || this_node(&own)).await?);
+    let sum = |of: fn(&NodeCapacity) -> usize| nodes.values().map(of).sum();
+    let (execution_slots, available_slots) = (sum(|node| node.slots), sum(|node| node.available));
+    // Queries run in this process, also when it computes nothing else.
+    let query_slots = std::thread::available_parallelism().map_err(runtime)?.get();
     Ok(Resources {
         recovery: None,
-        nodes: Map::from([("local".to_owned(), node)]),
-        health: Health { store: store.id.clone(), owner_term: 0, active_queries: 0, active_runs: active },
-        execution_slots: slots,
-        available_slots: slots,
-        query_slots: slots,
-        available_queries: slots,
+        health: Health {
+            store: project.store.id.clone(),
+            owner_term: 0,
+            active_queries: 0,
+            active_runs: u32::try_from(active_runs).map_err(runtime)?,
+        },
+        nodes,
+        execution_slots,
+        available_slots,
+        query_slots,
+        available_queries: query_slots,
     })
 }
 
@@ -128,10 +177,8 @@ impl LocalHost for Host {
     }
 
     async fn resources(&self, local: &LocalProject) -> Result<Resources> {
-        let project = project(local).await?;
-        let caller = Caller::unlimited("local", project.store.id.clone());
-        let active = project.engine.active_runs(&caller).await?.len();
-        resources(&project.store, active).await
+        let project = Arc::new(project(local).await?);
+        resources(&project, &Caller::unlimited("local", project.store.id.clone())).await
     }
 
     async fn endpoint(&self, local: &LocalProject) -> Result<Endpoint> {

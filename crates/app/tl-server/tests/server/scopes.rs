@@ -111,6 +111,53 @@ async fn a_source_of_a_version_needs_the_right_to_that_version() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn nobody_reads_a_commit_that_they_may_not_name() {
+    let host = Host::new().await;
+    filled(&host).await;
+    host.frozen.lock().unwrap().clear();
+    let permissions = [Permission::Run, Permission::Edit, Permission::Read, Permission::Call];
+    let blind = host.token(may(&permissions)).await;
+    let mut access = may(&permissions);
+    access.grant(Permission::Code, None);
+    access.branches = Some(["main".to_owned()].into());
+    let limited = host.token(access).await;
+    // Staged code, and other versions of a dependency, are Git objects as well.
+    let sha = "1".repeat(40);
+    let mut replaced = serde_json::to_value(run(json!({"branch": "main"}))).unwrap()["Run"]["plan"].take();
+    replaced["overrides"] = json!({"lib": {"Commit": sha}});
+    let mut tree = replaced.clone();
+    (tree["overrides"], tree["source"]) = (json!({}), json!({"Tree": sha}));
+    let staged = json!({"Commit": sha});
+    for token in [&blind, &limited] {
+        for (route, body) in [("Plan", &replaced), ("Plan", &tree), ("StageSource", &staged)] {
+            let (status, answer) =
+                host.post(Some(token), &format!("/v1/demo/{route}"), body.to_string()).await;
+            assert_eq!(status, 403, "{route} {body}: {answer}");
+        }
+    }
+    let source = json!({"Commit": "1".repeat(40)});
+    let plan = serde_json::to_value(run(json!({"branch": "main", "source": source}))).unwrap()["Run"].take();
+    let edit = json!({"source": source, "path": "a.tlane", "name": "numbers", "branch": "main",
+        "action": "Append", "data_only": true});
+    let actor = json!({"lifetime": "x", "name": "counter", "source": source, "branch": "main"});
+    for (route, body) in [
+        ("Plan", plan["plan"].to_string()),
+        ("PlanInputs", plan["plan"].to_string()),
+        ("Run", plan.to_string()),
+        ("Edit", format!("{edit}\n{{\"x\":1}}\n")),
+        ("OpenActor", actor.to_string()),
+    ] {
+        for token in [&blind, &limited] {
+            let (status, answer) = host.post(Some(token), &format!("/v1/demo/{route}"), body.clone()).await;
+            assert_eq!(status, 403, "{route}: {answer}");
+        }
+        assert!(host.frozen.lock().unwrap().is_empty(), "{route}");
+        assert_eq!(host.post(Some(OPERATOR), &format!("/v1/demo/{route}"), body).await.0, 404, "{route}");
+        host.frozen.lock().unwrap().clear();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn no_code_of_a_branch_is_read_for_somebody_who_may_not_enter_it() {
     let host = Host::new().await;
     filled(&host).await;
@@ -208,5 +255,34 @@ async fn a_visitor_reads_objects_as_far_as_visitors_may() {
         let host = Host::with(Options { visitors, ..Options::default() }).await;
         host.shelf.objects.lock().unwrap().insert("refs/heads/main".into(), "data".into());
         assert_eq!(host.raw("GET", "/v1/demo/objects/refs/heads/main", None).await.0, status, "{open}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_names_only_actors_and_secrets_that_the_caller_can_use() {
+    let host = Host::new().await;
+    filled(&host).await;
+    let named = tl_api::SchemaApp {
+        actors: vec!["a.tlane:counter".into()],
+        secrets: vec!["key".into()],
+        ..crate::project::app("page")
+    };
+    host.code.lock().unwrap().apps = vec![named];
+    let schema = json!({"branch": "exp/new"}).to_string();
+    for (more, shown) in [
+        (None, (0, 0)),
+        (Some(Permission::Call), (1, 0)),
+        (Some(Permission::UseSecret), (0, 1)),
+        (Some(Permission::Secrets), (0, 1)),
+    ] {
+        let mut access = may(&[Permission::Read]);
+        more.into_iter().for_each(|more| access.grant(more, None));
+        let token = host.token(access).await;
+        let (status, answer) = host.post(Some(&token), "/v1/demo/Schema", schema.clone()).await;
+        assert_eq!(status, 200, "{answer}");
+        let first: Value = serde_json::from_str(answer.lines().next().unwrap()).unwrap();
+        let app = &first["Schema"]["apps"][0];
+        let count = |of: &str| app[of].as_array().unwrap().len();
+        assert_eq!((count("actors"), count("secrets")), shown, "{more:?}: {app}");
     }
 }

@@ -4,7 +4,7 @@
 import { h, icon } from '../../lib/h.js'
 import { state } from '../../lib/store.js'
 import { live } from '../../host.js'
-import { count, bytes, short, ago } from '../../lib/format.js'
+import { count, bytes, short, ago, toEpochSeconds } from '../../lib/format.js'
 import { rows, openRun } from '../runs/commits.js'
 import { statusOf } from '../runs/graph.js'
 import { meter, pair } from './meter.js'
@@ -112,6 +112,12 @@ function detail(id, u, throttling, jobs, history, error) {
 const readings = (name, groups) => h('section.fleet-readings', h('h4', name),
   groups.filter(g => g.length).map(g => h('dl', g.map(([label, value]) => [h('dt', label), h('dd', value)]))))
 
+/** Milliseconds from the start to the end of a run, or null while one is unknown. */
+function took({ started, finished }) {
+  const [from, to] = [toEpochSeconds(started), toEpochSeconds(finished)]
+  return from == null || to == null ? null : (to - from) * 1000
+}
+
 /** Runs that held leases on this node: the active one, then newest first. */
 const runsTable = jobs => h('table.fleet-runs', h('caption', 'Runs ', h('span.faint', count(jobs.length))),
   h('thead', h('tr', ['Run', 'Status', 'Branch', 'Commit', 'Started', 'Took', 'Leases'].map(c => h('th', c)))),
@@ -123,6 +129,6 @@ const runsTable = jobs => h('table.fleet-runs', h('caption', 'Runs ', h('span.fa
       h('td', { title: run.branch }, run.branch ?? '—'),
       h('td', h('code', short(run.git_sha) || '—')),
       h('td', run.started ? ago(run.started) : '—'),
-      h('td.num', duration(run.active ? run.elapsed : run.finished && run.started ? (run.finished - run.started) * 1000 : null)),
+      h('td.num', duration(run.active ? run.elapsed : took(run))),
       h('td.num', count(run.leases)))
   })))

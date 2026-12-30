@@ -37,6 +37,16 @@ impl Token<'_> {
             Kind::Literal | Kind::Symbol => None,
         }
     }
+
+    /// The text of a word, an identifier, a number or a string.
+    pub fn value(&self) -> Option<Cow<'_, str>> {
+        let string = self.text.strip_prefix('\'').and_then(|text| text.strip_suffix('\''));
+        match (self.kind, string) {
+            (Kind::Literal, Some(string)) => Some(string.replace("''", "'").into()),
+            (Kind::Literal, None) => Some(self.text.into()),
+            _ => self.name(),
+        }
+    }
 }
 
 /// Tokens without whitespace and comments.

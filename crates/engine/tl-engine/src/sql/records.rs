@@ -1,15 +1,17 @@
 //! What a run wrote about itself, read back from its commit without a query.
 use arrow_array::cast::AsArray;
-use arrow_array::types::{Int64Type, TimestampMicrosecondType};
+use arrow_array::types::{Float64Type, Int64Type, TimestampMicrosecondType};
 use arrow_array::{Array, RecordBatch};
 use futures_util::TryStreamExt;
-use tl_core::{Map, Result, invalid, runtime};
+use tl_core::{Hash, Map, Result, Set, invalid, runtime};
+use tl_plan::CostHistory;
 use tl_run::RunId;
 use tl_types::{Commit, TargetKey};
 
 use super::schema::{CallRow, ErrorRow, JobRow, SystemRow, schema};
 use crate::engine::LocalEngine;
 use crate::rows::scan;
+use crate::run::MAX_CALLS;
 
 /// The row of `jobs` of one run.
 #[derive(Clone, Debug, Default)]
@@ -37,13 +39,22 @@ pub(crate) struct ErrorRecord {
     pub row: Option<String>,
 }
 
+/// What the finished units of a run took, by the executable of their operation.
+#[derive(Default)]
+pub(crate) struct CostRecords {
+    pub ops: Map<Hash, CostHistory>,
+    /// Every unit is listed and was measured. An operation with one that was not has no entry.
+    pub complete: bool,
+}
+
 /// Units that one worker ran, and the rows that they made.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Work {
     pub calls: u64,
     pub rows: u64,
 }
 
+/// Some columns of a page.
 struct Cells<'a>(&'a RecordBatch);
 
 impl Cells<'_> {
@@ -64,6 +75,12 @@ impl Cells<'_> {
         let numbers = column.as_primitive_opt::<Int64Type>().map(|column| column.value(row));
         let times = || column.as_primitive_opt::<TimestampMicrosecondType>().map(|column| column.value(row));
         numbers.or_else(times).and_then(|value| u64::try_from(value).ok())
+    }
+
+    fn real(&self, column: usize, row: usize) -> Option<f64> {
+        let column = self.0.column(column);
+        let value = column.as_primitive_opt::<Float64Type>().filter(|_| !column.is_null(row))?.value(row);
+        Some(value).filter(|value| value.is_finite() && *value >= 0.0)
     }
 }
 
@@ -138,6 +155,56 @@ impl LocalEngine {
             work.calls += 1;
             work.rows += cells.number(1, row).unwrap_or_default();
             true
+        })
+        .await?;
+        Ok(found)
+    }
+
+    /// What the operations of the run behind a commit cost.
+    pub(crate) async fn cost_records(&self, commit: &Commit) -> Result<CostRecords> {
+        let columns = ["op_hash", "worker", "status", "rows_out", "rows_cached", "worker_s", "bytes_out"];
+        let (mut ops, mut unmeasured, mut units) = (Map::<Hash, CostHistory>::new(), Set::new(), 0);
+        self.recorded(commit, CallRow::TABLE, &columns, |cells, row| {
+            units += 1;
+            let op = cells.text(0, row).unwrap_or_default();
+            if cells.text(2, row).as_deref() == Some("failed") {
+                return true;
+            }
+            let Some(seconds) = cells.real(5, row) else {
+                unmeasured.insert(op);
+                return true;
+            };
+            let CostHistory { sample, placements } = ops.entry(op).or_default();
+            let rows = cells.number(3, row).unwrap_or_default();
+            let bytes = cells.number(6, row).unwrap_or_default();
+            sample.rows += rows;
+            sample.rows_cached += cells.number(4, row).unwrap_or_default();
+            sample.worker_s += seconds;
+            sample.bytes += bytes;
+            sample.upload_bytes += bytes;
+            let place = placements.entry(cells.text(1, row).unwrap_or_default()).or_default();
+            *place = (place.0 + rows, place.1 + seconds);
+            true
+        })
+        .await?;
+        ops.retain(|op, _| !unmeasured.contains(op));
+        Ok(CostRecords { ops, complete: unmeasured.is_empty() && units < MAX_CALLS })
+    }
+
+    /// Who ran these calls of the run behind a commit.
+    pub(crate) async fn call_workers(
+        &self,
+        commit: &Commit,
+        calls: &Set<String>,
+    ) -> Result<Map<String, String>> {
+        let mut found = Map::new();
+        if calls.is_empty() {
+            return Ok(found);
+        }
+        self.recorded(commit, CallRow::TABLE, &["id", "worker"], |cells, row| {
+            let id = cells.text(0, row).filter(|id| calls.contains(id));
+            found.extend(id.zip(cells.text(1, row)));
+            found.len() < calls.len()
         })
         .await?;
         Ok(found)

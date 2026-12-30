@@ -7,7 +7,7 @@ use tl_tables::{CommitOutcome, EditOp, Tables, encode_cbor, table_version};
 use tl_types::{Commit, GcMode, GcReport, ReadSet, ShareSpec, TableRoot, TargetKey};
 
 use crate::engine::{LocalEngine, now_ms};
-use crate::plan::{Resolved, SCOPE, writable};
+use crate::plan::{Recorded, Resolved, SCOPE, writable};
 use crate::publish::Candidate;
 use crate::refs::names as ref_names;
 use crate::refs::once::{self, Done, Record};
@@ -171,15 +171,28 @@ impl LocalEngine {
         dry_run: bool,
         policy: &GcPolicy,
     ) -> Result<GcReport> {
+        self.gc_with(caller, mode, dry_run, policy, None).await
+    }
+
+    /// Collect only if branches, tags, pins and the retention policy are still as they were at `stamp`, which
+    /// `gc_stamp` told before.
+    pub async fn gc_with(
+        &self,
+        caller: &Caller,
+        mode: GcMode,
+        dry_run: bool,
+        policy: &GcPolicy,
+        stamp: Option<u64>,
+    ) -> Result<GcReport> {
         access::enter(&self.config().store_id, caller, Permission::Storage)?.whole()?;
-        let report = self.stores().tables().gc(mode, dry_run, policy).await?;
-        if let Some(archive) = self.services().archive.as_ref().filter(|_| !dry_run) {
-            // The store has given up the source of these runs, so the repository can as well.
-            for run in &report.released_git_runs {
-                archive.release(run).await?;
-            }
+        if let Some(stamp) = stamp
+            && self.gc_stamp(caller).await? != stamp
+        {
+            return Err(Error::PlanStale);
         }
+        let report = self.stores().tables().collect(mode, dry_run, policy, Some(&Recorded(self))).await?;
         if !dry_run {
+            self.note_collection(&report).await?;
             self.forget_keys().await?;
         }
         Ok(report)

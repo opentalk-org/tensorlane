@@ -1,10 +1,10 @@
 //! What cold runs upload, and stages that pass their rows on in memory.
 use tl_core::Error;
-use tl_engine::RunOutcome;
+use tl_engine::{Engine, RunOutcome};
 use tl_graph::Compilation;
 use tl_types::{PackReceipt, RunStatus};
 
-use crate::rig::{Rig, compile, target};
+use crate::rig::{Rig, caller, compile, target};
 
 /// Rows for more than two units.
 const ROWS: i64 = 10_000;
@@ -94,8 +94,15 @@ async fn a_failed_chain_runs_again_stage_by_stage() {
     assert_ne!(failed.status, RunStatus::Succeeded);
     assert_eq!(rig.head().await, head);
 
-    rig.calls.set("picky", |x| Ok(vec![x]));
+    // The chain fails once, and its stages then succeed one by one.
+    let once = std::sync::atomic::AtomicBool::new(true);
+    rig.calls.set("picky", move |x| match once.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        true => Err(Error::Call("not yet".into())),
+        false => Ok(vec![x]),
+    });
     let run = rig.run(&source).await;
     assert_eq!(run.status, RunStatus::Succeeded);
+    let entry = rig.engine.log(&caller(), "main", 1).await.unwrap().remove(0);
+    assert_eq!((entry.leases, entry.completed_rows), (2, 6), "what the chain tried does not count");
     assert_eq!(rig.ints("SELECT value FROM \"a.tlane:b\" ORDER BY _pos").await, [2, 4, 6]);
 }

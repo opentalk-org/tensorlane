@@ -4,6 +4,8 @@ mod blobs;
 mod commits;
 mod edits;
 mod gc;
+mod gc_prices;
+mod gc_races;
 mod gc_rules;
 mod meta;
 mod overlays;

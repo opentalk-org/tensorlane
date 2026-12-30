@@ -1,13 +1,14 @@
 //! One call over its own socket: the input, then output frames and requests, then one terminal record.
 use std::sync::Arc;
 
-use tl_core::{Map, Result, runtime};
+use tl_core::{Error, Map, Result, runtime};
 use tl_exec::{CheckedOutput, Cursors, Output};
 use tl_graph::OpNode;
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
 
 use super::blob::{self, Reach};
+use super::child::Child;
 use super::clock::{Broken, Clock};
 use super::frame::{
     CONTROL, Frame, FrameMode, Received, TEXT, expect_end, receive, receive_record, send_record,
@@ -33,6 +34,55 @@ pub(super) enum End {
         state: Vec<u8>,
         message: String,
     },
+}
+
+/// A call that gave no complete result.
+pub(crate) struct Failure {
+    pub error: Error,
+    /// Rows that the worker named as failed. All others were delivered.
+    pub gaps: Vec<(u32, String)>,
+    /// The call can start over: it took and delivered nothing, or its replay repeats what it did.
+    pub repeatable: bool,
+    pub out_of_memory: bool,
+    /// Vectors ran side by side, so nobody knows which one failed. From now on they run one by one.
+    pub ambiguous: bool,
+}
+
+impl Failure {
+    /// An error of the host or of the protocol, which a retry would only repeat.
+    pub fn fatal(error: Error) -> Self {
+        Self { error, gaps: Vec::new(), repeatable: false, out_of_memory: false, ambiguous: false }
+    }
+}
+
+/// How a new process starts its session.
+pub(super) struct Start {
+    pub control: Vec<u8>,
+    /// State to resume an actor from, which may be empty.
+    pub state: Option<Vec<u8>>,
+}
+
+/// Open a session if there is none yet, and send the input of one call.
+pub(super) async fn begin(
+    child: &mut Child,
+    start: Option<Start>,
+    input: &Frame,
+    clock: &Clock,
+) -> std::result::Result<UnixStream, Broken> {
+    let Child { socket: control, outgrown, .. } = child;
+    let send = async {
+        if let Some(start) = &start {
+            open(control, &start.control, start.state.as_deref()).await?;
+        }
+        let mut socket = Child::turn(control).await?;
+        input.send(&mut socket).await?;
+        Ok(socket)
+    };
+    tokio::select! {
+        biased;
+        sent = clock.worker(send) => sent,
+        error = outgrown => Err(Broken::Worker(error)),
+    }
 }
 
 pub(super) struct Turn<'a> {

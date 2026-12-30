@@ -13,7 +13,7 @@ use tl_graph::{OpKind, OpNode};
 use tl_types::PackReceipt;
 use tl_worker::{FusedStage, HostCapacity, LocalWorker, UnitReport, Worker, WorkerConfig, WorkerMetrics};
 
-pub use capacity::gpus;
+pub use capacity::{gpus, usable_gpus};
 use operators::Operators;
 use stages::Stages;
 

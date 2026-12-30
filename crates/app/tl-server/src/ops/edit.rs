@@ -157,7 +157,7 @@ impl Task {
         let caller = Caller { scope: scope.into(), ..caller };
         // With a key the engine makes it once, on whatever replica it arrives.
         let work = async move { project.engine.edit(&caller, &branch, &source, &ops).await };
-        Answer::one(Reply::Edited { commit_id: complete(work).await?, rows: count })
+        Answer::one(Reply::Edited { commit_id: complete(self.admitted(work)).await?, rows: count })
     }
 }
 

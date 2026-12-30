@@ -1,5 +1,8 @@
-use tl_tables::{ReuseHit, ReuseQuery, Tables};
-use tl_types::Extent;
+use tl_core::Map;
+use tl_refs::{ObjectRefs, RefKeys, Refs};
+use tl_storage::{Storage, TreeEdit};
+use tl_tables::{CacheRef, Parts, ReuseHit, ReuseQuery, TableStore, Tables, encode_cbor, table_version};
+use tl_types::{Completion, Extent, PortCompletion, UnitKey};
 
 use crate::support::*;
 
@@ -53,4 +56,74 @@ async fn newest_value_wins_through_merges() {
         let newest = (i < 339).then(|| format!("packs/main/{}.pk", i.min(39)));
         assert_eq!(hit.map(|hit| hit.extent.key), newest, "input {i}");
     }
+}
+
+/// What each operation has in the cache of `store`, which adds up to what the cache has.
+async fn by_op(store: &TableStore, known: &Map<String, String>) -> Map<Option<String>, u64> {
+    let mut parts = Parts::default();
+    let found = store.add_cache_parts_by_op(known, &mut parts).await.unwrap();
+    assert_eq!(found.values().sum::<u64>(), parts.bytes());
+    assert_eq!(store.add_cache_parts(&mut Parts::default()).await.unwrap(), parts.bytes());
+    assert_eq!(store.add_cache_parts(&mut parts).await.unwrap(), 0, "nothing counts twice");
+    found
+}
+
+fn some(op: &str) -> Option<String> {
+    Some(op.into())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn merges_keep_the_operation_of_each_value() {
+    let Fixture { store, .. } = &fixture(0);
+    // The segments of each bucket are merged once there are 16 of them.
+    let record = async |op: &str, round: u64| {
+        let key = format!("packs/main/{op}-{round}.pk");
+        assert!(store.record_reuse("main", op, "", &hits(0..2_000, &key)).await.unwrap());
+    };
+    for round in 0..20 {
+        record("one", round).await;
+    }
+    let single = by_op(store, &Map::new()).await;
+    assert_eq!(single.keys().collect::<Vec<_>>(), [&some("one")], "{single:?}");
+    for round in 0..20 {
+        record(["one", "two"][round as usize % 2], 100 + round).await;
+    }
+    let mixed = by_op(store, &Map::new()).await;
+    assert!(mixed[&some("one")] > 0 && mixed[&some("two")] > 0, "{mixed:?}");
+    assert!(mixed[&None] > 0, "a merged index of both belongs to neither: {mixed:?}");
+    for (op, last) in [("one", 118), ("two", 119)] {
+        let found = store.probe_reuse(&query(op, "", 0..2_000)).await.unwrap();
+        let expected = format!("packs/main/{op}-{last}.pk");
+        assert!(found.into_iter().all(|hit| hit.unwrap().extent.key == expected), "{op}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cached_results_count_for_their_operation() {
+    let Fixture { objects, store, .. } = &fixture(0);
+    let refs = ObjectRefs::new(objects.clone());
+    let mut edits = Vec::new();
+    let mut expected = Map::new();
+    let mut known = Map::new();
+    for (i, (rows, op_hash)) in
+        [(0..50, some("named")), (50..200, None), (200..500, None)].into_iter().enumerate()
+    {
+        let table = store.write_table(write(&keyed(), vec![super::support::rows(rows, "v")])).await.unwrap();
+        let bytes = store.stored_bytes(&table).await.unwrap();
+        assert!(bytes > 0);
+        // An older entry does not name its operation, but a version that has the same table may.
+        if i == 1 {
+            known.insert(table_version(&table).unwrap(), "found".to_owned());
+        }
+        expected.insert(op_hash.clone().or_else(|| (i == 1).then(|| "found".into())), bytes);
+        let port = PortCompletion { port: String::new(), rows: table.rows, table };
+        let key = format!("{i:064x}");
+        let unit =
+            Completion { unit_key: UnitKey(key.clone()), ports: vec![port], op_hash, ..Default::default() };
+        edits.push(TreeEdit { key: key.into_bytes(), value: Some(encode_cbor(&unit).unwrap().into()) });
+    }
+    let root = store.storage().tree_update(None, &edits).await.unwrap();
+    let body = encode_cbor(&CacheRef { root }).unwrap();
+    assert!(refs.cas(RefKeys::cache_units(), None, Some(body.into())).await.unwrap());
+    assert_eq!(by_op(store, &known).await, expected);
 }

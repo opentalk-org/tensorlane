@@ -87,6 +87,14 @@ impl Manifest {
         }
     }
 
+    /// Whether this store has the entries of an index. A tree of another store may be out of reach.
+    pub fn is_home(&self, index: Index) -> bool {
+        match self {
+            Self::Inline(_) => true,
+            Self::Trees(root) => tree(root, index).is_none_or(|tree| tree.origin_idx == 0),
+        }
+    }
+
     /// Column numbers in use.
     pub fn columns(&self) -> Vec<usize> {
         match self {

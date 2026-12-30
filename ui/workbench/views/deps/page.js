@@ -10,7 +10,8 @@ import { scope } from '../../lib/life.js'
 import { short } from '../../lib/format.js'
 import { elk } from '../../graph/layout.js'
 import { projectUrl } from '../../shell/projects.js'
-import { depMap, currentProject, importedTables } from './model.js'
+import { depMap, currentProject, importedTables, pinned, trails } from './model.js'
+import { NotFound } from '../../sdk/index.js'
 import { showImpact } from './impact.js'
 import { dialog } from '../../shell/dialog.js'
 
@@ -30,7 +31,7 @@ const widthOf = (name, sub = '', impact = false) => Math.max(MIN_WIDTH,
 const subtitle = q => (q.used_by ? `used by ${q.used_by} project${q.used_by === 1 ? '' : 's'}` : 'no consumers')
   + (q.behind ? `, ${q.behind} pin${q.behind === 1 ? '' : 's'} behind` : '')
 const labelWidth = e => measure(labelText(e), `11px ${getComputedStyle(document.documentElement).getPropertyValue('--mono') || 'monospace'}`)
-  + 16 + (e.kind === 'pin' && (e.lag === 'behind' || e.lag === 'diverged') ? 24 + measure(behindText(e), `600 11px ${ui()}`) : 0)
+  + 16 + (trails(e) ? 24 + measure(behindText(e), `600 11px ${ui()}`) : 0)
 const behindText = e => `${e.newer} ${e.newer === 1 ? 'commit' : 'commits'} behind`
 const labelText = e => e.kind === 'dev' ? 'dev' : e.rev + (e.sha ? ' (' + short(e.sha).slice(0, 7) + ')' : ', unlocked')
 
@@ -60,7 +61,7 @@ export function render(_tab, root) {
       map = await depMap(fresh)
     } catch (error) {
       if (!active()) return
-      return mount(canvas, /404|Not Found/i.test(error.message)
+      return mount(canvas, error instanceof NotFound
         ? empty('No project scan', '`tl ui --scan <dir>`')
         : failure(error, () => paint(true)))
     }
@@ -105,8 +106,8 @@ export function render(_tab, root) {
     for (const e of edges) {
       const points = routes.get(e.id)
       if (!points?.length) continue
-      const behind = e.kind === 'pin' && (e.lag === 'behind' || e.lag === 'diverged')
-      const cls = ['dep-edge', e.kind, behind && 'behind'].filter(Boolean).join(' ')
+      const behind = trails(e)
+      const cls = ['dep-edge', pinned(e) ? 'pin' : 'dev', behind && 'behind'].filter(Boolean).join(' ')
       const pick = () => showEdge(e)
       svg.append(s('path', { class: cls, d: 'M' + points.map(p => `${p.x},${p.y}`).join('L'), onClick: pick }))
       const mid = placed.get(e.id) ?? middle(points)
@@ -140,7 +141,7 @@ export function render(_tab, root) {
         h('dt', 'Pinned'), h('dd.mono', e.rev, e.sha ? ` (${short(e.sha)})` : ' (not locked)'),
         h('dt', 'Status'), h('dd', e.kind === 'dev' ? 'dev: tl.local.toml overrides the pin with a local checkout'
           : { current: 'up to date', behind: `${e.newer} newer commit(s) upstream`, diverged: `diverged, ${e.newer} upstream commit(s) not pinned`,
-            unknown: e.to ? 'the upstream checkout lacks the pinned commit' : 'upstream is outside this scan' }[e.lag]),
+            unknown: e.to ? 'the upstream checkout lacks the pinned commit' : 'upstream is outside this scan' }[e.lag] ?? 'pinned; not compared with its upstream'),
         e.store && [h('dt', 'Store'), h('dd', 'requires the upstream store')]),
       h('h4', 'Imported tables'), tables)
     try {

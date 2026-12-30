@@ -2,11 +2,12 @@
 use tl_core::Result;
 use tl_exec::IteratorPositions;
 use tl_tables::BlobRefs;
-use tl_types::{Journal, PackReceipt, PortOutput, UnitDetails, WorkUnit};
+use tl_types::{Journal, PackReceipt, PortOutput, UnitDetails, UnitUsage, WorkUnit};
 
 use super::sink::{Covered, Delivered, UnitSink};
 use super::values::StoredValues;
 use super::{Ran, StageRun};
+use crate::metrics::{LoopMetricPoint, micros};
 
 /// The result of a unit, before it becomes one message.
 #[derive(Clone, Debug, PartialEq)]
@@ -21,14 +22,15 @@ pub struct UnitReport {
     pub blobs: BlobRefs,
     /// How far the last call read each of its iterators, if it said so.
     pub consumed: Option<IteratorPositions>,
+    pub usage: UnitUsage,
 }
 
 impl UnitReport {
     /// The receipt with everything that the owner of the run has to know.
     pub fn into_receipt(self) -> PackReceipt {
-        let Self { receipt, failures, journal, blobs, consumed: _ } = self;
-        let details =
-            UnitDetails { failures, journal: journal.map(Journal::Inline), blobs, ..UnitDetails::default() };
+        let Self { receipt, failures, journal, blobs, consumed: _, usage } = self;
+        let journal = journal.map(Journal::Inline);
+        let details = UnitDetails { failures, journal, blobs, usage: Some(usage), ..UnitDetails::default() };
         PackReceipt { details, ..receipt }
     }
 }
@@ -70,7 +72,7 @@ impl StageRun {
         rows: Rows,
         values: Option<StoredValues>,
     ) -> Result<UnitReport> {
-        let (gaps, consumed) = (sink.take_gaps(), sink.take_consumed());
+        let (gaps, consumed, reused) = (sink.take_gaps(), sink.take_consumed(), sink.reused());
         let cut = ran.failure.is_some() && gaps.is_empty();
         let covered =
             Covered { scopes: ran.scopes, selected: rows.selected.as_deref(), first_row: rows.first, cut };
@@ -95,8 +97,25 @@ impl StageRun {
                 gaps.into_iter().filter_map(named).collect()
             }
         };
+        let usage = UnitUsage {
+            worker_us: Some(micros(self.started)),
+            wait_us: Some(self.waited_us),
+            rows_cached: Some(reused),
+            ..self.host.metrics.usage()
+        };
+        self.note_iteration(&delivered, &usage)?;
         let receipt = self.receipt(delivered);
-        Ok(UnitReport { receipt, failures, journal: ran.journal, blobs, consumed })
+        Ok(UnitReport { receipt, failures, journal: ran.journal, blobs, consumed, usage })
+    }
+
+    /// Record a point for the iteration of a loop that this stage ends. Its only row says that the loop stops.
+    fn note_iteration(&self, delivered: &Delivered, usage: &UnitUsage) -> Result<()> {
+        let seconds = usage.worker_us.unwrap_or_default() as f64 / 1e6;
+        let own = [("stopped", delivered.rows as f64), ("until_s", seconds)];
+        let own = own.map(|(name, value)| (name.to_owned(), value)).into();
+        let point = LoopMetricPoint::of_stage(&self.spec.operation, &self.unit.run_id, own)?;
+        self.host.metrics.record_loop_points(point);
+        Ok(())
     }
 
     fn receipt(self, delivered: Delivered) -> PackReceipt {

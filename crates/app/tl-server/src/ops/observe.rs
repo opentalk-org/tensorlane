@@ -1,6 +1,5 @@
 //! What became of runs, and the health of a project. Their only record is in the store, so any replica answers
 //! for all of them.
-use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -14,7 +13,7 @@ use tokio::time::{Instant, sleep, timeout_at};
 use super::Task;
 use crate::http::{Answer, Lines, line};
 
-/// Pauses between two looks at a run.
+/// Pauses between two looks at a branch.
 pub(super) const PAUSES: (Duration, Duration) = (Duration::from_millis(50), Duration::from_secs(2));
 /// Between two samples of the health.
 const SAMPLE: Duration = Duration::from_secs(5);
@@ -38,7 +37,8 @@ impl Task {
         Ok(found.ok_or_else(missing)?.info)
     }
 
-    /// Each new state of a run up to the last one. States come in order, and those up to `known` are left out.
+    /// Each state of a run up to the last one, as it comes. The one that it has now is left out if the sender knows
+    /// it, which is if it has the number `known`.
     pub(super) fn states(
         &self,
         caller: &Caller,
@@ -46,26 +46,33 @@ impl Task {
         run: RunId,
         known: Option<u64>,
     ) -> BoxStream<'static, Result<RunInfo>> {
-        let first = (self.again(), caller.clone(), branch, run, known, false);
-        type Seen = (Task, Caller, String, RunId, Option<u64>, bool);
-        let next = |(task, caller, branch, run, known, over): Seen| async move {
-            if over {
-                return Ok(None);
-            }
-            let mut pause = PAUSES.0;
-            loop {
-                let info = task.run_now(&caller, &branch, Some(&run)).await?;
-                let sequence = info.progress.sequence;
-                // A new run is at 0, which nobody may miss.
-                if known.is_none_or(|known| sequence > known) {
-                    let over = info.progress.state.terminal();
-                    return Ok(Some((info, (task, caller, branch, run, Some(sequence), over))));
+        let (task, caller) = (self.again(), caller.clone());
+        let opened = async move {
+            let missing = Error::NotFound(format!("no run {run} on {branch}"));
+            let states = match task.server.continuous.follow(&caller, &branch, &run) {
+                Some(states) => states,
+                None => {
+                    let events = task.entry.project.engine.subscribe_run(&caller, &branch, &run).await?;
+                    let Some(events) = events else { return Err(missing) };
+                    events.map_ok(|details| details.info).boxed()
                 }
-                sleep(pause).await;
-                pause = (pause * 2).min(PAUSES.1);
-            }
+            };
+            // A run whose record disappears has no end that anybody could tell.
+            let states = states.chain(stream::iter([Err(missing)]));
+            let over =
+                |info: &Result<RunInfo>| info.as_ref().map_or(true, |info| info.progress.state.terminal());
+            let until_end = states.scan(false, move |ended, info| {
+                let after = std::mem::replace(ended, over(&info));
+                std::future::ready((!after).then_some(info))
+            });
+            let told = until_end.enumerate().filter_map(move |(at, info)| {
+                let same = |info: &RunInfo| at == 0 && known == Some(info.progress.sequence);
+                let skip = matches!(&info, Ok(info) if same(info) && !info.progress.state.terminal());
+                std::future::ready((!skip).then_some(info))
+            });
+            Ok(told)
         };
-        stream::try_unfold(first, next).boxed()
+        stream::once(opened).try_flatten().boxed()
     }
 
     /// The states of a run after one that was said already.
@@ -109,23 +116,19 @@ impl Task {
     /// A sample now, and with `watch` whenever it differs from the one before.
     fn samples(&self, caller: &Caller, watch: bool) -> BoxStream<'static, Result<Health>> {
         let (project, caller) = (self.entry.project.clone(), caller.clone());
-        // It does not hold on to the count, or each of these streams would pass for a query.
-        let queries = self.server.queries.get(&project.name).map(Arc::downgrade).unwrap_or_default();
+        let counts = self.server.counts.get(&project.name).cloned().unwrap_or_default();
         let next = move |seen: Option<(u32, u32)>| {
-            let (project, caller, queries) = (project.clone(), caller.clone(), queries.clone());
+            let (project, caller, counts) = (project.clone(), caller.clone(), counts.clone());
             async move {
                 loop {
                     let runs = project.engine.active_runs(&caller).await?.len();
-                    // The one of the server is no query.
-                    let open = queries.strong_count().saturating_sub(1);
-                    let count = |count: usize| u32::try_from(count).unwrap_or(u32::MAX);
-                    let counts = (count(open), count(runs));
-                    if seen != Some(counts) {
-                        let (active_queries, active_runs) = counts;
+                    let now = (counts.queries(), u32::try_from(runs).unwrap_or(u32::MAX));
+                    if seen != Some(now) {
+                        let (active_queries, active_runs) = now;
                         // Nobody owns a store: every replica is as good as another.
                         let store = project.store.clone();
                         let health = Health { store, owner_term: 0, active_queries, active_runs };
-                        return Ok(Some((health, Some(counts))));
+                        return Ok(Some((health, Some(now))));
                     }
                     sleep(SAMPLE).await;
                 }
@@ -155,6 +158,10 @@ impl Task {
                     let (task, caller) = (self.again(), caller.clone());
                     let latest = async move {
                         let info = task.run_now(&caller, &branch, None).await?;
+                        // Nothing follows the end of a run.
+                        if info.progress.state.terminal() {
+                            return Ok(stream::iter([Ok(info)]).boxed());
+                        }
                         Ok::<_, Error>(task.states(&caller, branch, info.progress.run, None))
                     };
                     let states = stream::once(latest).try_flatten();
@@ -182,6 +189,7 @@ impl Task {
             });
             events.boxed()
         });
-        Ok(Answer::Lines(stream::select_all(subjects.collect::<Vec<_>>()).boxed()))
+        // Each failure is a record, so the answer begins before anything happens.
+        Ok(Answer::Live(stream::select_all(subjects.collect::<Vec<_>>()).boxed()))
     }
 }

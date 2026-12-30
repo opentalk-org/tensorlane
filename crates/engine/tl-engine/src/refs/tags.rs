@@ -71,12 +71,17 @@ impl LocalEngine {
         let (refs, key) = (self.stores().refs(), RefKeys::tag(name));
         let state = refs.get(&key).await?;
         let known = state.body.as_ref().map(|body| decode_cbor::<CommitRef>(body)).transpose()?;
-        let next = match (change, known) {
+        match (change, known) {
             (TagChange::Create { run }, None) => {
                 names::commit(commit)?;
                 let Resolved { id, .. } = self.resolve(commit).await?;
                 self.made(run, &id).await?;
-                Some(Bytes::from(encode_cbor(&CommitRef { commit: id })?))
+                let body = Bytes::from(encode_cbor(&CommitRef { commit: id.clone() })?);
+                let tables = self.stores().tables();
+                return match tables.keep(&key, (state.token.as_ref(), None), body, &id).await? {
+                    true => Ok(()),
+                    false => Err(Error::PlanStale),
+                };
             }
             // The first answer to the same request got lost.
             (TagChange::Create { .. }, Some(known)) if known.commit == *commit => return Ok(()),
@@ -89,10 +94,9 @@ impl LocalEngine {
                 if known.commit != *commit || self.listing("", 0).await?.version != *version {
                     return Err(Error::PlanStale);
                 }
-                None
             }
-        };
-        match refs.cas(&key, state.token.as_ref(), next).await? {
+        }
+        match refs.cas(&key, state.token.as_ref(), None).await? {
             true => Ok(()),
             false => Err(Error::PlanStale),
         }

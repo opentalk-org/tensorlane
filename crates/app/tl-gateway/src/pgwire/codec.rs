@@ -3,13 +3,14 @@ use bytes::{BufMut, BytesMut};
 use tl_core::{Map, Result, invalid, runtime};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+use super::cancel::BackendKey;
+
 const PROTOCOL_V3: u32 = 196_608;
 const CANCEL_REQUEST: u32 = 80_877_102;
 const SSL_REQUEST: u32 = 80_877_103;
 const GSS_ENCRYPTION_REQUEST: u32 = 80_877_104;
 
 const MAX_STARTUP_BYTES: usize = 64 << 10;
-const MAX_MESSAGE_BYTES: usize = 1 << 20;
 
 /// PostgreSQL type of text, and its length, which varies.
 pub(super) const TEXT: (u32, i16) = (25, -1);
@@ -17,21 +18,14 @@ pub(super) const TEXT: (u32, i16) = (25, -1);
 pub(super) enum StartupPacket {
     Ssl,
     GssEncryption,
-    Cancel,
+    /// What to cancel.
+    Cancel(BackendKey),
     Startup(Map<String, String>),
     Unsupported(u32),
 }
 
-pub(super) enum ClientMessage {
-    Password(String),
-    Query(String),
-    Sync,
-    Terminate,
-    Other(u8),
-}
-
 /// The rest of a frame whose length, which counts itself, comes first.
-async fn body(io: &mut (impl AsyncRead + Unpin), min: usize, max: usize) -> Result<Vec<u8>> {
+pub(super) async fn body(io: &mut (impl AsyncRead + Unpin), min: usize, max: usize) -> Result<Vec<u8>> {
     let length = io.read_u32().await.map_err(runtime)? as usize;
     if !(min..=max).contains(&length) {
         return Err(invalid("invalid PostgreSQL message length"));
@@ -42,7 +36,7 @@ async fn body(io: &mut (impl AsyncRead + Unpin), min: usize, max: usize) -> Resu
 }
 
 /// Text that ends in the only zero byte of a message.
-fn string(body: &[u8]) -> Result<String> {
+pub(super) fn string(body: &[u8]) -> Result<String> {
     let string = body.strip_suffix(&[0]).ok_or_else(|| invalid("unterminated PostgreSQL message"))?;
     if string.contains(&0) {
         return Err(invalid("PostgreSQL message contains a zero byte"));
@@ -50,7 +44,7 @@ fn string(body: &[u8]) -> Result<String> {
     Ok(text(string)?.to_owned())
 }
 
-fn text(bytes: &[u8]) -> Result<&str> {
+pub(super) fn text(bytes: &[u8]) -> Result<&str> {
     std::str::from_utf8(bytes).map_err(|_| invalid("PostgreSQL message is not valid UTF-8"))
 }
 
@@ -61,8 +55,11 @@ pub(super) async fn read_startup(io: &mut (impl AsyncRead + Unpin)) -> Result<St
     Ok(match (u32::from_be_bytes(*code), rest.len()) {
         (SSL_REQUEST, 0) => StartupPacket::Ssl,
         (GSS_ENCRYPTION_REQUEST, 0) => StartupPacket::GssEncryption,
-        // The process and the key of what to cancel.
-        (CANCEL_REQUEST, 8) => StartupPacket::Cancel,
+        (CANCEL_REQUEST, 8) => {
+            let (process, secret) = rest.split_at(4);
+            let number = |bytes: &[u8]| bytes.iter().fold(0, |sum, byte| sum << 8 | u32::from(*byte));
+            StartupPacket::Cancel(BackendKey { process: number(process), secret: number(secret) })
+        }
         (SSL_REQUEST | GSS_ENCRYPTION_REQUEST | CANCEL_REQUEST, _) => {
             return Err(invalid("invalid PostgreSQL request length"));
         }
@@ -88,19 +85,6 @@ fn parameters(bytes: &[u8]) -> Result<Map<String, String>> {
         return Err(invalid("PostgreSQL startup goes on after its end"));
     }
     Ok(found)
-}
-
-pub(super) async fn read_message(io: &mut (impl AsyncRead + Unpin)) -> Result<ClientMessage> {
-    let tag = io.read_u8().await.map_err(runtime)?;
-    let body = body(io, 4, MAX_MESSAGE_BYTES).await?;
-    Ok(match tag {
-        b'p' => ClientMessage::Password(string(&body)?),
-        b'Q' => ClientMessage::Query(string(&body)?),
-        b'S' | b'X' if !body.is_empty() => return Err(invalid("invalid PostgreSQL message length")),
-        b'S' => ClientMessage::Sync,
-        b'X' => ClientMessage::Terminate,
-        other => ClientMessage::Other(other),
-    })
 }
 
 /// Append one frame, whose body `write` appends. After an error, nothing of it is left.
@@ -154,33 +138,36 @@ pub(super) fn parameter(out: &mut BytesMut, name: &str, value: &str) -> Result<(
     })
 }
 
-/// What a client would need to cancel a query. Timeouts end queries here, so process and key are zero.
-pub(super) fn backend_key(out: &mut BytesMut) -> Result<()> {
+/// What a client needs to cancel a query.
+pub(super) fn backend_key(out: &mut BytesMut, key: BackendKey) -> Result<()> {
     frame(out, b'K', |out| {
-        out.put_u64(0);
+        out.put_u32(key.process);
+        out.put_u32(key.secret);
         Ok(())
     })
 }
 
-pub(super) fn ready(out: &mut BytesMut) -> Result<()> {
+/// Ask for the next query. Drivers that began a transaction check that they are in one. An error does not abort it,
+/// since there is nothing to take back.
+pub(super) fn ready(out: &mut BytesMut, in_transaction: bool) -> Result<()> {
     frame(out, b'Z', |out| {
-        out.put_u8(b'I');
+        out.put_u8(if in_transaction { b'T' } else { b'I' });
         Ok(())
     })
 }
 
-pub(super) fn empty_query(out: &mut BytesMut) -> Result<()> {
-    frame(out, b'I', |_| Ok(()))
+/// A message that says no more than its tag does.
+pub(super) fn signal(out: &mut BytesMut, tag: u8) -> Result<()> {
+    frame(out, tag, |_| Ok(()))
 }
 
-/// One row with one column.
-pub(super) fn text_row(out: &mut BytesMut, value: &str) -> Result<()> {
-    frame(out, b'D', |out| {
-        out.put_i16(1);
-        cell(out, |out| {
-            out.put_slice(value.as_bytes());
-            Ok(())
-        })
+/// Types of the parameters of a statement.
+pub(super) fn parameter_types(out: &mut BytesMut, types: &[u32]) -> Result<()> {
+    let count = u16::try_from(types.len()).map_err(|_| invalid("too many parameters"))?;
+    frame(out, b't', |out| {
+        out.put_u16(count);
+        types.iter().for_each(|oid| out.put_u32(*oid));
+        Ok(())
     })
 }
 
@@ -195,7 +182,12 @@ pub(super) fn cell(out: &mut BytesMut, write: impl FnOnce(&mut BytesMut) -> Resu
 }
 
 pub(super) fn selected(out: &mut BytesMut, rows: usize) -> Result<()> {
-    frame(out, b'C', |out| put_string(out, &format!("SELECT {rows}")))
+    complete(out, &format!("SELECT {rows}"))
+}
+
+/// Tell that a statement is done.
+pub(super) fn complete(out: &mut BytesMut, tag: &str) -> Result<()> {
+    frame(out, b'C', |out| put_string(out, tag))
 }
 
 /// The message can quote anything, so a zero byte in it is replaced.
@@ -211,22 +203,22 @@ pub(super) fn error(out: &mut BytesMut, sqlstate: &str, message: &str) -> Result
     })
 }
 
-/// Names and types of columns, which all come as text.
+/// Names and types of columns, and whether their values are binary.
 pub(super) fn columns<'a>(
     out: &mut BytesMut,
-    columns: impl ExactSizeIterator<Item = (&'a str, (u32, i16))>,
+    columns: impl ExactSizeIterator<Item = (&'a str, (u32, i16), bool)>,
 ) -> Result<()> {
     let count = i16::try_from(columns.len()).map_err(|_| invalid("too many columns in result"))?;
     frame(out, b'T', |out| {
         out.put_i16(count);
-        for (name, (oid, length)) in columns {
+        for (name, (oid, length), binary) in columns {
             put_string(out, name)?;
             out.put_i32(0); // No table
             out.put_i16(0); // and no column of one.
             out.put_u32(oid);
             out.put_i16(length);
             out.put_i32(-1); // No type modifier.
-            out.put_i16(0); // Text.
+            out.put_i16(binary.into());
         }
         Ok(())
     })

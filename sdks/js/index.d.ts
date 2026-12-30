@@ -12,7 +12,7 @@ export interface At { at?: string }
 export interface Source { Proposed: [object, object] }
 /** The files on disk, which need not compile. */
 export interface Checkout { checkout: true }
-/** Which source to read. */
+/** Which source to read. `'Checkout'` is the same as `{ checkout: true }`, as the `source` of a plan says it. */
 export interface Revision { at?: string | Source | Checkout }
 export interface Signal { signal?: AbortSignal }
 
@@ -37,7 +37,7 @@ export function anonymous(address?: string, options?: { ca?: string | Uint8Array
 export interface Server {
   projects(options?: { fingerprints?: string[] }): Promise<{ name: string; branch: string; state: string; [more: string]: any }[]>
   project(name: string, options?: { branch?: string; commit?: string }): Project
-  /** Only a window has the rest. `pending` projects are not indexed yet: ask again. */
+  /** Only a window has the rest. Several tokens are asked in turn, and their answers are one. `pending` projects are not indexed yet: ask again. */
   search(query: string): Promise<{ results: any[]; matches: number; projects: number; pending: number; failed: { project: string; error: string }[] }>
   dependencies(): Promise<{ projects: any[]; edges: any[] }>
   impact(project: string): Promise<{ upstream: string; projects: any[] }>
@@ -69,7 +69,7 @@ export interface Project {
 
   plan(target: Target, options?: RunOptions): Promise<Plan>
   /** What a run of each file would do. `source` is the planned code, which `code` and `changes` read as a version. */
-  planFiles(options?: { commit?: string }): Promise<{ source: Source; hosted: boolean; fingerprint: string | null; plans: { file: string; summary?: Plan; error?: string }[] }>
+  planFiles(options?: { commit?: string }): Promise<{ source: Source | string; hosted: boolean; fingerprint: string | null; plans: { file: string; summary?: Plan; error?: string }[] }>
   planFingerprint(): Promise<{ fixed: boolean; fingerprint: string | null; head: string | null; local: boolean | null }>
   run(target: Target, options?: RunOptions & {
     message?: string
@@ -98,16 +98,16 @@ export interface Project {
   }
 
   code: {
-    files(options?: Revision): Promise<string[]>
-    read(path: string, options?: Revision): Promise<string>
-    check(options?: Revision): Promise<{ path: string; diagnostics: { message: string; range?: object; severity?: number }[] }[]>
+    files(options?: Revision & Signal): Promise<string[]>
+    read(path: string, options?: Revision & Signal): Promise<string>
+    check(options?: Revision & Signal): Promise<{ path: string; diagnostics: { message: string; range?: object; severity?: number }[] }[]>
     /** Edits that format the file, as a language server gives them. */
-    format(path: string, options?: Revision): Promise<object[]>
+    format(path: string, options?: Revision & Signal): Promise<object[]>
     /** Source text with a type for the rows of each `type` in the project. */
-    types(language: 'python' | 'typescript' | 'rust', options?: Revision): Promise<string>
+    types(language: 'python' | 'typescript' | 'rust', options?: Revision & Signal): Promise<string>
     /** Requests of the language server protocol, answered together. */
     editor(requests: { path: string; method: string; params: object }[], options?: Revision & Signal): Promise<{ result?: any; error?: string }[]>
-    ask(method: string, path: string, params: object, options?: Revision): Promise<any>
+    ask(method: string, path: string, params: object, options?: Revision & Signal): Promise<any>
   }
 
   /** Delete all data of the project. Without `confirm`, its name, and the `preview` it is based on, only say what would go. */
@@ -159,8 +159,9 @@ export interface Project {
     evicted(options?: At): Promise<any>
     policy(): Promise<any>
     setPolicy(policy: object): Promise<any>
-    /** What was or would be freed. With the `stamp` of a dry run it goes on only if nothing changed since. */
-    collect(options?: { dryRun?: boolean; drop?: string | null; policy?: Record<string, any> | null; stamp?: number | null }): Promise<Record<string, any>>
+    /** What was or would be freed. With the `stamp` of a dry run it goes on only if nothing changed since.
+        `candidates` adds those of the same dry run. */
+    collect(options?: { dryRun?: boolean; drop?: string | null; policy?: Record<string, any> | null; stamp?: number | null; candidates?: boolean }): Promise<Record<string, any>>
     /** Each stored output the policy considers, and why it stays or goes. */
     candidates(): Promise<Record<string, any>[]>
   }
@@ -178,9 +179,9 @@ export interface Project {
     revoke(token: string): Promise<null>
   }
   apps: {
-    list(options?: Revision): Promise<App[]>
+    list(options?: Revision & Signal): Promise<App[]>
     /** The paths of its HTML pages. `db.code.read` reads one. */
-    views(options?: Revision): Promise<string[]>
+    views(options?: Revision & Signal): Promise<string[]>
     /** The port at the project's address where its page answers. A failure carries `output`, the end of what it printed. */
     start(name: string): Promise<number>
     stop(name: string): Promise<void>
@@ -263,6 +264,11 @@ export class Wire {
   constructor(find: () => Place | Promise<Place>)
   where(): Promise<Place>
 }
+
+/** A project whose requests a page or proxy makes itself. Others open one with `connect`. */
+export const Project: new (wire: Wire, branch?: string, commit?: string) => Project
+/** The same for what spans projects. `find` is asked for each token. */
+export const Server: new (find: (token: string | null) => Omit<Place, 'project'> | Promise<Omit<Place, 'project'>>, tokens: (string | null)[]) => Server
 
 export class Run {
   readonly id: string

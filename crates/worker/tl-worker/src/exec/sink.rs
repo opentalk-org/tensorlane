@@ -53,6 +53,8 @@ pub(super) struct UnitSink {
     filtered: Option<usize>,
     /// How far the call read its iterators.
     consumed: Option<IteratorPositions>,
+    /// Rows that come from earlier results.
+    reused: u64,
 }
 
 /// What a unit delivered, in the terms of its receipt.
@@ -108,11 +110,16 @@ impl UnitSink {
             gaps: (sparse && aligned).then(Vec::new),
             filtered,
             consumed: None,
+            reused: 0,
         }
     }
 
     pub fn take_consumed(&mut self) -> Option<IteratorPositions> {
         self.consumed.take()
+    }
+
+    pub fn reused(&self) -> u64 {
+        self.reused
     }
 
     pub fn take_gaps(&mut self) -> Vec<(u32, String)> {
@@ -279,6 +286,10 @@ impl UnitSink {
 }
 
 impl Output for UnitSink {
+    fn reused(&mut self, rows: u64) {
+        self.reused += rows;
+    }
+
     fn consumed(&mut self) -> Option<&mut Option<IteratorPositions>> {
         Some(&mut self.consumed)
     }

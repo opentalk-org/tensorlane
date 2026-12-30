@@ -46,6 +46,11 @@ impl<K: Clone + Eq + Hash, V> Recent<K, V> {
         Some(value.clone())
     }
 
+    /// The value without counting this as a use.
+    pub fn peek(&self, key: &K) -> Option<Arc<V>> {
+        self.entries.get(key).map(|(_, value)| value.clone())
+    }
+
     /// Values above the limit in `bytes` are not kept.
     pub fn insert(&mut self, key: K, value: Arc<V>, bytes: usize) {
         if bytes > MAX_CACHED_BYTES {
@@ -103,6 +108,15 @@ pub struct PinRef {
     /// The pinned table or column by its name in the source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// The same by the name of the table that stores it, which a view may only borrow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_path: Option<String>,
+    /// Output of its operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<String>,
+    /// Position of the pinned column in the table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<usize>,
     /// What the pinned table was computed from. Sources and commits have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lineage_hash: Option<Version>,
@@ -237,8 +251,8 @@ impl TableStore {
             })
         };
         // A token names one state of the ref, so a start over needs no other proof of what it replaces.
-        let moved = seed.is_none() && current.head != read_set.expected_head;
-        if token.as_ref() != expected || moved {
+        let differs = seed.is_none() && current.head != read_set.expected_head;
+        if token.as_ref() != expected || differs {
             return conflict(current.head);
         }
         let base = seed.or(current.head.as_ref());
@@ -262,7 +276,16 @@ impl TableStore {
         // No store can compare its files and swap a ref of another store in one step, so a file that changes between
         // these two requests is not noticed. Asking last keeps that window to one round trip.
         self.check_etags(read_set).await?;
-        if self.refs.cas(&RefKeys::head(branch), expected, Some(body.into())).await? {
+        let (key, body) = (RefKeys::head(branch), body.into());
+        let moved = match seed {
+            // Nothing else may need the version that the branch starts from.
+            Some(seed) => {
+                let before = (current != HeadRef::default()).then(|| encode_cbor(&current)).transpose()?;
+                self.keep(&key, (expected, before.map(Into::into)), body, seed).await?
+            }
+            None => self.refs.cas(&key, expected, Some(body)).await?,
+        };
+        if moved {
             // The version just replaced is of no use, and the ref store does not tell the new token.
             guard(&self.heads).remove(branch);
             guard(&self.commits).insert((0, id.clone()), Arc::new(commit.clone()), size);

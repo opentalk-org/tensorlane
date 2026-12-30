@@ -6,8 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use support::{Fixture, Numbers, by_row, compute, config, fixture, soon, table, target, unit, write};
-use tl_core::digest;
+use tl_core::{Map, digest};
 use tl_graph::{ComputeShape, PersistMode, Runtime};
+use tl_tables::Parts;
 use tl_types::{ValueMode, ValuePolicy};
 use tl_worker::Worker;
 
@@ -62,6 +63,18 @@ async fn values_travel_in_the_packs_of_the_output() {
     // One pack with the rows, the values, their cost and the index entries of all of them.
     assert_eq!(squares.run("first", "main").await, (ROWS as usize, 1));
     assert_eq!(squares.run("second", "main").await, (0, 1));
+}
+
+#[tokio::test]
+async fn stored_values_name_the_operation_that_computed_them() {
+    let squares = Squares::new(ValueMode::Force, Duration::ZERO).await;
+    squares.run("first", "main").await;
+    let tables = &squares.fixture.store.tables;
+    let found = tables.add_cache_parts_by_op(&Map::new(), &mut Parts::default()).await.unwrap();
+    let op = compute("square", "numbers", ComputeShape::Map1To1, Runtime::Rust);
+    // Not the key of the values, which also stands for the types of the arguments.
+    assert_eq!(found.keys().collect::<Vec<_>>(), [&Some(op.op_hash)]);
+    assert!(found.values().all(|bytes| *bytes > 0));
 }
 
 #[tokio::test]

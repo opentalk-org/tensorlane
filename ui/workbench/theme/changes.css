@@ -43,7 +43,7 @@
 .chg-at { font-size: 11.5px; font-variant-numeric: tabular-nums; }
 .chg-ebar svg.i.up { transform: rotate(-90deg); }
 .chg-ebody { flex: 1; display: flex; min-height: 0; position: relative; }
-.chg-scroll { flex: 1; overflow: auto; outline: none; }
+.chg-scroll { flex: 1; overflow: auto; } :is(.chg-scroll, .chg-feed):focus:not(:focus-visible) { outline: none; }
 .chg-map { width: 12px; flex: none; position: relative; border-left: 1px solid var(--line); background: var(--bg-0); cursor: pointer; }
 .chg-map i { position: absolute; left: 2px; right: 2px; height: 3px; border-radius: 1px; }
 .chg-map i.add { background: var(--ok); }
@@ -68,11 +68,23 @@
 .chg-row.cur { box-shadow: inset 2px 0 0 var(--accent); }
 .chg-row.fold, .chg-row.more { display: flex; align-items: center; height: 26px; padding-left: 62px; background: var(--bg-0);
   border-block: 1px solid var(--line); font: 11.5px var(--font); color: var(--fg-3); }
+button.chg-row.fold { width: 100%; border-inline: 0; text-align: left; }
 .chg-row.fold[title] { color: var(--accent); cursor: pointer; }
 .chg-row.fold[title]:hover { background: var(--bg-3); }
 .chg-row.hunk { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-height: 26px; padding: 2px 8px 2px 62px;
   background: color-mix(in srgb, var(--accent) 6%, var(--bg-0)); border-block: 1px solid var(--line); font: 11.5px var(--font); }
 .chg-hh { font-family: var(--mono); color: var(--fg-3); margin-right: 6px; }
+
+/* The full diff: one card per file; its header stays in view while its lines pass. */
+.chg-ebar > strong { font-size: 12.5px; font-weight: 600; color: var(--fg-0); white-space: nowrap; }
+.chg-feed { flex: 1; min-height: 0; overflow: auto; padding: 0 12px; background: var(--bg-0); }
+.chg-card { margin: 12px 0; border: 1px solid var(--line); border-radius: 6px; background: var(--bg-1); }
+.chg-chead { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 12px 0 4px; border-radius: 6px; background: var(--bg-2); }
+.chg-chead .chg-epath { min-width: 0; font: 12px var(--mono); color: var(--fg-0); } .chg-chead .chg-nums { flex: none; margin-left: auto; }
+.chg-chead svg.chev { width: 14px; height: 14px; transition: transform .12s; } .chg-chead [aria-expanded=true] svg.chev { transform: rotate(90deg); }
+.chg-cbody { border-top: 1px solid var(--line); border-radius: 0 0 6px 6px; overflow: clip; content-visibility: auto; contain-intrinsic-size: auto var(--room); }
+.chg-cbody[hidden] { display: none; } .chg-cbody.wait { min-height: var(--room); }
+.chg-cbody .chg-lines { padding-bottom: 0; } .chg-cbody .chg-row:first-child { border-top: 0; } .chg-cbody .chg-row:last-child { border-bottom: 0; }
 
 /* What recomputed. */
 .chg-pane { flex: 1; overflow: auto; }
@@ -227,7 +239,9 @@ table.pj tbody td { height: 28px; padding-top: 0; padding-bottom: 0; } .pj-dir, 
 #app .chg-pick:is(:hover, :focus-visible) { background: var(--bg-3); } #app .chg-pick > span { font-family: var(--font); font-size: 13px; font-weight: 400; }
 .chg-pick .chg-branch { flex: none; color: var(--fg-2); } #app .chg-pick .chg-run { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-0); font-weight: 500; } #app .chg-pick .chg-when { flex: none; color: var(--fg-3); font-size: 12px; }
 .chg-to { color: var(--fg-3); flex: none; } #app .chg-sum { display: flex; gap: 12px; margin-right: 8px; flex: 0 1 auto; } .chg-sum .chg-nums { margin-left: -6px; }
-.chg-home svg { width: 15px; height: 15px; color: var(--fg-2); } #app .chg-home { margin-top: 6px; height: 26px; }
+/* What changes and Full diff, above the file list. */
+#app .chg-home { width: 100%; height: 26px; border: 0; background: none; font-family: inherit; text-align: left; } #app .chg-home:first-child { margin-top: 6px; }
+#app .chg-home:hover { background: var(--bg-3); } #app .chg-home.active { background: var(--accent-soft); color: var(--fg-0); } .chg-home svg { width: 15px; height: 15px; color: var(--fg-2); }
 .chg-split { flex: 1; min-height: 0; display: flex; position: relative; } .chg-graph { flex: 1; min-width: 0; position: relative; } .chg-graph > * { height: 100%; }
 .chg-aside { width: 360px; flex: none; overflow: auto; position: relative; background: var(--bg-0); border-left: 1px solid var(--line-strong); } .chg-aside .chg-close { position: absolute; right: 8px; top: 10px; } .chg-aside .chg-dhead { padding-right: 32px; flex-wrap: wrap; }
 .card .mark { flex: none; font-size: var(--fs-xs); font-weight: 600; color: var(--mark); }

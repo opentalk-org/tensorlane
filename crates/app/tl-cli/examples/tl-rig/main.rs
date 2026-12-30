@@ -83,11 +83,22 @@ impl LocalHost for Rig {
 
     async fn grants(&self, project: &LocalProject, names: Set<String>) -> Result<SecretGrants> {
         let mut known: Map<String, String> = read(project, "secrets.json")?;
+        for name in &names {
+            eprintln!("asked for {name}");
+            // Stands for a vault that does not answer.
+            if known.get(name).is_some_and(|value| value == "hangs") {
+                std::future::pending::<()>().await;
+            }
+        }
         let grant = |name: String| {
             let value = known.remove(&name)?;
-            Some((name, SecretGrant::new(value, tl_core::digest("rig", ["1"]))))
+            // Stands for one that was sealed with another key. It is still listed.
+            if value == "sealed" {
+                return Some(Err(Error::PermissionDenied(format!("the secret {name} does not open"))));
+            }
+            Some(Ok((name, SecretGrant::new(value, tl_core::digest("rig", ["1"])))))
         };
-        Ok(names.into_iter().filter_map(grant).collect())
+        names.into_iter().filter_map(grant).collect()
     }
 
     async fn secrets(&self, project: &LocalProject, request: Secrets) -> Result<Vec<String>> {
@@ -132,6 +143,7 @@ impl LocalHost for Rig {
         project: &LocalProject,
         request: AppRequest,
     ) -> Result<(AppAccess, BoxFuture<'static, ()>)> {
+        write(project, "gateways.json", &request.gateways)?;
         let url = format!("unix:{}/api.sock", project.store.display());
         let access = AppAccess { url, project: project.name.clone(), token: format!("for-{}", request.name) };
         Ok((access, Box::pin(std::future::pending())))

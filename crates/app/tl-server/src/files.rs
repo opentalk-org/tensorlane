@@ -125,22 +125,36 @@ impl Task {
         }
         let (engine, once) = (self.entry.project.engine.clone(), caller.once.clone());
         let ttl_s = ask.ttl_s.unwrap_or(WAIT_S).clamp(1, LONGEST_WAIT_S);
+        let uploads = self.server.counts.get(&self.entry.project.name).map(|counts| counts.upload());
         let work = async move {
+            let _upload = uploads;
             let descriptor = engine.put_blob(&caller, data, ttl_s).await?;
             let hash = hex(&descriptor[..32]);
             let receipt = BlobReceipt { descriptor: descriptor.to_vec(), hash, length: ask.length };
             lines(&[Reply::Blob(Box::new(receipt))])
         };
+        let work = self.admitted(work);
         Ok(Answer::complete(self.server.repeats.run(once.as_ref(), work).await?))
     }
 
-    /// The first bytes of a file, and a version with it that the caller may read. The request names no version,
-    /// so this looks at the newest one of each branch.
-    async fn sought(&self, caller: &Caller, descriptor: &Descriptor) -> Result<(CommitId, Vec<u8>)> {
+    /// The first bytes of a file, and a version with it that the caller may read: `at`, or else the newest one of a
+    /// branch.
+    async fn sought(
+        &self,
+        caller: &Caller,
+        descriptor: &Descriptor,
+        at: Option<CommitId>,
+    ) -> Result<(CommitId, Vec<u8>)> {
+        let head = 0..length(descriptor).min(HEAD);
+        if let Some(commit) = at {
+            // The caller itself has to see that version.
+            let engine = &self.entry.project.engine;
+            let data = engine.read_blob(caller, &commit, descriptor, Some(head)).await?;
+            return Ok((commit, data.try_collect::<Vec<Bytes>>().await?.concat()));
+        }
         let project = &self.entry.project;
         let mut heads = project.engine.branches(caller).await?;
         heads.sort_by_key(|head| head.name != project.branch);
-        let head = 0..length(descriptor).min(HEAD);
         // A token for some branches may name no version. These are the heads of branches that it may read, and
         // looking at exactly the version that the link gets leaves no moment in which a branch could move.
         let scope = Scope { branches: None, ..Scope::clone(&caller.scope) };
@@ -165,10 +179,15 @@ impl Task {
     }
 
     /// A link to a file.
-    pub(crate) async fn sign_blob(&self, caller: &Caller, ask: BlobSignRequest) -> Result<Answer> {
+    pub(crate) async fn sign_blob(
+        &self,
+        caller: &Caller,
+        ask: BlobSignRequest,
+        at: Option<CommitId>,
+    ) -> Result<Answer> {
         let bad = |_| invalid("this is not the descriptor of a file");
         let descriptor = Descriptor::try_from(ask.descriptor.as_slice()).map_err(bad)?;
-        let (commit, head) = self.sought(caller, &descriptor).await?;
+        let (commit, head) = self.sought(caller, &descriptor, at).await?;
         let expires_at_s = now_s() + ask.ttl_s.unwrap_or(TTL_S.0).clamp(1, TTL_S.1);
         let ticket = Ticket {
             expires_at_s,
@@ -217,7 +236,7 @@ pub(crate) async fn serve(
         return match server.find(project, request.headers(), Way::of(&request)).await {
             Ok((_, known)) => {
                 let route = format!("File/{ticket}");
-                let mut response = forward(listed, &known.access, &route, request).await?;
+                let mut response = forward(server, listed, &known, &route, request).await?;
                 // The token of the request names this site.
                 if let Some(origin) = origin {
                     readable(&mut response, origin);
@@ -237,6 +256,7 @@ pub(crate) async fn serve(
         return Err(invalid("expected GET").into());
     }
     let ticket = Ticket::open(ticket, &signer(server)?, &project.store, now_s()).ok_or(Refusal::Unknown)?;
+    let _admitted = server.enter(&project.name)?;
     let size = length(&ticket.descriptor);
     let Ok(part) = part(&parts.headers, size) else {
         let mut response = plain(416, "text/plain", "");

@@ -18,9 +18,10 @@ use tl_worker::{AdmissionBudget, HostCapacity};
 use tokio::task::JoinHandle;
 
 use super::authority::{Authority, Identity};
-use crate::executor::gpus;
+use crate::executor::usable_gpus;
 use crate::paths::Scratch;
 use crate::project::{Member, Project, Setup};
+use crate::source::blocking;
 use crate::store::Remotes;
 
 const HEARTBEAT: Duration = Duration::from_secs(1);
@@ -170,7 +171,8 @@ struct Beat {
 
 impl Beat {
     async fn send(&self) -> Result<()> {
-        let mut capacity = HostCapacity::sample(&self.scratch, gpus())?;
+        let scratch = self.scratch.clone();
+        let mut capacity = blocking(move || HostCapacity::sample(&scratch, usable_gpus())).await?;
         if !self.project.executor.open() {
             // Nobody sends work to a peer that has nothing for it.
             capacity.budget = AdmissionBudget::default();

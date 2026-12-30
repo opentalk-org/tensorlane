@@ -51,6 +51,11 @@ impl GatewaySession {
     pub(crate) fn database(&self) -> String {
         format!("{}@{}", self.project, self.branch)
     }
+
+    /// Whether both may read the same, however much of it.
+    pub(crate) fn reads_like(&self, other: &Self) -> bool {
+        *self == Self { quotas: self.quotas.clone(), ..other.clone() }
+    }
 }
 
 /// Refuse a pin that is not a commit ID. The engine could take anything else for a branch, which moves.

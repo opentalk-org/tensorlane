@@ -1,8 +1,49 @@
-// Portable client for trusted IDE hosts. Webviews only receive the graph projection.
-import { connection } from './session.js'
+// Portable client for trusted IDE hosts, over the SDK. Webviews only receive the graph projection.
+import { NotFound, Project, TensorlaneError, Wire } from '../sdks/js/index.js'
 import { quote } from './ide/plan.js'
-import { actionBlocker } from './actions.js'
+import { annotate, joined } from './workbench/program.js'
 
+const HISTORY = 20, FRESH_MS = 5000, REFRESH_MS = 4000, PREVIEW_MS = 750, PREVIEW_BYTES = 64 << 10
+/** What one answer about a version may hold. A part of its tables would mark the rest as not stored. */
+const METADATA_ROWS = 100_000, METADATA_BYTES = 64 << 20
+
+/** `fetch` that ends with `signal`, never follows a redirect with the token and reads at most `limit` bytes. */
+const bounded = (signal, limit = METADATA_BYTES) => async (url, init) => {
+  const answer = await fetch(url, { ...init, redirect: 'error', signal: init?.signal ? AbortSignal.any([signal, init.signal]) : signal })
+  if (!answer.ok || !answer.body) return answer
+  let size = 0
+  return new Response(answer.body.pipeThrough(new TransformStream({ transform(chunk, out) {
+    size += chunk.length
+    if (size > limit) out.error(new TensorlaneError('Open the inspector for large values or reduce the projection'))
+    else out.enqueue(chunk)
+  } })), answer)
+}
+
+/** Every row of `found`, or an error when there are more than fit. */
+async function whole(found) {
+  const rows = []
+  for await (const batch of found.batches()) {
+    if (rows.length + batch.length > METADATA_ROWS) throw new TensorlaneError(`This version lists more than ${METADATA_ROWS} tables, which the editor cannot hold`)
+    for (const row of batch) rows.push(row)
+  }
+  return rows
+}
+
+/** The code and stored tables of one version: what `verified` compares an editor's text with. */
+async function versionOf(db, commit) {
+  const ask = requests => db.code.editor(requests, { at: commit })
+  const result = ({ result, error }) => { if (error) throw Error(error); return result }
+  const paths = (await db.code.files({ at: commit })).filter(path => path.endsWith('.tlane'))
+  const [answers, rows] = await Promise.all([
+    ask(paths.flatMap(path => [{ path, method: 'tensorlane/source', params: { path } }, { path, method: 'tensorlane/graph', params: {} }])),
+    whole(db.inspect('SELECT name, node, port, rows FROM tables', { commit }))])
+  const files = paths.map((path, i) => ({ path, text: result(answers[2 * i]) }))
+  const { tables, nodes } = joined(paths, paths.map((_, i) => answers[2 * i + 1]))
+  annotate(tables, nodes, rows)
+  return { files, tables, nodes }
+}
+
+/** A client of the Workbench at `url`. Without `project` it is the only one that is served there. */
 export function workbench(url, token, project = '') {
   const origin = new URL(url)
   const local = ['127.0.0.1', 'localhost', '[::1]'].includes(origin.hostname)
@@ -11,10 +52,10 @@ export function workbench(url, token, project = '') {
   if (origin.username || origin.password || origin.search || origin.hash ||
       origin.pathname !== '/' || ['.', '..'].includes(project))
     throw Error('Supply the server origin alone and enter the token separately')
-  const base = project ? '/v1/' + encodeURIComponent(project) + '/ui/' : '/api/'
-  const { post, api, request:read } = connection(origin.origin + base, token)
-  let current, pinned, loading, viewing, checking, deadline = 0, checkedAt
-  const fresh = () => performance.now() < deadline && Math.abs(Date.now() - checkedAt) < 5000
+  let current, pinned, loading, viewing, checking, version, deadline = 0, checkedAt
+  let place = project ? { project } : null
+  const open = (signal, limit) => new Project(new Wire(() => ({ url: origin.origin, project: place.project, token: token || null, fetch: bounded(signal, limit) })))
+  const fresh = () => performance.now() < deadline && Math.abs(Date.now() - checkedAt) < FRESH_MS
   const snapshot = () => !pinned && fresh() ? current : undefined
   const samples = new Map()
   function cancel() {
@@ -23,20 +64,38 @@ export function workbench(url, token, project = '') {
     viewing?.abort()
     samples.clear()
   }
+  /** The project and branch that the server opens for who names none. */
+  async function locate(signal) {
+    const answer = await bounded(signal)(origin.origin + '/mode.json')
+    if (!answer.ok) throw Error(`No Workbench at ${origin.origin}: HTTP ${answer.status}`)
+    const mode = await answer.json()
+    if (!project && !mode.project) throw Error('This server has several projects. Name one')
+    place = { project: project || mode.project, branch: mode.branch }
+  }
+  async function read(branch, commit, signal) {
+    if (!place || (!branch && !place.branch)) await locate(signal)
+    branch ||= place.branch
+    const db = open(signal).on(branch), none = fallback => error => { if (error instanceof NotFound) return fallback; throw error }
+    const [history, [picked], branches, run] = await Promise.all([
+      db.log({ limit: HISTORY }).catch(none([])), commit ? db.log({ at: commit, limit: 1 }) : [], db.branches(),
+      db.runs.latest().then(({ info }) => ({ id: info.run, status: info.state }), none(null))])
+    if (commit && picked?.commit !== commit) throw Error('Invalid Workbench state')
+    const head = history[0]?.commit ?? null, shown = commit ?? head
+    // A version never changes, so only a new one is read.
+    if (version?.commit !== shown) version = { commit: shown, ...shown ? await versionOf(db, shown) : { files: [], tables: [], nodes: [] } }
+    return { ...version, branch, head, branches: branches.map(({ name }) => name), jobs: run ? [run] : [],
+      history: history.map(entry => ({ id: entry.commit, message: entry.run_message })) }
+  }
   async function refresh(branch, commit) {
     cancel()
     const request = loading = new AbortController()
     const started = performance.now(), wall = Date.now()
-    const timeout = setTimeout(() => request.abort(), 4000)
+    const timeout = setTimeout(() => request.abort(), REFRESH_MS)
     try {
-      const state = await post('state', { branch, commit }, request.signal)
+      const state = await read(branch, commit, request.signal)
       if (request.signal.aborted) return
-      if ((branch && state.branch !== branch) || (commit && state.commit !== commit) ||
-          !Array.isArray(state.nodes) || !Array.isArray(state.tables) || !state.branch ||
-          (state.commit != null && typeof state.commit !== 'string'))
-        throw Error('Invalid Workbench state')
       checkedAt = wall
-      deadline = started + 5000
+      deadline = started + FRESH_MS
       pinned = Boolean(commit)
       current = state
       return state
@@ -46,11 +105,9 @@ export function workbench(url, token, project = '') {
     }
   }
   function link(table) {
-    const target = new URL(origin)
-    if (token && !project) target.searchParams.set('connect', 'local')
-    if (project) target.searchParams.set('project', project)
-    for (const [k,v] of Object.entries({ branch: current?.branch, commit: current?.commit, table }))
-      if (v) target.searchParams.set(k, v)
+    const target = new URL(origin), { branch, commit } = current ?? {}
+    for (const [name, value] of Object.entries({ project: place?.project, branch, commit, table }))
+      if (value) target.searchParams.set(name, value)
     return target.href
   }
   // Refreshes are shared by all hover targets. Never use an expired value
@@ -73,21 +130,17 @@ export function workbench(url, token, project = '') {
     const request = viewing = new AbortController()
     const abort = () => request.abort()
     signal?.addEventListener('abort', abort, { once: true })
-    const timer = setTimeout(abort, 750)
+    const timer = setTimeout(abort, PREVIEW_MS)
     try {
-      const {branch,commit}=state
-      const page=await post('rows',{branch,commit,table,limit:3,
-        statement:'SELECT * FROM '+quote(table)+' ORDER BY _pos LIMIT 3',
-        read:{commit,live:true,block:0}},request.signal,65536,JSON.parse)
+      const found = open(request.signal, PREVIEW_BYTES).on(state.branch)
+        .inspect(`SELECT * FROM ${quote(table)} ORDER BY _pos LIMIT 3`, { commit: state.commit, live: true, block: 0 })
+      const rows = await found.all()
       request.signal.throwIfAborted()
-      if (snapshot() !== state || (page.commit != null && page.commit !== state.commit) ||
-          (page.branch != null && page.branch !== state.branch) ||
-          (page.table != null && page.table !== table) || !Array.isArray(page.columns) ||
-          !Array.isArray(page.rows) || page.rows.length > 3) return
+      if (snapshot() !== state || found.snapshot?.commit !== state.commit) return
       // Only retain the bounded page. Choose columns on each hover, including
       // columns outside the first six, without another network request.
       if (samples.size >= 16) samples.delete(samples.keys().next().value)
-      page.columns=page.columns.map(c=>c.name??c)
+      const page = { columns: found.columns.map(column => column.name), rows }
       samples.set(table, page)
       return select(page, target.column)
     } finally {
@@ -96,6 +149,7 @@ export function workbench(url, token, project = '') {
       if (viewing === request) viewing = undefined
     }
   }
+  /** Run the code of the shown head again: `keep` keeps what an operation stored, `slice` recomputes that many first rows. */
   async function run(node, target, action, slice) {
     const state = current
     if (pinned || !state?.commit || !state.nodes.includes(node) || !node.tables.includes(target))
@@ -103,32 +157,12 @@ export function workbench(url, token, project = '') {
     const reason = actionBlocker(node, action, state.head !== state.commit)
     if (reason) throw Error(reason)
     if (action === 'slice' && !(Number.isSafeInteger(slice) && slice > 0)) throw Error('Invalid slice')
-    const extra = action === 'slice' ? { slice } : { keep: node.keep }
-    return post('run', { branch: state.branch, commit: state.commit, target, ...extra })
+    const cache = action === 'slice' ? `REFRESH ${target} WHERE _pos < ${slice}` : `KEEP ${node.keep}`
+    const { id } = await open(new AbortController().signal).on(state.branch).run(target, { commit: state.commit, cache, message: cache })
+    return { run_id: id }
   }
-  async function request(route,payload,signal) {
-    const data=current
-    if(!data?.commit) throw Error('Select a stored Workbench snapshot')
-    if(route!=='media') {
-      if(!['rows','sql','trace','diff'].includes(route)) throw Error('Invalid Workbench request')
-      const result=await read(route,data,payload,signal)
-      if(data!==current) throw Error('Workbench snapshot changed')
-      return result
-    }
-    const {ticket,start,end}=payload
-    if(!/^[a-zA-Z0-9_-]+$/.test(ticket)|| !Number.isSafeInteger(start) || !Number.isSafeInteger(end) ||
-      start<0 || end<start || end-start>=(1<<20)) throw Error('Invalid media request')
-    const response=await api('media/'+ticket,{signal,headers:{Range:'bytes='+start+'-'+end}})
-    if(response.status!==206) throw Error('Incomplete media response')
-    let hex=''
-    for await(const part of response.body) {
-      if(hex.length/2+part.length>end-start+1) throw Error('Excess media response')
-      hex+=Array.from(part,v=>v.toString(16).padStart(2,'0')).join('')
-    }
-    if(data!==current || hex.length/2!==end-start+1) throw Error('Media changed or incomplete')
-    return hex
-  }
-  return { refresh, live, snapshot, link, preview, run, cancel, request, get state() { return current }, get checkedAt() { return checkedAt } }
+  return { refresh, live, snapshot, link, preview, run, cancel, get state() { return current }, get checkedAt() { return checkedAt },
+    get project() { return place?.project } }
 }
 
 function select({ columns, rows }, column) {
@@ -140,11 +174,10 @@ function select({ columns, rows }, column) {
     const cells = []
     for (const name of names) {
       if (!row || !Object.hasOwn(row, name)) return
-      const value = row[name]
-      // Do not display rounded integers, media tickets or object internals.
+      const value = typeof row[name] === 'bigint' ? String(row[name]) : row[name]
+      // Do not display rounded integers, files, bytes or object internals.
       if (value !== null && typeof value === 'object') continue
-      if (typeof value === 'number' && (!Number.isFinite(value) ||
-          (Number.isInteger(value) && !Number.isSafeInteger(value)))) continue
+      if (typeof value === 'number' && (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value)))) continue
       cells.push([name, typeof value === 'string' && value.length > 80 ? value.slice(0, 80) + '…' : value])
     }
     if (!cells.length) return
@@ -167,20 +200,29 @@ export function archived(state, id, key) {
   return node?.tables?.includes(key) ? node : undefined
 }
 
-export { actionBlocker }
+// The owner supplies a selector only for a compatible historical call.
+const keepShapes = new Set(['Once', 'Source', 'Map1To1', 'Expand1ToN', 'ManyToMany'])
 
-const complete = status => ['cached', 'succeeded', 'success'].includes(status)
+/** Why `action` is not offered on a node, or null. */
+export function actionBlocker(node, action, historical) {
+  if (historical) return 'Historical commit is read-only'
+  if (!node?.tables?.length) return 'No materialized target'
+  if (action === 'slice') return null
+  if (action !== 'keep') return 'Unknown action'
+  if (node.kind !== 'Compute' || !keepShapes.has(node.shape))
+    return 'Keep requires a compatible compute operation'
+  return node.keep ? null : 'No matching cache selector'
+}
 
 // Strictly distinguish an archived snapshot from live editor data.
 export function verified(state, target, source) {
   if (!target || !state?.commit || state.head !== state.commit ||
-      !state.files?.some(f => f.path === target.file && f.text === source) ||
-      !state.tables.some(t => t.name === target.key && !t.temp && (!t.node || t.node === target.id)
-        && (t.status == null || complete(t.status))) ||
+      !state.files.some(f => f.path === target.file && f.text === source) ||
+      !state.tables.some(t => t.name === target.key && t.stored && t.node === target.id) ||
       !target.ops?.[target.id]) return
   for (const [id, hash] of Object.entries(target.ops)) {
     const node = nodes(state).get(id)
-    if (!node || node.op_hash !== hash || !complete(node.status))
+    if (!node || node.op_hash !== hash || node.status !== 'stored')
       return
   }
   if (!archived(state, target.id, target.key)) return

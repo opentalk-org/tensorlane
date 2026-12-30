@@ -5,7 +5,7 @@ import { mock } from 'node:test'
 import * as shared from '../../ui/editor.js'
 import { attach } from '../vscode/runtime.js'
 import { syntax, legend } from '../vscode/media/local.mjs'
-import { displayNames, reason, volume } from '../../ui/ide/plan.js'
+import { decided, decidedPlan, displayNames, indexPlan, reason, reusable, volume } from '../../ui/ide/plan.js'
 import { model } from '../../ui/ide/topology.js'
 
 // Producer order is arbitrary. Both output ports physically contain "value".
@@ -38,6 +38,14 @@ assert.equal(reason({reasons:['UpstreamChanged']},true),'')
 assert.equal(reason({reasons:['OpCodeChanged','UpstreamChanged']},true),'Operation code changed')
 assert.equal(volume({volume:{Dynamic:{blocked_by:['graph/a.tlane:votes','graph/b.tlane:votes']}}},names),
   'Waiting for a.tlane:votes, b.tlane:votes')
+
+// The planner's own words get the names that every view compares.
+assert.deepEqual(decided({state:'stale',reasons:['code changed','arguments or SQL changed']}),{state:'Stale',reasons:['OpCodeChanged','ArgsOrSqlChanged']})
+assert.deepEqual(decided({state:'Partial',reasons:['NewInputChunks','a new reason']}),{state:'Partial',reasons:['NewInputChunks','a new reason']})
+assert(reusable(decided({state:'completed',reasons:[]})))
+assert.deepEqual(decided({name:'a'}),{name:'a',state:undefined,reasons:[]})
+assert.deepEqual(decidedPlan({branch:'b'}),{branch:'b',nodes:[]})
+assert.equal(indexPlan(decidedPlan({nodes:[{name:'a',outputs:[],state:'completed'},{name:'b',outputs:[],state:'cached'},{name:'c',outputs:[],state:'stale',reasons:[]}]})).summary,'2 cached · 1 stale')
 
 const { workbench, verified } = shared
 
@@ -96,50 +104,60 @@ assert.throws(() => workbench('http://untrusted.invalid', 'secret'))
 assert.throws(() => workbench('https://host/#token=123', 'secret'))
 const target = { file: 'p.tlane', key: 'p.tlane:out', id: 'row', ops: { row: 'row-hash', col: 'value-hash' } }
 const text = 'let out = input extend { v = f(input.x) }'
+const COMMITS = { a: 'a'.repeat(64), b: 'b'.repeat(64), c: 'c'.repeat(64) }
 const state = {
-  files: [{path: 'p.tlane', text}], head: 'a', branch: 'main', commit: 'a',
-  tables: [{ name: target.key }], nodes: [
-    {id: 'row', op_hash: 'row-hash', status: 'cached', tables: [target.key], kind: 'Input'},
-    {id: 'col', op_hash: 'value-hash', status: 'succeeded', tables: [target.key], kind: 'Compute',
+  files: [{path: 'p.tlane', text}], head: COMMITS.a, branch: 'main', commit: COMMITS.a,
+  tables: [{ name: target.key, node: 'row', stored: true }], nodes: [
+    {id: 'row', op_hash: 'row-hash', status: 'stored', tables: [target.key], kind: 'Input'},
+    {id: 'col', op_hash: 'value-hash', status: 'stored', tables: [target.key], kind: 'Compute',
       shape: 'Map1To1', keep: 'ops.py:f'}
   ]
 }
 assert.equal(verified(state, target, text), state.nodes[0])
 assert(!verified(state, target, text + ' // changed'))
-assert(!verified({...state, head: 'b'}, target, text))
-assert(!verified({...state, tables: [{name:target.key,status:'partial'}]}, target, text))
-assert(!verified({...state, tables: [{name:target.key,temp:true}]}, target, text))
-assert.equal(new URL(workbench('https://host','secret').link()).search, '?connect=local')
+assert(!verified({...state, head: COMMITS.b}, target, text))
+assert(!verified({...state, tables: [{...state.tables[0],stored:false}]}, target, text))
+assert.equal(new URL(workbench('https://host','secret').link()).search, '')
 assert(!verified(state, {...target, ops: {...target.ops, col:'other'}}, text))
-for (const status of ['stale','running','failed','partial','pending',undefined]) {
+for (const status of ['unstored','running','failed','evicted',undefined]) {
   const snapshot = structuredClone(state)
   snapshot.nodes[1].status = status
   assert(!verified(snapshot, target, text))
 }
+
+// A stand-in server that speaks the API of 2.0.
 const requests = []
-let values = { columns: ['v'], rows: [{v: 42}] }
+let head = COMMITS.a, values = { columns: ['v'], rows: [{v: 42}] }, snapshotOf = commit => commit
 let offline = false
+const entry = commit => ({ History: { commit, parent: null, branch: 'main', run_id: 'r', status: 'succeeded', run_message: 'run ' + commit[0] } })
+const columns = names => ({ Columns: names.map(name => ({ name, type: 'String' })) })
+const graph2 = { deps: {}, nodes: state.nodes.map(({ status, ...node }) => node), tables: [{ name: target.key, file: 'p.tlane', temp: false,
+  row: { node: 'row', port: null }, columns: { v: { node: 'col', port: null } }, schema: [] }] }
+const ANSWERS = {
+  Log: ({ start }) => [entry(start ?? head)],
+  Branches: () => [{ Branch: { name: 'main', commit: head, updated_at: 1 } }],
+  Observe: () => [{ Run: { branch: 'main', progress: { run: 'r', state: { Succeeded: head } } } }],
+  Editor: ({ requests }) => [{ Editor: requests.map(({ method }) => ({ result: { 'tensorlane/files': ['p.tlane', 'ops.py'],
+    'tensorlane/source': text, 'tensorlane/graph': graph2 }[method] })) }],
+  Inspect: ({ query, read }) => /FROM tables$/.test(query.statement)
+    ? [{ Snapshot: { commit: read.commit, tables: {} } }, columns(['name', 'node', 'port', 'rows']), { Rows: [{ name: target.key, node: 'row', port: null, rows: 1 }] }]
+    : [{ Snapshot: { commit: snapshotOf(read.commit), tables: {} } }, columns(values.columns), { Rows: values.rows }],
+  Run: () => [{ Run: { branch: 'main', progress: { run: 'job', state: 'Queued' } } }],
+}
 const server = createServer(async (req, res) => {
+  if (req.url === '/mode.json') return res.end('{"hosted":false,"branch":"main","projects":false,"project":"demo"}')
   assert.equal(req.headers.authorization, 'Bearer token')
   let data = ''
   for await (const chunk of req) data += chunk
-  const body = JSON.parse(data)
-  requests.push(body)
-  assert.ok(req.url.startsWith('/v1/demo/ui/'))
-  if (req.url.endsWith('/state')) {
-    if (offline) { res.writeHead(503); res.end('offline'); return }
-    res.end(JSON.stringify(state))
-  } else if (req.url.endsWith('/rows')) {
-    assert.equal(body.limit, 3)
-    assert.equal(body.commit, state.commit)
-    assert.equal(body.branch, 'main')
-    if (values === null) return server.emit('stalled')
-    res.end(JSON.stringify(values))
-  } else if (req.url.endsWith('/run')) {
-    assert.equal(body.commit, state.head)
-    assert.equal(body.keep, 'ops.py:f')
-    res.end('{"run_id":"job"}')
-  } else assert.fail(req.url)
+  const [, project, operation] = /^\/v1\/([^/]+)\/([A-Z]\w+)$/.exec(req.url) ?? assert.fail(req.url)
+  assert.equal(project, 'demo')
+  const body = data && JSON.parse(data)
+  requests.push({ operation, body })
+  if (offline) return res.writeHead(500).end('offline')
+  const reads = operation === 'Inspect' && !/FROM tables$/.test(body.query.statement)
+  if (reads) assert.match(body.query.statement, /LIMIT 3$/)
+  if (reads && values === null) return server.emit('stalled')
+  res.end([...ANSWERS[operation](body), 'Done'].map(line => JSON.stringify(line) + '\n').join(''))
 })
 server.listen(0, '127.0.0.1')
 await once(server, 'listening')
@@ -147,23 +165,28 @@ const origin = 'http://127.0.0.1:' + server.address().port
 const host = workbench(origin, 'token', 'demo')
 try {
   assert.equal(await host.preview(target,text), undefined)
-  await host.refresh('main','a')
+  await host.refresh('main',COMMITS.a)
   assert.equal(await host.live(), undefined)
   assert.equal(await host.preview(target,text), undefined)
   await host.refresh('main')
   assert.equal(await host.preview(target, 'edited'), undefined)
-  assert.equal(requests.length, 2)
+  assert.deepEqual([host.state.branches, host.state.history[0].message, host.state.jobs], [['main'], 'run a', [{ id: 'r', status: 'succeeded' }]])
+  assert.equal(requests.filter(one=>one.operation==='Editor').length, 2, 'the code of a version is read once: its files, then their graphs')
+  const read = requests.length
   assert.deepEqual(await host.preview(target,text), [{v:42}])
   assert.deepEqual(await host.preview(target,text), [{v:42}])
-  assert.equal(requests.length, 3)
+  assert.equal(requests.length, read+1)
   assert.equal((await host.run(host.state.nodes[1],target.key,'keep')).run_id,'job')
+  await host.run(host.state.nodes[1],target.key,'slice',50)
+  assert.deepEqual(requests.slice(-2).map(({ body }) => [body.plan.selection.cache, body.plan.source, body.plan.branch]), [
+    ['KEEP ops.py:f', { Recorded: COMMITS.a }, 'main'], ['REFRESH p.tlane:out WHERE _pos < 50', { Recorded: COMMITS.a }, 'main']])
   await assert.rejects(host.run(host.state.nodes[0],target.key,'keep'))
-  state.head = state.commit = 'b'
+  head = COMMITS.b
   values = {columns:['v'],rows:[{v:43}]}
   host.cancel()
   const before=requests.length
   await Promise.all([host.live(), host.live()])
-  assert.equal(requests.length, before+1)
+  assert.equal(requests.slice(before).filter(one=>one.operation==='Log').length, 1, 'hovers share one refresh')
   assert.deepEqual(await host.preview(target,text), [{v:43}])
   values = {columns:['a','b','c','d','e','f','v'], rows:[{a:null,b:0,c:'no',d:true,e:{token:'hidden'},f:1e20,v:0}]}
   await host.refresh('main')
@@ -204,8 +227,9 @@ try {
   }
   offline = false
   await host.refresh('main')
-  values = {...values,commit:'a'}
+  snapshotOf = () => COMMITS.a
   assert.equal(await host.preview(target,text), undefined)
+  snapshotOf = commit => commit
   values = {columns:['v'],rows:[{v:'x'.repeat(65537)}]}
   await assert.rejects(host.preview(target,text), /large values/)
   values = null
@@ -213,16 +237,17 @@ try {
   await once(server,'stalled')
   host.cancel()
   await assert.rejects(blocked, {name:'AbortError'})
-  state.head = 'c'
-  await host.refresh('main','b')
+  head = COMMITS.c
+  await host.refresh('main',COMMITS.b)
   await assert.rejects(host.run(host.state.nodes[1],target.key,'keep'))
   assert.equal(await host.preview(target,text), undefined)
   assert.equal(await host.live(), undefined)
-  assert(!host.link(target.key).includes('token'))
+  assert.equal(new URL(host.link(target.key)).search, `?project=demo&branch=main&commit=${COMMITS.b}&table=p.tlane%3Aout`)
+  // Without a name, the only project that is served.
+  const only = workbench(origin, 'token')
+  await only.refresh()
+  assert.deepEqual([only.project, only.state.branch, only.state.commit], ['demo', 'main', COMMITS.c])
   // Drive the editor-facing hover through a real HTTP connection.
-  state.head = state.commit = 'c'
-  state.nodes[0].recompute_rows = 91
-  state.nodes[1].recompute_rows = 4
   values = {columns:['v'],rows:[{v:44}]}
   const answers = [origin, 'demo', 'token']
   const folder = { uri: 'file:///projects' }
@@ -249,7 +274,7 @@ try {
   assert.equal(await hover(),undefined)
   await editor.connect()
   const meta = await hover()
-  assert.match(meta.md.value, /main@c · succeeded · 4 to recompute/)
+  assert.match(meta.md.value, /main@cccccccc · stored/)
   assert.equal(meta.md.sample,undefined)
   allowRows = true
   assert.deepEqual(JSON.parse((await hover()).md.sample),[44])

@@ -4,16 +4,31 @@ use std::sync::Arc;
 use bytes::Bytes;
 use futures::{StreamExt, stream};
 use tl_api::{Permission, Plan, PlanSummary, Retry, Run, RunInfo, Source, Target, Trial};
-use tl_core::{Error, Map, Result, Set, invalid};
+use tl_core::{Error, Map, Result, Set, invalid, runtime};
 use tl_engine::{
     RetryRequest, RunDetails, RunOptions, RunOutcome, RunSubmission, SecretGrants, resolve_target,
 };
+use tl_graph::{Compilation, DesiredGraph, InputSpec, NodeId, OpKind, OpNode, SourceMap};
 use tl_run::{Caller, GitRevision, GitRun, RunId, Scope};
 use tl_types::{RunStatus, TargetKey};
 
-use super::{Task, unavailable};
+use super::{Task, brings};
 use crate::http::{Answer, complete, record};
 use crate::source::{Frozen, Preset};
+
+/// Most units of a retry at once. No cluster has as many places for them.
+const WORKERS: u32 = 1 << 16;
+
+/// Operations that `targets` need, with their own.
+fn needed<'a>(graph: &'a DesiredGraph, targets: &'a [TargetKey]) -> Set<&'a NodeId> {
+    let (mut used, mut left) = (Set::new(), targets.iter().map(|target| &target.node).collect::<Vec<_>>());
+    while let Some(id) = left.pop() {
+        if let Some(node) = graph.nodes.get(id).filter(|_| used.insert(id)) {
+            left.extend(node.inputs.values().map(|input| &input.node));
+        }
+    }
+    used
+}
 
 /// A request bound to one version of the code.
 pub(super) struct Order {
@@ -30,6 +45,30 @@ pub(super) struct Order {
     frozen: Frozen,
     /// The request replaced dependencies.
     overridden: bool,
+}
+
+impl Order {
+    /// The dependencies whose code the targets use, by the names that the project has for them.
+    pub fn dependencies(&self) -> Vec<String> {
+        let Compilation { graph, names } = &*self.frozen.compilation;
+        let used = needed(graph, &self.targets);
+        let made = names.sources.iter().filter(|(_, made)| made.iter().any(|node| used.contains(node)));
+        let mut files: Set<&str> = made.map(|(file, _)| file.as_str()).collect();
+        used.iter().filter_map(|id| graph.nodes.get(*id)).for_each(|node| reads(node, names, &mut files));
+        let aliases = files.into_iter().filter_map(|file| file.strip_prefix('@')?.split_once('/'));
+        aliases.map(|(alias, _)| alias.to_owned()).collect::<Set<_>>().into_iter().collect()
+    }
+}
+
+/// The files whose code or data an operation uses, with those of the operations in a loop.
+fn reads<'a>(node: &'a OpNode, names: &'a SourceMap, files: &mut Set<&'a str>) {
+    match &node.kind {
+        OpKind::Loop { body, .. } => body.nodes.values().for_each(|node| reads(node, names, files)),
+        OpKind::Input(InputSpec::External { uri, .. }) => files.extend([uri.as_str()]),
+        _ => {}
+    }
+    let code = names.implementations.get(&node.op_hash).into_iter();
+    files.extend(code.flat_map(|code| &code.reaches).map(String::as_str));
 }
 
 fn preset_of<'a>(frozen: &'a Frozen, name: &str) -> Result<&'a Preset> {
@@ -66,6 +105,10 @@ impl Task {
         // No code of a branch is read before the caller may enter it.
         caller.scope.branch(&branch)?;
         self.check_source(caller, &plan.source).await?;
+        // Each names a Git object of another repository.
+        if overridden {
+            brings(caller)?;
+        }
         let mut frozen = project.sources.freeze(&branch, &plan.source, &plan.overrides).await?;
         let (mut items, mut cache) = (plan.selection.target.items(), plan.selection.cache);
         let preset = match &plan.selection.target {
@@ -124,11 +167,10 @@ impl Task {
     /// What a run of the order would do now.
     pub(super) async fn outlook(&self, order: &Order) -> Result<PlanSummary> {
         let Order { caller, branch, targets, cache, from, frozen, .. } = order;
-        if from.is_some() {
-            return Err(unavailable("a plan that starts from the data of another version"));
-        }
-        let engine = &self.entry.project.engine;
-        Ok(engine.plan(caller, &frozen.compilation, branch, targets, cache.as_deref()).await?.summary)
+        let (engine, from) = (&self.entry.project.engine, from.as_deref());
+        let planned =
+            engine.plan_with_from(caller, &frozen.compilation, branch, targets, cache.as_deref(), from);
+        Ok(planned.await?.summary)
     }
 
     /// Values of the secrets that the code declares, as far as they are there and this caller may use them.
@@ -175,9 +217,11 @@ impl Task {
             ..kept
         };
         let project = self.entry.project.clone();
+        let counts = self.server.counts.get(&project.name).cloned().unwrap_or_default();
         let work = async move {
             let (git_sha, run_message) = (git.git_sha.clone(), git.run_message.clone());
             let plan_hash = expected_plan_hash.clone().unwrap_or_default();
+            let wanted = targets.clone();
             let submission = RunSubmission {
                 caller: caller.clone(),
                 branch,
@@ -189,26 +233,39 @@ impl Task {
                 force_commit_on_hit: false,
                 secrets,
             };
-            let RunOutcome { run_id, status, commit, failed_commit, .. } =
+            let RunOutcome { run_id, status, commit, failed_commit, dispatched_units, .. } =
                 project.engine.run_with(submission, options, &frozen.compilation).await?;
-            // Only a repeated request finds a run that failed already. The store knows why.
-            if !matches!(status, RunStatus::Active | RunStatus::Cancelling | RunStatus::Succeeded)
-                && let Some(known) = project.engine.run_info(&caller, &into, Some(&run_id)).await?
-            {
+            let going = matches!(status, RunStatus::Active | RunStatus::Cancelling);
+            // Only a repeated request finds a run that is over already. The store knows how that went.
+            let known = match going || status == RunStatus::Succeeded && caller.once.is_none() {
+                true => None,
+                false => project.engine.run_info(&caller, &into, Some(&run_id)).await?,
+            };
+            if going {
+                counts.watch(project.clone(), caller.clone(), into.clone(), run_id.clone());
+            } else {
+                // Without a record everything was there, which is what a record says of such operations too.
+                let all = || (needed(&frozen.compilation.graph, &wanted).len() as u64, dispatched_units);
+                let of = |known: &RunDetails| (known.info.cached as u64, known.info.leases);
+                let (hits, misses) = known.as_ref().map_or_else(all, of);
+                counts.ran(&run_id, hits, misses);
+            }
+            if let Some(known) = known.filter(|_| status != RunStatus::Succeeded) {
                 return Ok(known.info);
             }
             let details = RunDetails::new(run_id, &into, status, commit.or(failed_commit));
             Ok(RunInfo { git_sha, run_message, plan_hash, ..details.info })
         };
-        complete(work).await
+        complete(self.admitted(work)).await
     }
 
     /// Repeat what failed. The engine has no detached retry, so this answers when it is over.
     pub(super) async fn retry(&self, caller: Caller, retry: Retry) -> Result<Answer> {
         let Retry { branch, run, workers, only_errors, filter } = retry;
-        if workers.is_some() {
-            return Err(unavailable("a limit to the workers of a retry"));
+        if workers.is_some_and(|workers| workers.get() > WORKERS) {
+            return Err(invalid(format!("a run has up to {WORKERS} workers")));
         }
+        let workers = workers.map(|workers| usize::try_from(workers.get())).transpose().map_err(runtime)?;
         let project = self.entry.project.clone();
         let failed = match &run {
             Some(run) => {
@@ -233,13 +290,26 @@ impl Task {
         let secrets = self.secrets_of(&caller, &frozen).await?;
         frozen.held.keep().await?;
         let by = caller.clone();
+        let counts = self.server.counts.get(&project.name).cloned().unwrap_or_default();
         let work = async move {
             let (on, run_id) = (branch.clone(), of.clone());
-            let request =
-                RetryRequest { caller, branch, run_id, only_errors, filter, new_run: None, secrets };
-            let RunOutcome { run_id, status, commit, failed_commit, .. } =
-                project.engine.retry(request, &frozen.compilation).await?;
-            let details = RunDetails::new(run_id, &on, status, commit.or(failed_commit));
+            let request = RetryRequest {
+                caller: caller.clone(),
+                branch,
+                run_id,
+                only_errors,
+                filter,
+                new_run: None,
+                secrets,
+            };
+            let RunOutcome { run_id, status, commit, failed_commit, dispatched_units, .. } =
+                project.engine.retry_with(request, workers, &frozen.compilation).await?;
+            // One that changed nothing leaves no trace in the store.
+            let known = project.engine.run_info(&caller, &on, Some(&run_id)).await?;
+            let hits = known.as_ref().map_or(0, |known| known.info.cached as u64);
+            counts.ran(&run_id, hits, dispatched_units);
+            let details =
+                known.unwrap_or_else(|| RunDetails::new(run_id, &on, status, commit.or(failed_commit)));
             Ok(record("Run", &RunInfo { retry_of: Some(of), ..details.info })?.into())
         };
         self.change(&by, work).await

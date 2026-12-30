@@ -89,7 +89,13 @@ fn choose(retry: &mut Retry, filter: &str, compilation: &Compilation) -> Result<
 }
 
 impl LocalEngine {
-    pub(crate) async fn retry(&self, req: RetryRequest, compilation: &Compilation) -> Result<RunOutcome> {
+    /// Continue a failed run, with at most `max_workers` units at once. Without a limit, it takes all that it gets.
+    pub async fn retry_with(
+        &self,
+        req: RetryRequest,
+        max_workers: Option<usize>,
+        compilation: &Compilation,
+    ) -> Result<RunOutcome> {
         let access = access::enter(&self.config().store_id, &req.caller, Permission::Run)?;
         access.writes(&req.branch)?;
         names::id("run", &req.run_id)?;
@@ -98,6 +104,17 @@ impl LocalEngine {
         let record: FailedRunRecord = decode_cbor(&body)?;
         access.branch(&record.branch)?;
         let commit = self.commit(&record.partial_commit).await?;
+        let job = self.job_record(&commit).await?;
+        // The errors, rows and inputs of a run are nothing for somebody who may not even know about it.
+        if !access.follows(job.as_ref().map_or("", |job| &job.name)) {
+            return Err(Error::PermissionDenied("this token does not allow retrying this run".into()));
+        }
+        let gone = || invalid("the failed run did not leave a description of itself");
+        let job = job.ok_or_else(gone)?;
+        let from = match job.options.get("from") {
+            Some(from) => Some(self.resolve_for(&access, from).await?.id),
+            None => None,
+        };
         // With the gaps, which only the commit of a failed run has.
         let meta = self.stores().tables().commit_meta(&commit).await?;
         let nodes = meta.map(|meta| meta.nodes.clone()).unwrap_or_default();
@@ -142,8 +159,6 @@ impl LocalEngine {
             }
             retry.spec.filter = Some(filter.clone());
         }
-        let gone = || invalid("the failed run did not leave a description of itself");
-        let job = self.job_record(&commit).await?.ok_or_else(gone)?;
         let replaces = job.options.contains_key(REPLACES);
         if replaces {
             access::enter(&self.config().store_id, &req.caller, Permission::Branches)?;
@@ -156,13 +171,13 @@ impl LocalEngine {
             secrets: req.secrets,
             targets: job.targets,
             git: GitRun { run_id: req.new_run.unwrap_or_default(), ..commit.git },
-            // Whoever started the failed run was allowed to read this version.
-            from: job.options.get("from").cloned(),
+            from,
             replaces,
             cache: job.options.get("cache").cloned(),
             expected: None,
             detach: false,
             force: false,
+            max_workers,
             retry: Some(retry),
             parent_job: Some(req.run_id),
             options,

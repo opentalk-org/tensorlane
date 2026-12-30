@@ -1,12 +1,17 @@
 //! Apps that `tl.toml` declares.
 use std::{net::IpAddr, sync::Arc};
 
-use tl_api::SchemaApp;
+use tl_api::{GatewayConfig, SchemaApp};
 use tl_app::{LocalAppLaunch, run_local_app};
 use tl_core::{Error, Result, repo_path};
 use tl_lang::Manifest;
 
-use crate::{LocalHost, output::either_with, settings::Selected};
+use crate::{
+    LocalHost,
+    args::GatewayArgs,
+    output::either_with,
+    settings::{Selected, environment},
+};
 
 pub(crate) fn declared(manifest: &Manifest) -> Vec<SchemaApp> {
     let app = |(name, app): (&String, &tl_lang::AppConfig)| SchemaApp {
@@ -41,6 +46,24 @@ pub(crate) struct Listen {
     pub host: IpAddr,
     pub port: Option<u16>,
     pub until_stdin_closes: bool,
+    pub gateways: GatewayConfig,
+}
+
+/// The gateways that an app is started with: those of the flags, and otherwise of the environment. An empty value is
+/// none in both.
+pub(crate) fn gateways(flags: GatewayArgs) -> Result<GatewayConfig> {
+    let set = |key| Ok::<_, Error>(environment(key)?.filter(|value| !value.is_empty()));
+    let or = |flag: Option<String>, key| flag.map_or_else(|| set(key), |flag| Ok(Some(flag)));
+    let GatewayArgs { sql, metrics, otlp } = flags;
+    let config = GatewayConfig {
+        sql: or(sql.map(|listen| listen.to_string()), "TL_SQL_WIRE_LISTEN")?,
+        metrics: or(metrics.map(|listen| listen.to_string()), "TL_METRICS_LISTEN")?,
+        otlp: or(otlp.filter(|url| !url.is_empty()), "TL_OTLP_ENDPOINT")?,
+        token: None,
+    };
+    // A token without a gateway asks for nothing. It has no flag, since others see those of a process.
+    let token = if config == GatewayConfig::default() { None } else { set("TL_GATEWAY_TOKEN")? };
+    Ok(GatewayConfig { token, ..config })
 }
 
 pub(crate) async fn run(
@@ -64,7 +87,7 @@ pub(crate) async fn run(
         host: listen.host,
         port: listen.port,
         until_stdin_closes: listen.until_stdin_closes,
-        gateways: Default::default(),
+        gateways: listen.gateways,
         json,
     };
     run_local_app(launch, |request| host.attach_app(&project, request)).await

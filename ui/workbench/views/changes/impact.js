@@ -4,7 +4,7 @@
 //   - B is Local changes: the plan says what would run, and why.
 //   - Any other pair: op_hash changes (`tl diff`) say what differs.
 import { tableName } from '../../lib/format.js'
-import { reasonText } from '../../modes.js'
+import { nodeIds, reasonText } from '../../modes.js'
 
 const PLANNED = { recompute: 'recomputes', partial: 'new rows only', new: 'first run', reuse: 'reused' }
 
@@ -39,6 +39,12 @@ export function operations({ before, after, list, run, ran, plan }) {
   }
   const hashes = new Map((list.data?.operations || []).map(o => [o.node, o]))
   const planned = plan && new Map(plan.nodes.map(n => [n.id, n]))
+  // Run records name operations by the tables of their own version.
+  const byNode = (records, { tables }) => {
+    const idOf = nodeIds(tables)
+    return records && new Map([...records.ops].map(([label, record]) => [idOf(label), record]))
+  }
+  const did = byNode(run, after), didBefore = byNode(ran, before)
   const out = []
   for (const key of new Set([...now.keys(), ...was.keys()])) {
     const node = now.get(key) || was.get(key), old = was.get(key)
@@ -58,9 +64,9 @@ export function operations({ before, after, list, run, ran, plan }) {
       op.reasons = (p?.plan?.reasons || []).map(reasonText)
       op.code ||= (p?.plan?.reasons || []).some(r => r === 'OpCodeChanged' || r === 'ArgsOrSqlChanged')
     } else if (run) {
-      const r = run.ops.get(id)
+      const r = did.get(id)
       op.run = r || null
-      op.ran = ran?.ops.get(old?.id) || null
+      op.ran = didBefore?.get(old?.id) || null
       op.status = op.removed ? 'removed' : !r ? old ? 'reused' : 'added' : r.failed || r.errors ? 'failed'
         : r.rows_cached && !r.rows_out ? 'reused' : old ? 'recomputed' : 'computed'
       if (op.code) op.reasons.push('code changed')

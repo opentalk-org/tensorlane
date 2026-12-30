@@ -44,6 +44,13 @@ async fn a_map_stores_the_rows_of_its_range() {
     assert_eq!((metrics.active_units, metrics.completed_units, metrics.failed_units), (0, 1, 0));
     assert!(metrics.bytes_in > 0 && metrics.bytes_out > 0 && metrics.calls > 0);
     assert_eq!(fixture.worker.admission().available(), config().budget);
+
+    let usage = receipt.details.usage.as_ref().unwrap();
+    assert!(usage.worker_us.is_some_and(|took| took > 0) && usage.wait_us.is_some());
+    assert!(usage.transfer_us.is_some_and(|took| took > 0) && usage.blob_us == Some(0));
+    assert_eq!((usage.bytes_in, usage.bytes_out), (Some(metrics.bytes_in), Some(metrics.bytes_out)));
+    assert_eq!(usage.rows_cached, Some(0));
+    assert_eq!((usage.peak_ram_bytes, usage.peak_vram_bytes), (None, None), "it had no process");
 }
 
 #[tokio::test]

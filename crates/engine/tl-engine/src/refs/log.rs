@@ -1,10 +1,10 @@
 //! Branches and their histories, as a caller may see them.
 use futures_util::{StreamExt, TryStreamExt, stream};
 use tl_api::{BranchHead, BranchSummary, HistoryEntry, Permission};
-use tl_core::{Error, Map, Result, Set, digest};
+use tl_core::{Error, Map, Result, Set, digest, runtime};
 use tl_refs::RefKeys;
 use tl_run::{Caller, CommitId, RunId};
-use tl_tables::{CommitRef, HeadRef, Tables, table_version};
+use tl_tables::{HeadRef, Tables, decode_cbor, table_version};
 use tl_types::{Commit, TargetKey};
 
 use super::{MAX_HISTORY, PARALLEL};
@@ -12,7 +12,8 @@ use crate::TableDiff;
 use crate::access::{self, Access};
 use crate::engine::LocalEngine;
 use crate::plan::{REMOTE, Resolved};
-use crate::sql::{JobRecord, decode, names_column};
+use crate::run::{COMPLETED_ROWS, LEASES};
+use crate::sql::{JobRecord, JobRow, SystemRow, Work, decode, names_column};
 
 /// Commits of one answer, and those that a comparison of branches reads of each.
 const WALK: usize = 1000;
@@ -38,20 +39,31 @@ fn touches(access: &Access<'_>, commit: &Commit, parent: Option<&Commit>) -> boo
     names.any(|(name, _)| root(commit, name) != root(parent, name))
 }
 
+/// What the run behind a commit did. Edits and repacked versions carry on the ID of a run, but did none of its work.
+fn work(commit: &Commit, job: &JobRecord) -> Result<Work> {
+    if commit.compacted_from.is_some() || !commit.sys_tables.contains_key(JobRow::TABLE) {
+        return Ok(Work::default());
+    }
+    let count = |name: &str| job.options.get(name).map_or(Ok(0), |count| count.parse()).map_err(runtime);
+    Ok(Work { calls: count(LEASES)?, rows: count(COMPLETED_ROWS)? })
+}
+
 /// What a caller learns about a version. A run that it may not follow leaves no trace but the version.
 fn entry(
     access: &Access<'_>,
     branch: &str,
     (id, commit): (CommitId, Commit),
     job: Option<&JobRecord>,
-) -> HistoryEntry {
+    keeps: Map<String, String>,
+) -> Result<HistoryEntry> {
     let known = access.sees_all() || job.is_some_and(|job| access.follows(&job.name));
     let job = job.filter(|_| known);
+    let work = job.map(|job| work(&commit, job)).transpose()?.unwrap_or_default();
     let targets: Set<&TargetKey> = job.iter().flat_map(|job| &job.targets).collect();
     let targets = visible(access, &commit).filter(|(_, target)| targets.contains(target));
     let targets = targets.map(|(name, _)| name.clone()).collect();
     let git = if known { commit.git } else { Default::default() };
-    HistoryEntry {
+    Ok(HistoryEntry {
         retry_of: job.and_then(|job| job.parent_job.clone()),
         commit: id,
         parent: commit.parent,
@@ -62,10 +74,10 @@ fn entry(
         status: job.map_or_else(|| "succeeded".into(), |job| job.status.clone()),
         created_at: commit.created_ms / 1000,
         targets,
-        keeps: Map::new(),
-        completed_rows: 0,
-        leases: 0,
-    }
+        keeps,
+        completed_rows: work.rows,
+        leases: work.calls,
+    })
 }
 
 impl LocalEngine {
@@ -151,8 +163,18 @@ impl LocalEngine {
         limit: usize,
     ) -> Result<Vec<HistoryEntry>> {
         let access = access::enter(&self.config().store_id, caller, Permission::Read)?;
-        let Resolved { id, commit, .. } = self.resolve_for(&access, reference).await?;
+        let Resolved { id, commit, .. } = match self.resolve_for(&access, reference).await {
+            // A branch can have rules before its first version.
+            Err(Error::NotFound(_)) if self.unborn(reference).await? => return Ok(Vec::new()),
+            found => found?,
+        };
         self.entries(&access, reference, (id, commit), limit.min(WALK), false).await
+    }
+
+    async fn unborn(&self, branch: &str) -> Result<bool> {
+        let body = self.stores().refs().get(&RefKeys::head(branch)).await?.body;
+        let head = body.map(|body| decode_cbor::<HeadRef>(&body)).transpose()?;
+        Ok(head.is_some_and(|head| head.head.is_none()))
     }
 
     /// Versions from `tip` on. Without `every`, those that changed nothing the caller sees are left out.
@@ -188,14 +210,29 @@ impl LocalEngine {
                 }
             }
             if shown {
-                found.push((id, commit));
+                let keeps = self.keeps(access, &commit).await?;
+                found.push((id, commit, keeps));
             }
         }
-        let entry = |(id, commit): (CommitId, Commit)| {
+        let entry = |(id, commit, keeps): (CommitId, Commit, Map<String, String>)| {
             let job = jobs.get(&commit.git.run_id);
-            entry(access, branch, (id, commit), job)
+            entry(access, branch, (id, commit), job, keeps)
         };
-        Ok(found.into_iter().map(entry).collect())
+        found.into_iter().map(entry).collect()
+    }
+
+    /// Code whose results a KEEP took over from other code, with the hash of that. A limited caller only learns of the
+    /// tables that it sees.
+    async fn keeps(&self, access: &Access<'_>, commit: &Commit) -> Result<Map<String, String>> {
+        if commit.keep_map.is_empty() || access.sees_all() {
+            return Ok(commit.keep_map.clone());
+        }
+        let meta = self.meta(commit).await?;
+        let kept = |(_, target): (&String, &TargetKey)| {
+            let code = &meta.nodes.get(&target.node)?.op_hash;
+            Some((code.clone(), commit.keep_map.get(code)?.clone()))
+        };
+        Ok(visible(access, commit).filter_map(kept).collect())
     }
 
     /// Versions of the tables that differ between two references, by the names that the caller sees.
@@ -234,21 +271,21 @@ impl LocalEngine {
         Ok(changes)
     }
 
-    /// Changes whenever any branch, tag or pin does. Fits into the integers of every JSON reader.
+    /// Changes whenever any branch, tag or pin does, with its protection, and whenever the retention policy of the store
+    /// does. Fits into the integers of every JSON reader.
     pub(crate) async fn gc_stamp(&self, caller: &Caller) -> Result<u64> {
         access::enter(&self.config().store_id, caller, Permission::Storage)?.whole()?;
-        let mut state = digest("gc-stamp", [""]);
+        let policy = self.stores().refs().get(RefKeys::config()).await?.body.unwrap_or_default();
+        let mut state = digest("gc-stamp", [policy]);
         for prefix in [RefKeys::heads(), RefKeys::tags(), RefKeys::pins()] {
             let mut entries = self.listed(prefix);
             while let Some(entry) = entries.try_next().await? {
-                let commit = match prefix == RefKeys::heads() {
-                    true => decode::<HeadRef>(&entry)?.head,
-                    false if prefix == RefKeys::tags() => Some(decode::<CommitRef>(&entry)?.commit),
-                    false => None,
-                };
-                state = digest("gc-stamp", [&state, &entry.key, &commit.unwrap_or_default()]);
+                // The number tells a ref that was changed twice from one that nobody touched.
+                let generation = entry.state.generation.to_le_bytes();
+                let body = entry.state.body.unwrap_or_default();
+                state = digest("gc-stamp", [state.as_bytes(), entry.key.as_bytes(), &generation, &body]);
             }
         }
-        u64::from_str_radix(&state[..13], 16).map_err(tl_core::runtime)
+        u64::from_str_radix(&state[..13], 16).map_err(runtime)
     }
 }

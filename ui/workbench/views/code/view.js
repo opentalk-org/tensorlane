@@ -5,9 +5,9 @@
 // live in the hover card. The editor adds inlay hints, diagnostics and
 // Ctrl/⌘-click definitions. Python and Rust files mark the operations they define.
 import { editorButton } from '../../lib/platform.js'
-import { h, icon, mount, loading, empty } from '../../lib/h.js'
-import { state, on, set, select, go } from '../../lib/store.js'
-import { ask } from '../../host.js'
+import { h, mount, loading, empty } from '../../lib/h.js'
+import { state, on, set, go } from '../../lib/store.js'
+import { ask, codeOf } from '../../host.js'
 import { ROOT } from '../../program.js'
 import { model } from '../../graph/model.js'
 import { expand } from '../../graph/loops.js'
@@ -19,11 +19,12 @@ import { callsIn, bodyColors, expansion, twisty, chainKey } from './expand.js'
 import { describes } from '../../lib/screen.js'
 import { describeCode } from './screen.js'
 
-// What a file of a commit has never changes; the last few of each kind stay loaded.
-// Without a commit it is the checkout, which does. A failed load is tried again.
+// What a file of a commit or of frozen code has never changes; the last few of
+// each kind stay loaded. A failed load is tried again.
 function cached(cache, data, path, load) {
-  if (!data.commit) return load()
-  const key = `${data.project ?? ''}\0${data.commit}\0${path}`
+  const version = codeOf(data)
+  if (!version) return load()
+  const key = `${data.project ?? ''}\0${JSON.stringify(version)}\0${path}`
   if (!cache.has(key)) {
     const pending = load()
     cache.set(key, pending)

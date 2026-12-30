@@ -23,11 +23,14 @@ use crate::{
 
 mod local;
 mod remote;
+mod sources;
 
 pub(crate) use local::Local;
 pub(crate) use remote::fault;
+pub(crate) use sources::{Wanted, shown};
 
 /// What to plan or run.
+#[derive(Clone)]
 pub(crate) struct Order {
     pub target: Target,
     /// The commit whose source a server runs. Without one it runs what it has.
@@ -70,7 +73,7 @@ pub(crate) struct Peer {
 /// An answer for the table views of an editor.
 pub(crate) struct Inspected {
     pub snapshot: Snapshot,
-    /// Names with their Arrow types.
+    /// Names with their Arrow types, or `File` for what refers to a stored file.
     pub columns: Vec<(String, String)>,
     pub rows: Vec<Value>,
 }
@@ -87,7 +90,7 @@ pub(crate) trait Place: Send + Sync {
     async fn plan(&self, order: Order) -> Result<PlanSummary>;
     /// Run to the end, or with `detach` return as soon as the run has started.
     async fn run(&self, order: Order, detach: bool) -> Result<RunInfo>;
-    /// Run now and again as inputs change.
+    /// Run now and again as inputs change. Here this lasts until Ctrl-C, and a server goes on by itself.
     async fn follow(&self, order: Order, debounce: Duration) -> Result<RunInfo>;
     async fn retry(&self, again: Again) -> Result<RunInfo>;
     async fn cancel(&self, run: &str) -> Result<bool>;
@@ -95,6 +98,8 @@ pub(crate) trait Place: Send + Sync {
     async fn run_info(&self, run: Option<&str>) -> Result<RunInfo>;
     /// The same once it ends or `limit` is over, whatever became of it.
     async fn settled(&self, run: Option<&str>, limit: Duration) -> Result<RunInfo>;
+    /// Source that a run used.
+    async fn source(&self, run: &str, wanted: Wanted) -> Result<Value>;
     /// Failed operations of the branch whose names start with `prefix`.
     async fn failures(&self, prefix: &str, after: Option<(String, String)>) -> Result<FailurePage>;
     /// Every later state of a run up to its last one.
@@ -147,6 +152,8 @@ pub(crate) trait Place: Send + Sync {
     async fn resources(&self) -> Result<Resources>;
     /// Their names, where the request asks for them.
     async fn secrets(&self, request: Secrets) -> Result<Option<Vec<String>>>;
+    /// How many secrets there are and how many of those do not open, or `None` where nobody can tell from here.
+    async fn sealed(&self) -> Result<Option<(usize, usize)>>;
     async fn tokens(&self, request: Tokens) -> Result<Reply>;
 }
 

@@ -14,7 +14,9 @@ use tl_client::{Kind, Launch, Migrated, Nested, Project, Shared, Transfer, Trans
 use tl_core::{Error, Result, invalid, runtime};
 use tl_run::{CommitId, GcPolicy};
 
-use super::{Again, INSPECTED_BYTES, INSPECTED_ROWS, Inspected, Order, Peer, Place, Share, too_large};
+use super::{
+    Again, INSPECTED_BYTES, INSPECTED_ROWS, Inspected, Order, Peer, Place, Share, Wanted, sources, too_large,
+};
 use crate::{auth::Endpoint, settings::Branch};
 
 pub(crate) struct Remote {
@@ -149,6 +151,10 @@ impl Place for Remote {
 
     async fn run_info(&self, run: Option<&str>) -> Result<RunInfo> {
         Ok(self.find(run).await?.info)
+    }
+
+    async fn source(&self, run: &str, wanted: Wanted) -> Result<Value> {
+        sources::remote(&self.project, self.find(Some(run)).await?.info, wanted).await
     }
 
     async fn settled(&self, run: Option<&str>, limit: Duration) -> Result<RunInfo> {
@@ -326,6 +332,11 @@ impl Place for Remote {
             Secrets::Remove { name } => secrets.remove(&name).await.map_err(fault)?,
             Secrets::Get { .. } => return Err(invalid("no command prints a secret")),
         }
+        Ok(None)
+    }
+
+    /// A server opens its secrets only for the runs that use them.
+    async fn sealed(&self) -> Result<Option<(usize, usize)>> {
         Ok(None)
     }
 

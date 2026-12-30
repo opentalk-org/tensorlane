@@ -151,7 +151,18 @@ pub(crate) async fn serve(
     request: Request<Incoming>,
 ) -> std::result::Result<Response<Body>, Refusal> {
     match transfer(server, project, raw, &request).await {
-        Ok((objects, key, admitted)) => exchange(&*objects, &key, admitted, request).await,
+        Ok((objects, key, admitted)) => {
+            let _life = match server.enter(project) {
+                Ok(life) => life,
+                Err(error) => {
+                    drain(request.into_body()).await;
+                    return Err(error.into());
+                }
+            };
+            let counts = server.counts.get(project).filter(|_| request.method() == Method::PUT);
+            let _upload = counts.map(|counts| counts.upload());
+            exchange(&*objects, &key, admitted, request).await
+        }
         Err(refusal) => {
             drain(request.into_body()).await;
             Err(refusal)
@@ -169,7 +180,7 @@ async fn transfer(
     request: &Request<Incoming>,
 ) -> std::result::Result<(Arc<dyn ObjectProxy>, String, Admitted), Refusal> {
     let credential = server.identify(request.headers(), Way::of(request)).await?.ok_or(Refusal::Unknown)?;
-    let project = server.projects.get(project).filter(|slot| credential.covers(slot.store()));
+    let project = server.projects.get(project).filter(|slot| credential.covers(slot.store().as_ref()));
     let project = project.ok_or(Refusal::Unknown)?;
     server.admit(&credential)?;
     let reach = Reach::of(&credential)?;

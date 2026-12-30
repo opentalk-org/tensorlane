@@ -4,7 +4,7 @@ use std::time::Duration;
 use futures::TryStreamExt;
 use tl_api::{Operation, Permission, Plan, Run, RunInfo, RunState, Source};
 use tl_core::{Error, Result, runtime};
-use tl_run::{Caller, CommitId, RunId};
+use tl_run::{Caller, RunId};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout};
 
@@ -124,14 +124,14 @@ impl Task {
         mut stop: watch::Receiver<bool>,
     ) -> RunState {
         let (mut pause, mut busy) = (Duration::ZERO, Instant::now());
-        let (mut failed, mut last) = (None::<String>, None::<CommitId>);
+        let (mut failed, mut last) = (None::<String>, None::<RunState>);
         loop {
             if stopped(&mut stop, pause).await {
                 return RunState::Cancelled;
             }
             pause = (pause * 2).clamp(PAUSES.0, PAUSES.1);
             if goal.idle.is_some_and(|idle| busy.elapsed() >= idle) {
-                return last.map_or(RunState::Cancelled, RunState::Succeeded);
+                return last.unwrap_or(RunState::Cancelled);
             }
             let Some(planned) = unless_stopped(&mut stop, self.prepare(goal)).await else {
                 return RunState::Cancelled;
@@ -167,13 +167,11 @@ impl Task {
             match ended {
                 Ok(None) => return RunState::Cancelled,
                 Ok(Some(run)) => {
-                    let done = match &run.progress.state {
-                        RunState::Succeeded(commit) | RunState::Partial(commit) => Some(commit.clone()),
-                        _ => None,
-                    };
+                    if matches!(run.progress.state, RunState::Succeeded(_) | RunState::Partial(_)) {
+                        last = Some(run.progress.state.clone());
+                    }
                     let whole = matches!(run.progress.state, RunState::Succeeded(_));
                     failed = (!whole).then_some(hash);
-                    last = done.or(last);
                     let why = format!("run {} did not succeed", run.progress.run);
                     note(state, |info| {
                         info.progress.completed_rows += run.progress.completed_rows;

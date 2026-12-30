@@ -35,8 +35,13 @@ impl Blobs {
             self.state.lock().await.recent = Some((hash, data.clone()));
             return Ok(part(&data));
         }
+        self.config.metrics.blob(self.read_part(place, range)).await
+    }
+
+    /// A range of a large blob.
+    async fn read_part(&self, place: Place, range: Range<u64>) -> Result<Bytes> {
         match place {
-            Place::Body(data) => Ok(part(&data)),
+            Place::Body(data) => Ok(data.slice(range.start as usize..range.end as usize)),
             Place::File { file, offset, .. } => {
                 blocking(move || read_at(&file, offset + range.start, range.end - range.start)).await
             }
@@ -53,6 +58,10 @@ impl Blobs {
     }
 
     pub(super) async fn load(&self, place: &Place) -> Result<Bytes> {
+        self.config.metrics.blob(self.load_whole(place)).await
+    }
+
+    async fn load_whole(&self, place: &Place) -> Result<Bytes> {
         match place {
             Place::Body(data) => Ok(data.clone()),
             Place::File { file, offset, len } => {
@@ -86,7 +95,7 @@ impl Blobs {
                 return append(out, data).await.map(drop);
             }
         };
-        while let Some(piece) = pieces.next().await {
+        while let Some(piece) = self.config.metrics.blob(pieces.next()).await {
             out = append(out, piece?).await?;
         }
         Ok(())

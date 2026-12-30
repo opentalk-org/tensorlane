@@ -101,7 +101,7 @@ function Apps({ snapshot }) {
       const { secret: tokenVal } = await db().tokens.create(appName, { allow, origins: app.allowed_origins, limits: APP_LIMITS })
       dialog(`Token: ${appName}`,
         domH('p.muted', domH('code', 'TL_TOKEN')),
-        domH('pre.raw.apps-token', tokenVal),
+        domH('pre.raw.apps-token', { 'data-secret': '' }, tokenVal),
         domH('div.apps-actions',
           domH('button.btn.primary', {
             onClick: async () => { await navigator.clipboard?.writeText(tokenVal); toast('App token copied') },

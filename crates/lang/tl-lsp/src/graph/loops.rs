@@ -6,7 +6,9 @@ use super::{node::Nodes, render_schema};
 use crate::{Text, Value, json};
 use std::rc::Rc;
 use tl_core::{Map, Result};
-use tl_graph::{DesiredGraph, InputRef, InputSpec, NodeId, OpKind, OpNode, PersistMode};
+use tl_graph::{
+    Compilation, DesiredGraph, InputRef, InputSpec, LoopBindings, NodeId, OpKind, OpNode, PersistMode, PortId,
+};
 use tl_syntax::{self as syntax, Binding, Expr, Item};
 
 /// A loop's `let` statement in the text of its declaring file.
@@ -24,9 +26,33 @@ struct Context {
     exports: Map<String, Vec<String>>,
 }
 
+impl Context {
+    /// The compiler numbers output ports by the body's `let` names in order
+    /// (scope.rs). Without that source, a binding is named by its port.
+    fn names(&self, bindings: &LoopBindings) -> Vec<(&String, &Binding)> {
+        let names = self.source.as_ref().map(|s| declared(&s.binding)).unwrap_or_default();
+        if names.len() == bindings.exports.len() { names } else { vec![] }
+    }
+}
+
+/// The `let` names in the body of a loop by the port of their results. Only the source has them, and a source that has
+/// others by now gives none.
+pub fn loop_names(
+    c: &Compilation,
+    text: &dyn Fn(&str) -> Result<String>,
+    id: &NodeId,
+) -> Result<Map<PortId, String>> {
+    let Some(OpKind::Loop { bindings, .. }) = c.graph.nodes.get(id).map(|node| &node.kind) else {
+        return Ok(Map::new());
+    };
+    let context = module(c, text, id)?;
+    let names = context.names(bindings);
+    Ok(names.into_iter().enumerate().map(|(port, (name, _))| (port.to_string(), name.clone())).collect())
+}
+
 pub(super) fn body(nodes: &Nodes<'_>, scopes: &[&DesiredGraph], n: &OpNode) -> Result<Value> {
     let OpKind::Loop { body, bindings, .. } = &n.kind else { unreachable!("caller matched a loop") };
-    let context = module(nodes, &n.id)?;
+    let context = module(nodes.c, &|file| nodes.vfs.text(file), &n.id)?;
     // Placeholder `Input(Feedback(i))` reads the previous snapshot of the
     // binding at port `feedback[i]`, and its seed on the first iteration.
     let mut previous = Map::new();
@@ -43,10 +69,7 @@ pub(super) fn body(nodes: &Nodes<'_>, scopes: &[&DesiredGraph], n: &OpNode) -> R
         let of = previous.get(&r.node)?;
         Some(json!({"node":of.node,"port":of.port,"column":r.column,"previous":true}))
     };
-    // The compiler numbers output ports by the body's `let` names in order
-    // (scope.rs). Without that source, a binding is named by its port.
-    let names = context.source.as_ref().map(|s| declared(&s.binding)).unwrap_or_default();
-    let names = if names.len() == bindings.exports.len() { names } else { vec![] };
+    let names = context.names(bindings);
     let mut tables = Vec::new();
     let mut owners = Map::<&NodeId, Vec<String>>::new();
     let mut locations = Map::new();
@@ -106,8 +129,7 @@ pub(super) fn body(nodes: &Nodes<'_>, scopes: &[&DesiredGraph], n: &OpNode) -> R
 
 /// A module-level loop: found through a table it produces, or through the
 /// statement of the fn body that expanded into it.
-fn module(nodes: &Nodes<'_>, id: &NodeId) -> Result<Context> {
-    let c = nodes.c;
+fn module(c: &Compilation, text: &dyn Fn(&str) -> Result<String>, id: &NodeId) -> Result<Context> {
     let mut exports = Map::<String, Vec<String>>::new();
     let mut offsets = Map::<&str, Vec<usize>>::new();
     let mut prefix = None;
@@ -129,7 +151,7 @@ fn module(nodes: &Nodes<'_>, id: &NodeId) -> Result<Context> {
     }
     let mut source = None;
     for (file, at) in offsets {
-        let text: Rc<str> = nodes.vfs.text(file)?.into();
+        let text: Rc<str> = text(file)?.into();
         let items = syntax::parse(&text)?;
         if let Some(binding) = at.iter().find_map(|offset| find(&items, *offset)) {
             source = Some(Source { file: file.into(), binding: binding.clone(), text });

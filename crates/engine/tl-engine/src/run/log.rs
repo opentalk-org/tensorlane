@@ -4,14 +4,14 @@ use tl_graph::{NodeId, OpNode, PersistMode};
 use tl_tables::WriteRequest;
 use tl_types::Gaps;
 
-use super::units::UnitRun;
+use super::units::{UnitRun, seconds};
 use crate::engine::now_ms;
-use crate::sql::{CallRow, ErrorRow, JobRow, LogRow, RowIds, SystemRow, Time, call_id};
+use crate::sql::{CallRow, ErrorRow, JobRow, LogRow, RowIds, SystemRow, Time, Work, call_id};
 
 /// Failed rows of a run that are listed by themselves. A failing call usually fails the same way everywhere.
 const MAX_ERRORS: usize = 10_000;
 /// Units and printed lines of a run that are listed. All of them are in memory until the run ends.
-const MAX_CALLS: usize = 100_000;
+pub(crate) const MAX_CALLS: usize = 100_000;
 const MAX_LINES: usize = 100_000;
 /// A message below the first size is only limited by the number of rows. All longer ones share the second.
 const SHORT_TEXT: usize = 1 << 10;
@@ -46,12 +46,14 @@ pub(crate) struct Log {
     lines: Capped<LogRow>,
     /// Bytes of long messages in `errors`.
     long: usize,
+    /// All units, whether they are listed or not.
+    work: Work,
 }
 
 impl Default for Log {
     fn default() -> Self {
         let (calls, errors) = (Capped::new(MAX_CALLS), Capped::new(MAX_ERRORS));
-        Self { calls, errors, lines: Capped::new(MAX_LINES), long: 0 }
+        Self { calls, errors, lines: Capped::new(MAX_LINES), long: 0, work: Work::default() }
     }
 }
 
@@ -92,7 +94,11 @@ impl Log {
                 Ok(receipt) => ("partial", Some(receipt.rows)),
                 Err(_) => ("failed", None),
             };
-            // Executors do not measure the rest.
+            // Of a failed unit, only its times are known.
+            let usage = run.outcome.as_ref().ok().and_then(|receipt| receipt.details.usage.clone());
+            let usage = usage.unwrap_or_default();
+            self.work.calls += 1;
+            self.work.rows += rows_out.unwrap_or_default();
             self.calls.push(|| CallRow {
                 id: call_id(job, &op.id.0, run.partition),
                 job: job.into(),
@@ -106,7 +112,13 @@ impl Log {
                 rows_out,
                 worker_s: run.worker_s,
                 wait_s: run.wait_s,
-                ..CallRow::default()
+                rows_cached: usage.rows_cached,
+                blob_s: usage.blob_us.map(seconds),
+                transfer_s: usage.transfer_us.map(seconds),
+                bytes_in: usage.bytes_in,
+                bytes_out: usage.bytes_out,
+                peak_ram_bytes: usage.peak_ram_bytes,
+                peak_vram_bytes: usage.peak_vram_bytes,
             });
             for line in &run.logs {
                 self.lines.push(|| LogRow {
@@ -120,6 +132,11 @@ impl Log {
                 });
             }
         }
+    }
+
+    /// What all units did, also those that `calls` has no room for.
+    pub fn work(&self) -> Work {
+        self.work
     }
 
     fn error(&mut self, row: ErrorRow) {

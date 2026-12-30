@@ -164,3 +164,47 @@ async fn one_project_takes_no_room_and_no_address_from_another() {
     assert_eq!(say(&theirs, "t128", "evil.example").await, 429);
     assert_eq!(say(&ours, "another", "ours.example").await, 200);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_tab_goes_where_its_own_token_or_that_of_the_sender_may_not() {
+    let host = Host::new().await;
+    let ours = host.token(may(&[tl_api::Permission::Read, tl_api::Permission::Screen])).await;
+    let report = |client: &str, tab: &str| {
+        let tab = json!({"id": tab, "project": "demo"});
+        json!({"client": client, "browser": "", "tabs": [tab]})
+    };
+    send(&host, &ours, "report", &report("ours", "mine")).await;
+    send(&host, OPERATOR, "report", &report("all", "every")).await;
+    let ask = async |token: &str, tab: &str, ask: Value| {
+        let ask = json!({"tabs": [tab], "ask": ask, "wait_ms": 1});
+        send(&host, token, "ask", &ask).await["answers"][tab]["error"].as_str().unwrap().to_owned()
+    };
+    let show = |project: &str| json!({"kind": "show", "project": project});
+    let list = json!({"kind": "show", "page": "projects"});
+    // The sender has both projects, but the browser does not.
+    assert!(ask(OPERATOR, "mine", show("other")).await.contains("may not go there"));
+    // The list shows more projects than the sender has.
+    assert!(ask(&ours, "every", list.clone()).await.contains("may not go there"));
+    // A project counts also where the page would ignore it.
+    let hidden = json!({"kind": "show", "page": "projects", "project": "other"});
+    for tab in ["mine", "every"] {
+        assert!(ask(&ours, tab, hidden.clone()).await.contains("opens no project other"));
+    }
+    // Tabs know two commands, and nothing gets past the check as another one.
+    for ask_of in [json!({"project": "other"}), json!({"kind": "go", "project": "demo"}), json!({"kind": 7})]
+    {
+        assert!(ask(OPERATOR, "mine", ask_of.clone()).await.contains("only knows"), "{ask_of}");
+    }
+    let state = json!({"kind": "state", "project": "other"});
+    assert!(ask(&ours, "mine", state).await.contains("opens no project other"));
+    let queued = async |token: &str, client: &str| {
+        let poll = json!({"client": client, "received": 0, "wait_ms": 0});
+        send(&host, token, "poll", &poll).await["commands"].as_array().unwrap().len()
+    };
+    for (token, tab, to) in
+        [(OPERATOR, "mine", show("demo")), (OPERATOR, "every", show("other")), (&ours, "mine", list)]
+    {
+        assert!(ask(token, tab, to).await.contains("did not answer"), "{tab}");
+    }
+    assert_eq!((queued(&ours, "ours").await, queued(OPERATOR, "all").await), (2, 1));
+}

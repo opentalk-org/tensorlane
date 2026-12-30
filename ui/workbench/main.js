@@ -3,6 +3,7 @@
 import { h, icon, mount, failure } from './lib/h.js'
 import { state } from './lib/store.js'
 import { LOCAL } from './host.js'
+import { PermissionDenied } from './sdk/index.js'
 import { allowApps } from './views/apps/run.js'
 import { overview } from './shell/overview.js'
 
@@ -39,23 +40,22 @@ async function start() {
 
 /** Build the frame once credentials are known; a failed first load returns to login. */
 async function begin(mode, token, project) {
-  const base = project ? '/v1/' + encodeURIComponent(project) + '/ui/' : '/api/'
   const branch = query.get('branch') || mode.branch
   const commit = query.get('local') === '1' ? LOCAL : query.get('commit')
   const view = query.get('view')
   if (view) {
     try {
       const { showView } = await import('./views/custom/page.js')
-      return await showView({ base, token, address: project ?? mode.project, branch, commit, view })
+      return await showView({ token, address: project ?? mode.project, branch, commit, view })
     } catch (error) {
-      if (!mode.hosted || !/denied|403/i.test(error.message))
+      if (!mode.hosted || !(error instanceof PermissionDenied))
         return mount(document.body, failure(error, () => location.reload()))
     }
   } else {
     const { begin } = await import('./begin.js')
-    await begin({ base, token, project, address: project ?? mode.project, branch, commit, listed: Boolean(mode.projects), hash: hash.toString(),
+    await begin({ token, project, address: project ?? mode.project, branch, commit, listed: Boolean(mode.projects), hash: hash.toString(),
       table: query.get('table'), source: query.get('source'), line: query.has('line') ? Number(query.get('line')) : null })
-    if (!mode.hosted || state.conn.status !== 'error' || !/denied|403/i.test(state.conn.error?.message)) return
+    if (!mode.hosted || state.conn.status !== 'error' || !(state.conn.error instanceof PermissionDenied)) return
   }
   sessionStorage.removeItem('tensorlane.token')
   sessionStorage.setItem('tensorlane.denied', '1')

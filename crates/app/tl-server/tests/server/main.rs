@@ -9,8 +9,10 @@ mod host;
 mod join;
 mod least;
 mod neighbours;
+mod overview;
 mod project;
 mod proxy;
+mod removal;
 #[allow(dead_code, reason = "the tests of the engine use the rest")]
 #[path = "../../../../engine/tl-engine/tests/support/rig.rs"]
 mod rig;

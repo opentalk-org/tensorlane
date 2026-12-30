@@ -1,12 +1,17 @@
 //! Data that moves between stores, or is made for others to read.
+use std::sync::Arc;
+
 use serde_json::json;
+use tl_api::BranchChange;
 use tl_client::{Transfer, Transferred};
-use tl_core::{Result, digest, invalid};
+use tl_core::{Result, digest, invalid, runtime};
 
 use crate::{
+    LocalHost,
     args::{FetchArgs, ShareArgs},
     output::either,
     place::{Peer, Place, Share},
+    settings::{Location, selected},
 };
 
 /// Longest readable part of a remote's name, which goes into a ref together with a branch.
@@ -90,24 +95,91 @@ pub(crate) async fn pull(place: &dyn Place, from: &FetchArgs, slice: Option<&str
     moved(&from.source, &done, json)
 }
 
-/// `named` is `--branch`, which says what the branch is called over there.
+/// The parts of `alias:project/branch`.
+fn qualified(source: &str) -> Result<(&str, &str)> {
+    if source.starts_with("remote:") {
+        return Err(invalid(
+            "a fetched branch has no data of its own: name its store as alias:project/branch",
+        ));
+    }
+    match source.split_once('/') {
+        Some((store, branch)) if tl_run::remote_name(store) && !branch.is_empty() => {
+            tl_core::repo_path(branch)?;
+            Ok((store, branch))
+        }
+        _ => Err(invalid("expected a branch, or alias:project/branch of a saved login")),
+    }
+}
+
+/// Where a push goes.
+struct Route<'a> {
+    branch: &'a str,
+    /// What the branch is called over there.
+    target: &'a str,
+    there: Peer,
+    /// Both are in one store.
+    within: bool,
+}
+
+impl<'a> Route<'a> {
+    /// `named` is `--branch`.
+    fn new(from: &Location, branch: &'a str, named: Option<&'a str>, to: &str) -> Result<Self> {
+        let (target, there) = (named.unwrap_or(branch), peer(to)?);
+        let from = match from {
+            Location::Remote { alias, project } => Some(peer(&format!("{alias}:{project}"))?),
+            Location::Local(_) => None,
+        };
+        let within = from.is_some_and(|from| from.url == there.url);
+        if within && target == branch {
+            return Err(invalid(format!("{to} has {branch} already: name another branch with --branch")));
+        }
+        if !within && target != branch {
+            return Err(invalid(format!(
+                "a branch keeps its name when it is pushed to another store: {branch} cannot become {target} there"
+            )));
+        }
+        Ok(Self { branch, target, there, within })
+    }
+
+    async fn send(self, place: &dyn Place, json: bool) -> Result<u8> {
+        let Self { branch, target, there, within } = self;
+        if !within {
+            let done = place.transfer(Transfer::Push, &there, branch, None).await?;
+            return moved(branch, &done, json);
+        }
+        // There is nothing to copy.
+        let commit = place.change_branch(target, BranchChange::FastForward(branch.to_owned())).await?;
+        let commit = commit.ok_or_else(|| runtime(format!("{target} has no version")))?;
+        let value = json!({ "branch": target, "commit": commit, "objects_copied": 0 });
+        either(json, &value, format_args!("{target}  {commit}"))
+    }
+}
+
+/// Push a branch of the selected store.
 pub(crate) async fn push(
     place: &dyn Place,
-    source: String,
+    location: &Location,
+    branch: &str,
     named: Option<&str>,
     to: &str,
     json: bool,
 ) -> Result<u8> {
-    if source.contains(':') {
-        return Err(invalid("push a branch of the selected store: pull a fetched one first"));
-    }
-    if named.is_some_and(|named| named != source) {
-        return Err(invalid(format!(
-            "a branch keeps its name when it is pushed: {source} cannot become another"
-        )));
-    }
-    let done = place.transfer(Transfer::Push, &peer(to)?, &source, None).await?;
-    moved(&source, &done, json)
+    Route::new(location, branch, named, to)?.send(place, json).await
+}
+
+/// Push `alias:project/branch`, which has nothing to do with the selected store.
+pub(crate) async fn push_from(
+    host: &Arc<dyn LocalHost>,
+    source: &str,
+    named: Option<String>,
+    to: &str,
+    json: bool,
+) -> Result<u8> {
+    let (store, branch) = qualified(source)?;
+    let selected = selected(Some(store.to_owned()), named.clone())?;
+    let route = Route::new(&selected.location, branch, named.as_deref(), to)?;
+    let place = crate::place::open(&selected, host).await?;
+    route.send(place.as_ref(), json).await
 }
 
 /// `at` is the selected branch.
@@ -198,4 +270,14 @@ fn different_stores_have_different_names() {
     }
     let different: std::collections::BTreeSet<_> = names.iter().collect();
     assert_eq!(different.len(), names.len(), "{names:?}");
+}
+
+#[test]
+fn the_source_of_a_push_may_name_its_store() {
+    assert_eq!(qualified("default:demo/exp/hosted").unwrap(), ("default:demo", "exp/hosted"));
+    for wrong in
+        ["remote:default-demo/main", "default:demo", "default:demo/", "default:/main", "a:b:c/x", "a:b/../x"]
+    {
+        assert!(qualified(wrong).is_err(), "{wrong}");
+    }
 }

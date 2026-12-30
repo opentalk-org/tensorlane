@@ -36,6 +36,11 @@ pub struct ObjectStream {
 }
 
 impl ProjectStore {
+    /// The object of a document in a store whose refs are objects.
+    pub fn document_key(name: &str) -> String {
+        RefKeys::control(name)
+    }
+
     pub async fn document(&self, name: &str) -> Result<Document> {
         let state = self.refs().get(&RefKeys::control(name)).await?;
         let version = state.token.map(|token| serde_json::to_string(&token)).transpose().map_err(runtime)?;

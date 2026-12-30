@@ -1,5 +1,7 @@
 //! Stages that hand their rows to the next one in memory. A table that nobody keeps and one stage reads never
 //! has to be written at all.
+use std::time::Duration;
+
 use futures_util::{StreamExt, TryStreamExt, stream};
 use tl_core::{Error, Result, digest, invalid};
 use tl_graph::{InputOrder, NodeId, OpKind, OpNode, PersistMode, is_actor_slot};
@@ -8,7 +10,7 @@ use tl_types::{MaskSpec, PackReceipt, RowFilter, StageWork, UnitKey, WorkKind, W
 use super::Run;
 use super::follow::align::side_by_side;
 use super::stage::{StageEnd, StageTask};
-use super::units::{Job, UnitRun, driver, sources, take};
+use super::units::{Job, UnitRun, driver, sources, take, tally, times};
 
 /// Stages from the first to the last, each of which reads what the one before it returns.
 pub(crate) struct Chain {
@@ -46,24 +48,27 @@ fn streams(op: &OpNode, parent: &NodeId) -> bool {
 }
 
 impl Run {
-    /// The stages that can run together, beginning with one that is ready.
-    pub(super) fn chain(&self, first: usize) -> Vec<usize> {
+    /// The stages that can run together, beginning with one that is ready. `here` means that no peer takes units.
+    pub(super) fn chain(&self, first: usize, here: bool) -> Vec<usize> {
         let mut stages = vec![first];
-        let services = self.engine.services();
-        if !services.executor.fuses() || services.cluster.is_some() || !self.fusible(first) {
+        if !self.engine.services().executor.fuses() || !self.fusible(first, here) {
             return stages;
         }
-        while let Some(next) = stages.last().and_then(|last| self.follower(*last)) {
+        while let Some(next) = stages.last().and_then(|last| self.follower(*last, here)) {
             stages.push(next);
         }
         stages
     }
 
     /// Whether a stage computes all of its rows anew and nothing has to be known about them before.
-    fn fusible(&self, index: usize) -> bool {
+    fn fusible(&self, index: usize, here: bool) -> bool {
         let (plan, op) = (&self.prepared.plan, self.operation(index));
         let stage = &plan.stages()[index];
+        let services = self.engine.services();
         plain(op)
+            // Units with secrets never leave this process.
+            && (here || !op.secret_names().is_empty())
+            && services.executor.accepts(op)
             && op.loop_stage().is_none()
             && !self.unfused.contains(&index)
             && !plan.hidden().contains(&op.id)
@@ -76,7 +81,7 @@ impl Run {
     }
 
     /// The only stage that reads the table of another one, if it can do so without the table.
-    fn follower(&self, index: usize) -> Option<usize> {
+    fn follower(&self, index: usize, here: bool) -> Option<usize> {
         let (plan, op) = (&self.prepared.plan, self.operation(index));
         if op.persist.durable() || op.outputs.len() != 1 {
             return None;
@@ -94,7 +99,7 @@ impl Run {
             return None;
         }
         let stage = plan.stages().iter().position(|stage| stage.node_id == next.id)?;
-        self.fusible(stage).then_some(stage)
+        self.fusible(stage, here).then_some(stage)
     }
 
     pub(super) fn fuse(&self, stages: Vec<usize>) -> Result<Chain> {
@@ -159,6 +164,13 @@ impl Chain {
         for (stage, run) in done.into_iter().flat_map(|unit| unit.into_iter().enumerate()) {
             stages[stage].push(run);
         }
+        // From here on nothing repeats these units.
+        for (job, runs) in self.jobs.iter().zip(&stages) {
+            for run in runs {
+                let took = Duration::from_secs_f64(run.worker_s.unwrap_or_default());
+                job.live.delivered(&job.assignment.operation.id, tally(&run.outcome, None), took);
+            }
+        }
         for place in 1..stages.len() {
             let (known, next) = stages.split_at_mut(place);
             let rows = known[place - 1].iter().map(|run| run.outcome.as_ref().map_or(0, |unit| unit.rows));
@@ -186,7 +198,13 @@ impl Chain {
         let units: Vec<_> =
             chain.iter().map(|request| (request.unit.clone(), request.logs.clone())).collect();
         let executor = first.engine.services().executor.clone();
-        let (receipts, worker_s, wait_s) = first.in_slot(executor.execute_fused(chain)).await?;
+        let (live, worker) = (&first.live, first.engine.peer_id());
+        let work = async {
+            // If any unit fails, all stages run again one by one, and count then.
+            let _tried: Vec<_> = units.iter().map(|(unit, _)| live.tried(&unit.node, worker)).collect();
+            executor.execute_fused(chain).await
+        };
+        let (receipts, ran, waited) = first.in_slot(work).await?;
         let receipts = receipts?;
         if receipts.len() != units.len() {
             return Err(invalid("a chain has to return a receipt for each of its units"));
@@ -194,19 +212,24 @@ impl Chain {
         if let Some((_, message)) = receipts.iter().find_map(|receipt| receipt.details.failures.first()) {
             return Err(Error::Call(message.clone()));
         }
+        live.stirred();
         let runs = self.jobs.iter().zip(units).zip(receipts).enumerate();
-        let runs = runs.map(|(place, ((job, (unit, logs)), receipt))| UnitRun {
-            partition: unit.partition,
-            attempt: unit.attempt,
-            worker: first.engine.peer_id().to_owned(),
-            rows: rows.clone().filter(|_| place == 0),
-            call_key: job.call_key(&unit),
-            outcome: Ok(receipt),
-            earlier: Vec::new(),
-            worker_s: Some(worker_s),
-            wait_s: Some(wait_s),
-            logs: take(&logs),
-            emitted: None,
+        let runs = runs.map(|(place, ((job, (unit, logs)), receipt))| {
+            let outcome = Ok(receipt);
+            let (worker_s, wait_s) = times(&outcome, (ran, waited));
+            UnitRun {
+                partition: unit.partition,
+                attempt: unit.attempt,
+                worker: worker.to_owned(),
+                rows: rows.clone().filter(|_| place == 0),
+                call_key: job.call_key(&unit),
+                outcome,
+                earlier: Vec::new(),
+                worker_s,
+                wait_s,
+                logs: take(&logs),
+                emitted: None,
+            }
         });
         Ok(runs.collect())
     }

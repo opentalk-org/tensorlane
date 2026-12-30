@@ -161,13 +161,16 @@ impl Server {
         way: Way,
     ) -> std::result::Result<(Slot, Credential), Refusal> {
         let credential = self.identify(headers, way).await?.ok_or(Refusal::Unknown)?;
-        let slot = self.projects.get(project).filter(|slot| credential.covers(slot.store()));
+        let slot = self.projects.get(project).filter(|slot| credential.covers(slot.store().as_ref()));
         let slot = slot.ok_or(Refusal::Unknown)?.clone();
         // A token for objects only is no caller of the API.
         if credential.objects.is_some() {
             return Err(Refusal::Unknown);
         }
         self.admit(&credential)?;
+        if matches!(slot, Slot::Open(_)) && self.removed(project) {
+            return Err(crate::lifecycle::gone(project).into());
+        }
         Ok((slot, credential))
     }
 }

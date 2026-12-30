@@ -65,6 +65,7 @@ fn receipts_and_commit_metadata_survive_the_store_format() {
             streams: Map::from([(String::new(), (2, "digest".into()))]),
         }),
         fatal: true,
+        usage: None,
     };
     let receipt = PackReceipt {
         run_id: "run".into(),

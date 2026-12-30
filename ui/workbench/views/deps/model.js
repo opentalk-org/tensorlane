@@ -4,13 +4,18 @@
 import { otherProject, sessionToken, site } from '../../host.js'
 import { listProjects, projectUrl } from '../../shell/projects.js'
 
+/** Whether an edge reads a pinned revision, not a local checkout. `git` and `pin` both say so. */
+export const pinned = edge => edge.kind !== 'dev'
+/** Whether the lock trails its upstream, as far as the server compared them. */
+export const trails = edge => pinned(edge) && edge.newer > 0 && ['behind', 'diverged'].includes(edge.lag)
+
 /** The project this page shows, or null in a single-project `tl ui`. */
 export const currentProject = () => new URLSearchParams(location.search).get('project')
 
 let cached = null
 /**
  * `{projects: [{name, deps, behind, used_by, error}], edges: [{from, to, alias,
- * git, rev, sha, kind: 'pin'|'dev', store, lag, newer, runs}]}`. One request per page
+ * git, rev, sha, kind: 'git'|'pin'|'dev', store, lag, newer, runs}]}`. One request per page
  * unless `fresh`; a failed answer is not kept.
  */
 export function depMap(fresh = false) {

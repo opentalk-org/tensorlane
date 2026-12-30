@@ -16,28 +16,29 @@ async function shownPage(id) {
 }
 
 /** Open the project's `view` as the whole page. */
-export async function showView({ base, token, address, branch, commit, view }) {
+export async function showView({ token, address, branch, commit, view }) {
   document.title = view.replace(/^views\//, '')
-  connect(base, token, address)
+  connect(token, address)
   mount(document.body, loading('Opening view…'))
   // Resolve an unpinned URL once. A checkout reads the branch head's data.
   const [latest] = await db(branch).log({ limit: 1 }), head = latest?.commit ?? null
-  await openDocument(document.body, { key: 'html', branch, commit: commit === LOCAL ? head : commit || head, local: commit === LOCAL, head, view })
+  const shown = commit === LOCAL ? head : commit || head
+  await openDocument(document.body, { key: 'html', branch, commit: shown, at: commit === LOCAL ? CHECKOUT : shown, head, view })
 }
 
 /**
  * Show a view, or the page `shown` by the command line under its `title`, in
- * `root`, reading `commit`. `key` names it for `tl ui state`, and `active`
+ * `root`, reading `commit` and the view's source `at` a version. `key` names it for `tl ui state`, and `active`
  * says whether it is still wanted once its source arrived. Returns its removal.
- * @param {{ key: string, branch: string, commit: string | null, local: boolean, head?: string | null, view?: string, shown?: string | null, title?: string, active?: () => boolean }} ask
+ * @param {{ key: string, branch: string, commit: string | null, at?: any, head?: string | null, view?: string, shown?: string | null, title?: string, active?: () => boolean }} ask
  */
 export async function openDocument(root, ask) {
-  const { key, branch, commit, local, head = state.data?.head, view = '', shown = null, title = '', active = () => true } = ask
+  const { key, branch, commit, at, head = state.data?.head, view = '', shown = null, title = '', active = () => true } = ask
   const name = shown ? title || 'Page' : view.replace(/^views\//, '')
   // The newest version is read live. An older one, or no version yet, stays as it is.
   const older = Boolean(commit) && commit !== head
   const [html, client] = await Promise.all([
-    shown ? shownPage(shown) : db(branch).code.read(view, { at: local ? CHECKOUT : commit ?? undefined }), viewClient({ project: projectName(), branch, commit: older ? commit : null })])
+    shown ? shownPage(shown) : db(branch).code.read(view, { at: at ?? undefined }), viewClient({ project: projectName(), branch, commit: older ? commit : null })])
   if (!active()) return () => {}
   const frame = h('iframe.view-document', {
     sandbox: 'allow-scripts', title: name, src: '/workbench/views/custom/frame.html',

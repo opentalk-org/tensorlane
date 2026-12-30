@@ -2,9 +2,11 @@
 use futures_util::{StreamExt, TryStreamExt, stream};
 use tl_core::{Error, Map, Result, Set, digest};
 use tl_graph::{NodeId, Schema};
-use tl_plan::{DerivedKeys, Pinned, ProbeResult, ProbeSpec};
+use tl_plan::{DerivedKeys, InputSnapshots, Pinned, ProbeResult, ProbeSpec};
+use tl_run::StoreId;
 use tl_types::{
-    CompletionProof, Coverage, NodeState, OriginId, Read, RowSource, TableHandle, TableRoot, WorkIndex,
+    Commit, CompletionProof, Coverage, NodeState, OriginId, Read, RowSource, TableHandle, TableRoot,
+    WorkIndex,
 };
 
 use super::head::{Head, Resolved, key, port};
@@ -26,15 +28,26 @@ const REQUESTS: usize = 16;
 #[derive(Default)]
 pub(crate) struct Given {
     pub sources: Map<NodeId, TableRoot>,
+    /// Those of them that the branch does not have yet, so that nothing else can tell the plan about them.
+    pub snapshots: InputSnapshots,
     /// Whose rows these tables have, as far as the branch can name them.
     pub rows: Map<NodeId, RowSource>,
     pub pinned: Map<NodeId, (TableRoot, Schema, Vec<OriginId>)>,
+    /// Stores that computed these tables, other than this one.
+    pub upstream: Map<NodeId, StoreId>,
 }
 
 /// The rows of a table that nobody computed. Its row index alone tells which ones it has.
 async fn row_source(tables: &TableStore, node: &NodeId, root: &TableRoot) -> Result<RowSource> {
     let index = if root.rows == 0 { None } else { Some(tables.project(root, &[]).await?) };
     Ok(RowSource { node: node.clone(), rows: root.rows, index })
+}
+
+/// The store that a fetched version belongs to, by the hash of its address. The address itself may be a path of this
+/// host.
+fn upstream(commit: &Commit) -> Option<StoreId> {
+    let origin = commit.origin_table.first().filter(|origin| **origin != 0)?;
+    Some(StoreId(format!("{origin:016x}")))
 }
 
 /// Proof of a table that nobody computed.
@@ -98,7 +111,8 @@ impl LocalEngine {
     ) -> Result<()> {
         let tables = self.tables_of(&head.commit);
         for (id, schema) in &spec.editable {
-            let root = match head.commit.tables.get(&key(id, "")) {
+            let known = head.commit.tables.get(&key(id, ""));
+            let root = match known {
                 Some(root) => root.clone(),
                 // The first use of a source finds it empty. Such a table is all in its root, so a plan writes
                 // nothing to the store.
@@ -107,7 +121,10 @@ impl LocalEngine {
             let handle = source_handle(&root, schema.len())?;
             given.rows.insert(id.clone(), row_source(&tables, id, &root).await?);
             probe.certificates.insert(id.clone(), stated(Map::from([(String::new(), handle.clone())])));
-            probe.sources.insert(id.clone(), handle);
+            match known {
+                Some(_) => drop(probe.sources.insert(id.clone(), handle)),
+                None => drop(given.snapshots.insert(id.clone(), handle)),
+            }
             given.sources.insert(id.clone(), root);
         }
         Ok(())
@@ -185,6 +202,9 @@ impl LocalEngine {
                 return Err(Error::PlanStale);
             }
             let Resolved { id: commit_id, commit, .. } = self.resolve(reference).await?;
+            if let Some(store) = upstream(&commit) {
+                given.upstream.insert(id.clone(), store);
+            }
             let tables = self.tables_of(&commit);
             let commit_nodes = self.meta(&commit).await?.nodes;
             let (mut handles, mut schemas) = (Map::new(), Map::new());

@@ -99,6 +99,26 @@ pub enum Journal {
     Stored(Extent),
 }
 
+/// What a unit took. `None` stands for what nobody measured, which is not the same as nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UnitUsage {
+    /// Microseconds that the unit ran, and that it waited for its resources before.
+    pub worker_us: Option<u64>,
+    pub wait_us: Option<u64>,
+    /// Microseconds of reading and writing blobs, and of moving rows. Those of concurrent requests add up.
+    pub blob_us: Option<u64>,
+    pub transfer_us: Option<u64>,
+    /// Decoded rows that it read, and encoded chunks that it wrote.
+    pub bytes_in: Option<u64>,
+    pub bytes_out: Option<u64>,
+    /// Rows that it took from earlier results instead of computing them.
+    pub rows_cached: Option<u64>,
+    /// The most that one of its worker processes held, with all descendants.
+    pub peak_ram_bytes: Option<u64>,
+    pub peak_vram_bytes: Option<u64>,
+}
+
 /// What a unit left besides its rows.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -119,6 +139,8 @@ pub struct UnitDetails {
     /// Beside `emitted`: more than the call failed, as `Gaps::fatal` says.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fatal: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<UnitUsage>,
 }
 
 impl UnitDetails {
@@ -196,6 +218,9 @@ pub struct Completion {
     /// Since when nobody may use it, because its data goes soon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expired_ms: Option<u64>,
+    /// The operation that computed it. Entries from before this was recorded do not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_hash: Option<Hash>,
 }
 
 impl Completion {
@@ -361,4 +386,12 @@ pub struct GcReport {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub released_git_runs: Vec<RunId>,
     pub reaped_tombstones: u64,
+    /// Failed runs whose time is over.
+    #[serde(default)]
+    pub expired_failures: u64,
+    /// Versions that the prices of the policy select, and the bytes that only they hold.
+    #[serde(default)]
+    pub evicted_commits: u64,
+    #[serde(default)]
+    pub evicted_bytes: u64,
 }

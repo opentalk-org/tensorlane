@@ -5,11 +5,9 @@ use std::time::Duration;
 use tl_core::{Error, Result, runtime};
 use tl_exec::{CheckedOutput, Output};
 use tl_graph::{ComputeShape, OpKind};
-use tokio::net::UnixStream;
 
 use super::SubprocessOp;
 use super::blob::Reach;
-use super::child::Child;
 use super::clock::{Broken, Clock};
 use super::frame::Frame;
 use super::journal::Journal;
@@ -18,28 +16,11 @@ use super::printer::{UnitLogs, explained};
 use super::project::Projected;
 use super::replay::Replay;
 use super::seal::{self, Cipher};
-use super::turn::{self, End, Turn, all_out_of_memory, is_out_of_memory};
+use super::turn::{End, Failure, Start, Turn, all_out_of_memory, begin, is_out_of_memory};
+use super::vram::{Sampler, Watch};
 use crate::exec::Blobs;
 use crate::lease::{Lease, Reserved};
-
-/// A call that gave no complete result.
-pub(crate) struct Failure {
-    pub error: Error,
-    /// Rows that the worker named as failed. All others were delivered.
-    pub gaps: Vec<(u32, String)>,
-    /// The call can start over: it took and delivered nothing, or its replay repeats what it did.
-    pub repeatable: bool,
-    pub out_of_memory: bool,
-    /// Vectors ran side by side, so nobody knows which one failed. From now on they run one by one.
-    pub ambiguous: bool,
-}
-
-impl Failure {
-    /// An error of the host or of the protocol, which a retry would only repeat.
-    pub fn fatal(error: Error) -> Self {
-        Self { error, gaps: Vec::new(), repeatable: false, out_of_memory: false, ambiguous: false }
-    }
-}
+use crate::metrics::MetricCollector;
 
 /// What a unit gives its session.
 #[derive(Default)]
@@ -54,6 +35,10 @@ pub(crate) struct Supplies {
     pub blobs: Option<Arc<Blobs>>,
     /// Gets what the processes write.
     pub logs: UnitLogs,
+    /// Learns how much memory the processes take.
+    pub metrics: Option<MetricCollector>,
+    /// Present if they have a GPU.
+    pub gpu: Option<Sampler>,
 }
 
 pub(crate) struct Session<'a> {
@@ -62,6 +47,10 @@ pub(crate) struct Session<'a> {
     lease: Option<Arc<Reserved>>,
     blobs: Option<Arc<Blobs>>,
     logs: UnitLogs,
+    metrics: Option<MetricCollector>,
+    gpu: Option<Sampler>,
+    /// Asks for the GPU memory of the current process.
+    vram: Option<Watch>,
     journal: Option<Journal>,
     /// Encrypts the states of an actor that reads secrets.
     cipher: Option<Cipher>,
@@ -86,7 +75,9 @@ pub(crate) struct Call<'a> {
 
 impl<'a> Session<'a> {
     pub fn new(op: &'a SubprocessOp, supplies: Supplies) -> Result<Self> {
-        let Supplies { state: supplied, warm, lease, blobs, logs } = supplies;
+        let Supplies { state: supplied, warm, lease, blobs, logs, metrics, gpu } = supplies;
+        // What it took before belongs to another unit.
+        warm.iter().for_each(|warm| warm.child.reset_peak());
         if let Some(printer) = warm.as_ref().and_then(|warm| warm.child.printer.as_ref()) {
             printer.skip();
         }
@@ -104,6 +95,9 @@ impl<'a> Session<'a> {
             lease,
             blobs,
             logs,
+            metrics,
+            gpu,
+            vram: None,
             journal,
             cipher,
             supplied,
@@ -216,6 +210,10 @@ impl<'a> Session<'a> {
         let Some(Warm { child, .. }) = &mut self.warm else {
             return Err(Broken::Host(Error::PlanStale));
         };
+        if self.vram.is_none() {
+            let sampled = self.gpu.as_ref().zip(self.metrics.clone());
+            self.vram = sampled.map(|(gpu, metrics)| gpu.watch(child.pid(), metrics));
+        }
         let scratch = child.scratch().map_err(Broken::Host)?.to_owned();
         let dir = self.op.config.launch.dir.clone();
         let reach = self.blobs.as_ref().zip(child.mounts.as_mut());
@@ -323,10 +321,20 @@ impl<'a> Session<'a> {
 
     /// Kill the process and wait until it is gone. Returns the last lines of its stderr.
     pub async fn discard(&mut self) -> String {
+        self.measure().await;
         let Some(warm) = self.warm.take() else { return String::new() };
         let printer = warm.child.printer.clone();
         warm.child.stop().await;
         printer.map(|printer| printer.finish(&self.logs)).unwrap_or_default()
+    }
+
+    /// Note the memory of the process, which is about to end or to leave the unit. Returns what it has now.
+    async fn measure(&mut self) -> Option<u64> {
+        self.vram = None;
+        let measured = self.warm.as_ref()?.child.measure();
+        let (peak, now) = measured.await;
+        self.metrics.iter().for_each(|metrics| metrics.record_peak_ram(peak));
+        now
     }
 
     /// Keep what the process wrote so far.
@@ -341,8 +349,10 @@ impl<'a> Session<'a> {
     pub async fn close(&mut self) -> Result<Option<Vec<u8>>> {
         self.settle().await;
         let Some(journal) = self.journal.take() else {
-            if let Some(warm) = self.warm.take() {
-                self.op.keep(warm);
+            let bytes = self.measure().await;
+            // Dropping one that is gone reaps it.
+            if let Some((warm, bytes)) = self.warm.take().zip(bytes) {
+                self.op.keep(warm, bytes);
             }
             return Ok(None);
         };
@@ -359,35 +369,5 @@ impl<'a> Session<'a> {
             }
             _ => Ok(Some(journal)),
         }
-    }
-}
-
-/// How a new process starts its session.
-struct Start {
-    control: Vec<u8>,
-    /// State to resume an actor from, which may be empty.
-    state: Option<Vec<u8>>,
-}
-
-/// Open a session if there is none yet, and send the input of one call.
-async fn begin(
-    child: &mut Child,
-    start: Option<Start>,
-    input: &Frame,
-    clock: &Clock,
-) -> std::result::Result<UnixStream, Broken> {
-    let Child { socket: control, outgrown, .. } = child;
-    let send = async {
-        if let Some(start) = &start {
-            turn::open(control, &start.control, start.state.as_deref()).await?;
-        }
-        let mut socket = Child::turn(control).await?;
-        input.send(&mut socket).await?;
-        Ok(socket)
-    };
-    tokio::select! {
-        biased;
-        sent = clock.worker(send) => sent,
-        error = outgrown => Err(Broken::Worker(error)),
     }
 }

@@ -32,9 +32,60 @@ pub(crate) struct Reach {
     pub pages: HashMap<PackId, Map<u32, (u32, u64)>>,
 }
 
+/// Chunks and blobs of the local store that some tables have, each once.
+#[derive(Default)]
+pub struct Parts {
+    /// Tree pages that were read for them.
+    pub(crate) walked: Reach,
+    /// Sizes by object and offset.
+    sizes: HashMap<String, HashMap<u64, u64>>,
+}
+
+impl Parts {
+    pub fn bytes(&self) -> u64 {
+        self.sizes.values().flat_map(HashMap::values).fold(0, |sum, len| sum.saturating_add(*len))
+    }
+
+    /// Take in `other`, and return the bytes that were not here before.
+    pub fn absorb(&mut self, other: &Self) -> u64 {
+        let mut new = 0_u64;
+        for (key, sizes) in &other.sizes {
+            // Most keys are known, so this copies only those that are not.
+            if !self.sizes.contains_key(key) {
+                self.sizes.insert(key.clone(), HashMap::with_capacity(sizes.len()));
+            }
+            let Some(known) = self.sizes.get_mut(key) else { continue };
+            for (offset, len) in sizes {
+                new = new.saturating_add(if known.insert(*offset, *len).is_none() { *len } else { 0 });
+            }
+        }
+        new
+    }
+
+    /// Take in what the last walk found, and return what was not here before.
+    pub(crate) fn gather(&mut self) -> Self {
+        // Only collection needs their names.
+        self.walked.objects.clear();
+        // What lies in an object of its own begins at its start.
+        let blobs = std::mem::take(&mut self.walked.blobs).into_iter().map(|(key, blob)| (key, 0, blob.len));
+        let chunks = self.walked.chunks.take().into_iter().flatten();
+        let chunks = chunks.flat_map(|(pack, chunks)| {
+            chunks.into_iter().map(move |(offset, (len, _))| (pack.clone(), offset, len))
+        });
+        let mut new = Self::default();
+        for (key, offset, len) in chunks.chain(blobs) {
+            let known = self.sizes.entry(key.clone()).or_default();
+            if known.insert(offset, len).is_none() {
+                new.sizes.entry(key).or_default().insert(offset, len);
+            }
+        }
+        new
+    }
+}
+
 /// What the leaves of a tree hold.
 #[derive(Clone, Copy)]
-enum Tree {
+pub(crate) enum Tree {
     Table(Index),
     Cache,
 }
@@ -71,11 +122,12 @@ pub(crate) fn tables(commit: &mut Commit) -> impl Iterator<Item = &mut TableRoot
 }
 
 impl TableStore {
-    /// This store reading a commit of `home`.
+    /// This store reading a commit of `home`. A fetched commit names the store that has its data instead of 0.
     pub(crate) fn scoped(&self, home: OriginId, commit: &Commit) -> Self {
         let mut origins = commit.origin_table.clone();
         match origins.first_mut() {
-            Some(first) => *first = home,
+            Some(first) if *first == 0 => *first = home,
+            Some(_) => {}
             None => origins.push(home),
         }
         self.with_origins(&origins)
@@ -105,6 +157,21 @@ impl TableStore {
         let chunks = reach.chunks.iter().flatten().flat_map(|(_, chunks)| chunks.values());
         let blobs = reach.blobs.values().map(|blob| blob.len);
         Ok(chunks.map(|(len, _)| len).sum::<u64>() + blobs.sum::<u64>())
+    }
+
+    /// Add what these tables have in the local store, and return what `parts` did not have before. Tree pages that
+    /// `parts` has seen are not read again.
+    pub async fn add_parts(&self, roots: &[TableRoot], parts: &mut Parts) -> Result<Parts> {
+        parts.walked.chunks = Some(Map::new());
+        self.reach_tables(roots, &mut parts.walked).await?;
+        Ok(parts.gather())
+    }
+
+    /// The same for one extent of a commit.
+    pub fn add_extent(&self, extent: &Extent, parts: &mut Parts) -> Parts {
+        parts.walked.chunks = Some(Map::new());
+        parts.walked.add(self.place(extent));
+        parts.gather()
     }
 
     pub(crate) async fn reach_tables(&self, roots: &[TableRoot], reach: &mut Reach) -> Result<()> {
@@ -157,32 +224,14 @@ impl TableStore {
         reach: &mut Reach,
     ) -> Result<()> {
         while !queue.is_empty() {
-            let mut batch = queue.split_off(queue.len().saturating_sub(PAGES));
-            let mut wanted = Vec::with_capacity(batch.len());
-            for (tree, page) in batch.drain(..) {
-                if !self.is_home(page.origin_idx, reach) {
-                    continue;
-                }
-                let known = reach.pages.entry(page.mpk_id).or_default();
-                if known.insert(page.offset, (page.len, page.page_hash)).is_none() {
-                    reach.objects.insert(format!("manifests/{:032x}.mpk", page.mpk_id));
-                    wanted.push((tree, page));
-                }
-            }
-            let pages: Vec<_> = wanted.iter().map(|(_, page)| *page).collect();
-            for ((tree, _), page) in
-                wanted.into_iter().zip(self.storage.tree_pages(&pages, SlabTier::Bypass).await?)
-            {
-                match (page, tree) {
-                    (TreePage::Internal(children), _) => {
-                        queue.extend(children.into_iter().map(|child| (tree, child)))
-                    }
-                    (TreePage::Leaf(entries), Tree::Table(index)) => {
+            for (tree, entries) in self.next_leaves(&mut queue, reach).await? {
+                match tree {
+                    Tree::Table(index) => {
                         for (key, value) in entries {
                             self.reach_entry(index, &key, &value, reach)?;
                         }
                     }
-                    (TreePage::Leaf(entries), Tree::Cache) => {
+                    Tree::Cache => {
                         let kept = entries.into_iter().filter(|(key, _)| !gone.contains(key));
                         self.reach_units(kept.collect(), reach).await?;
                     }
@@ -192,10 +241,40 @@ impl TableStore {
         Ok(())
     }
 
+    /// Read some pages of the queue that `reach` does not have yet. Their children join the queue.
+    pub(crate) async fn next_leaves(
+        &self,
+        queue: &mut Vec<(Tree, PagePtr)>,
+        reach: &mut Reach,
+    ) -> Result<Vec<(Tree, Vec<(Bytes, Bytes)>)>> {
+        let mut wanted = Vec::new();
+        for (tree, page) in queue.split_off(queue.len().saturating_sub(PAGES)) {
+            if !self.is_home(page.origin_idx, reach) {
+                continue;
+            }
+            let known = reach.pages.entry(page.mpk_id).or_default();
+            if known.insert(page.offset, (page.len, page.page_hash)).is_none() {
+                reach.objects.insert(format!("manifests/{:032x}.mpk", page.mpk_id));
+                wanted.push((tree, page));
+            }
+        }
+        let pages: Vec<_> = wanted.iter().map(|(_, page)| *page).collect();
+        let mut leaves = Vec::new();
+        for ((tree, _), page) in
+            wanted.into_iter().zip(self.storage.tree_pages(&pages, SlabTier::Bypass).await?)
+        {
+            match page {
+                TreePage::Internal(children) => queue.extend(children.into_iter().map(|child| (tree, child))),
+                TreePage::Leaf(entries) => leaves.push((tree, entries)),
+            }
+        }
+        Ok(leaves)
+    }
+
     async fn reach_units(&self, entries: Vec<(Bytes, Bytes)>, reach: &mut Reach) -> Result<()> {
         for (key, value) in entries {
             if let Some(extents) = self.reuse_extents(&key, &value, SlabTier::Bypass).await? {
-                extents.into_iter().for_each(|extent| reach.add(extent));
+                extents.into_iter().for_each(|(extent, _)| reach.add(extent));
                 continue;
             }
             self.reach_unit(decode_cbor(&value)?, reach).await?;
@@ -254,4 +333,17 @@ impl TableStore {
 
 pub(crate) fn missing_commit(id: &str) -> tl_core::Error {
     runtime(format!("commit {id} is missing"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_that_cannot_be_true_do_not_overflow() {
+        let sizes = HashMap::from([("packs/a".to_owned(), HashMap::from([(0, u64::MAX), (64, 1)]))]);
+        let broken = Parts { sizes, ..Parts::default() };
+        assert_eq!(broken.bytes(), u64::MAX);
+        assert_eq!(Parts::default().absorb(&broken), u64::MAX);
+    }
 }

@@ -21,6 +21,7 @@ mod roles;
 mod semantic;
 mod signature;
 
+pub use graph::loop_names;
 use pages::is_source;
 pub use pages::{TEXT_LIMIT, is_compiled, plain, subject};
 

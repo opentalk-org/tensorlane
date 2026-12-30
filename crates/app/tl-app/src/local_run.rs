@@ -1,9 +1,10 @@
 //! The launcher of `tl app run`: it gets the app a token from the store's
 //! owner, holds it there, and supervises the app process.
-use crate::runner::{AppProcess, AppRunSpec};
+use crate::runner::{AppProcess, AppRunSpec, leads_group};
 use std::{net::IpAddr, path::PathBuf, time::Duration};
 use tl_api::{Access, AppAccess, AppRequest, GatewayConfig};
 use tl_core::{Result, invalid, runtime};
+use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::time::{Instant, sleep};
 
 /// How long the next owner may take to answer.
@@ -45,35 +46,25 @@ async fn stdin_closed() {
     let _ = wait.await;
 }
 
-async fn shutdown_signal(until_stdin_closes: bool) {
-    if until_stdin_closes {
-        tokio::select! {
-            () = stdin_closed() => {}
-            () = signalled() => {}
-        }
-    } else {
-        signalled().await;
-    }
+/// The signals that stop an app. They end this process no more once this exists, not even its own `SIGTERM` to the
+/// group that it shares with the app.
+struct Signals {
+    terminate: Signal,
+    interrupt: Signal,
 }
 
-async fn signalled() {
-    #[cfg(unix)]
-    {
-        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = async {
-                if let Some(ref mut sig) = term {
-                    sig.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {}
-        }
+impl Signals {
+    fn new() -> Result<Self> {
+        let of = |kind| signal(kind).map_err(runtime);
+        Ok(Self { terminate: of(SignalKind::terminate())?, interrupt: of(SignalKind::interrupt())? })
     }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
+
+    async fn shutdown(&mut self, until_stdin_closes: bool) {
+        tokio::select! {
+            () = stdin_closed(), if until_stdin_closes => {}
+            _ = self.terminate.recv() => {}
+            _ = self.interrupt.recv() => {}
+        }
     }
 }
 
@@ -92,6 +83,8 @@ where
     if launch.until_stdin_closes && launch.entry.is_none() {
         return Err(invalid(format!("app `{}` names no entry to run in tl.toml", launch.name)));
     }
+    // Before anything runs that a signal has to stop.
+    let mut signals = Signals::new()?;
     let mut request = AppRequest {
         name: launch.name.clone(),
         access: launch.access,
@@ -136,17 +129,38 @@ where
     let Some(entry) = launch.entry else {
         return tokio::select! {
             error = keep => Err(error),
-            () = shutdown_signal(launch.until_stdin_closes) => Ok(0),
+            () = signals.shutdown(launch.until_stdin_closes) => Ok(0),
         };
     };
-    let spec =
-        AppRunSpec { entry, work_dir: launch.root, access, branch: launch.branch, host: launch.host, port };
+    let spec = AppRunSpec {
+        entry,
+        work_dir: launch.root,
+        access,
+        branch: launch.branch,
+        host: launch.host,
+        port,
+        // The Workbench ends the whole group, also if this launcher is killed.
+        joined: launch.until_stdin_closes && leads_group(),
+    };
     let mut child = AppProcess::spawn(&spec)?;
     let result = tokio::select! {
         status = child.wait() => return Ok(status?.code().and_then(|c| u8::try_from(c).ok()).unwrap_or(1)),
         error = keep => Err(error),
-        () = shutdown_signal(launch.until_stdin_closes) => Ok(0),
+        () = signals.shutdown(launch.until_stdin_closes) => Ok(0),
     };
     let _ = child.shutdown(Duration::from_secs(5)).await;
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustix::process::{Signal, getpid, kill_process};
+
+    #[tokio::test]
+    async fn a_signal_that_nobody_waits_for_yet_stops_the_app_and_not_the_launcher() {
+        let mut signals = Signals::new().unwrap();
+        kill_process(getpid(), Signal::TERM).unwrap();
+        signals.shutdown(false).await;
+    }
 }

@@ -20,7 +20,13 @@ def tags(body):
     return [{"Tags": {"version": "v1", "entries": entries}}]
 
 
+def collection(body):
+    candidates = [] if body["Gc"]["brief"] else [{"Change": {"Candidate": {"port": "x"}}}]
+    return [{"Change": {"Collection": {"stamp": 5}}}, *candidates]
+
+
 ANSWERS = {
+    "Maintenance": collection,
     # As the server sends it: without what is empty.
     "share": [{"Share": {"share_id": "s1", "source_commit": COMMIT, "target": {"path": "a.tlane", "name": "x"}, "share_commit": COMMIT, "created_ms": 1}}], "revoke_share": [{"Revoked": False}],
     "fetch": TRANSFERRED, "pull": TRANSFERRED, "push": TRANSFERRED,
@@ -34,6 +40,26 @@ ANSWERS = {
 }
 
 
+PROJECT = {"Bearer a": "one", "Bearer b": "two"}
+
+
+def spanning(operation, body, token):
+    """What two tokens of a hosted server see: each its own project, and both the one they share."""
+    names = [{"name": "shared"}, {"name": PROJECT[token]}]
+    if operation == "projects":
+        return [{"projects": names}]
+    if operation == "search":
+        return [{"results": names, "failed": [], "matches": 2, "projects": 2, "pending": 0}]
+    if operation == "dependencies":
+        return [{"projects": names, "edges": [{"from": "shared", "alias": "up", "to": "two" if token == "Bearer b" else None}]}]
+    if body["project"] == "shared":
+        known = {"error": "may not see its code"} if token == "Bearer b" else {"plans": []}
+        return [{"upstream": "shared", "projects": [{"project": "down", **known}]}]
+    if body["project"] != PROJECT[token]:
+        return [{"Failed": {"code": "NotFound", "message": "no such project"}}]
+    return [{"upstream": body["project"], "projects": [{"project": "shared", "plans": []}]}]
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -45,7 +71,15 @@ class Handler(BaseHTTPRequestHandler):
         operation, first = self.path.rpartition("/")[2], data.partition(b"\n")[0]
         body = json.loads(first) if first else None
         self.server.seen.append((operation, body, self.headers["Idempotency-Key"]))
-        answer = ANSWERS[operation]
+        if operation in ("projects", "search", "dependencies", "impact"):
+            answer = spanning(operation, body, self.headers["Authorization"])
+        elif operation == "Editor":
+            answer = [{"Editor": [
+                {"result": self.server.pipelines if one["method"] == "tensorlane/files"
+                 else {"items": [{"message": "wrong"}] if one["path"] == "p600.tlane" else []}}
+                for one in body["requests"][:self.server.answered]]}]
+        else:
+            answer = ANSWERS[operation]
         lines = answer(body) if callable(answer) else answer
         lines = lines if lines and "Continue" in lines[-1] else [*lines, "Done"]
         self.reply(200, "".join(json.dumps(line) + "\n" for line in lines))
@@ -79,6 +113,61 @@ def host(monkeypatch):
 
 def sent(host):
     return [(operation, body) for operation, body, _ in host.seen]
+
+
+def test_a_check_asks_for_at_most_512_files_at_once_and_never_leaves_one_out(host):
+    db = tl.connect(f"{host.url}/demo", branch="dev")
+    host.pipelines, host.answered = [f"p{i}.tlane" for i in range(700)], None
+    assert db.code.check() == [{"path": "p600.tlane", "diagnostics": [{"message": "wrong"}]}]
+    assert [len(body["requests"]) for _, body in sent(host)] == [1, 512, 188]
+    host.answered = 187
+    with pytest.raises(tl.SchemaError, match="answered 187 of 512"):
+        db.code.check()
+
+
+def test_the_checkout_is_no_branch_also_as_the_source_of_a_plan(host):
+    db = tl.connect(f"{host.url}/demo", branch="dev")
+    host.pipelines, host.answered = [], None
+    for at in ("Checkout", {"checkout": True}, "exp/x", COMMIT):
+        db.code.files(at=at)
+    assert [(body["branch"], body["at"]) for _, body in sent(host)] == [
+        ("dev", "Checkout"), ("dev", "Checkout"), ("exp/x", "Head"), ("dev", {"Commit": COMMIT})]
+
+
+def test_what_spans_projects_asks_every_token(host):
+    both = tl.server(host.url, tokens=["a", "b"])
+    found = both.search("x")
+    assert ([one["name"] for one in found["results"]], found["matches"], found["projects"]) == (["shared", "one", "two"], 3, 3)
+    known = both.dependencies()
+    assert [one["name"] for one in known["projects"]] == ["shared", "one", "two"]
+    assert known["edges"] == [{"from": "shared", "alias": "up", "to": "two"}]
+    assert both.impact("two") == {"upstream": "two", "projects": [{"project": "shared", "plans": []}]}
+    with pytest.raises(tl.NotFound):
+        both.impact("absent")
+
+
+def test_what_several_tokens_see_is_counted_once(host):
+    twice = tl.server(host.url, tokens=["a", "a"]).search("x")
+    assert (twice["matches"], twice["projects"]) == (2, 2)
+
+
+@pytest.mark.parametrize("tokens", [["a", "b"], ["b", "a"]])
+def test_a_token_that_fails_on_a_project_never_hides_the_answer_of_another(host, tokens):
+    assert tl.server(host.url, tokens=tokens).impact("shared")["projects"] == [{"project": "down", "plans": []}]
+
+
+def test_editor_requests_may_be_any_iterable(host):
+    host.pipelines, host.answered = [], None
+    asked = ({"path": f"p{i}.tlane", "method": "textDocument/diagnostic", "params": {}} for i in range(3))
+    assert len(tl.connect(f"{host.url}/demo").code.editor(asked)) == 3
+
+
+def test_a_dry_run_keeps_its_candidates_beside_what_it_found(host):
+    storage = tl.connect(f"{host.url}/demo", branch="dev").storage
+    assert storage.collect(dry_run=True, candidates=True) == {"stamp": 5, "candidates": [{"port": "x"}]}
+    assert storage.collect(dry_run=True) == {"stamp": 5}
+    assert storage.candidates() == [{"port": "x"}]
+    assert [body["Gc"]["brief"] for _, body in sent(host)] == [False, True, False]
 
 
 def test_shares_carry_every_field_and_a_key(host):

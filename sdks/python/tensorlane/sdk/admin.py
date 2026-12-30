@@ -19,14 +19,15 @@ class Storage(Part):
     def evicted(self, *, at=None):
         return self._db.one("Storage", "Storage", {"Evicted": {"commit": self._db._pinned(at)[1]}})
 
-    def collect(self, *, dry_run=False, drop=None, policy=None, stamp=None):
-        """Free space. A dry run only says what would go."""
-        gc = {"dry_run": dry_run, "drop": drop, "policy": policy and json.dumps(policy), "stamp": stamp, "brief": True, "branch": self._db.at}
-        return self._db.many("Maintenance", "Change", {"Gc": gc}, read=dry_run)[-1]["Collection"]
+    def collect(self, *, dry_run=False, drop=None, policy=None, stamp=None, candidates=False):
+        """Free space. A dry run only says what would go, and `candidates` adds those of the same dry run."""
+        gc = {"dry_run": dry_run, "drop": drop, "policy": policy and json.dumps(policy), "stamp": stamp, "brief": not candidates, "branch": self._db.at}
+        changes = self._db.many("Maintenance", "Change", {"Gc": gc}, read=dry_run)
+        found = next(change["Collection"] for change in changes if "Collection" in change)
+        return {**found, "candidates": [change["Candidate"] for change in changes if "Candidate" in change]} if candidates else found
 
     def candidates(self):
-        changes = self._db.many("Maintenance", "Change", {"Gc": {"dry_run": True, "drop": None, "branch": self._db.at}}, read=True)
-        return [change["Candidate"] for change in changes if "Candidate" in change]
+        return self.collect(dry_run=True, candidates=True)["candidates"]
 
     def policy(self):
         return self._db.one("Maintenance", "Change", {"Policy": None})["Policy"]

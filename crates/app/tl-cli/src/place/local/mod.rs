@@ -17,7 +17,7 @@ use tl_run::{Caller, CommitId, GcPolicy};
 use tl_types::GcMode;
 use tokio::time::timeout_at;
 
-use super::{Again, Inspected, Order, Peer, Place, Share};
+use super::{Again, Inspected, Order, Peer, Place, Share, Wanted, sources};
 use crate::{
     LocalHost, Opened,
     host::LocalProject,
@@ -25,11 +25,17 @@ use crate::{
     source::{self, Frozen, blocking},
 };
 
+mod feed;
+mod follow;
 mod inspect;
 mod methods;
 mod runs;
 mod schema;
+mod secrets;
+mod stop;
 
+/// Pauses between two looks at what another process may change.
+const PAUSES: (Duration, Duration) = (Duration::from_millis(50), Duration::from_secs(2));
 /// Tags of one page.
 const TAGS: usize = 1000;
 /// Failed operations of one page.
@@ -94,8 +100,8 @@ impl Place for Local {
         Self::run(self, order, detach).await
     }
 
-    async fn follow(&self, _: Order, _: Duration) -> Result<RunInfo> {
-        Err(invalid("--continuous is not available: the engine does not follow changes of its inputs"))
+    async fn follow(&self, order: Order, debounce: Duration) -> Result<RunInfo> {
+        Self::follow(self, order, debounce).await
     }
 
     async fn retry(&self, again: Again) -> Result<RunInfo> {
@@ -103,11 +109,17 @@ impl Place for Local {
     }
 
     async fn cancel(&self, run: &str) -> Result<bool> {
-        self.opened.engine.cancel(&self.caller, run).await
+        self.engine().cancel(&self.caller, run).await
     }
 
     async fn run_info(&self, run: Option<&str>) -> Result<RunInfo> {
         Self::run_info(self, &self.at(), run).await
+    }
+
+    async fn source(&self, run: &str, wanted: Wanted) -> Result<Value> {
+        let info = Self::run_info(self, &self.at(), Some(run)).await?;
+        let root = self.project.root.clone();
+        blocking(move || sources::local(&root, info, wanted)).await
     }
 
     async fn settled(&self, run: Option<&str>, limit: Duration) -> Result<RunInfo> {
@@ -128,12 +140,12 @@ impl Place for Local {
     }
 
     async fn failures(&self, prefix: &str, after: Option<(String, String)>) -> Result<FailurePage> {
-        self.opened.engine.failures(&self.caller, &self.at(), prefix, after.as_ref(), FAILURES).await
+        self.engine().failures(&self.caller, &self.at(), prefix, after.as_ref(), FAILURES).await
     }
 
     async fn sql(&self, query: Query, at: Option<&str>) -> Result<BoxStream<'static, Result<RecordBatch>>> {
         let branch = self.at();
-        Ok(self.opened.engine.sql(&self.caller, at.unwrap_or(&branch), &query).await?.boxed())
+        Ok(self.engine().sql(&self.caller, at.unwrap_or(&branch), &query).await?.boxed())
     }
 
     async fn inspect(&self, statement: String, read: Inspection) -> Result<Inspected> {
@@ -153,20 +165,24 @@ impl Place for Local {
             Ok((source, ops))
         });
         let (source, ops) = decoded.await?;
-        self.opened.engine.edit(&self.caller, &self.at(), &source, &ops).await
+        self.engine().edit(&self.caller, &self.at(), &source, &ops).await
     }
 
     async fn schema(&self, commit: Option<String>) -> Result<ProjectSchema> {
         Self::schema(self, commit).await
     }
 
-    async fn deltas(&self, _: &str, _: Option<String>) -> Result<BoxStream<'static, Result<CommitDelta>>> {
-        Err(invalid("tl watch is not available on a local store: the engine has no feed of changes"))
+    async fn deltas(
+        &self,
+        table: &str,
+        since: Option<String>,
+    ) -> Result<BoxStream<'static, Result<CommitDelta>>> {
+        Self::deltas(self, table, since).await
     }
 
     async fn log(&self, from: Option<&str>, limit: u32) -> Result<Vec<HistoryEntry>> {
         let branch = self.at();
-        self.opened.engine.log(&self.caller, from.unwrap_or(&branch), limit as usize).await
+        self.engine().log(&self.caller, from.unwrap_or(&branch), limit as usize).await
     }
 
     async fn diff(&self, before: &str, after: &str) -> Result<Vec<Change>> {
@@ -177,21 +193,21 @@ impl Place for Local {
             before: table.before,
             after: table.after,
         };
-        let tables = self.opened.engine.diff(&self.caller, before, after).await?;
+        let tables = self.engine().diff(&self.caller, before, after).await?;
         Ok(tables.into_iter().map(changed).collect())
     }
 
     async fn branches(&self) -> Result<Vec<BranchHead>> {
-        self.opened.engine.branches(&self.caller).await
+        self.engine().branches(&self.caller).await
     }
 
     async fn change_branch(&self, name: &str, change: BranchChange) -> Result<Option<CommitId>> {
-        self.opened.engine.change_branch(&self.caller, name, &change).await
+        self.engine().change_branch(&self.caller, name, &change).await
     }
 
     async fn tags(&self, after: Option<(String, String)>) -> Result<TagPage> {
         let after = after.as_ref().map(|(_, name)| name.as_str());
-        self.opened.engine.tags(&self.caller, after, TAGS).await
+        self.engine().tags(&self.caller, after, TAGS).await
     }
 
     async fn tag(&self, name: &str, run: Option<&str>) -> Result<()> {
@@ -214,15 +230,15 @@ impl Place for Local {
     }
 
     async fn change_tag(&self, name: &str, commit: &str, change: TagChange) -> Result<()> {
-        self.opened.engine.change_tag(&self.caller, name, &commit.into(), &change).await
+        self.engine().change_tag(&self.caller, name, &commit.into(), &change).await
     }
 
     async fn pins(&self) -> Result<Vec<Change>> {
-        Ok(self.opened.engine.pins(&self.caller).await?.into_iter().map(pinned).collect())
+        Ok(self.engine().pins(&self.caller).await?.into_iter().map(pinned).collect())
     }
 
     async fn pin(&self, target: &str, at: Option<&str>) -> Result<Vec<Change>> {
-        let (engine, branch) = (&self.opened.engine, self.at());
+        let (engine, branch) = (self.engine(), self.at());
         let pin = match target.contains(".tlane:") {
             true => engine.pin(&self.caller, at.unwrap_or(&branch), Some(target)).await?,
             false => engine.pin(&self.caller, target, None).await?,
@@ -231,7 +247,7 @@ impl Place for Local {
     }
 
     async fn unpin(&self, id: &str) -> Result<()> {
-        match self.opened.engine.unpin(&self.caller, id).await? {
+        match self.engine().unpin(&self.caller, id).await? {
             true => Ok(()),
             false => Err(Error::NotFound(format!("no pin {id}"))),
         }
@@ -246,7 +262,7 @@ impl Place for Local {
             columns: share.columns,
             filter_sql: share.filter,
         };
-        let made = self.opened.engine.share(&self.caller, request).await?;
+        let made = self.engine().share(&self.caller, request).await?;
         Ok(Shared {
             share_id: made.share_id,
             source_commit: made.source_commit,
@@ -258,7 +274,7 @@ impl Place for Local {
     }
 
     async fn revoke_share(&self, id: &str) -> Result<bool> {
-        self.opened.engine.revoke_share(&self.caller, id).await
+        self.engine().revoke_share(&self.caller, id).await
     }
 
     async fn transfer(
@@ -274,7 +290,7 @@ impl Place for Local {
             branch: branch.to_owned(),
             slice_sql: slice.map(str::to_owned),
         };
-        let engine = &self.opened.engine;
+        let engine = self.engine();
         let moved = match transfer {
             Transfer::Fetch => engine.fetch(&self.caller, request).await?,
             Transfer::Pull => engine.pull(&self.caller, request).await?,
@@ -287,7 +303,7 @@ impl Place for Local {
     async fn migrate_refs(&self, to: &str) -> Result<Migrated> {
         let backend = if to == "postgres" { RefsBackend::Postgres } else { RefsBackend::Object };
         let name = |backend| if backend == RefsBackend::Postgres { "postgres" } else { "object" }.to_owned();
-        let moved = self.opened.engine.migrate_refs(&self.caller, backend).await?;
+        let moved = self.engine().migrate_refs(&self.caller, backend).await?;
         Ok(Migrated {
             from: name(moved.from),
             to: name(moved.to),
@@ -297,7 +313,7 @@ impl Place for Local {
     }
 
     async fn gc(&self, gc: Gc) -> Result<Vec<Change>> {
-        let (engine, policy) = (&self.opened.engine, &self.opened.retention);
+        let (engine, policy) = (self.engine(), &self.opened.retention);
         let stamp = engine.gc_stamp(&self.caller).await?;
         if let Some(table) = gc.drop {
             let left = engine.withdraw(&self.caller, &gc.branch, &table, gc.dry_run, policy).await?.candidate;
@@ -352,6 +368,10 @@ impl Place for Local {
         let asked = matches!(request, Secrets::List);
         let names = self.host.secrets(&self.project, request).await?;
         Ok(asked.then_some(names))
+    }
+
+    async fn sealed(&self) -> Result<Option<(usize, usize)>> {
+        Self::sealed(self).await.map(Some)
     }
 
     async fn tokens(&self, request: Tokens) -> Result<Reply> {

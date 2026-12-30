@@ -7,12 +7,124 @@ import { scope } from '../../lib/life.js'
 import { short, tableName } from '../../lib/format.js'
 import { keep, originOf, setOrigin, textOf } from './tabs.js'
 import { dialog } from '../../shell/dialog.js'
-import { toast } from '../../shell/toast.js'
 import { db, projectName } from '../../host.js'
 import { APP_LIMITS } from '../apps/run.js'
 import { editor } from './editor.js'
 import { results } from './results.js'
 import { remember, historyMenu } from './history.js'
+
+/** Copy `text`, or throw. A plain HTTP page has no clipboard API, and only what is inside a modal dialog can be selected. */
+async function copyText(text, inside) {
+  if (navigator.clipboard) {
+    try { return await navigator.clipboard.writeText(text) } catch { /* Not allowed: try the selection. */ }
+  }
+  const area = h('textarea.sqlc-offscreen', { 'data-secret': '', value: text, readOnly: true }), focused = /** @type {HTMLElement} */ (document.activeElement)
+  let copied = false
+  try {
+    inside.append(area)
+    area.select()
+    copied = document.execCommand('copy')
+  } finally {
+    area.remove()
+    focused?.focus()
+  }
+  if (!copied) throw Error('This browser does not let the page copy. Select the text and copy it yourself.')
+}
+
+/** How SQL clients reach the shown project and branch. The gateway names a database `<project>@<branch>`. */
+function connection() {
+  const branch = state.data?.branch || state.branch || 'main'
+  const project = projectName().replace(/[^A-Za-z0-9_-]/gu, '_')
+  const database = `${project}@${branch}`, user = 'tensorlane', port = '5432'
+  const host = location.hostname || '127.0.0.1'
+  // Safe inside the double quotes of a shell and the single quotes of SQL, too.
+  const path = encodeURIComponent(database).replace(/[!'()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase())
+  const uri = `postgres://${user}@${host}:${port}/${path}?sslmode=prefer`
+  const fields = { Host: host.replace(/^\[|\]$/g, ''), Port: port, Database: database, User: user }
+  const clients = [
+    { name: 'psql', code: `psql "${uri}"` },
+    { name: 'DuckDB', code: `ATTACH '${uri}' AS tl (TYPE postgres, READ_ONLY);` },
+    // The gateway has no transactions, which psycopg opens otherwise.
+    { name: 'Python', code: `psycopg.connect("${uri}", autocommit=True)` },
+  ]
+  return { project: projectName(), branch, uri, fields, clients }
+}
+
+/** A token that only reads the tables of the branch head, which is what SQL clients see. */
+async function readOnlyToken(branch) {
+  const { tables } = await db(branch).schema()
+  if (!tables.length) throw Error(`${branch} has no tables to read yet`)
+  const { secret } = await db().tokens.create('sql-readonly', { allow: { read: tables.map(table => table.target) }, limits: APP_LIMITS })
+  return secret
+}
+
+function connectDialog() {
+  const { project, branch, uri, fields, clients } = connection()
+  const { data } = state
+  const older = data?.head && data.commit && data.commit !== data.head
+  const status = h('div.sqlc-status', { role: 'alert' })
+  const body = h('div.sqlc')
+  /** Copy, and show it on the button for a moment. */
+  const copy = async (button, text) => {
+    mount(status)
+    try { await copyText(text, body) } catch (error) { mount(status, icon('alert'), error.message); return false }
+    button.classList.add('copied')
+    setTimeout(() => button.classList.remove('copied'), 1600)
+    return true
+  }
+  const marks = () => h('span.sqlc-marks', icon('copy'), icon('check'))
+  const copyButton = (what, text) => h('button.btn.small.sqlc-copy', { title: `Copy ${what}`, onClick: e => copy(e.currentTarget, text()) },
+    marks(), h('span.sqlc-words', h('span', 'Copy'), h('span', 'Copied')))
+
+  let client = clients[0]
+  const picks = clients.map(c => h('button', { onClick: () => pick(c) }, c.name)), code = h('code')
+  const pick = next => {
+    client = next
+    picks.forEach((button, i) => {
+      button.classList.toggle('active', clients[i] === client)
+      button.setAttribute('aria-pressed', String(clients[i] === client))
+    })
+    mount(code, client.code)
+    code.scrollLeft = 0
+  }
+  pick(client)
+
+  let secret = null
+  const mint = h('button.btn.primary.sqlc-mint', { onClick: async () => {
+    mint.disabled = true
+    mount(status)
+    mount(mint, h('span.spinner'), secret ? 'Copying…' : 'Minting…')
+    try {
+      secret ??= await readOnlyToken(branch)
+      if (!await copy(mint, secret)) mount(status, icon('alert'), h('span', 'Copy this token yourself. It is shown only here.', h('code', { 'data-secret': '' }, secret)))
+    } catch (error) {
+      mount(status, icon('alert'), `Could not create a read-only token: ${error.message}`)
+    }
+    mint.disabled = false
+    face()
+    setTimeout(face, 1700)
+  } })
+  const face = () => mint.disabled || mount(mint, ...mint.classList.contains('copied') ? [icon('check'), 'Token copied']
+    : [icon('key'), secret ? 'Copy token again' : 'Mint & copy read-only token'])
+  face()
+
+  mount(body,
+    h('div.sqlc-meta',
+      h('span.pill', { title: 'Project' }, icon('folder'), project),
+      h('span.pill', { title: 'Branch' }, icon('branch'), branch),
+      older && h('span.pill.stale', { title: 'The commit shown in the Workbench' }, icon('commit'), 'Viewing ' + short(data.git_sha || data.commit)),
+      h('span.pill.new', icon('lock'), 'Read-Only')),
+    older && h('p.sqlc-note', `SQL clients read the head of ${branch}, not the commit shown here.`),
+    h('section', h('span.k', 'Connection URI'),
+      h('div.sqlc-line', h('code', uri), copyButton('the connection URI', () => uri))),
+    h('div.sqlc-fields', Object.entries(fields).map(([name, value]) =>
+      h('button', { title: `Copy ${name.toLowerCase()}`, onClick: e => copy(e.currentTarget, value) }, h('span.k', name), h('code', value), marks()))),
+    h('section', h('div.sqlc-pick', h('span.k', 'Quick connect'), h('div.seg', { role: 'group', 'aria-label': 'Client' }, picks)),
+      h('div.sqlc-line', code, copyButton('the snippet', () => client.code))),
+    h('footer.sqlc-foot', h('span', 'Password: read-only token'), mint),
+    status)
+  dialog('Connect via SQL Wire', body)
+}
 
 const quote = name => '"' + name.replaceAll('"', '""') + '"'
 
@@ -51,7 +163,7 @@ export function sqlView(id, tables, onOpen) {
     h('div.tbar.data-bar.sql-bar', back, scopeEl,
       h('div.data-tools',
       h('button.btn.outline', { title: `Recent queries. Click loads, ${shortcut('⇧')}-click runs`, onClick: e => historyMenu(e.currentTarget, load) }, icon('history'), 'History', icon('down', 'small')),
-      h('button.btn.outline', { title: 'Connect external BI or SQL tools over PostgreSQL wire / Arrow Flight SQL', onClick: () => connectPopover() }, icon('link'), 'Connect'),
+      h('button.btn.outline', { title: 'Connect external BI or SQL tools over the PostgreSQL wire protocol', onClick: connectDialog }, icon('link'), 'Connect'),
       res.exportBtn, stopBtn, runBtn)),
     ed.el, res.el)
 
@@ -75,40 +187,6 @@ export function sqlView(id, tables, onOpen) {
 
   // The sidebar's tables insert their name into the shown query.
   sc.listen(window, 'sql-insert', e => { if (el.offsetParent !== null) ed.insert(quote(e.detail)) })
-
-  function connectPopover() {
-    const host = location.hostname || '127.0.0.1'
-    const project = projectName()
-    const branch = state.data?.branch || state.branch || 'main'
-    const database = `${project}@${branch}`
-    const pgUri = `postgres://tensorlane@${host}:5432/${encodeURIComponent(database)}?sslmode=prefer`
-    const flightUri = `grpc://${host}:8815/?database=${encodeURIComponent(database)}`
-    const copy = async (text, label) => {
-      await navigator.clipboard?.writeText(text)
-      toast(`Copied ${label}`)
-    }
-    const copyReadOnlyToken = async () => {
-      try {
-        const { tables } = await db(branch).schema({ at: state.data?.commit ?? undefined })
-        const { secret } = await db().tokens.create('sql-readonly', { allow: { read: tables.map(table => table.target) }, limits: APP_LIMITS })
-        await copy(secret, 'scoped read-only SQL token')
-      } catch (error) {
-        toast(`Could not create a read-only token: ${error.message}`, 'error')
-      }
-    }
-    dialog('Connect via SQL Wire (Read-Only)',
-      h('p.muted', h('code', project), ' ', h('code', branch), ', password: read-only token'),
-      h('div.sql-connect-block',
-        h('span.k', 'PostgreSQL Wire (psql / DuckDB / BI)'),
-        h('pre.raw.sql-connect-uri', pgUri),
-        h('button.btn.outline.small', { onClick: () => copy(pgUri, 'PostgreSQL URI') }, icon('copy'), 'Copy PostgreSQL URI')),
-      h('div.sql-connect-block',
-        h('span.k', 'Arrow Flight SQL'),
-        h('pre.raw.sql-connect-uri', flightUri),
-        h('button.btn.outline.small', { onClick: () => copy(flightUri, 'Flight SQL URI') }, icon('copy'), 'Copy Flight SQL URI')),
-      h('div.apps-actions',
-        h('button.btn.primary', { onClick: () => copyReadOnlyToken() }, icon('key'), 'Copy read-only token')))
-  }
 
   // Queries over tables read the selected commit: the one `go.sql` hands over,
   // else the shown table's. A query the user wrote or picked is never replaced.

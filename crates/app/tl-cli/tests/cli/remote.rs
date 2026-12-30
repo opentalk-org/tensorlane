@@ -4,7 +4,7 @@ use tl_api::Visitors;
 
 use crate::{
     host::{Host, OPERATOR, Options},
-    tl::{Desk, Said},
+    tl::{Desk, Said, exists},
 };
 
 /// Commands block, and the server answers them from this process.
@@ -85,6 +85,31 @@ async fn a_project_on_a_server_answers_like_a_local_one() {
         })
         .await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_branch_of_a_server_moves_another_one_there() {
+    let host = Host::new().await;
+    let address = host.address.clone();
+    let desk = std::sync::Arc::new(Desk::empty());
+    on(&desk, move |desk| {
+        login(desk, &address, None).ok();
+        let up = |line: &str| desk.tl(&format!("--store up:demo {line}"));
+        up("run a.tlane:numbers").ok();
+        desk.feed("--store up:demo edit a.tlane:numbers append", "{\"x\":1}\n").ok();
+        let ran = up("--json --branch exp run a.tlane:a --from main").json();
+        // The selected store is another one, and has nothing to do with it.
+        let pushed = desk.tl("--json push up:demo/exp --to up:demo --branch main").json();
+        assert_eq!(pushed, json!({"branch": "main", "commit": ran["commit"], "objects_copied": 0}));
+        assert_eq!(up("--json log").json()[0]["commit"], ran["commit"]);
+        assert!(desk.tl("push up:demo/exp --to up:demo").failed().contains("has exp already"));
+        assert!(desk.tl("push no:demo/exp --to up:demo").failed().contains("no saved login"));
+        // Only the store of the source is opened, and none is made here.
+        let elsewhere = desk.tl("push up:demo/exp --to file:///nowhere").failed();
+        assert!(!elsewhere.contains("no saved login"), "{elsewhere}");
+        assert!(!exists(&desk.root().join(".tensorlane")));
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

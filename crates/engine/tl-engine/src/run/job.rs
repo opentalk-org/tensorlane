@@ -12,6 +12,7 @@ use tl_types::{
 use super::Run;
 use super::follow::align::pick;
 use super::follow::origins::answer;
+use super::loops::LOOP_STEP;
 use super::refresh::original;
 use super::stage::{Mode, StageTask};
 use super::units::{Assignment, Job, driver, follows, sources, split};
@@ -193,7 +194,11 @@ impl Run {
         streamed: Option<&NodeId>,
         restores: bool,
     ) -> Result<Job> {
-        let op = Arc::new(self.operation(index).clone());
+        let mut op = self.operation(index).clone();
+        if let Some(step) = self.loop_step(&op)? {
+            op.hints.insert(LOOP_STEP.into(), step);
+        }
+        let op = Arc::new(op);
         let durable = op.persist.durable();
         if !durable {
             // What nobody keeps cannot be found again either.
@@ -239,6 +244,8 @@ impl Run {
                 earlier: None,
             },
             stop: self.stop.clone(),
+            live: self.live.clone(),
+            limit: self.limit.clone(),
         })
     }
 
@@ -319,7 +326,7 @@ fn bind(work: &mut StageWork, op: &OpNode, calls: u64) {
 
 impl Prepared {
     /// Results that this plan computes and does not keep.
-    pub(super) fn auto_drops(&self, pricing: &tl_plan::Pricing) -> Vec<AutoDropRecord> {
+    pub(super) fn auto_drops(&self) -> Vec<AutoDropRecord> {
         let drops = self.plan.report().auto_drops.iter();
         let ports = drops.flat_map(|(id, op_hash)| {
             let ports = self.plan.graph().nodes.get(id).into_iter().flat_map(|node| node.outputs.keys());
@@ -328,7 +335,7 @@ impl Prepared {
                 op_hash: op_hash.clone(),
                 port: port.clone(),
                 reason: "computing it again costs less than keeping it".into(),
-                estimated_bytes: pricing.history.get(op_hash).map_or(0, |cost| cost.sample.bytes),
+                estimated_bytes: self.pricing.history.get(op_hash).map_or(0, |cost| cost.sample.bytes),
             })
         });
         ports.collect()

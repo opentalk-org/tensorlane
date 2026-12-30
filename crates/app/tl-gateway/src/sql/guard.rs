@@ -1,15 +1,18 @@
 //! Admits one read-only statement. `tl_sql` parses it, so nothing gets through that the engine reads otherwise.
-use tl_api::Query;
+use tl_api::{Parameters, Query};
 use tl_core::Error;
 use tl_sql::PreparedQuery;
 
 use super::lexer::{Token, tokenize};
 use super::scope;
+use super::setup::{Setup, setup};
 use crate::session::GatewaySession;
 
 pub(crate) const SQLSTATE_READ_ONLY: &str = "25006";
 pub(crate) const SQLSTATE_INSUFFICIENT_PRIVILEGE: &str = "42501";
 pub(crate) const SQLSTATE_SYNTAX_ERROR: &str = "42601";
+pub(crate) const SQLSTATE_UNDEFINED_PARAMETER: &str = "42P02";
+pub(crate) const SQLSTATE_UNSUPPORTED: &str = "0A000";
 
 /// The version that clients of the PostgreSQL protocol see.
 pub(crate) const SERVER_VERSION: &str = "16.0 (Tensorlane)";
@@ -18,7 +21,7 @@ pub(crate) const SERVER_VERSION: &str = "16.0 (Tensorlane)";
 const SETTINGS: [(&str, &str); 9] = [
     ("server_version", SERVER_VERSION),
     ("server_version_num", "160000"),
-    ("transaction_isolation", "repeatable read"),
+    ("transaction_isolation", "read committed"),
     ("standard_conforming_strings", "on"),
     ("client_encoding", "UTF8"),
     ("server_encoding", "UTF8"),
@@ -49,12 +52,22 @@ impl SqlGuardError {
     pub(crate) fn syntax(message: impl Into<String>) -> Self {
         Self { sqlstate: SQLSTATE_SYNTAX_ERROR, message: message.into() }
     }
+
+    pub(crate) fn parameter(message: impl Into<String>) -> Self {
+        Self { sqlstate: SQLSTATE_UNDEFINED_PARAMETER, message: message.into() }
+    }
+
+    pub(crate) fn unsupported(message: impl Into<String>) -> Self {
+        Self { sqlstate: SQLSTATE_UNSUPPORTED, message: message.into() }
+    }
 }
 
 impl From<SqlGuardError> for Error {
     fn from(error: SqlGuardError) -> Self {
         match error.sqlstate {
-            SQLSTATE_SYNTAX_ERROR => Error::Definition(error.message),
+            SQLSTATE_SYNTAX_ERROR | SQLSTATE_UNDEFINED_PARAMETER | SQLSTATE_UNSUPPORTED => {
+                Error::Definition(error.message)
+            }
             _ => Error::PermissionDenied(error.message),
         }
     }
@@ -67,13 +80,26 @@ pub(crate) enum SqlAction {
     Empty,
     /// A question about the server, which the gateway answers itself.
     Probe { column: &'static str, value: String },
+    /// Something about the session, which reads and changes no data.
+    Session(Setup),
     /// A read-only query, in the form in which the engine may run it.
     Query { statement: String },
 }
 
+/// The statements between the semicolons of a simple query. Each of them still has to be checked.
+pub(crate) fn statements(sql: &str) -> Result<Vec<&str>, SqlGuardError> {
+    let tokens = tokenize(sql)?;
+    let parts = tokens.split(|token| token.text == ";");
+    Ok(parts.filter_map(|part| Some(&sql[part.first()?.start..part.last()?.end()])).collect())
+}
+
 /// Check a statement against what the session may read. The statement that this returns stays the same if it is
-/// checked again.
-pub(crate) fn analyze(sql: &str, session: &GatewaySession) -> Result<SqlAction, SqlGuardError> {
+/// checked again. Values of parameters are never read as SQL.
+pub(crate) fn analyze(
+    sql: &str,
+    parameters: &Parameters,
+    session: &GatewaySession,
+) -> Result<SqlAction, SqlGuardError> {
     let mut tokens = tokenize(sql)?;
     while tokens.last().is_some_and(|token| token.text == ";") {
         tokens.pop();
@@ -84,19 +110,32 @@ pub(crate) fn analyze(sql: &str, session: &GatewaySession) -> Result<SqlAction, 
     if let Some(probe) = probe(&tokens, session) {
         return Ok(probe);
     }
+    if let Some(setup) = setup(&tokens)? {
+        return Ok(SqlAction::Session(setup));
+    }
     let statement = without_explain_options(sql, &tokens)?;
-    let query = parse(&statement, &tokens[0])?;
+    let query = parse(&statement, parameters, &tokens[0])?;
     scope::enforce(&tokens, &query, session)?;
     Ok(SqlAction::Query { statement })
 }
 
-fn parse(statement: &str, first: &Token<'_>) -> Result<PreparedQuery, SqlGuardError> {
-    let query = Query { statement: statement.to_owned(), parameters: Default::default() };
+fn parse(
+    statement: &str,
+    parameters: &Parameters,
+    first: &Token<'_>,
+) -> Result<PreparedQuery, SqlGuardError> {
+    let query = Query { statement: statement.to_owned(), parameters: parameters.clone() };
     PreparedQuery::parse(&query).map_err(|error| {
         let query = first.text == "(" || ["SELECT", "WITH", "EXPLAIN"].iter().any(|word| first.is_word(word));
         // `tl_sql` marks the errors of its parser like this. A query that parses but writes is no typo.
         let unparsed = matches!(&error, Error::Definition(message) if message.starts_with("SQL: "));
-        let kind = if query && unparsed { SqlGuardError::syntax } else { SqlGuardError::read_only };
+        let unbound = matches!(&error, Error::Definition(message) if message.ends_with("SQL parameter")
+            || message.contains("SQL parameter $") || message.contains("SQL parameter ?"));
+        let kind = match (query && unparsed, unbound) {
+            (true, _) => SqlGuardError::syntax,
+            (_, true) => SqlGuardError::parameter,
+            _ => SqlGuardError::read_only,
+        };
         kind(error.to_string())
     })
 }

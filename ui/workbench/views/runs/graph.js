@@ -16,4 +16,6 @@ export function lanesSvg(l, status, height) {
     s('circle', { cx: x(l.lane), cy: mid, r: DOT, class: 'node ' + status, stroke: color(l.lane) }))
 }
 // Local changes have not run: a hollow, dashed dot.
-export const statusOf = c => c.local ? 'local' : c.status === 'complete' ? 'succeeded' : c.status
+/** Whether a version is all that its run was to make. `complete` is that of an earlier server. */
+export const finished = status => status === 'succeeded' || status === 'complete'
+export const statusOf = c => c.local ? 'local' : finished(c.status) ? 'succeeded' : c.status

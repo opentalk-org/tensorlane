@@ -84,7 +84,7 @@ export function editRule(ctx) {
       } }, MODES.map(([mode, name]) => h('option', { value: mode, selected: draft.mode === mode }, name))), h('span')),
       SHOWN[draft.mode].map(input),
       costs && PRICES.map(input),
-      h('label.sto-field', h('span', 'Also keep branches'), h('input.field', { value: draft.protect_branches.join(', '), placeholder: 'none',
+      h('label.sto-field', h('span', 'Also keep branches'), h('input.field', { value: (draft.protect_branches ?? []).join(', '), placeholder: 'none',
         onInput: e => { draft.protect_branches = e.currentTarget.value.split(',').map(s => s.trim()).filter(Boolean); changed() } }), h('span')),
       input(field('Remove failed runs after', 'days', 'keep_failed', DAY, 'never')),
       answer.can_delete && h('label.sto-field', h('span', 'Run'), h('select.field', { onChange: e => { draft.auto = e.currentTarget.value === 'daily' } },

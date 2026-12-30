@@ -13,13 +13,12 @@ import { closePalette } from './shell/palette.js'
 import { initProjects } from './shell/projects.js'
 
 /**
- * `address` names the project in the shared API.
- * `base` is the project's route prefix and `token` its credential (null when
- * the host's transport adds it). `hash` restores navigation; `commit`,
+ * `address` names the project in the API and `token` is its credential (null
+ * when the host's transport adds it). `hash` restores navigation; `commit`,
  * `table` and `source` (with a 0-based `line`) open a link's target.
  */
-export async function begin({ base, token, project = null, address = project, listed = false, branch, hash = '', commit, table, source, line }) {
-  connect(base, token, address)
+export async function begin({ token, project = null, address = project, listed = false, branch, hash = '', commit, table, source, line }) {
+  connect(token, address)
   initProjects(token, project, listed)
   readUrl(hash)
   replacing(() => set({ branch, commit: commit || state.commit, again: state.again }))

@@ -63,8 +63,9 @@ impl Invocation {
             Command::Node { scale, drain, .. } => commands::tune(&host, scale, drain, json).await,
             Command::Api => commands::api(&selected(store, branch)?, &host).await,
             Command::App(AppCommand::List) => commands::app::list(&selected(store, branch)?, json),
-            Command::App(AppCommand::Run { name, host: address, port, until_stdin_closes }) => {
-                let listen = commands::app::Listen { host: address, port, until_stdin_closes };
+            Command::App(AppCommand::Run { name, host: address, port, until_stdin_closes, gateways }) => {
+                let gateways = commands::app::gateways(gateways)?;
+                let listen = commands::app::Listen { host: address, port, until_stdin_closes, gateways };
                 commands::app::run(&selected(store, branch)?, &host, name, listen, json).await
             }
             Command::Store(Store::Rm { yes, force }) => {
@@ -78,6 +79,10 @@ impl Invocation {
             }
             Command::Run { flags, .. } if commands::hands_over(&selected(store.clone(), None)?, &flags) => {
                 commands::hand_over(json).await
+            }
+            // The store of the source is all that this needs, wherever it runs.
+            Command::Push { source: Some(source), to } if source.contains(':') => {
+                commands::push_from(&host, &source, branch, &to, json).await
             }
             command => Self { command, json, locked, store, branch }.on_project(host).await,
         }
@@ -118,7 +123,8 @@ impl Invocation {
             Command::Fetch(from) => commands::fetch(place, &from, json).await,
             Command::Pull { from, slice } => commands::pull(place, &from, slice.as_deref(), json).await,
             Command::Push { source, to } => {
-                commands::push(place, source.unwrap_or(branch), named.as_deref(), &to, json).await
+                let source = source.unwrap_or(branch);
+                commands::push(place, &selected.location, &source, named.as_deref(), &to, json).await
             }
             Command::Share(args) => commands::share(place, args, branch, json).await,
             Command::RevokeShare { id } => commands::revoke(place, &id, json).await,

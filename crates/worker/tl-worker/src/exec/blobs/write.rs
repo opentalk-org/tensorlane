@@ -84,7 +84,8 @@ impl Blobs {
 
     async fn upload(&self, state: &mut State, data: Bytes) -> Result<Descriptor> {
         let len = data.len() as u64;
-        let value = self.config.tables.write_blob_value(&self.config.scope, data).await?;
+        let written = self.config.tables.write_blob_value(&self.config.scope, data);
+        let value = self.config.metrics.blob(written).await?;
         let BlobValue::Stored { descriptor, key: name, extent } = value else {
             return Err(runtime("a large blob was not stored"));
         };
@@ -105,7 +106,10 @@ impl Blobs {
         let Some(pack) = state.pack.take() else { return Ok(()) };
         let (id, packed) = (pack.pack_id(), std::mem::take(&mut state.packed));
         state.pack_bytes = 0;
-        state.uploads.spawn(Tally::carry(async move { pack.finish().await.map(|_| (id, packed)) }));
+        let metrics = self.config.metrics.clone();
+        state
+            .uploads
+            .spawn(Tally::carry(async move { metrics.blob(pack.finish()).await.map(|_| (id, packed)) }));
         Ok(())
     }
 

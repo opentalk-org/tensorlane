@@ -7,7 +7,7 @@ use std::{
 
 use serde::Serialize;
 use serde_json::json;
-use tl_api::{Resources, Secrets};
+use tl_api::Resources;
 use tl_core::{Result, runtime};
 
 use crate::{
@@ -23,6 +23,8 @@ const MIN_FREE_DISK: u64 = 1 << 30;
 #[serde(rename_all = "lowercase")]
 enum Level {
     Ok,
+    /// Nobody looked.
+    Untested,
     Warn,
     Fail,
 }
@@ -48,6 +50,22 @@ fn headroom(free: u64, total: Option<u64>) -> Check {
     check("disk_headroom", level, format!("{free} bytes free"))
 }
 
+/// `opened` counts the secrets, and those of them that do not open. The names stay out of the report.
+fn secrets(opened: Result<Option<(usize, usize)>>) -> Check {
+    let (level, detail) = match opened {
+        Ok(None) => (Level::Untested, "only the server can open them".into()),
+        Ok(Some((0, _))) => (Level::Ok, "there are none".into()),
+        Ok(Some((all, 0))) => (Level::Ok, format!("the key opened all {all}")),
+        Ok(Some((all, sealed))) => {
+            let help = "bring back the key they were set with, or set them again with tl secret set";
+            (Level::Fail, format!("{sealed} of {all} do not open: {help}"))
+        }
+        // The error can name a secret, or quote what is in the way.
+        Err(error) => (Level::Fail, format!("they cannot be read ({}): tl secret ls says why", error.code())),
+    };
+    check("secrets", level, detail)
+}
+
 fn findings(state: &Resources, remote: bool) -> Vec<Check> {
     let mut checks = vec![check("store", Level::Ok, format!("{} active runs", state.health.active_runs))];
     if let Some(info) = &state.recovery {
@@ -58,6 +76,9 @@ fn findings(state: &Resources, remote: bool) -> Vec<Check> {
             }
             None => check("stale_commits", Level::Ok, "every active run committed within 60 s".into()),
         });
+    } else {
+        let detail = "the store does not report when its runs last committed";
+        checks.push(check("stale_commits", Level::Untested, detail.into()));
     }
     if state.nodes.is_empty() {
         checks.push(check("workers", Level::Warn, "no execution node is connected".into()));
@@ -138,9 +159,6 @@ pub(crate) async fn doctor(place: &dyn Place, selected: &Selected, json: bool) -
                 None => "the store directory is readable".into(),
             };
             checks.push(check("payload_access", Level::Ok, detail));
-            // Fails without the right key. The names stay out of the report.
-            let secrets = place.secrets(Secrets::List).await?.unwrap_or_default().len();
-            checks.push(check("secrets", Level::Ok, format!("the key opens all {secrets}")));
             summary["store"] = json!(store);
             summary["bucket"] = json!(bucket);
             summary["free_disk_bytes"] = json!(free);
@@ -151,6 +169,7 @@ pub(crate) async fn doctor(place: &dyn Place, selected: &Selected, json: bool) -
             summary["store"] = json!(format!("{alias}:{project}"));
         }
     }
+    checks.push(secrets(place.sealed().await));
     let failed = checks.iter().any(|check| check.status == Level::Fail);
     summary["checks"] = json!(checks);
     summary["ok"] = json!(!failed);
@@ -160,9 +179,10 @@ pub(crate) async fn doctor(place: &dyn Place, selected: &Selected, json: bool) -
         }
         for check in &checks {
             let level = match check.status {
-                Level::Ok => "ok  ",
-                Level::Warn => "warn",
-                Level::Fail => "FAIL",
+                Level::Ok => "ok      ",
+                Level::Untested => "untested",
+                Level::Warn => "warn    ",
+                Level::Fail => "FAIL    ",
             };
             writeln!(out, "{level}  {:<18} {}", check.name, check.detail)?;
         }
@@ -175,6 +195,13 @@ pub(crate) async fn doctor(place: &dyn Place, selected: &Selected, json: bool) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_report_has_no_details_of_secrets_that_cannot_be_read() {
+        let found = secrets(Err(tl_core::Error::PermissionDenied("BILLING_KEY at /home/me/key".into())));
+        assert!(found.status == Level::Fail && found.detail.contains("PermissionDenied"), "{}", found.detail);
+        assert!(!found.detail.contains("BILLING_KEY") && !found.detail.contains("/home"), "{}", found.detail);
+    }
 
     #[test]
     fn limits_come_from_the_cgroup_of_this_process() {

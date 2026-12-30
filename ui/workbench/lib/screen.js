@@ -21,8 +21,19 @@ export function describes(key, part) {
 }
 export const partOf = key => parts.get(key)
 
-/** At most `limit` characters, saying how many were cut. */
-export const clip = (text, limit) => text.length > limit ? `${text.slice(0, limit)}… (${text.length - limit} more characters)` : text
+// Whoever reads the screen may do less than the person at it, who may just have made a token.
+// A token is known by its form anywhere, also behind other letters and when the page itself cut it short.
+export const HIDDEN = '(hidden)'
+const TOKEN = /tl_(?:[A-Za-z0-9_-]{8,}|[A-Za-z0-9_-]*(?=…))/g
+/** `value` without tokens, in its texts and in the names of its fields. */
+export const redacted = value => typeof value === 'string' ? value.replace(TOKEN, HIDDEN) : Array.isArray(value) ? value.map(redacted)
+  : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([name, one]) => [redacted(name), redacted(one)])) : value
+
+/** At most `limit` characters, saying how many were cut. A token is hidden first: the start of one is no longer known as one. */
+export function clip(given, limit) {
+  const text = redacted(given)
+  return text.length > limit ? `${text.slice(0, limit)}… (${text.length - limit} more characters)` : text
+}
 
 /** A cell as text or a number; media by kind and size, never its bytes. */
 export function plain(value, limit) {

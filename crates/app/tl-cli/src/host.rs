@@ -13,7 +13,7 @@ use tl_api::{
     Visitors,
 };
 use tl_core::{Result, Set, invalid};
-use tl_engine::{Engine, SecretGrants};
+use tl_engine::{LocalEngine, SecretGrants};
 use tl_run::{GcPolicy, StoreId};
 
 use crate::{auth::Endpoint, discover::Discovered};
@@ -40,7 +40,7 @@ impl LocalProject {
 /// An open store. Commands call the engine directly, in this process.
 #[derive(Clone)]
 pub struct Opened {
-    pub engine: Arc<dyn Engine>,
+    pub engine: Arc<LocalEngine>,
     pub store: StoreId,
     /// What collection keeps, unless a command says otherwise.
     pub retention: GcPolicy,

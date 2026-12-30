@@ -2,15 +2,17 @@ use std::path::Path;
 use std::process::Command;
 
 use serde_json::{Value, json};
-use tl_api::{ChangesRequest, EditorRequest, Revision, Source};
+use tl_api::{ChangesRequest, EditorRequest, Revision, Source, TelemetryReport};
 use tl_core::{Map, Set};
 use tl_engine::{EditSource, Place, ProjectStore, StoreHost};
+use tl_gateway::TelemetryProvider;
 use tl_run::{GitRevision, Preview, Scope};
 use tl_worker::LoopMetricPoint as Point;
 
 use super::committed::sources;
 use super::*;
 use crate::project::Setup;
+use crate::source::Siblings;
 use crate::store::Remotes;
 
 const CODE: &str = "external numbers: { x: int }\n";
@@ -43,7 +45,7 @@ async fn checkout(dir: &Path) -> Arc<Project> {
 }
 
 fn host(project: &Arc<Project>, hosted: bool) -> HostOperations {
-    HostOperations { project: project.clone(), name: "p".into(), hosted }
+    HostOperations::new(project.clone(), "p".into(), hosted)
 }
 
 fn limited(project: &Project, branch: &str) -> Caller {
@@ -171,4 +173,103 @@ async fn a_token_for_one_branch_gets_no_code_or_metrics_of_others() {
     };
     assert_eq!(seen(host.report(&caller).await.unwrap()), ["exp/a"]);
     assert_eq!(seen(host.telemetry().await.unwrap()), ["main", "exp/a"]);
+}
+
+#[tokio::test]
+async fn a_bare_repository_takes_and_plans_only_what_has_a_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = checkout(dir.path()).await;
+    let bare = dir.path().join("work.git");
+    git(dir.path(), &["clone", "-q", "--bare", "work", "work.git"]);
+    let setup = Setup { inputs: Vec::new(), compute: false, member: None, remotes: Remotes::Hosted };
+    let served = Arc::new(Project::open(&bare, work.store.clone(), setup).unwrap());
+    let object = |name: &str| GitRevision::parse(&git(&bare, &["rev-parse", name])).unwrap();
+    let (commit, tree) = (object("HEAD"), object("HEAD^{tree}"));
+    let refused = host(&served, true).stage(Preview::Tree(tree.clone()), None).await.unwrap_err();
+    let same = sources(&served, true).freeze("main", &Source::Tree(tree), &Map::new()).await.err().unwrap();
+    assert_eq!(refused.to_string(), same.to_string());
+    assert!(refused.to_string().contains("no uncommitted code"), "{refused}");
+    assert!(host(&served, true).stage(Preview::Commit(commit.clone()), None).await.unwrap(), "send the pack");
+    let code = sources(&served, true).freeze("main", &Source::Commit(commit), &Map::new()).await.unwrap();
+    assert!(!code.edited);
+}
+
+#[tokio::test]
+async fn new_code_of_a_bare_repository_replaces_the_pin_of_another_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = checkout(dir.path()).await;
+    let lib = dir.path().join("lib");
+    std::fs::create_dir(&lib).unwrap();
+    git(&lib, &["init", "-q", "-b", "main"]);
+    let commit = |body: &str| {
+        std::fs::write(lib.join("ops.py"), format!("def double(x: int) -> int: return {body}\n")).unwrap();
+        git(&lib, &["add", "-A"]);
+        git(&lib, &["commit", "-qm", body]);
+        git(&lib, &["rev-parse", "HEAD"])
+    };
+    let (old, new) = (commit("x * 2"), commit("x + x"));
+    git(dir.path(), &["clone", "-q", "--bare", "lib", "lib.git"]);
+    let (root, bare) = (&project.root, dir.path().join("lib.git"));
+    let url = "https://github.com/acme/lib";
+    git(root, &["config", &format!("url.file://{}.insteadOf", bare.display()), url]);
+    let pin = format!("[deps.lib]\ngit = \"{url}\"\nrev = \"main\"\n");
+    std::fs::write(root.join("tl.toml"), &pin).unwrap();
+    std::fs::write(root.join("tl.lock"), format!("{pin}sha = \"{old}\"\n")).unwrap();
+    let uses = "from \"@lib/ops.py\" import double\nlet n = [1, 2]\nlet twice = double(n.value)\n";
+    std::fs::write(root.join("b.tlane"), uses).unwrap();
+    git(root, &["add", "-A"]);
+    git(root, &["commit", "-qm", "uses lib"]);
+
+    let siblings = Siblings::new(vec![("work".into(), root.clone()), ("lib".into(), bare.clone())]);
+    let known = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect::<Set<_>>();
+    let new = Preview::Commit(GitRevision::parse(&new).unwrap());
+    for hosted in [false, true] {
+        let sources = super::committed::sources_beside(&project, hosted, siblings.clone());
+        let pins = sources.dependencies("main", &known(&["work", "lib"])).await.unwrap();
+        assert_eq!((pins[0].project.as_deref(), pins[0].newer), (Some("lib"), Some(1)), "{hosted}");
+        // Nothing says that there is a project of which the caller may not know.
+        let pins = sources.dependencies("main", &known(&["work"])).await.unwrap();
+        assert_eq!((&pins[0].project, pins[0].newer), (&None, None), "{hosted}");
+        let code = sources.against("main", &["lib".into()], "lib", &new).await.unwrap();
+        assert!((code.file)("@lib/ops.py").unwrap().contains("x + x"), "{hosted}");
+        assert!(code.edited && code.compilation.names.tables.contains_key("b.tlane:twice"));
+    }
+    let tree = Preview::Tree(GitRevision::parse(&git(&lib, &["rev-parse", "HEAD^{tree}"])).unwrap());
+    let refused = sources(&project, false).against("main", &["lib".into()], "lib", &tree).await;
+    assert!(refused.is_err());
+}
+
+#[tokio::test]
+async fn a_branch_without_code_shows_a_limited_token_none_of_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = checkout(dir.path()).await;
+    let head = |branch: &str| {
+        let mut editor = asked(Revision::Head, "tensorlane/source", "a.tlane");
+        let Operation::Editor { branch: named, .. } = &mut editor else { unreachable!() };
+        *named = branch.into();
+        let (from, to) = (Revision::Empty, Revision::Head);
+        let changes = ChangesRequest { branch: branch.into(), from, to, file: None };
+        [editor, Operation::Changes(Box::new(changes))]
+    };
+    let refused = async |hosted: bool, branch: &str| {
+        for operation in head(branch) {
+            let caller = limited(&project, "exp/*");
+            let refused = host(&project, hosted).answer(&caller, operation).await.err();
+            assert!(matches!(refused, Some(Error::NotFound(_))), "{hosted} {branch}: {refused:?}");
+        }
+    };
+    // First there is no branch at all, and then one with rows that name no code.
+    for hosted in [false, true] {
+        refused(hosted, "exp/a").await;
+    }
+    let current = sources(&project, true).freeze("main", &Source::Current, &Map::new()).await.unwrap();
+    let source = EditSource::find(&current.compilation.names, "a.tlane:numbers").unwrap();
+    let everybody = Caller::unlimited("t", project.store.id.clone());
+    Engine::edit(&project.engine, &everybody, "exp/a", &source, &[]).await.unwrap();
+    for hosted in [false, true] {
+        refused(hosted, "exp/a").await;
+        for operation in head("exp/a") {
+            assert!(host(&project, hosted).answer(&everybody, operation).await.is_ok(), "{hosted}");
+        }
+    }
 }

@@ -25,6 +25,16 @@ impl TableStore {
         Ok(Some(meta))
     }
 
+    /// The same for a walk over old versions, which leaves what runs use in memory and in the slab as it is.
+    pub async fn commit_meta_cold(&self, commit: &Commit) -> Result<Option<Arc<CommitMeta>>> {
+        let Some(extent) = &commit.meta_extent else { return Ok(None) };
+        if let Some(known) = guard(&self.metas).peek(&extent.hash) {
+            return Ok(Some(known));
+        }
+        let store = self.with_origins(&commit.origin_table);
+        Ok(Some(Arc::new(store.read_meta(extent, SlabTier::Bypass).await?.0)))
+    }
+
     /// The metadata as the store has it, and its size.
     pub(crate) async fn read_meta(&self, extent: &Extent, tier: SlabTier) -> Result<(CommitMeta, usize)> {
         // It shares a pack with rows, but it is no payload, so a run that it proves complete has read none.

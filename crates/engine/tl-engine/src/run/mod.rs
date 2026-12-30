@@ -32,21 +32,29 @@ use tl_refs::RefKeys;
 use tl_run::{Caller, GitRun, RunId};
 use tl_tables::encode_cbor;
 use tl_types::{Commit, FailedRunRecord, NodeState, RunRecord, RunStatus, TargetKey};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use uuid::Uuid;
 
 use crate::engine::{Active, LocalEngine, now_ms};
 use crate::plan::{Order, Prepared, Retry};
+use crate::progress::Live;
 use crate::refs::{names, once};
 use crate::{RunOutcome, SecretGrants, access};
 
 pub(crate) use cluster::serve;
 pub(crate) use compose::{same_data, unkept};
-pub(crate) use log::CALL;
+pub(crate) use log::{CALL, MAX_CALLS};
 pub(crate) use record::{Pulse, update_ref};
 
 /// The option of a job whose run was a try.
 const REPLACES: &str = "replaces";
+/// What the options of a job tell about its plan and its end.
+pub(crate) const PLAN_HASH: &str = "plan_hash";
+pub(crate) const CACHED: &str = "cached";
+/// The rows and units of all its stages. Its history shows them without a look at `calls`.
+pub(crate) const COMPLETED_ROWS: &str = "completed_rows";
+pub(crate) const LEASES: &str = "leases";
+pub(crate) const FAILED_NODE: &str = "failed_node";
 
 /// A run that is about to be planned.
 pub(crate) struct Request {
@@ -63,6 +71,8 @@ pub(crate) struct Request {
     pub expected: Option<tl_core::Hash>,
     pub detach: bool,
     pub force: bool,
+    /// The most units that may be at work at once.
+    pub max_workers: Option<usize>,
     pub retry: Option<Retry>,
     /// The run that this one repeats, and what of it.
     pub parent_job: Option<RunId>,
@@ -87,6 +97,9 @@ pub(crate) struct Run {
     failed: Map<NodeId, String>,
     checkpoints: Map<NodeId, Vec<tl_types::LoopCheckpoint>>,
     log: log::Log,
+    live: Arc<Live>,
+    /// See `Request::max_workers`.
+    limit: Option<Arc<Semaphore>>,
     /// Which rows new versions of tables share with those that earlier results read.
     moves: follow::moves::Moves,
     /// The rows that the filters of this run let through, for operations that read their inputs too.
@@ -108,7 +121,8 @@ pub(crate) struct Run {
 impl LocalEngine {
     pub(crate) async fn launch(&self, request: Request, compilation: &Compilation) -> Result<RunOutcome> {
         let tally = Arc::new(Tally::default());
-        tally.count(self.launch_counted(request, compilation, tally.clone())).await
+        // The states of a whole run and of its plan are large, and would take most of the stack of a small thread.
+        tally.count(Box::pin(self.launch_counted(request, compilation, tally.clone()))).await
     }
 
     async fn launch_counted(
@@ -121,6 +135,12 @@ impl LocalEngine {
         let caller = request.caller.clone();
         let access = access::enter(&self.config().store_id, &caller, Permission::Run)?;
         access.writes(&request.branch)?;
+        if request.max_workers == Some(0) {
+            return Err(invalid("a run needs at least one worker"));
+        }
+        if request.max_workers.is_some_and(|units| units > Semaphore::MAX_PERMITS) {
+            return Err(invalid(format!("a run has at most {} workers", Semaphore::MAX_PERMITS)));
+        }
         if request.git.run_id.is_empty() {
             let named = caller.once.as_ref().map(once::run_id);
             request.git.run_id = named.unwrap_or_else(|| Uuid::now_v7().simple().to_string());
@@ -142,8 +162,9 @@ impl LocalEngine {
             cache: request.cache.as_deref(),
             expected: request.expected.as_ref(),
             retry: request.retry.as_ref(),
+            estimate: false,
         };
-        let mut prepared = self.prepare(order).await?;
+        let mut prepared = Box::pin(self.prepare(order)).await?;
         if let Some(retry) = &request.retry {
             prepared.same_inputs(retry)?;
             prepared.bind_filter(retry)?;
@@ -169,19 +190,21 @@ impl LocalEngine {
             ..RunRecord::default()
         };
         let (sender, stop) = watch::channel(false);
+        let outline = drive::outline(&prepared.plan, &Map::new());
+        let live = Arc::new(Live::new(prepared.plan.plan_hash().clone(), outline));
         {
             let mut runs = self.services().runs.lock().unwrap_or_else(PoisonError::into_inner);
             if runs.contains_key(&id) {
                 return Err(invalid(format!("run {id} is active already")));
             }
-            runs.insert(id.clone(), Active { record: record.clone(), stop: sender });
+            runs.insert(id.clone(), Active { record: record.clone(), stop: sender, live: live.clone() });
         }
         let detach = request.detach;
-        let started = Run::start(self, request, prepared, record, (stop, submitted_ms), tally).await;
+        let started = Run::start(self, request, prepared, record, (stop, live, submitted_ms), tally).await;
         let run = match started {
             Ok(run) => run,
             Err(error) => {
-                self.forget_run(&id);
+                self.lose_run(&id);
                 if caller.once.is_some() {
                     // Nothing happened, so the request may come again. The claim gets old by itself too.
                     let _claimed = self.remove(&once::run_key(&id)).await;
@@ -213,7 +236,13 @@ impl LocalEngine {
 
     /// Note that a run failed, unless it said so itself. It may have ended without a chance to do that.
     async fn record_loss(&self, id: &str, branch: &str) -> Result<()> {
-        self.forget_run(id);
+        let recorded = self.record_failure(id, branch).await;
+        // Whoever follows the run looks for the record once it is forgotten.
+        self.lose_run(id);
+        recorded
+    }
+
+    async fn record_failure(&self, id: &str, branch: &str) -> Result<()> {
         let git = GitRun { run_id: id.to_owned(), ..GitRun::default() };
         let nothing = Commit { git, created_ms: now_ms(), ..Commit::default() };
         let failed = FailedRunRecord {
@@ -234,6 +263,14 @@ impl LocalEngine {
 
     pub(crate) fn forget_run(&self, id: &str) {
         self.services().runs.lock().unwrap_or_else(PoisonError::into_inner).remove(id);
+    }
+
+    /// Forget a run that could not say itself how it ended, and tell its followers that it failed.
+    fn lose_run(&self, id: &str) {
+        let lost = self.services().runs.lock().unwrap_or_else(PoisonError::into_inner).remove(id);
+        if let Some(lost) = lost {
+            lost.live.ended(RunStatus::Failed, None);
+        }
     }
 
     /// Stop a run that this process drives. Returns whether it was still going, or `None` for any other run.
@@ -257,10 +294,11 @@ impl Run {
         mut request: Request,
         mut prepared: Prepared,
         record: RunRecord,
-        (stop, submitted_ms): (watch::Receiver<bool>, u64),
+        (stop, live, submitted_ms): (watch::Receiver<bool>, Arc<Live>, u64),
         tally: Arc<Tally>,
     ) -> Result<Self> {
         let id = request.git.run_id.clone();
+        let limit = request.max_workers.map(|units| Arc::new(Semaphore::new(units)));
         prepared.plan.name_answers(&id, false);
         let before = refresh::Before {
             branch: request.branch.clone(),
@@ -272,7 +310,7 @@ impl Run {
         let mut presence = record::Presence::new(engine, record, stop.clone()).await?;
         let drops = match &request.retry {
             Some(retry) => retry.drops.clone(),
-            None => prepared.auto_drops(&engine.services().pricing),
+            None => prepared.auto_drops(),
         };
         presence.auto_drops = drops;
         let mut run = Self {
@@ -290,6 +328,8 @@ impl Run {
             failed: Map::new(),
             checkpoints: Map::new(),
             log: log::Log::default(),
+            live,
+            limit,
             moves: follow::moves::Moves::new(),
             let_through: Map::new(),
             saved: 0,

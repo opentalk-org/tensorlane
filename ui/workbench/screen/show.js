@@ -2,10 +2,10 @@
 // are other addresses: the request waits in session storage and
 // the page that opens there finishes it, so the answer is what is on screen.
 import { state, set, go } from '../lib/store.js'
-import { partOf } from '../lib/screen.js'
+import { partOf, clip, redacted } from '../lib/screen.js'
 import { load, catchUp, LOCAL } from '../host.js'
 import { rows, refresh, more, openRun, status } from '../views/runs/commits.js'
-import { describe, keyOf, busy, blocked, names, project, siteOf } from './state.js'
+import { describe, ERROR, keyOf, busy, blocked, names, project, siteOf } from './state.js'
 import { runsApps, openApp } from '../views/apps/run.js'
 import { target } from './target.js'
 import { tick } from './port.js'
@@ -59,7 +59,8 @@ export async function perform(ask) {
   // The drawer opens under whatever page is shown; only its own failure counts.
   const answer = await describe(), below = ['errors', 'logs'].includes(ask.page)
   const error = blocked(below) ?? (below ? null : answer.missing)
-  return error ? { ...answer, error, errors: answer.errors.filter(e => e !== error) } : answer
+  // The list of errors holds the start of a long one.
+  return error ? redacted({ ...answer, error, errors: answer.errors.filter(e => e !== clip(error, ERROR)) }) : answer
 }
 
 async function until(done) {

@@ -1,6 +1,14 @@
-//! Read-only PostgreSQL wire protocol v3, with its simple queries only.
+//! Read-only PostgreSQL wire protocol v3, with simple and prepared queries.
+mod binary;
+mod cancel;
 mod codec;
 mod connection;
+mod extended;
+mod messages;
+mod params;
+mod prepared;
+mod query;
+mod refusal;
 mod rows;
 #[cfg(test)]
 mod tests;
@@ -14,13 +22,18 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::backend::GatewayBackend;
 use crate::limits::TokenLimits;
-use crate::listener::{GatewayServer, listen};
+use crate::listener::{GatewayServer, listen, places};
 use connection::Server;
+
+/// Connections at once that have not said yet what they want, unless there may be more clients than that. Requests
+/// to cancel are among them, so they get through when clients take all places.
+const MIN_HANDSHAKES: usize = 64;
 
 #[derive(Clone, Debug)]
 pub struct PgWireConfig {
+    /// Clients at once that signed in or are about to.
     pub max_connections: usize,
-    /// For each read and write until a client is authenticated.
+    /// For each read and write until a client is authenticated. It has at most 5 seconds to say what it wants.
     pub handshake_timeout: Duration,
     /// For the next message of a client, and for it to take a reply.
     pub idle_timeout: Duration,
@@ -43,7 +56,14 @@ pub async fn serve_pgwire<B: GatewayBackend>(
     backend: Arc<B>,
     config: PgWireConfig,
 ) -> Result<GatewayServer> {
-    let limit = config.max_connections;
-    let server = Arc::new(Server { tls, backend, config, limits: TokenLimits::default() });
-    listen(addr, limit, move |stream| server.clone().serve(stream)).await
+    let handshakes = config.max_connections.max(MIN_HANDSHAKES);
+    let server = Arc::new(Server {
+        tls,
+        backend,
+        clients: places(config.max_connections),
+        config,
+        limits: TokenLimits::default(),
+        cancels: Arc::default(),
+    });
+    listen(addr, handshakes, move |stream, handshake| server.clone().serve(stream, handshake)).await
 }

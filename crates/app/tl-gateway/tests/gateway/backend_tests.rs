@@ -30,9 +30,13 @@ fn on(branches: &[&str]) -> Arc<Scope> {
     Arc::new(Scope { branches: Some(only(branches)), ..(*Scope::everything()).clone() })
 }
 
+fn query(statement: &str) -> Query {
+    Query { statement: statement.into(), parameters: Default::default() }
+}
+
 async fn ask(backend: &EngineGatewayBackend, token: &str, sql: &str) -> Result<Vec<RecordBatch>> {
     let session = backend.authorize(token, "demo").await?;
-    backend.execute_sql(&session, sql, QueryPermit::default()).await
+    backend.execute_sql(&session, &query(sql), QueryPermit::default()).await
 }
 
 async fn int(backend: &EngineGatewayBackend, token: &str, sql: &str) -> i64 {
@@ -146,7 +150,7 @@ async fn a_pin_that_is_no_commit_never_reads_a_branch() {
     let backend = store.backend();
     let live = backend.authorize("live", "demo").await.unwrap();
     let pinned = tl_gateway::GatewaySession { pinned_commit: Some("main".into()), ..live };
-    let refused = backend.execute_sql(&pinned, COUNT, QueryPermit::default()).await;
+    let refused = backend.execute_sql(&pinned, &query(COUNT), QueryPermit::default()).await;
     assert!(matches!(refused, Err(Error::Definition(_))), "{refused:?}");
 }
 

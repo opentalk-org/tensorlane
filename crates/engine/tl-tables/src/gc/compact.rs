@@ -4,7 +4,8 @@ use tl_core::{Map, Result, runtime};
 use tl_storage::{SlabTier, Storage, TreeEdit};
 use tl_types::{BlobExtent, BlobLocation, Extent, PackId, RawHash, ReadSet, TableRoot};
 
-use super::{PAGE, Run};
+use super::Run;
+use super::pages::Pages;
 use crate::CommitOutcome;
 use crate::blocks::pack_bytes;
 use crate::manifest::entry::{ColBlock, RowBlock, decode, pack_key, parse_pack_key};
@@ -48,11 +49,8 @@ impl Run<'_> {
     async fn fragmented(&self) -> Result<Vec<Live>> {
         let Some(used) = &self.marks.tips.chunks else { return Ok(Vec::new()) };
         let mut found = Vec::new();
-        let mut after: Option<String> = None;
-        loop {
-            let page = self.store.local().list("packs/", after.as_deref(), PAGE).await?;
-            let last = page.len() < PAGE;
-            after = page.last().map(|entry| entry.key.clone());
+        let mut pages = Pages::new("packs/");
+        while let Some(page) = pages.next(&**self.store.local()).await? {
             for entry in page {
                 let Some(chunks) = used.get(&entry.key) else { continue };
                 let live: u64 = chunks.values().map(|(len, _)| len).sum();
@@ -67,15 +65,17 @@ impl Run<'_> {
                     extent: Extent { origin: 0, key: entry.key.clone(), offset, len, hash },
                 }));
             }
-            if last {
-                return Ok(found);
-            }
         }
+        Ok(found)
     }
 
     /// Point a branch at the new places. A branch that moved on keeps its old packs until next time.
     async fn republish(&mut self, branch: &str, id: &str, moves: &Moves) -> Result<()> {
         let mut commit = self.store.stored_commit(0, id).await?.ok_or_else(|| missing_commit(id))?;
+        if commit.origin_table.first().is_some_and(|origin| *origin != 0) {
+            // A fetched branch reads another store, where nothing moved.
+            return Ok(());
+        }
         let store = self.store.scoped(0, &commit);
         let (mut changed, mut known) = (false, Relocated::default());
         for table in tables(&mut commit) {
@@ -83,7 +83,7 @@ impl Run<'_> {
             changed |= moved != *table;
             *table = moved;
         }
-        if let Some(extent) = commit.meta_extent.clone() {
+        if let Some(extent) = commit.meta_extent.clone().filter(|extent| extent.origin == 0) {
             let (mut meta, _) = store.read_meta(&extent, SlabTier::Bypass).await?;
             changed |= moves.contains_key(&(extent.key.clone(), extent.offset));
             for table in meta.tables_mut().collect::<Vec<_>>() {
@@ -157,7 +157,8 @@ impl TableStore {
         let manifest = Manifest::open(table)?;
         let columns = manifest.columns().into_iter().flat_map(|i| [Index::Column(i), Index::Blobs(i)]);
         let mut edits = Edits::new();
-        for index in columns.chain([Index::Rows]) {
+        // Nothing moved in other stores, and they may be out of reach.
+        for index in columns.chain([Index::Rows]).filter(|index| manifest.is_home(*index)) {
             let mut entries = manifest.scans(self, [index], Vec::new()..Vec::new(), SlabTier::Bypass);
             while let Some((key, value)) = entries.next().await?.pop().flatten() {
                 if let Some(edit) = moved(index, &key, &value, moves)? {
@@ -167,12 +168,12 @@ impl TableStore {
         }
         // The index behind a rollback shares the chunks of the columns and has overlays of its own.
         let refresh_base_root = match table.refresh_base_root {
-            Some(base) => {
+            Some(base) if base.origin_idx == 0 => {
                 let rows = TableRoot { row_tree_root: Some(base), ..TableRoot::default() };
                 let rows = Box::pin(self.relocate(&rows, moves)).await?;
                 rows.row_tree_root
             }
-            None => None,
+            other => other,
         };
         if edits.is_empty() {
             return Ok(TableRoot { refresh_base_root, ..table.clone() });

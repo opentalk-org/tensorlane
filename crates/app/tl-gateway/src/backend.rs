@@ -27,11 +27,11 @@ pub trait GatewayBackend: Send + Sync + 'static {
     async fn authorize(&self, token: &str, database: &str) -> Result<GatewaySession>;
 
     /// Run one read-only statement, which the gateway has checked against the session. There is at least one
-    /// batch, which tells the columns. Keep the permit until the query really stops, even after a timeout.
+    /// batch, which tells the columns, also when a query returns no rows. Keep the permit until the query really stops, even after a timeout.
     async fn execute_sql(
         &self,
         session: &GatewaySession,
-        sql: &str,
+        query: &Query,
         permit: QueryPermit,
     ) -> Result<Vec<RecordBatch>>;
 
@@ -140,10 +140,10 @@ impl GatewayBackend for EngineGatewayBackend {
     async fn execute_sql(
         &self,
         session: &GatewaySession,
-        sql: &str,
+        query: &Query,
         permit: QueryPermit,
     ) -> Result<Vec<RecordBatch>> {
-        let SqlAction::Query { statement } = analyze(sql, session)? else {
+        let SqlAction::Query { statement } = analyze(&query.statement, &query.parameters, session)? else {
             return Err(invalid("this statement reads no table"));
         };
         let (version, scope) = version(session)?;
@@ -153,7 +153,7 @@ impl GatewayBackend for EngineGatewayBackend {
         let place = queued.map_err(|_| runtime("query queue timed out"))?.map_err(runtime)?;
         let caller =
             Caller { principal: session.principal.clone(), store: self.store.clone(), scope, once: None };
-        let query = Query { statement, parameters: Default::default() };
+        let query = Query { statement, parameters: query.parameters.clone() };
         let engine = self.engine.clone();
         // A join can compute for long without giving a timer its turn, so a task of its own runs the query. It
         // counts as running until it really stops, even if the client already has its answer or left.

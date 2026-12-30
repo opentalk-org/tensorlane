@@ -44,7 +44,7 @@ fn actors(frozen: &Frozen) -> Result<Vec<SchemaActor>> {
 impl Local {
     /// The source of the checkout, or that of a version of the data.
     pub(super) async fn schema(&self, commit: Option<String>) -> Result<ProjectSchema> {
-        let (engine, root) = (&self.opened.engine, self.project.root.clone());
+        let (engine, root) = (self.engine(), self.project.root.clone());
         let frozen = match &commit {
             None => blocking(move || Frozen::checkout(&root, false)).await?,
             Some(id) => {

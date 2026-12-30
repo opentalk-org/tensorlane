@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use tl_core::{Result, runtime};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 
 /// Pause after a failed `accept`, which can mean that the process has no file descriptors left.
@@ -48,18 +48,24 @@ impl GatewayServer {
     }
 }
 
-/// Serve up to `limit` connections at once, and close all others immediately.
+/// As many permits as this, and at least one.
+pub(crate) fn places(limit: usize) -> Arc<Semaphore> {
+    Arc::new(Semaphore::new(limit.clamp(1, Semaphore::MAX_PERMITS)))
+}
+
+/// Serve connections for as long as each of them keeps its permit. There are `limit`, and any connection beyond that
+/// closes immediately.
 pub(crate) async fn listen<F>(
     addr: SocketAddr,
     limit: usize,
-    serve: impl Fn(TcpStream) -> F + Send + 'static,
+    serve: impl Fn(TcpStream, OwnedSemaphorePermit) -> F + Send + 'static,
 ) -> Result<GatewayServer>
 where
     F: Future<Output = ()> + Send + 'static,
 {
     let listener = TcpListener::bind(addr).await.map_err(runtime)?;
     let addr = listener.local_addr().map_err(runtime)?;
-    let permits = Arc::new(Semaphore::new(limit.clamp(1, Semaphore::MAX_PERMITS)));
+    let permits = places(limit);
     let task = Background::spawn(async move {
         let mut active = JoinSet::new();
         loop {
@@ -68,11 +74,7 @@ where
                 accepted = listener.accept() => match accepted {
                     Ok((stream, _)) => {
                         let Ok(permit) = permits.clone().try_acquire_owned() else { continue };
-                        let connection = serve(stream);
-                        active.spawn(async move {
-                            let _permit = permit;
-                            connection.await;
-                        });
+                        active.spawn(serve(stream, permit));
                     }
                     Err(_) => tokio::time::sleep(ACCEPT_BACKOFF).await,
                 },

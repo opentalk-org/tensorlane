@@ -19,19 +19,33 @@ const ANSWERS = {
   Schema: { Schema: {} }, Observe: { Run: RUN }, Run: { Run: RUN }, Retry: { Run: RUN }, CancelRun: { Cancelled: true }, Plan: { Plan: { plan_hash: 'h' } },
   SnapshotTables: { SnapshotTables: { run_id: 'r1', names: ['a.tlane:x'], next: null } },
   Tags: ({ after }) => ({ Tags: { version: 'v1', entries: after?.[1] === 'z' ? [] : [{ name: after ? 'z' : 'a', commit: COMMIT }] } }),
-  ChangeTag: [], Maintenance: { Change: { Pin: { id: 'p1' } } }, Program: { Program: { port: null } }, Permissions: { Permissions: ['edit'] },
+  ChangeTag: [], Maintenance: ({ Gc: gc }) => gc ? [{ Change: { Collection: { stamp: 5, reclaimable_bytes: 7 } } }, ...gc.brief ? [] : [{ Change: { Candidate: { port: 'x', selected: true } } }]]
+    : { Change: { Pin: { id: 'p1' } } }, Program: { Program: { port: null } }, Permissions: { Permissions: ['edit'] },
   BlobSign: { SignedMedia: { ticket: 't', length: 4 } },
   Edit: { Edited: { commit_id: COMMIT, rows: 1 } },
   OpenActor: [{ Actor: { methods: { add: { params: [['n', 0, 0], ['by', 0, 0]] } } } }, { Continue: 'c1' }],
   Continue: [{ Returned: 3 }, { Continue: 'c2' }],
 }
-let host, address, seen, windowed
+// What two tokens of a hosted server see: each its own project, and both the one they share.
+const PROJECT = { 'Bearer a': 'one', 'Bearer b': 'two', 'Bearer c': 'three', 'Bearer d': 'four' }
+const sees = token => [...'Bearer a,Bearer b'.includes(token) ? ['shared'] : [], PROJECT[token]].map(name => ({ name }))
+const edge = (from, to) => ({ from, alias: 'up', to })
+const SPANNING = {
+  '': (_, token) => ({ projects: sees(token) }),
+  // An answer lists only the best of `many`.
+  search: ({ query }, token) => ({ results: sees(token), failed: [], matches: query === 'many' ? 80 : sees(token).length, projects: sees(token).length, pending: 0 }),
+  dependencies: (_, token) => ({ projects: sees(token), edges: [edge('shared', token === 'Bearer b' ? 'two' : null)] }),
+  impact: ({ project }, token) => project === 'shared' ? { upstream: project, projects: [{ project: 'down', ...token === 'Bearer b' ? { error: 'may not see its code' } : { plans: [] } }] }
+    : project === PROJECT[token] ? { upstream: project, projects: [{ project: 'shared', plans: [] }] }
+    : { Failed: { code: 'NotFound', message: 'no such project' } },
+}
+let host, address, seen, windowed, pipelines, answered
 
 before(async () => {
   host = http.createServer(async (request, response) => {
     let text = ''
     for await (const part of request) text += part
-    const [, root, , operation] = request.url.split('/')
+    const [, root, , operation = ''] = request.url.split('/')
     if (root === 'screen') {
       seen.push({ route: request.url, type: request.headers['content-type'], text, token: request.headers.authorization })
       return response.writeHead(windowed.status, windowed.headers).end(windowed.text)
@@ -39,7 +53,8 @@ before(async () => {
     if (operation === 'File') return response.writeHead(206, { 'content-type': 'audio/wav' }).end('wave')
     const [first] = text.split('\n'), body = first ? JSON.parse(first) : null
     seen.push({ operation, body, key: request.headers['idempotency-key'], token: request.headers.authorization, method: request.method })
-    const answer = ANSWERS[operation], given = typeof answer === 'function' ? answer(body) : answer
+    const answer = ANSWERS[operation], given = operation === 'Editor' ? editorAnswer(body) : SPANNING[operation] ? SPANNING[operation](body, request.headers.authorization)
+      : typeof answer === 'function' ? answer(body) : answer
     const lines = [given].flat().map(line => typeof line === 'string' ? line : JSON.stringify(line))
     if (!lines.at(-1)?.includes('"Continue"')) lines.push('"Done"')
     response.writeHead(200, { 'tl-upload': 'inline' }).end(lines.join('\n') + '\n')
@@ -51,6 +66,62 @@ beforeEach(() => { seen = []; for (const name of ['TL_URL', 'TL_TOKEN', 'TL_PROJ
 after(() => { host.closeAllConnections(); host.close() })
 const open = options => sdk.connect(`${address}/demo`, { branch: 'dev', ...options })
 const sent = () => seen.map(({ operation, body }) => [operation, body])
+
+/** `answered` limits how many requests an answer has records for. */
+const editorAnswer = ({ requests }) => ({ Editor: requests.slice(0, answered).map(({ path, method }) =>
+  ({ result: method === 'tensorlane/files' ? pipelines : { items: path === 'p600.tlane' ? [{ message: 'wrong' }] : [] } })) })
+
+test('a check asks for at most 512 files at once and never leaves one out', async () => {
+  const db = open()
+  pipelines = Array.from({ length: 700 }, (_, i) => `p${i}.tlane`); answered = Infinity
+  assert.deepEqual(await db.code.check(), [{ path: 'p600.tlane', diagnostics: [{ message: 'wrong' }] }])
+  assert.deepEqual(seen.map(({ body }) => body.requests.length), [1, 512, 188])
+  answered = 187
+  await assert.rejects(db.code.check(), { name: 'SchemaError', message: 'the server answered 187 of 512 editor requests' })
+})
+
+test('the checkout is no branch, also as the source of a plan', async () => {
+  const db = open()
+  pipelines = []; answered = Infinity
+  for (const at of ['Checkout', { checkout: true }, 'exp/x', COMMIT]) await db.code.files({ at })
+  assert.deepEqual(seen.map(({ body }) => [body.branch, body.at]), [['dev', 'Checkout'], ['dev', 'Checkout'], ['exp/x', 'Head'], ['dev', { Commit: COMMIT }]])
+})
+
+test('what spans projects asks every token', async () => {
+  const both = sdk.server(address, { tokens: ['a', 'b'] }), names = list => list.map(({ name }) => name)
+  const found = await both.search('x')
+  assert.deepEqual([names(found.results), found.matches, found.projects], [['shared', 'one', 'two'], 3, 3])
+  const { projects, edges } = await both.dependencies()
+  assert.deepEqual([names(projects), edges], [['shared', 'one', 'two'], [edge('shared', 'two')]])
+  assert.deepEqual(await both.impact('two'), { upstream: 'two', projects: [{ project: 'shared', plans: [] }] })
+  await assert.rejects(both.impact('absent'), sdk.NotFound)
+})
+
+test('what several tokens see is counted once', async () => {
+  const counts = async (tokens, query) => { const { matches, projects } = await sdk.server(address, { tokens }).search(query); return [matches, projects] }
+  assert.deepEqual(await counts(['a', 'a'], 'x'), [2, 2])
+  assert.deepEqual(await counts(['a', 'b'], 'many'), [80, 3], 'at least those of one answer')
+  assert.deepEqual(await counts(['c', 'd'], 'many'), [160, 2], 'nothing is shared')
+})
+
+test('a token that fails on a project never hides the answer of another', async () => {
+  for (const tokens of [['a', 'b'], ['b', 'a']])
+    assert.deepEqual((await sdk.server(address, { tokens }).impact('shared')).projects, [{ project: 'down', plans: [] }])
+})
+
+test('no tokens are the default one', async () => {
+  process.env.TL_TOKEN = 'a'
+  assert.equal((await sdk.server(address, { tokens: [] }).impact('one')).upstream, 'one')
+  assert.equal(seen[0].token, 'Bearer a')
+})
+
+test('a dry run keeps its candidates beside what it found', async () => {
+  const { storage } = open()
+  assert.deepEqual(await storage.collect({ dryRun: true, candidates: true }), { stamp: 5, reclaimable_bytes: 7, candidates: [{ port: 'x', selected: true }] })
+  assert.deepEqual(await storage.collect({ dryRun: true }), { stamp: 5, reclaimable_bytes: 7 })
+  assert.deepEqual(await storage.candidates(), [{ port: 'x', selected: true }])
+  assert.deepEqual(seen.map(({ body }) => body.Gc.brief), [false, true, false])
+})
 
 test('shares carry every field and a key', async () => {
   const db = open()

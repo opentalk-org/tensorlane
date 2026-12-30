@@ -1,4 +1,6 @@
 //! Runs that end in other ways than success, and requests that arrive twice.
+mod details;
+
 use serde_json::{Value, json};
 use tl_client::{Kind, RunState};
 
@@ -44,6 +46,18 @@ async fn a_failed_run_says_why_and_can_be_repeated() {
     let again = run.retry(false, None, None).await.unwrap();
     assert!(matches!(again.info.progress.state, RunState::Succeeded(_)), "{:?}", again.info);
     assert_eq!(again.info.retry_of.as_ref(), Some(run.id()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeat_has_a_limit_of_workers() {
+    let host = Host::new().await;
+    let retry =
+        |workers: u32| json!({"branch": "main", "run": null, "workers": workers, "only_errors": false});
+    let (status, answer) = host.post(Some(OPERATOR), "/v1/demo/Retry", retry(65_537).to_string()).await;
+    assert!(status == 400 && answer.contains("up to 65536 workers"), "{status} {answer}");
+    assert!(!host.reached().contains(&"retry_with"));
+    let (_, answer) = host.post(Some(OPERATOR), "/v1/demo/Retry", retry(65_536).to_string()).await;
+    assert!(!answer.contains("65536"), "{answer}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -16,7 +16,9 @@ const REFERENCE = /(?:import|export)[^'"]*?from\s*['"]([^'"]+)['"]|import\(\s*['
 const WORKER = /[wW]orker\(\s*['"]([^'"]+\.worker\.js)['"]\s*(,\s*\{\s*type:\s*['"]module['"]\s*\})?\s*\)/g
 
 /** The Workbench finds the SDK below it, as the server serves it. */
-const origin = file => file.startsWith('workbench/sdk/') ? path.join(root, 'js', path.basename(file)) : path.join(ui, file)
+const origin = file => file.startsWith('workbench/sdk/') ? path.join(root, 'sdks/js', path.basename(file)) : path.join(ui, file)
+/** The editor client finds the SDK beside ui/ in the repository, and in the package where the Workbench has it. */
+const SDK = '../sdks/js/', packaged = source => source.replaceAll(`'${SDK}`, "'./workbench/sdk/")
 /** Every module reachable from `entries` (paths below ui/), and the workers they start. */
 function walk(entries) {
   const files = new Set(), workers = new Map()
@@ -25,7 +27,7 @@ function walk(entries) {
     if (files.has(file)) return
     if (!fs.existsSync(origin(file))) throw Error('prepare: ' + file + ' is referenced but missing')
     files.add(file)
-    const source = fs.readFileSync(origin(file), 'utf8')
+    const source = packaged(fs.readFileSync(origin(file), 'utf8'))
     for (const m of source.matchAll(REFERENCE)) {
       const spec = m[1] || m[2] || m[3] || m[4]
       if (spec.startsWith('.') || spec.startsWith('/')) visit(resolve(file, spec))
@@ -53,7 +55,8 @@ const assets = ['assets/tree-sitter.wasm', 'assets/tlane.wasm', 'assets/python.w
 fs.rmSync(target, { recursive: true, force: true })
 for (const file of [...files, ...css, ...assets]) {
   fs.mkdirSync(path.dirname(path.join(target, file)), { recursive: true })
-  fs.copyFileSync(origin(file), path.join(target, file))
+  if (file.endsWith('.js')) fs.writeFileSync(path.join(target, file), packaged(fs.readFileSync(origin(file), 'utf8')))
+  else fs.copyFileSync(origin(file), path.join(target, file))
 }
 // One grammar for every editor: the Tree-sitter query Zed and Neovim use.
 fs.copyFileSync(path.join(root, 'editors/tree-sitter-tlane/queries/highlights.scm'), path.join(target, 'highlights.scm'))

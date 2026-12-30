@@ -1,7 +1,10 @@
 //! The services that run until somebody stops them.
+pub mod apps;
 mod authority;
+mod beside;
 mod cluster;
 mod config;
+mod gateways;
 pub mod hosted;
 pub mod node;
 pub mod owner;
@@ -14,10 +17,12 @@ use tl_server::{Door, Server};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
+use workbench::Foreground;
 
 use crate::extension::{HostOperations, committed};
 use crate::keys::vault;
 use crate::project::Project;
+use crate::source::Siblings;
 
 /// Ends with the first signal that asks this process to stop.
 pub fn stopped() -> Result<impl Future<Output = ()> + Send + 'static> {
@@ -60,20 +65,27 @@ pub async fn serve_doors(
     result
 }
 
-/// A project of whoever runs this process, as `tl-server` serves it.
-pub async fn served(project: &Arc<Project>, name: String, branch: String) -> Result<tl_server::Project> {
-    offer(project, name, branch, false)
+/// A project of whoever runs this process, as `tl-server` serves it. `front` comes with the project of a window.
+pub fn served(
+    project: &Arc<Project>,
+    name: String,
+    branch: String,
+    siblings: Arc<Siblings>,
+    front: Option<Arc<Foreground>>,
+) -> Result<tl_server::Project> {
+    let mut extension = HostOperations::new(project.clone(), name, false);
+    extension.front = front;
+    offer(extension, branch, siblings)
 }
 
-/// The same for a project that may be `hosted` for others.
-fn offer(project: &Arc<Project>, name: String, branch: String, hosted: bool) -> Result<tl_server::Project> {
-    let extension = HostOperations { project: project.clone(), name: name.clone(), hosted };
+fn offer(extension: HostOperations, branch: String, siblings: Arc<Siblings>) -> Result<tl_server::Project> {
+    let (project, name, hosted) = (extension.project.clone(), extension.name.clone(), extension.hosted);
     Ok(tl_server::Project {
         name,
         branch,
         store: project.store.id.clone(),
         engine: Arc::new(project.engine.clone()),
-        sources: committed::sources(project, hosted),
+        sources: committed::sources_beside(&project, hosted, siblings),
         vault: vault(&project.store)?,
         retention: Arc::new(project.store.clone()),
         hosted,

@@ -5,12 +5,7 @@ const { execFile } = require('node:child_process')
 const { promisify } = require('node:util')
 
 const execute = promisify(execFile)
-const title = (node, state) => {
-  const n = node.recompute_rows
-  const count = (Number.isSafeInteger(n) && n >= 0 || typeof n === 'string' && /^\d+$/.test(n))
-    ? ` · ${n} to recompute` : ''
-  return `${state.branch}@${state.commit?.slice(0, 8) || 'unpublished'} · ${node.status || 'unknown'}${count}`
-}
+const title = (node, state) => `${state.branch}@${state.commit?.slice(0, 8) || 'unpublished'} · ${node.status || 'unknown'}`
 function command(key, title, ...args) {
   return { command: 'tensorlane.' + key, title, arguments: args }
 }
@@ -55,7 +50,7 @@ exports.attach = function (vscode, folder, binary, client, shared, changed, root
     async connect() {
       const url = await window.showInputBox({ prompt: 'Workbench origin', placeHolder: 'http://127.0.0.1:7749' })
       if (!url) return
-      const project = await window.showInputBox({ prompt: 'Hosted project name, or leave empty for local' })
+      const project = await window.showInputBox({ prompt: 'Project name, or leave empty for the only one' })
       if (project === undefined) return
       const token = await window.showInputBox({ password: true, prompt: 'Access token for this session' })
       if (token === undefined) return
@@ -65,10 +60,8 @@ exports.attach = function (vscode, folder, binary, client, shared, changed, root
       clearTimeout(timer)
       remote?.cancel()
       remote = next
-      // The embedded Workbench forwards to the same origin and project prefix.
-      const name = project.trim()
-      local?.connect(next, { origin: new URL(url.trim()).origin, token,
-        prefix: name ? '/v1/' + encodeURIComponent(name) + '/ui/' : '/api/' })
+      // The embedded Workbench forwards to the same origin and project.
+      local?.connect(next, { origin: new URL(url.trim()).origin, token, project: next.project })
       updated(snapshot)
     },
     refresh,
@@ -167,7 +160,6 @@ exports.attach = function (vscode, folder, binary, client, shared, changed, root
       const description = combined ? data.branch + '@' + data.commit.slice(0, 8) +
         ' · ' + producers + ' producers complete' : title(node, data)
       md.appendText(description + ' · checked ' + new Date(session.checkedAt).toLocaleTimeString())
-      if (!combined && node.reason) md.appendText(' · ' + String(node.reason))
       if (verified && workspace.getConfiguration('tensorlane', doc.uri).get('hoverRows', true)) {
         const cancel = new AbortController()
         const sub = token.onCancellationRequested(() => cancel.abort())

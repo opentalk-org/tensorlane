@@ -75,7 +75,8 @@ async fn only_old_unreachable_objects_are_deleted() {
         let rows = store.scan(request(table, &keyed())).await.unwrap();
         assert!(rows.try_collect::<Vec<_>>().await.is_err(), "its data is gone");
     }
-    assert_eq!(objects.keys("").await.len(), before.len() - 2);
+    // The collection left the ref of its lease.
+    assert_eq!(objects.keys("").await.len(), before.len() - 2 + 1);
     assert_eq!(gc(store, GcMode::Manual).await.deleted_objects, 0);
 
     // Without the tag its commit goes, and so does history that is older than the policy keeps.
@@ -194,11 +195,13 @@ async fn every_kind_of_root_keeps_its_data() {
     // The lost run moved to the failed ones.
     assert!(refs.get(&RefKeys::run("lost")).await.unwrap().body.is_none());
     assert!(refs.get(&RefKeys::failed("lost")).await.unwrap().body.is_some());
-    assert_eq!(objects.keys("refs/").await.len(), refs_now + 1 - report.reaped_tombstones as usize);
+    // So did the one of the lease.
+    assert_eq!(objects.keys("refs/").await.len(), refs_now + 2 - report.reaped_tombstones as usize);
 
     let keep = GcPolicy { keep_failed: Some(HOUR), ..GcPolicy::default() };
     let report = store.gc(GcMode::Manual, false, &keep).await.unwrap();
     assert_eq!(report.deleted_objects, 2, "only the older failure is out of the policy");
+    assert_eq!(report.expired_failures, 1);
     assert!(store.read_commit(0, &failed).await.unwrap().is_none());
     assert!(store.read_commit(0, &lost).await.unwrap().is_some());
 }

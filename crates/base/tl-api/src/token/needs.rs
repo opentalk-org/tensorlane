@@ -55,9 +55,14 @@ impl<'a> Needs<'a> {
         self
     }
 
-    /// Code the project may not have yet. The owner refuses a commit outside
-    /// the project's history to a caller without `code`, because only it
-    /// knows that history.
+    /// Git objects have no branch, and somebody may only have staged them.
+    /// So naming one takes the right to bring code, and one of any branch.
+    fn source(self, source: &Source) -> Self {
+        self.commit(!matches!(source, Source::Current))
+            .code(matches!(source, Source::Commit(_) | Source::Tree(_)))
+    }
+
+    /// Code the project may not have yet.
     fn code(mut self, new: bool) -> Self {
         if new {
             self.permissions.push((Code, Of::Some));
@@ -83,18 +88,15 @@ fn all<'a>() -> Needs<'a> {
     Needs { permissions: permissions.into(), ..Default::default() }
 }
 
-fn is_new(source: &Source) -> bool {
-    matches!(source, Source::Tree(_))
-}
-
 /// Another version of a dependency is new code as well.
 fn plan<'a>(needs: Needs<'a>, plan: &'a Plan<Source>) -> Needs<'a> {
     let mut named = vec![plan.branch.as_deref()];
     named.extend(plan.selection.from_ref.as_deref().map(Some));
     needs
         .maybe_on(named)
-        .commit(matches!(plan.source, Source::Recorded(_)))
-        .code(!plan.overrides.is_empty() || is_new(&plan.source))
+        .source(&plan.source)
+        .code(!plan.overrides.is_empty())
+        .commit(!plan.overrides.is_empty())
 }
 
 /// A try also replaces its own branch, which the owner checks before it does.
@@ -104,12 +106,9 @@ fn run(request: &Plan<Source>) -> Needs<'_> {
 }
 
 fn revision<'a>(needs: Needs<'a>, revision: &Revision) -> Needs<'a> {
-    let new = match revision {
-        Revision::Empty | Revision::Head | Revision::Checkout | Revision::Commit(_) => false,
-        Revision::Proposed(tl_run::Preview::Commit(_), overrides) => !overrides.is_empty(),
-        Revision::Proposed(..) => true,
-    };
-    needs.code(new).commit(matches!(revision, Revision::Commit(_) | Revision::Checkout))
+    // A proposal names any Git object, as `Needs::source` says.
+    let proposed = matches!(revision, Revision::Proposed(..));
+    needs.code(proposed).commit(proposed || matches!(revision, Revision::Commit(_) | Revision::Checkout))
 }
 
 /// Whether a repeat of it could do something twice.
@@ -147,6 +146,7 @@ fn needs(operation: &Operation) -> Needs<'_> {
         Op::Resources | Op::Telemetry => every(Read),
         // The owner knows which files a limited token has seen.
         Op::BlobSign(_) => any(Read),
+        Op::BlobSignAt { .. } => any(Read).commit(true),
         Op::BranchHeads { branch }
         | Op::Doctor { branch }
         | Op::Storage(crate::Storage::Usage { branch }) => every(Read).on(branch),
@@ -165,19 +165,16 @@ fn needs(operation: &Operation) -> Needs<'_> {
         }
         Op::Edit(request) => need(Edit, Of::One(format!("{}:{}", request.path, request.name)))
             .maybe_on(vec![request.branch.as_deref()])
-            .code(is_new(&request.source)),
+            .source(&request.source),
         Op::BlobPut(_) => any(Edit),
         Op::Run(request) => run(&request.plan),
         Op::RunContinuous(request) => run(&request.run.plan),
         // The run it repeats or stops decides the target, which the owner knows.
         Op::Retry(request) => any(Run).on(&request.branch),
         Op::CancelRun(_) => any(Run),
-        Op::StageSource(_) => any(Code),
+        Op::StageSource(_) => any(Code).commit(true),
         // The name may be a short one, so the owner checks the actor that it means.
-        Op::OpenActor(request) => any(Call)
-            .maybe_on(vec![request.branch.as_deref()])
-            .commit(matches!(request.source, Source::Recorded(_)))
-            .code(is_new(&request.source)),
+        Op::OpenActor(request) => any(Call).maybe_on(vec![request.branch.as_deref()]).source(&request.source),
         Op::ChangeBranch { branch, change } => any(Permission::Branches).maybe_on(match change {
             BranchChange::Delete => vec![Some(branch)],
             BranchChange::Reset(to) | BranchChange::FastForward(to) => vec![Some(branch), Some(to)],
@@ -197,11 +194,8 @@ fn needs(operation: &Operation) -> Needs<'_> {
         | Op::Federated(branch, ..)
         | Op::ExportSource(branch) => every(Read).on(branch),
         Op::Service { .. } => any(Services),
-        Op::Program(program) => match program.change {
-            crate::ProgramChange::Status => any(Read),
-            _ => any(Services),
-        }
-        .on(&program.branch),
+        // Where an app runs is enough to use it, so even that takes more than reading.
+        Op::Program(program) => any(Services).on(&program.branch),
         Op::Remove(_) => any(Permission::Delete).whole(),
         Op::Maintenance(Maintenance::Gc(gc)) => any(Storage).on(&gc.branch),
         Op::Maintenance(Maintenance::Policy(_)) => any(Storage).whole(),

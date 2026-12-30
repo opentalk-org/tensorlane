@@ -43,36 +43,48 @@ export function render(tab, root) {
     h('button.btn.icon', { title: 'Export', 'aria-haspopup': 'menu', onClick: e => exportMenu(e.currentTarget) }, icon('external')),
     h('button.btn.icon', { title: 'Reload', onClick: () => reload() }, icon('refresh')), tab.live))
   mount(root, h('div.tableview', bar, stage, foot))
-  // The record card steps rows through this grid; Follow live streams commit deltas.
+  // The record card steps rows through this grid.
   const stepper = e => { if (e.detail.table === key) view.step(e.detail.dir) }
-  const onDelta = e => {
+  // Follow live tells of each commit that changed the table, without its rows: read them at that
+  // commit. Those that come while one is read are one step, so a fast writer never starves the page.
+  let followed = null, missed = false, advancing = false
+  const onDelta = async e => {
     if (e.detail.table !== key) return
-    const rows = e.detail.delta?.rows
-    if (Array.isArray(rows) && rows.length && t.schema.length) {
-      t.rows = t.rows.concat(rows)
-      total = (total ?? 0) + rows.length
-      view.set({ ...t })
-      status(`Live update (+${rows.length} rows)`)
-    } else reload({ keepSchema: true })
+    followed = e.detail.delta.commit_id
+    // After missed commits the columns may be others too.
+    missed ||= e.detail.delta.lagged
+    if (advancing) return
+    advancing = true
+    try {
+      while (!sc.disposed && state.data && followed && followed !== at?.commit) {
+        const keepSchema = !missed
+        missed = false
+        await reload({ keepSchema, keepRows: true })
+      }
+    } finally { advancing = false }
   }
   sc.listen(window, 'grid-step', stepper)
   sc.listen(window, 'grid-delta', onDelta)
 
   let t = { key, schema: [], rows: [], sort: null, desc: false, more: false, filter: '', hidden: new Set() }
-  let next = null, total = null, blocks = 0, scanned = 0, busy = false, commit = null, first = null
+  let next = null, total = null, blocks = 0, scanned = 0, first = null
+  // The one version every page of these rows comes from, and the fill that is reading.
+  let at = null, busy = null
   const tableNode = () => state.data?.tables.find(x => x.name === key)?.node
 
   async function fetchPage(signal, cursor, opts = {}) {
     const q = { table: key, limit: PAGE, sort: t.sort || undefined, desc: t.desc, filter: t.filter || undefined, position: cursor ?? undefined, continuation: Boolean(cursor), ...opts }
-    return tableRows(q, signal)
+    return tableRows(q, signal, at)
   }
   /** Load rows until `want` more rows arrive or the table ends; filters may scan many blocks. */
   async function fill(signal, want, start) {
-    busy = true
+    const turn = busy = {}
     let got = 0, cursor = start
     try {
       while (true) {
         const page = await fetchPage(signal, cursor)
+        // A page of an earlier fill must not land among the rows of a newer one.
+        signal.throwIfAborted()
         if (!t.schema.length) t.schema = annotate(page.schema)
         first ??= page.block
         total = page.total; blocks = page.blocks; scanned = page.through ?? scanned
@@ -85,7 +97,7 @@ export function render(tab, root) {
         if (!next || got >= want || t.rows.length >= CAP) break
         if (!page.rows.length && !t.filter) break
       }
-    } finally { busy = false }
+    } finally { if (busy === turn) busy = null }
     view.set({ ...t })
     status()
   }
@@ -96,7 +108,10 @@ export function render(tab, root) {
   }
   const reload = sc.latest(async ({ signal, active }, opts = {}) => {
     if (!state.data) return mount(stage, loading('Connecting…'))
-    commit = state.data?.commit
+    loadMore.abort()
+    const { branch, commit, head } = state.data
+    at = followed ? { branch, commit: followed, head: followed } : { branch, commit, head }
+    const want = Math.max(PAGE, opts.keepRows ? t.rows.length : 0)
     t = { ...t, rows: [], schema: opts.keepSchema ? t.schema : [] }
     next = null; first = null
     // Collection withdrew this table: say so, without a read that must fail.
@@ -112,7 +127,7 @@ export function render(tab, root) {
         first = page.block
         t.more = Boolean(next)
         view.set({ ...t })
-      } else await fill(signal, t.filter ? 50 : PAGE, null)
+      } else await fill(signal, t.filter ? 50 : want, null)
       if (!active()) return
       if (!stage.contains(view.el)) mount(stage, view.el)
       if (!t.rows.length) mount(stage, empty(t.filter ? 'No rows match' : 'This table is empty',
@@ -148,7 +163,7 @@ export function render(tab, root) {
       h('span.grow'),
       t.sort && h('span.faint', `sorted by ${t.sort} ${t.desc ? '↓' : '↑'}`),
       blocks > 1 && h('span.faint', `${count(blocks)} blocks`),
-      commit && h('span.faint', 'snapshot ', h('code', short(state.data?.git_sha || commit))))
+      at && h('span.faint', 'snapshot ', h('code', short(at.commit === state.data?.commit && state.data.git_sha || at.commit))))
   }
 
   const setFilter = text => { t.filter = text; tab.onFilter(text) }
@@ -185,7 +200,7 @@ export function render(tab, root) {
     dialog('Block statistics: ' + tableName(key), out)
     try {
       if (first == null) throw Error('Load rows before reading block statistics')
-      const r = await tableRows({ table: key, block: first, statistics: t.schema.map(({ op, ...c }) => c) })
+      const r = await tableRows({ table: key, block: first, statistics: t.schema.map(({ op, ...c }) => c) }, undefined, at)
       const stats = r.columns || {}
       mount(out, h('p.muted', `Blocks ${count(r.scope[0] + 1)}–${count(r.scope[1])}, ${count(r.rows)} rows before filtering`),
         h('table.plain#columns', h('thead', h('tr', ['Column', 'Type', 'Min', 'Max', 'Nulls'].map(x => h('th', x)))),
@@ -194,7 +209,7 @@ export function render(tab, root) {
     } catch (e) { mount(out, h('p.err', e.message)) }
   }
 
-  tab.onScreen(screen({ view, table: () => t, facts: () => ({ total, busy: busy || !commit }),
+  tab.onScreen(screen({ view, table: () => t, facts: () => ({ total, busy: Boolean(busy) || !at }),
     async show(patch, jump) {
       filter.value = patch.filter
       setFilter(patch.filter)
@@ -203,7 +218,16 @@ export function render(tab, root) {
       return t.rows
     },
     open: (row, column) => select({ table: key, node: tableNode(), column, row, open: true }) }))
-  sc.on(['data'], () => { if (state.data?.commit !== commit) reload() })
+  // Picking a version counts also when the page had it loaded: following may have moved these rows on.
+  const picked = () => JSON.stringify([state.branch, state.commit, state.data?.commit])
+  let loaded = picked()
+  sc.on(['data'], () => {
+    if (picked() === loaded) return
+    loaded = picked()
+    // The page moved: it shows that version, and following goes on from there.
+    followed = null
+    if (state.data?.commit !== at?.commit) reload()
+  })
   reload()
   return sc.dispose
 }
