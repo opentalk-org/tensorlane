@@ -9,7 +9,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use rustix::fs::{AtFlags, CWD, Mode, OFlags, linkat, mkdirat, openat, renameat, unlinkat};
+use rustix::fs::{AtFlags, CWD, Mode, OFlags, RawMode, linkat, mkdirat, openat, renameat, unlinkat};
 use rustix::io::Errno;
 use tempfile::TempDir;
 use tl_core::{Result, invalid, runtime};
@@ -67,12 +67,12 @@ fn copy_tree(src: &Path, dest: &File) -> io::Result<()> {
         let name = entry.file_name();
         let meta = entry.file_type()?;
         if meta.is_dir() {
-            let mode = Mode::from_raw_mode(entry.metadata()?.mode() & 0o777);
+            let mode = Mode::from_raw_mode((entry.metadata()?.mode() & 0o777) as RawMode);
             mkdirat(dest, &name, mode)?;
             let child = File::from(openat(dest, &name, READ | OFlags::DIRECTORY, Mode::empty())?);
             copy_tree(&entry.path(), &child)?;
         } else if meta.is_file() {
-            let mode = Mode::from_raw_mode(entry.metadata()?.mode() & 0o777);
+            let mode = Mode::from_raw_mode((entry.metadata()?.mode() & 0o777) as RawMode);
             let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
             let mut out = File::from(openat(dest, &name, flags, mode)?);
             let mut input = File::open(entry.path())?;

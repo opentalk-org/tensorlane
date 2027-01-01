@@ -24,7 +24,11 @@ fn transfer(control: &UnixStream, tag: u8, descriptors: &[BorrowedFd<'_>]) -> Re
     if !descriptors.is_empty() {
         assert!(message.push(SendAncillaryMessage::ScmRights(descriptors)));
     }
-    assert_eq!(sendmsg(control, &[IoSlice::new(&[tag])], &mut message, SendFlags::NOSIGNAL)?, 1);
+    #[cfg(target_os = "linux")]
+    let flags = SendFlags::NOSIGNAL;
+    #[cfg(not(target_os = "linux"))]
+    let flags = SendFlags::empty();
+    assert_eq!(sendmsg(control, &[IoSlice::new(&[tag])], &mut message, flags)?, 1);
     Ok(())
 }
 

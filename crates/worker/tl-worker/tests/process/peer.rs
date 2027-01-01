@@ -285,6 +285,7 @@ fn fail(socket: &mut UnixStream, text: &str) -> Result<()> {
 }
 
 /// Answer with a file that somebody could still change.
+#[cfg(target_os = "linux")]
 fn unsealed(turn: &UnixStream) -> Result<()> {
     use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
     receive(turn)?;
@@ -301,15 +302,27 @@ fn unsealed(turn: &UnixStream) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "linux"))]
+fn unsealed(_turn: &UnixStream) -> Result<()> {
+    Err(Error::new(std::io::ErrorKind::Unsupported, "memfd is Linux only"))
+}
+
 fn receive(socket: &UnixStream) -> Result<OwnedFd> {
     use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
     let mut space = [std::mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut control = RecvAncillaryBuffer::new(&mut space);
     let mut tag = [0];
-    recvmsg(socket, &mut [std::io::IoSliceMut::new(&mut tag)], &mut control, RecvFlags::CMSG_CLOEXEC)?;
+    #[cfg(target_os = "linux")]
+    let flags = RecvFlags::CMSG_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let flags = RecvFlags::empty();
+    recvmsg(socket, &mut [std::io::IoSliceMut::new(&mut tag)], &mut control, flags)?;
     let files = control.drain().find_map(|item| match item {
         RecvAncillaryMessage::ScmRights(mut files) => files.next(),
         _ => None,
     });
-    files.ok_or_else(|| Error::other("no descriptor"))
+    let fd = files.ok_or_else(|| Error::other("no descriptor"))?;
+    #[cfg(not(target_os = "linux"))]
+    rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
+    Ok(fd)
 }

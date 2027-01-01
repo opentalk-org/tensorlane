@@ -128,6 +128,9 @@ async fn an_expansion_keeps_what_came_before_a_failure() {
 }
 
 async fn unsealed_files_are_refused() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
     let fixture = fixture(config());
     let process = process(op("twice"), |config| config.launch.env = peer::env("unsealed"));
     let unit = stage(&fixture, op("twice"), 2, process).await;

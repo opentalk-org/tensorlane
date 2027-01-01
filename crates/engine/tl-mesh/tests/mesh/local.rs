@@ -1,4 +1,5 @@
 //! Delivery inside a process and between processes of one host.
+#[cfg(target_os = "linux")]
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::time::Duration;
@@ -6,9 +7,9 @@ use std::time::Duration;
 use arrow_array::{Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
-use tl_mesh::{
-    CUDA_HANDLE_BYTES, Credit, LocalTransport, PayloadRef, SealedMemfd, UnixTransport, in_process,
-};
+#[cfg(target_os = "linux")]
+use tl_mesh::SealedMemfd;
+use tl_mesh::{CUDA_HANDLE_BYTES, Credit, LocalTransport, PayloadRef, UnixTransport, in_process};
 
 use crate::support::{bytes, frame, soon};
 
@@ -76,6 +77,7 @@ async fn sealed_memory_and_cuda_handles_cross_the_socket() {
     assert!(a.send_cuda_ipc("tensors", &handle[1..]).await.is_err(), "too short");
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn only_sealed_memory_is_mapped() {
     use rustix::fs::{MemfdFlags, SealFlags, fcntl_get_seals, memfd_create};
@@ -156,11 +158,13 @@ async fn senders_that_give_up_return_their_credit() {
 }
 
 /// A packet for channel `c` as the other process would send it.
+#[cfg(target_os = "linux")]
 fn packet(form: u8, frames: u64, bytes: u64) -> Vec<u8> {
     [&[form, 0, 1, 0][..], &frames.to_le_bytes(), &bytes.to_le_bytes(), b"c"].concat()
 }
 
 /// Send `packet` with `memfds`, and return whether the transport delivers a payload.
+#[cfg(target_os = "linux")]
 async fn accepts(packet: Vec<u8>, memfds: &[SealedMemfd]) -> bool {
     use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
     let (near, far) = UnixTransport::pair().unwrap();
@@ -173,6 +177,7 @@ async fn accepts(packet: Vec<u8>, memfds: &[SealedMemfd]) -> bool {
     soon(transport.recv("c")).await.is_ok()
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn shared_memory_is_charged_with_its_real_size() {
     let memfd = |len: usize| SealedMemfd::new(&vec![1; len]).unwrap();

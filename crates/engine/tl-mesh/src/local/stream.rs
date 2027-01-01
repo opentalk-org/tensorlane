@@ -286,8 +286,11 @@ mod tests {
     async fn a_failed_writer_is_reported_even_if_its_caller_left() {
         let (a, b) = pair();
         assert!(tokio::time::timeout(Duration::from_millis(20), a.broken()).await.is_err(), "nothing failed");
-        // It reads no more, but could still send.
+        // On Linux SHUT_RD fails peer writes immediately; on Darwin closing `b` delivers EPIPE.
+        #[cfg(target_os = "linux")]
         rustix::net::shutdown(&*b.socket, rustix::net::Shutdown::Read).unwrap();
+        #[cfg(not(target_os = "linux"))]
+        drop(b);
         let _left = tokio::time::timeout(Duration::ZERO, a.send(b"p".to_vec(), None, || ())).await;
         tokio::time::timeout(Duration::from_secs(20), a.broken()).await.expect("nobody heard of it");
     }

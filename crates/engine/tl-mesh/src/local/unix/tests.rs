@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
 use rustix::net::{Shutdown, shutdown};
 
 use super::*;
@@ -26,14 +27,21 @@ async fn senders_without_credit_hear_that_nobody_reads_any_more() {
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert!(!waiting.is_finished());
 
-    // The other process stays and could still send, so the end of the stream never comes.
+    // On Linux SHUT_RD immediately fails peer writes while keeping the reverse direction open; on Darwin
+    // AF_UNIX SHUT_RD does not deliver EPIPE until the peer descriptor closes.
+    #[cfg(target_os = "linux")]
     shutdown(&far, Shutdown::Read).unwrap();
+    #[cfg(not(target_os = "linux"))]
+    drop(far);
     assert!(soon(transport.send("other", bytes())).await.is_err());
     assert!(soon(waiting).await.unwrap().is_err());
     assert!(soon(transport.send("new", bytes())).await.is_err());
-    // What it sends still arrives.
-    let receiving = tokio::time::timeout(Duration::from_millis(20), transport.recv("full"));
-    assert!(receiving.await.is_err(), "failed instead of waiting");
+    #[cfg(target_os = "linux")]
+    {
+        // What it sends still arrives.
+        let receiving = tokio::time::timeout(Duration::from_millis(20), transport.recv("full"));
+        assert!(receiving.await.is_err(), "failed instead of waiting");
+    }
 }
 
 #[tokio::test]
