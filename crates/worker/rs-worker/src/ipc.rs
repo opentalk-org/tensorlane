@@ -98,10 +98,14 @@ pub fn turn(socket: &UnixStream) -> Result<Option<UnixStream>> {
     use rustix::net::{SocketType, sockopt};
     match message(socket)? {
         None => Ok(None),
-        Some((b'T', Some(fd))) if matches!(sockopt::socket_type(&fd), Ok(SocketType::STREAM)) => {
+        Some((b'T', Some(fd)))
+            if matches!(sockopt::socket_type(&fd), Ok(SocketType::STREAM))
+                && !matches!(sockopt::socket_acceptconn(&fd), Ok(true)) =>
+        {
             let stream = UnixStream::from(fd);
-            // `peer_addr` checks `AF_UNIX` on unnamed macOS socketpairs where `rustix::getpeername` returns `None`.
-            stream.peer_addr().map(|_| Some(stream)).map_err(|_| Error::other("expected one worker socket"))
+            // `local_addr` validates `AF_UNIX` via `getsockname` on unnamed macOS socketpairs without
+            // racing against peer `shutdown(SHUT_WR)` or returning `None` like `rustix::getpeername`.
+            stream.local_addr().map(|_| Some(stream)).map_err(|_| Error::other("expected one worker socket"))
         }
         _ => Err(Error::other("expected one worker socket")),
     }

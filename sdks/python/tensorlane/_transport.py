@@ -5,6 +5,7 @@ import json
 import os
 import socket
 import struct
+import sys
 from threading import Lock
 
 import pyarrow as pa
@@ -25,7 +26,7 @@ def exact(sock, size):
     while pending:
         n = sock.recv_into(pending)
         if not n:
-            raise EOFError("worker socket closed")
+            raise EOFError(f"worker socket closed (fd={sock.fileno()}, blocking={sock.getblocking()})")
         pending = pending[n:]
     return bytes(buf)
 
@@ -63,7 +64,22 @@ def receive(sock):
     return op, batch, shared
 
 
+def _decode_batch(source):
+    with source, pa.ipc.open_stream(source) as reader:
+        batch = reader.read_next_batch()
+        # Arrow also accepts EOF without a trailer. A worker frame must end
+        # exactly at the stream terminator after the first record batch.
+        if source.read(8) != b"\xff" * 4 + b"\x00" * 4 or source.tell() != source.size():
+            raise ValueError("expected a single batch")
+    return batch
+
+
 def receive_batch(sock):
+    if sys.platform != "linux":
+        tag = exact(sock, 1)
+        if tag != b"B":
+            raise ValueError(f"expected inline Arrow frame (tag={tag!r})")
+        return _decode_batch(pa.BufferReader(frame(sock))), False
     tag, fds, flags, _ = socket.recv_fds(sock, 1, 1, getattr(socket, "MSG_CMSG_CLOEXEC", 0))
     try:
         if flags & socket.MSG_CTRUNC:
@@ -77,13 +93,7 @@ def receive_batch(sock):
             source = pa.BufferReader(frame(sock))
         else:
             raise ValueError(f"expected one Arrow frame (tag={tag!r}, fds={len(fds)}, flags={flags:#x})")
-        with source, pa.ipc.open_stream(source) as reader:
-            batch = reader.read_next_batch()
-            # Arrow also accepts EOF without a trailer. A worker frame must end
-            # exactly at the stream terminator after the first record batch.
-            if source.read(8) != b"\xff" * 4 + b"\x00" * 4 or source.tell() != source.size():
-                raise ValueError("expected a single batch")
-        return batch, tag == b"F"
+        return _decode_batch(source), tag == b"F"
     finally:
         for fd in fds:
             os.close(fd)

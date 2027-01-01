@@ -1,6 +1,6 @@
 //! Socket path fitting and verified shutdown for background owners.
 #[cfg(any(test, not(target_os = "linux")))]
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 #[cfg(any(test, not(target_os = "linux")))]
 use std::net::Shutdown;
 #[cfg(any(test, not(target_os = "linux")))]
@@ -119,8 +119,12 @@ pub(super) fn request_stop(path: &Path, token: &str) -> Result<bool> {
         Err(error) => return Err(runtime(error)),
     };
     stream.set_write_timeout(Some(IO_LIMIT)).map_err(runtime)?;
+    stream.set_read_timeout(Some(IO_LIMIT)).map_err(runtime)?;
     stream.write_all(token.as_bytes()).map_err(runtime)?;
     stream.flush().map_err(runtime)?;
     let _ = stream.shutdown(Shutdown::Write);
+    // Keep the peer socket open until `wait_stop` validates `check_peer` and closes its end;
+    // macOS rejects `LOCAL_PEEREPID`/`getpeereid` once the client closes the socket.
+    let _ = stream.read(&mut [0]);
     Ok(true)
 }

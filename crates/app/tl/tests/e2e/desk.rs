@@ -198,7 +198,18 @@ impl Desk {
         let own = PathBuf::from(std::env::var_os("HOME").unwrap());
         let mut command = Command::new(env!("CARGO_BIN_EXE_tl"));
         command.args(args).current_dir(&self.root).env_clear().env("HOME", self.home());
-        command.env("PATH", std::env::var_os("PATH").unwrap()).env("GIT_CONFIG_NOSYSTEM", "1");
+        let path = match std::env::var_os("CARGO").as_deref().and_then(|cargo| Path::new(cargo).parent()) {
+            Some(bin) => {
+                let mut paths = vec![bin.to_owned()];
+                paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+                std::env::join_paths(paths).unwrap()
+            }
+            None => std::env::var_os("PATH").unwrap(),
+        };
+        command.env("PATH", path).env("GIT_CONFIG_NOSYSTEM", "1");
+        if let Some(toolchain) = std::env::var_os("RUSTUP_TOOLCHAIN") {
+            command.env("RUSTUP_TOOLCHAIN", toolchain);
+        }
         // Compilers stay where they are installed.
         for (name, usual) in [("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")] {
             command.env(name, std::env::var_os(name).unwrap_or_else(|| own.join(usual).into()));

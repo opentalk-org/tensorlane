@@ -326,6 +326,8 @@ impl Drop for Seat {
         if let Ok(ctl) = self.files.control() {
             let _none = std::fs::remove_file(ctl);
         }
+        // Release explicitly so a concurrent fork-before-exec in another thread does not hold the flock.
+        let _ = self._lock.unlock();
     }
 }
 

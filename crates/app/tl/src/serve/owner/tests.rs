@@ -95,7 +95,7 @@ fn long_socket_paths_fall_back_to_a_private_short_directory() {
     assert_eq!(sock_a.extension().and_then(|e| e.to_str()), Some("sock"));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn control_socket_stops_only_for_the_matching_token() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("owner.ctl");
