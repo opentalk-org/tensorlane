@@ -34,8 +34,20 @@ fn name_of(parts: &[&str], address: &str) -> String {
     format!("{}-{}", name.replace("..", "-").trim_matches(['-', '.']), &digest("remote-v1", [address])[..12])
 }
 
-/// The store that `alias:project` or an address names. Its credential is looked up where it is used.
+/// The store of a bucket profile.
+fn bucket(name: &str) -> Peer {
+    Peer { name: name_of(&["bucket", name], &format!("bucket:{name}")), url: format!("bucket://{name}") }
+}
+
+/// The store that `alias:project`, `bucket:<name>` or an address names. Its credential is looked up where it is used.
 fn peer(remote: &str) -> Result<Peer> {
+    // Both spellings are one store. The parser of addresses would not keep every name as it is.
+    if let Some((scheme, name)) = remote.split_once("://")
+        && scheme.eq_ignore_ascii_case("bucket")
+    {
+        crate::settings::bucket_profile(name)?;
+        return Ok(bucket(name));
+    }
     if remote.contains("://") {
         crate::auth::project_at(remote)?;
         // A name goes into a ref, and an address may not hold a password that would then be printed.
@@ -61,12 +73,15 @@ fn peer(remote: &str) -> Result<Peer> {
         parts.extend(path.split('/').filter(|_| !path.is_empty()));
         return Ok(Peer { name: name_of(&parts, remote), url: remote.to_owned() });
     }
-    match remote.split_once(':') {
-        Some((alias, project)) if tl_run::remote_name(remote) => {
-            let url = crate::auth::remote(alias)?.url;
-            Ok(Peer { name: name_of(&[alias, project], remote), url: format!("{url}/{project}") })
+    match Location::parse(remote.to_owned(), None) {
+        Ok(Location::Remote { alias, project }) => {
+            let url = crate::auth::remote(&alias)?.url;
+            Ok(Peer { name: name_of(&[&alias, &project], remote), url: format!("{url}/{project}") })
         }
-        _ => Err(invalid("expected alias:project of a saved login, or the address of a store")),
+        Ok(Location::Bucket(name)) => Ok(bucket(&name)),
+        Ok(Location::Local(_)) | Err(_) => Err(invalid(
+            "expected alias:project of a saved login, bucket:<name> of a bucket profile, or the address of a store",
+        )),
     }
 }
 
@@ -95,19 +110,23 @@ pub(crate) async fn pull(place: &dyn Place, from: &FetchArgs, slice: Option<&str
     moved(&from.source, &done, json)
 }
 
-/// The parts of `alias:project/branch`.
+/// The parts of `alias:project/branch` or `bucket:<name>/branch`.
 fn qualified(source: &str) -> Result<(&str, &str)> {
     if source.starts_with("remote:") {
         return Err(invalid(
-            "a fetched branch has no data of its own: name its store as alias:project/branch",
+            "a fetched branch has no data of its own: name its store as alias:project/branch or bucket:<name>/branch",
         ));
     }
+    let elsewhere = |store: &str| {
+        let found = Location::parse(store.to_owned(), None);
+        matches!(found, Ok(Location::Remote { .. } | Location::Bucket(_)))
+    };
     match source.split_once('/') {
-        Some((store, branch)) if tl_run::remote_name(store) && !branch.is_empty() => {
+        Some((store, branch)) if elsewhere(store) && !branch.is_empty() => {
             tl_core::repo_path(branch)?;
             Ok((store, branch))
         }
-        _ => Err(invalid("expected a branch, or alias:project/branch of a saved login")),
+        _ => Err(invalid("expected a branch, alias:project/branch of a saved login or bucket:<name>/branch")),
     }
 }
 
@@ -119,32 +138,46 @@ struct Route<'a> {
     there: Peer,
     /// Both are in one store.
     within: bool,
+    /// The query whose rows go there instead of the whole branch.
+    slice: Option<&'a str>,
 }
 
 impl<'a> Route<'a> {
     /// `named` is `--branch`.
-    fn new(from: &Location, branch: &'a str, named: Option<&'a str>, to: &str) -> Result<Self> {
+    fn new(
+        from: &Location,
+        branch: &'a str,
+        named: Option<&'a str>,
+        to: &str,
+        slice: Option<&'a str>,
+    ) -> Result<Self> {
         let (target, there) = (named.unwrap_or(branch), peer(to)?);
         let from = match from {
             Location::Remote { alias, project } => Some(peer(&format!("{alias}:{project}"))?),
+            Location::Bucket(name) => Some(peer(&format!("bucket:{name}"))?),
             Location::Local(_) => None,
         };
         let within = from.is_some_and(|from| from.url == there.url);
+        if within && slice.is_some() {
+            return Err(invalid("cannot use --slice when pushing within the same store"));
+        }
         if within && target == branch {
-            return Err(invalid(format!("{to} has {branch} already: name another branch with --branch")));
+            return Err(invalid(format!(
+                "the store has {branch} already: name another branch with --branch"
+            )));
         }
         if !within && target != branch {
             return Err(invalid(format!(
                 "a branch keeps its name when it is pushed to another store: {branch} cannot become {target} there"
             )));
         }
-        Ok(Self { branch, target, there, within })
+        Ok(Self { branch, target, there, within, slice })
     }
 
     async fn send(self, place: &dyn Place, json: bool) -> Result<u8> {
-        let Self { branch, target, there, within } = self;
+        let Self { branch, target, there, within, slice } = self;
         if !within {
-            let done = place.transfer(Transfer::Push, &there, branch, None).await?;
+            let done = place.transfer(Transfer::Push, &there, branch, slice).await?;
             return moved(branch, &done, json);
         }
         // There is nothing to copy.
@@ -155,29 +188,31 @@ impl<'a> Route<'a> {
     }
 }
 
-/// Push a branch of the selected store.
+/// Push a branch of the selected store, or the rows that `slice` selects from it.
 pub(crate) async fn push(
     place: &dyn Place,
     location: &Location,
     branch: &str,
     named: Option<&str>,
     to: &str,
+    slice: Option<&str>,
     json: bool,
 ) -> Result<u8> {
-    Route::new(location, branch, named, to)?.send(place, json).await
+    Route::new(location, branch, named, to, slice)?.send(place, json).await
 }
 
-/// Push `alias:project/branch`, which has nothing to do with the selected store.
+/// Push `alias:project/branch` or `bucket:<name>/branch`, which has nothing to do with the selected store.
 pub(crate) async fn push_from(
     host: &Arc<dyn LocalHost>,
     source: &str,
     named: Option<String>,
     to: &str,
+    slice: Option<&str>,
     json: bool,
 ) -> Result<u8> {
     let (store, branch) = qualified(source)?;
     let selected = selected(Some(store.to_owned()), named.clone())?;
-    let route = Route::new(&selected.location, branch, named.as_deref(), to)?;
+    let route = Route::new(&selected.location, branch, named.as_deref(), to, slice)?;
     let place = crate::place::open(&selected, host).await?;
     route.send(place.as_ref(), json).await
 }
@@ -235,10 +270,49 @@ fn an_address_names_its_store() {
         "audio",
         "://",
         "a:b:c",
+        "bucket:",
+        "bucket:a/b",
+        "bucket:..",
+        "bucket://",
+        "bucket://a/",
+        "bucket://a/b",
+        "bucket://me@a",
+        "bucket://a:1",
+        "bucket://a?x=1",
+        "bucket://a#x",
+        "bucket://bucket://a",
+        "bucket://bucket:a",
+        "bucket://https://example.com/p",
+        "BUCKET://a/b",
         "",
     ] {
         assert!(peer(wrong).is_err(), "{wrong}");
     }
+}
+
+#[test]
+fn a_bucket_profile_keeps_its_exact_name() {
+    for text in ["bucket:MyR2", "bucket://MyR2", "BUCKET://MyR2"] {
+        let found = peer(text).unwrap();
+        assert_eq!((found.name.as_str(), found.url.as_str()), ("bucket-MyR2", "bucket://MyR2"));
+    }
+    assert_ne!(peer("bucket:a-b").unwrap().name, peer("bucket:a_b").unwrap().name);
+}
+
+#[test]
+fn a_push_within_one_store_moves_a_branch_and_takes_no_slice() {
+    let from = Location::Bucket("a".into());
+    let route = |to: &str, named, slice| Route::new(&from, "main", named, to, slice);
+    let refused = |to: &str, named, slice| route(to, named, slice).err().unwrap().to_string();
+    for to in ["bucket:a", "bucket://a", "Bucket://a"] {
+        assert!(route(to, Some("stage"), None).unwrap().within);
+        for named in [None, Some("stage")] {
+            assert!(refused(to, named, Some("SELECT 1")).contains("--slice"));
+        }
+        assert!(refused(to, None, None).contains("has main already"));
+    }
+    let other = route("bucket:b", None, Some("SELECT 1")).unwrap();
+    assert_eq!((other.within, other.slice), (false, Some("SELECT 1")));
 }
 
 #[test]
@@ -275,6 +349,10 @@ fn different_stores_have_different_names() {
 #[test]
 fn the_source_of_a_push_may_name_its_store() {
     assert_eq!(qualified("default:demo/exp/hosted").unwrap(), ("default:demo", "exp/hosted"));
+    assert_eq!(qualified("bucket:personal/exp/a").unwrap(), ("bucket:personal", "exp/a"));
+    for wrong in ["bucket:personal", "bucket:personal/", "bucket:/main", "bucket:../main", "bucket:a/../x"] {
+        assert!(qualified(wrong).is_err(), "{wrong}");
+    }
     for wrong in
         ["remote:default-demo/main", "default:demo", "default:demo/", "default:/main", "a:b:c/x", "a:b/../x"]
     {

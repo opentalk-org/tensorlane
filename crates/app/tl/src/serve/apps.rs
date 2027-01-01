@@ -204,7 +204,7 @@ mod tests {
     }
 
     fn project(root: &std::path::Path) -> LocalProject {
-        LocalProject { name: "p".into(), root: root.into(), store: root.join("store"), branch: "main".into() }
+        LocalProject::new(root, root.join("store"), "main".into())
     }
 
     fn start() -> Program {

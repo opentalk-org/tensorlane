@@ -17,7 +17,7 @@ use super::{owner, served};
 use crate::keys::registry;
 use crate::project::{Project, Setup};
 use crate::source::{Siblings, blocking};
-use crate::store::{local, of, removal};
+use crate::store::{self, of, removal};
 
 /// How long a token for the owner of another project is valid at most, in seconds.
 const DAY: u64 = 24 * 3600;
@@ -81,11 +81,13 @@ pub struct Beside {
     tokens: Mutex<VecDeque<Limited>>,
 }
 
-/// The project with its store on this machine, if it has that here.
+/// The project with a store that this machine opens by itself, if it has one.
 pub fn on_disk(found: &Discovered) -> Option<LocalProject> {
-    let Discovered { root, store, branch, .. } = found;
-    let name = root.file_name().and_then(|name| name.to_str()).unwrap_or("project").to_owned();
-    Some(LocalProject { name, root: root.clone(), store: store.clone()?, branch: branch.clone() })
+    let Discovered { root, store, bucket, branch, .. } = found;
+    match bucket {
+        Some(bucket) => Some(LocalProject::bucket(root, bucket.clone(), branch.clone())),
+        None => Some(LocalProject::new(root, store.clone()?, branch.clone())),
+    }
 }
 
 impl Beside {
@@ -112,7 +114,7 @@ impl Beside {
     /// The project and its store. Nothing here makes a store, which only a `tl` command of its user does.
     fn known(&self) -> Result<(&LocalProject, StoreId)> {
         let project = self.here()?;
-        let known = local(&project.store, &project.name)?.known()?;
+        let known = store::place(project)?.known()?;
         let missing =
             || Error::NotFound(format!("{} has no store yet, run a tl command there first", self.name));
         Ok((project, known.ok_or_else(missing)?))
@@ -148,7 +150,7 @@ impl Beside {
 impl Neighbour for Beside {
     fn store(&self) -> Result<Presence> {
         let Some(project) = &self.project else { return Ok(Presence::Hosted) };
-        let known = local(&project.store, &project.name)?.known()?;
+        let known = store::place(project)?.known()?;
         Ok(known.map_or(Presence::Empty, Presence::Here))
     }
 
@@ -172,7 +174,7 @@ impl Neighbour for Beside {
 
     async fn look(&self) -> Result<tl_server::Project> {
         let (local, _) = self.known()?;
-        let project = Arc::new(Project::open(&local.root, of(local).await?, Setup::local()?)?);
+        let project = Arc::new(Project::open(&local.root, of(local).await?, Setup::local(&local.root)?)?);
         served(&project, self.name.clone(), local.branch.clone(), self.siblings.clone(), None)
     }
 
@@ -240,7 +242,8 @@ mod tests {
 
     #[test]
     fn a_token_that_the_owner_does_not_know_is_not_used_again() {
-        let found = Discovered { name: "p".into(), root: "/p".into(), store: None, branch: "main".into() };
+        let (root, branch) = ("/p".into(), "main".into());
+        let found = Discovered { name: "p".into(), root, store: None, bucket: None, branch };
         let (siblings, apps) = (Siblings::new(Vec::new()), Apps::new([127, 0, 0, 1].into()));
         let beside = Beside::of(found, siblings, apps);
         for who in ["ann", "bob"] {

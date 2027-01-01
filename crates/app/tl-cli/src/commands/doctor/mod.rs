@@ -65,7 +65,8 @@ fn secrets(opened: Result<Option<(usize, usize)>>) -> Check {
     check("secrets", level, detail)
 }
 
-fn findings(state: &Resources, remote: bool) -> Vec<Check> {
+/// With `elsewhere` the store is not on a disk of this machine, which has a check of its own.
+fn findings(state: &Resources, elsewhere: bool) -> Vec<Check> {
     let mut checks = vec![check("store", Level::Ok, format!("{} active runs", state.health.active_runs))];
     let stalls = state.recovery.as_ref().map(|info| (info.stalled_runs, info.longest_stall_ms));
     let (level, detail) = match stalls {
@@ -81,7 +82,7 @@ fn findings(state: &Resources, remote: bool) -> Vec<Check> {
     }
     for (id, node) in &state.nodes {
         let usage = &node.usage;
-        if remote {
+        if elsewhere {
             checks.push(headroom(usage.free_disk_bytes, None));
         }
         if let Some(us) = usage.throttled_us.filter(|&t| t > 0) {
@@ -143,7 +144,7 @@ async fn probe(
     deleted.map_err(|error| error.context("cannot delete what was written"))
 }
 
-/// Try the storage of a local store.
+/// Try the storage of a store that this machine opens by itself.
 async fn write(host: &Arc<dyn LocalHost>, selected: &Selected) -> Result<()> {
     let objects = host.open(&selected.local("the write test")?).await?.engine.stores().objects();
     let id = uuid::Uuid::new_v4();
@@ -161,6 +162,32 @@ fn disk(store: &Path) -> Result<(u64, u64)> {
     Ok((disk.f_bavail.saturating_mul(disk.f_frsize), disk.f_blocks.saturating_mul(disk.f_frsize)))
 }
 
+/// What this machine can do with the data of an open store, which is in `bucket` or a directory.
+async fn payloads(
+    host: &Arc<dyn LocalHost>,
+    selected: &Selected,
+    bucket: Option<&str>,
+    write_test: bool,
+    summary: &mut Value,
+) -> Vec<Check> {
+    let detail = match bucket {
+        Some(place) if write_test => format!("{place} answered"),
+        Some(place) => format!("{place} answered, writes untested"),
+        None => "the store directory is readable".into(),
+    };
+    let mut checks = vec![system::cgroup(), check("payload_access", Level::Ok, detail)];
+    if write_test {
+        let tried = write(host, selected).await;
+        summary["write_tested"] = json!(tried.is_ok());
+        let (level, said) = match tried {
+            Ok(()) => (Level::Ok, "wrote and deleted an object".into()),
+            Err(error) => (Level::Fail, error.to_string()),
+        };
+        checks.push(check("write_access", level, said));
+    }
+    checks
+}
+
 /// What is specific to the selected project, added to `summary`.
 async fn project(
     host: &Arc<dyn LocalHost>,
@@ -170,34 +197,24 @@ async fn project(
 ) -> Result<(Resources, Vec<Check>)> {
     let place = place::open(selected, host).await?;
     let state = place.resources().await?;
-    let mut checks = findings(&state, matches!(selected.location, Location::Remote { .. }));
+    let mut checks = findings(&state, !matches!(selected.location, Location::Local(_)));
     match &selected.location {
         Location::Local(store) => {
             let (free, total) = disk(store)?;
             checks.push(headroom(free, Some(total)));
-            checks.push(system::cgroup());
             // However somebody named the bucket, the directory remembers it.
             let header = file(&store.join("store.toml"))?;
             let bucket = header.get("bucket").and_then(toml::Value::as_str);
-            let detail = match bucket {
-                Some(url) if write_test => format!("{url} answered"),
-                Some(url) => format!("{url} answered, writes untested"),
-                None => "the store directory is readable".into(),
-            };
-            checks.push(check("payload_access", Level::Ok, detail));
-            if write_test {
-                let tried = write(host, selected).await;
-                summary["write_tested"] = json!(tried.is_ok());
-                let (level, said) = match tried {
-                    Ok(()) => (Level::Ok, "wrote and deleted an object".into()),
-                    Err(error) => (Level::Fail, error.to_string()),
-                };
-                checks.push(check("write_access", level, said));
-            }
             summary["store"] = json!(store);
             let name = bucket.and_then(|url| url.split("://").nth(1)?.split('/').next());
             summary["bucket"] = json!(name);
             summary["free_disk_bytes"] = json!(free);
+            checks.extend(payloads(host, selected, bucket, write_test, summary).await);
+        }
+        Location::Bucket(name) => {
+            let bucket = format!("bucket:{name}");
+            summary["store"] = json!(bucket);
+            checks.extend(payloads(host, selected, Some(&bucket), write_test, summary).await);
         }
         Location::Remote { alias, project } => {
             let url = crate::auth::remote(alias)?.url;

@@ -16,10 +16,36 @@ pub(crate) enum Location {
         alias: String,
         project: String,
     },
+    /// `bucket:<name>`, the store in the bucket of a `[bucket.<name>]` of the settings.
+    Bucket(String),
+}
+
+/// Fields of a `[bucket]`. A profile below it with such a name would be mistaken for one.
+const BUCKET_FIELDS: [&str; 8] =
+    ["provider", "bucket", "name", "region", "endpoint", "account_id", "prefix", "credentials"];
+
+/// Check the name of a `[bucket.<name>]`, which has to stay one part of an address.
+pub fn bucket_profile(name: &str) -> Result<()> {
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte);
+    if name.is_empty() || name == "." || name.contains("..") || !name.bytes().all(plain) {
+        return Err(invalid(
+            "the name of a bucket profile has to be letters, digits, hyphens, underscores and single dots",
+        ));
+    }
+    if BUCKET_FIELDS.contains(&name) {
+        return Err(invalid(format!(
+            "{name} is a field of [bucket], so no bucket profile can have that name"
+        )));
+    }
+    Ok(())
 }
 
 impl Location {
     pub fn parse(text: String, base: Option<&Path>) -> Result<Self> {
+        if let Some(name) = text.strip_prefix("bucket:") {
+            bucket_profile(name)?;
+            return Ok(Self::Bucket(name.to_owned()));
+        }
         match text.split_once(':') {
             Some((alias, project)) if tl_run::remote_name(&text) => {
                 Ok(Self::Remote { alias: alias.into(), project: project.into() })
@@ -27,7 +53,7 @@ impl Location {
             None if !text.is_empty() => {
                 Ok(Self::Local(base.map_or_else(|| text.clone().into(), |b| b.join(&text))))
             }
-            _ => Err(invalid("expected a local path or alias:project")),
+            _ => Err(invalid("expected a local path, alias:project or bucket:<name>")),
         }
     }
 }
@@ -59,10 +85,11 @@ impl Selected {
         self.branch.or(None)
     }
 
-    /// The local project, for commands that only have a meaning on this machine.
+    /// The project that this machine opens by itself, for commands that only have a meaning here.
     pub fn local(&self, what: &str) -> Result<LocalProject> {
         match &self.location {
             Location::Local(store) => Ok(LocalProject::new(&self.root, store.clone(), self.branch())),
+            Location::Bucket(name) => Ok(LocalProject::bucket(&self.root, name.clone(), self.branch())),
             Location::Remote { alias, project } => {
                 Err(invalid(format!("{what} works on a local store, and {alias}:{project} is on a server")))
             }
@@ -129,8 +156,8 @@ pub(crate) fn selected_in(dir: &Path, store: Option<String>, branch: Option<Stri
         }
     };
     let project = match (file(&root.join("tl.toml")), &location) {
-        // The project is on the server, whatever this folder holds.
-        (Err(error), Location::Remote { .. }) => {
+        // The project is elsewhere, whatever this folder holds.
+        (Err(error), Location::Remote { .. } | Location::Bucket(_)) => {
             eprintln!("warning: ignored: {error}");
             toml::Value::Table(Default::default())
         }
@@ -151,7 +178,12 @@ fn a_store_is_a_path_or_a_project_of_a_login() {
     assert_eq!(parse("state", None).unwrap(), Location::Local("state".into()));
     let remote = Location::Remote { alias: "cluster".into(), project: "audio".into() };
     assert_eq!(parse("cluster:audio", Some(root)).unwrap(), remote);
-    for wrong in ["", ":", "a:", "a:b:c"] {
+    for name in ["personal", "MyR2", "a-b_c.d"] {
+        let bucket = parse(&format!("bucket:{name}"), Some(root)).unwrap();
+        assert_eq!(bucket, Location::Bucket(name.into()));
+    }
+    let wrong = ["", ":", "a:", "a:b:c", "bucket:", "bucket:a/b", "bucket:..", "bucket:.", "bucket:a..b"];
+    for wrong in wrong.into_iter().chain(["bucket:a:b", "bucket:a b", "bucket://a", "bucket:credentials"]) {
         assert!(parse(wrong, None).is_err(), "{wrong}");
     }
 }

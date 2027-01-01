@@ -36,8 +36,8 @@ pub(crate) async fn workbench(
         None => {
             let project = selected(store, branch)?.local("tl ui")?;
             let view = view.map(|view| inside(&project.root, view)).transpose()?;
-            let crate::LocalProject { name, root, store, branch } = project;
-            (vec![Discovered { name, root, store: Some(store), branch }], view)
+            let crate::LocalProject { name, root, store, branch, bucket } = project;
+            (vec![Discovered { name, root, store: bucket.is_none().then_some(store), bucket, branch }], view)
         }
     };
     host.serve(Service::Workbench { projects, scan, listen, view, visitors }, json).await

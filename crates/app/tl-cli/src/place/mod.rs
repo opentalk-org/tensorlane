@@ -17,7 +17,6 @@ use tl_run::{CommitId, GcPolicy};
 
 use crate::{
     LocalHost,
-    host::LocalProject,
     settings::{Location, Selected},
 };
 
@@ -160,8 +159,8 @@ pub(crate) trait Place: Send + Sync {
 /// Open the project that a command selected.
 pub(crate) async fn open(selected: &Selected, host: &Arc<dyn LocalHost>) -> Result<Box<dyn Place>> {
     Ok(match &selected.location {
-        Location::Local(store) => {
-            let project = LocalProject::new(&selected.root, store.clone(), selected.branch());
+        Location::Local(_) | Location::Bucket(_) => {
+            let project = selected.local("this command")?;
             Box::new(local::Local::open(host.clone(), project, selected.branch.clone()).await?)
         }
         Location::Remote { alias, project } => {

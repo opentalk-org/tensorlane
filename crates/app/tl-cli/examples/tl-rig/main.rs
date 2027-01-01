@@ -35,7 +35,7 @@ impl RemoteOpener for Files {
     async fn open(&self, url: &str) -> Result<RemoteStore> {
         let root = url.strip_prefix("file://").ok_or_else(|| Error::NotFound(url.into()))?;
         let objects = rig::objects(&Path::new(root).join(".tensorlane"));
-        Ok(RemoteStore { refs: Arc::new(ObjectRefs::new(objects.clone())), objects })
+        Ok(RemoteStore { refs: Arc::new(ObjectRefs::new(objects.clone())), objects, store_id: None })
     }
 }
 

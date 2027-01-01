@@ -1,5 +1,6 @@
 //! The real `tl` binary as a person uses it: on a project of this machine, over HTTP, and with its workers.
 mod actor;
+mod buckets;
 mod desk;
 #[cfg(feature = "embed-ui")]
 mod embedded;
@@ -7,6 +8,7 @@ mod listed;
 mod node;
 mod projects;
 mod runs;
+mod s3;
 mod secrets;
 mod server;
 mod storage;

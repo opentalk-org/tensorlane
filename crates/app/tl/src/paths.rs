@@ -115,6 +115,11 @@ pub fn read_private(path: &Path) -> Result<Option<Wiped<Vec<u8>>>> {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(at(path)(error)),
     };
+    read_opened(file, path).map(Some)
+}
+
+/// The contents of a file that was opened as `path` if it is such a file.
+pub fn read_opened(file: File, path: &Path) -> Result<Wiped<Vec<u8>>> {
     let meta = file.metadata().map_err(at(path))?;
     let place = path.display();
     if !meta.is_file() || !ours(&meta) {
@@ -128,7 +133,7 @@ pub fn read_private(path: &Path) -> Result<Option<Wiped<Vec<u8>>>> {
     if bytes.len() as u64 > MAX_PRIVATE {
         return Err(invalid(format!("a private file has at most {MAX_PRIVATE} bytes: {place}")));
     }
-    Ok(Some(bytes))
+    Ok(bytes)
 }
 
 /// Write a private file next to `path`, complete and on the disk before it gets its name.

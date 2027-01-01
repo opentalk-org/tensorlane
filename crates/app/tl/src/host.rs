@@ -25,7 +25,7 @@ use crate::store::{self, removal};
 pub struct Host;
 
 pub async fn project(local: &LocalProject) -> Result<Project> {
-    Project::open(&local.root, store::of(local).await?, Setup::local()?)
+    Project::open(&local.root, store::of(local).await?, Setup::local(&local.root)?)
 }
 
 /// A share of the slots of a node, of which each has one CPU. A small node has one too.

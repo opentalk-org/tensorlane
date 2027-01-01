@@ -82,12 +82,14 @@ fn each_project_resolves_its_own_store_and_scanning_writes_nothing() {
                 name: "a".into(),
                 root: base.join("a"),
                 store: Some(base.join("a/.tensorlane")),
+                bucket: None,
                 branch: "main".into()
             },
             Discovered {
                 name: "b".into(),
                 root: base.join("b"),
                 store: Some(base.join("b/state")),
+                bucket: None,
                 branch: "dev".into()
             },
         ]
@@ -110,6 +112,15 @@ fn listing(dir: &Path) -> Vec<PathBuf> {
     }
     all.sort();
     all
+}
+
+#[test]
+fn a_project_in_a_bucket_is_found_with_its_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    project(&dir.path().join("a"));
+    fs::write(dir.path().join("a/tl.local.toml"), "store = \"bucket:company\"\n").unwrap();
+    let (projects, _) = discover(dir.path(), None, None).unwrap();
+    assert_eq!((projects[0].store.as_ref(), projects[0].bucket.as_deref()), (None, Some("company")));
 }
 
 #[test]

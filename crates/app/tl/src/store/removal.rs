@@ -8,7 +8,7 @@ use tl_core::{Digest, Error, Hash, Result, invalid, runtime};
 use tl_engine::ProjectStore;
 use tl_repo::GitRepository;
 
-use super::{host, local};
+use super::{host, place};
 use crate::serve::apps::Apps;
 use crate::serve::owner::{self, Seat};
 use crate::source::{blocking, on_disk};
@@ -55,7 +55,13 @@ fn consumers(root: &Path) -> Result<Vec<Consumer>> {
 }
 
 async fn look(project: &LocalProject) -> Result<Option<(ProjectStore, RemovalPreview)>> {
-    let place = local(&project.store, &project.name)?;
+    if let Some(name) = &project.bucket {
+        return Err(invalid(format!(
+            "tl store rm deletes no store of a bucket profile, which others may use: delete the data of bucket:{name} \
+             where the bucket is"
+        )));
+    }
+    let place = place(project)?;
     let Some(store) = ProjectStore::open_to_remove(place, &host()?).await? else { return Ok(None) };
     let Some(census) = store.census().await? else { return Ok(None) };
     let root = project.root.clone();

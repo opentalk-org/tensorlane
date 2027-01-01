@@ -158,9 +158,17 @@ mod tests {
 
     #[test]
     fn a_hosted_project_opens_no_store_with_the_logins_of_its_server() {
-        for url in
-            ["file:///srv/other", "s3://b/p", "r2://b/p", "gs://b", "http://a", " https://a", "/srv", ""]
-        {
+        for url in [
+            "file:///srv/other",
+            "bucket://a",
+            "s3://b/p",
+            "r2://b/p",
+            "gs://b",
+            "http://a",
+            " https://a",
+            "/srv",
+            "",
+        ] {
             assert!(matches!(reachable(true, url), Err(Error::PermissionDenied(_))), "{url}");
             assert!(reachable(false, url).is_ok(), "{url}");
         }

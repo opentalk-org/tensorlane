@@ -1,5 +1,6 @@
 //! Where stores are, and how the first use of a place makes one.
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -64,6 +65,24 @@ impl Place {
         let Self::Bucket { bucket, .. } = self else { return self.known() };
         let Some((header, _)) = bucket.open()?.get(HEADER).await? else { return Ok(None) };
         Ok(Some(StoreId(Header::parse(&header)?.store_id)))
+    }
+
+    /// Forget what the directory remembers if the bucket has another store by now, or none. The next use then takes
+    /// what is there.
+    pub async fn follow(&self) -> Result<()> {
+        let Some(known) = self.known()? else { return Ok(()) };
+        if self.stored().await?.as_ref() == Some(&known) {
+            return Ok(());
+        }
+        // The header goes last, so that this starts again after a crash.
+        let gone = |done: std::io::Result<()>| match done {
+            Err(error) if error.kind() != ErrorKind::NotFound => {
+                Err(runtime(format!("{error}: {}", self.dir().display())))
+            }
+            _ => Ok(()),
+        };
+        gone(fs::remove_dir_all(self.origins()))?;
+        gone(fs::remove_file(self.dir().join(HEADER)))
     }
 
     /// What the directory says about its store, or `None` before the first use.

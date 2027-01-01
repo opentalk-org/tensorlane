@@ -3,7 +3,7 @@ use tl_core::{Error, Hash, Map, Result, invalid, raw_hash};
 use tl_graph::{NodeId, PortId};
 use tl_plan::{BaseSnapshot, NodePlanState, ResolvedNode, ResolvedTable};
 use tl_refs::{RefKeys, RefState};
-use tl_run::{CommitId, GitRun};
+use tl_run::{CommitId, GitRun, StoreId};
 use tl_tables::{CommitRef, HeadRef, TableStore, Tables, decode_cbor};
 use tl_types::{Commit, CommitMeta, NodeState, OriginId, TargetKey};
 
@@ -47,9 +47,11 @@ pub(crate) fn key(node: &NodeId, port: &str) -> TargetKey {
     TargetKey { node: node.clone(), port: (!port.is_empty()).then(|| port.to_owned()) }
 }
 
-/// The ID of a store is the hash of its address, and never that of the local one.
-pub(crate) fn origin_of(url: &str) -> OriginId {
-    let hash = raw_hash(url.as_bytes());
+/// The ID of a store is the hash of its address and of what it says it is, and never that of the local one. So it never
+/// stands for a store that takes the address later. Older versions only gave the address.
+pub(crate) fn origin_of(url: &str, store: Option<&StoreId>) -> OriginId {
+    let hash =
+        raw_hash(store.map_or_else(|| url.to_owned(), |store| format!("{url}\0{}", store.0)).as_bytes());
     OriginId::from_le_bytes(hash.first_chunk().copied().unwrap_or_default()).max(1)
 }
 
@@ -181,16 +183,22 @@ impl LocalEngine {
 
     async fn mount(&self, commit: &Commit) -> Result<()> {
         for store in commit.origins.values().filter(|store| store.id != 0) {
-            if store.id != origin_of(&store.url) {
-                return Err(invalid(format!("this commit gives the ID of another store to {}", store.url)));
-            }
             if self.stores().knows(store.id) {
                 continue;
             }
             let opener = self.services().remotes.as_ref();
             let opener = opener
                 .ok_or_else(|| invalid("this commit reads another store, which this engine cannot open"))?;
-            self.stores().register(store.id, opener.open(&store.url).await?.objects)?;
+            let found = opener.open(&store.url).await?;
+            let known = [None, found.store_id.as_ref()].map(|id| origin_of(&store.url, id));
+            if !known.contains(&store.id) {
+                return Err(invalid(format!(
+                    "this commit has the ID of another store than the one that is there now: fetch that one by an \
+                     address or a bucket profile of its own, not by {}",
+                    store.url
+                )));
+            }
+            self.stores().register(store.id, found.objects)?;
         }
         Ok(())
     }

@@ -26,7 +26,7 @@ use super::{served, stopped};
 use crate::keys::{kek, registry};
 use crate::paths::{cache, lock_file, private_dir, private_log, private_socket, read_private, write_private};
 use crate::project::{Project, Setup};
-use crate::store::{local, open};
+use crate::store::{of, place};
 
 /// Tells this binary to be an owner. The value describes the project.
 const ASKED: &str = "TL_OWNER";
@@ -36,14 +36,6 @@ const STOP: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_millis(25);
 /// Most bytes before the first line of an answer ends.
 const LINE: usize = 1 << 20;
-
-#[derive(Serialize, Deserialize)]
-struct Asked {
-    name: String,
-    root: PathBuf,
-    store: PathBuf,
-    branch: String,
-}
 
 /// What an owner says about itself, in a file that only this user may read.
 #[derive(Clone, Serialize, Deserialize)]
@@ -153,7 +145,7 @@ async fn stop(id: &StoreId, only: Option<i32>) -> Result<()> {
 
 /// The owner of the store, started if there is none.
 async fn ensure(local: &LocalProject, id: &StoreId) -> Result<(Record, PathBuf)> {
-    if crate::store::local(&local.store, &local.name)?.known()?.as_ref() != Some(id) {
+    if place(local)?.known()?.as_ref() != Some(id) {
         return Err(Error::NotFound(format!("the store of {} is gone", local.name)));
     }
     let (files, build) = (Files::of(id)?, build()?);
@@ -201,12 +193,8 @@ async fn ensure(local: &LocalProject, id: &StoreId) -> Result<(Record, PathBuf)>
 
 /// The runtime waits for the process once it has ended, also when nobody else does.
 fn spawn(local: &LocalProject, root: &Path, files: &Files) -> Result<Child> {
-    let asked = Asked {
-        name: local.name.clone(),
-        root: root.to_owned(),
-        store: std::path::absolute(&local.store).map_err(runtime)?,
-        branch: local.branch.clone(),
-    };
+    let store = std::path::absolute(&local.store).map_err(runtime)?;
+    let asked = LocalProject { root: root.to_owned(), store, ..local.clone() };
     let log = private_log(&files.with("log"))?;
     let mut command = Command::new(std::env::current_exe().map_err(runtime)?);
     command.env(ASKED, serde_json::to_string(&asked).map_err(runtime)?);
@@ -349,13 +337,14 @@ pub fn run(asked: &str) -> ExitCode {
 }
 
 async fn own(asked: &str) -> Result<()> {
-    let Asked { name, root, store, branch } = serde_json::from_str(asked).map_err(runtime)?;
+    let local: LocalProject = serde_json::from_str(asked).map_err(runtime)?;
     let stopped = stopped()?;
-    let store = open(local(&store, &name)?).await?;
+    let store = of(&local).await?;
+    let LocalProject { name, root, branch, .. } = local;
     let Some(seat) = Seat::take(&store.id)? else { return Ok(()) };
     let token = random_token()?;
     let (kek, registry) = (kek(&store.id)?, registry(&store, Some(&token))?);
-    let project = Arc::new(Project::open(&root, store, Setup::local()?)?);
+    let project = Arc::new(Project::open(&root, store, Setup::local(&root)?)?);
     let server = Server::new(ServerConfig {
         kek,
         registry,

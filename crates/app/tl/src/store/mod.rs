@@ -6,17 +6,19 @@ pub mod removal;
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use tl_cli::LocalProject;
-use tl_core::{Error, Result, invalid, runtime};
-use tl_engine::{InputPlace, Place, ProjectStore, RemoteOpener, RemoteStore, StoreHost};
+use tl_cli::{LocalProject, bucket_profile};
+use tl_core::{Error, Result, digest, invalid, runtime};
+use tl_engine::{Bucket, InputPlace, Place, ProjectStore, RemoteOpener, RemoteStore, StoreHost};
 
 pub use bucket::{BucketConfig, bucket_at};
-use local_bucket::{Settings, chosen, declared};
+use local_bucket::{Settings, chosen, declared, named};
 
 use crate::paths::{cache, private_dir, user_settings};
 
 /// Settings of a checkout that Git does not track.
 const LOCAL: &str = "tl.local.toml";
+/// What the cache keeps about the stores of bucket profiles.
+const POINTERS: &str = "buckets";
 
 /// What this machine has for all stores.
 pub fn host() -> Result<StoreHost> {
@@ -38,9 +40,27 @@ fn project_around(dir: &Path) -> Result<PathBuf> {
 
 /// The store of a checkout: its directory, or the bucket that the environment, the project around the directory or
 /// this user names. Everybody who asks for the same directory gets the same store.
-pub fn local(dir: &Path, project: &str) -> Result<Place> {
+fn local(dir: &Path, project: &str) -> Result<Place> {
     let settings = Settings { project: project_around(dir)?.join(LOCAL), user: user_settings()? };
     Place::of(dir, chosen(&settings)?, project)
+}
+
+/// The bucket of a `[bucket.<name>]`, which the settings of this user or of the checkout at `root` have.
+fn profile(name: &str, root: &Path) -> Result<Bucket> {
+    named(name, &Settings { project: root.join(LOCAL), user: user_settings()? })
+}
+
+/// The directory of this user that remembers the store in a bucket. Buckets of two accounts may have equal names.
+fn pointer(bucket: &Bucket) -> Result<PathBuf> {
+    let id = digest("bucket-place-v1", [bucket.endpoint.trim_end_matches('/'), &bucket.location()]);
+    Ok(cache()?.join(POINTERS).join(id))
+}
+
+/// Where the store of a project is. This makes nothing. That of a profile is the same for every project, exactly as in a transfer.
+pub fn place(project: &LocalProject) -> Result<Place> {
+    let Some(name) = &project.bucket else { return local(&project.store, &project.name) };
+    let bucket = profile(name, &project.root)?;
+    Ok(Place::Bucket { pointer: pointer(&bucket)?, bucket })
 }
 
 /// Fails if the project has a `[bucket]` that its store would silently not use.
@@ -64,8 +84,15 @@ pub async fn open(place: Place) -> Result<ProjectStore> {
 }
 
 pub async fn of(project: &LocalProject) -> Result<ProjectStore> {
-    check_bucket(&project.root, &project.store)?;
-    open(local(&project.store, &project.name)?).await
+    if project.bucket.is_none() {
+        check_bucket(&project.root, &project.store)?;
+        return open(place(project)?).await;
+    }
+    private_dir(&cache()?.join(POINTERS))?;
+    let place = place(project)?;
+    // Transfers ask the bucket which store it has, so this may not go by what it was once.
+    place.follow().await?;
+    open(place).await
 }
 
 /// Input files beside those of a project: the directory `TL_INPUT_ROOT`, and the buckets in `TL_INPUT_ORIGINS`.
@@ -85,13 +112,20 @@ pub fn inputs() -> Result<Vec<InputPlace>> {
 }
 
 /// Other stores by their address, for `fetch`, `pull` and `push`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Remotes {
-    /// Whoever runs this process also asks for the transfers, so the logins of this user apply.
-    Local,
+    /// Whoever runs this process also asks for the transfers, so the logins of this user apply, and the bucket profiles
+    /// of this user and of the checkout here.
+    Local(PathBuf),
     /// Others name the addresses. The logins, bucket keys and files of this process are not theirs, and could open a
     /// project that they may not read, so no address is opened.
     Hosted,
+}
+
+/// The profile that `bucket://<name>` names. A parsed address would not keep every name as it is.
+fn profile_at(url: &str) -> Result<&str> {
+    let name = url.strip_prefix("bucket://").filter(|name| bucket_profile(name).is_ok());
+    name.ok_or_else(|| invalid("the address of a bucket profile has to be bucket, and only its name"))
 }
 
 /// An address, and the same with its scheme in lower case, in which all logins are saved.
@@ -108,11 +142,11 @@ fn address(url: &str) -> Result<(url::Url, String)> {
 impl RemoteOpener for Remotes {
     async fn open(&self, url: &str) -> Result<RemoteStore> {
         let (parsed, url) = address(url)?;
-        if *self == Self::Hosted {
+        let Self::Local(root) = self else {
             return Err(Error::PermissionDenied(format!(
                 "a hosted project has no login for other stores, fetch into a local store instead: {url}"
             )));
-        }
+        };
         match parsed.scheme() {
             "file" => {
                 let path = parsed.to_file_path().map_err(|()| invalid(format!("invalid address {url}")))?;
@@ -126,6 +160,7 @@ impl RemoteOpener for Remotes {
                 };
                 RemoteStore::on_server(&login.url, project, token, login.ca.as_deref()).await
             }
+            "bucket" => RemoteStore::in_bucket(&profile(profile_at(&url)?, root)?).await,
             _ => RemoteStore::in_bucket(&bucket_at(&url)?).await,
         }
     }
@@ -137,12 +172,62 @@ mod tests {
 
     #[tokio::test]
     async fn a_hosted_project_opens_no_address() {
-        for url in
-            ["https://h/p", "HTTPS://h/p", "http://h", "file:///tmp", "File:/tmp", "r2://b", "S3://b/p"]
-        {
+        let urls =
+            ["https://h/p", "HTTPS://h/p", "http://h", "file:///tmp", "File:/tmp", "r2://b", "S3://b/p"];
+        for url in urls.into_iter().chain(["bucket://company", "Bucket://company"]) {
             let refused = Remotes::Hosted.open(url).await.err();
             assert!(matches!(refused, Some(Error::PermissionDenied(_))), "{url}: {refused:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn only_the_exact_name_of_a_profile_is_an_address() {
+        for (url, name) in
+            [("bucket://company", "company"), ("BUCKET://MyR2", "MyR2"), ("bucket://a_b.c", "a_b.c")]
+        {
+            assert_eq!(profile_at(&address(url).unwrap().1).unwrap(), name);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let here = Remotes::Local(dir.path().to_owned());
+        for wrong in ["", "/", "a/", "a/b", "a:1", "me@a", "a?x=hidden", "a#x", "..", "a..b", "%61", "region"]
+        {
+            let refused = here.open(&format!("bucket://{wrong}")).await.err();
+            assert!(
+                matches!(&refused, Some(Error::Definition(said)) if !said.contains("hidden")),
+                "{wrong}: {refused:?}"
+            );
+        }
+        let unknown = here.open("bucket://tl-test-unknown").await.err();
+        assert!(matches!(&unknown, Some(Error::NotFound(said)) if said.contains("[bucket.tl-test-unknown]")));
+    }
+
+    #[test]
+    fn a_profile_is_one_place_for_everybody() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        crate::paths::write_private(
+            &root.join("keys/a"),
+            b"access_key_id = \"a\"\nsecret_access_key = \"b\"",
+        )
+        .unwrap();
+        let of = |name: &str, account: &str| {
+            format!(
+                "[bucket.{name}]\nprovider = \"r2\"\nbucket = \"b\"\naccount_id = \"{account}\"\ncredentials = \"keys/a\"\n"
+            )
+        };
+        std::fs::write(root.join(LOCAL), of("tl-test-one", "one") + &of("tl-test-two", "two")).unwrap();
+        // Nothing of this makes the project itself one with its data in a bucket.
+        check_bucket(&root, &dir.path().join("elsewhere/.tensorlane")).unwrap();
+        assert!(!declared(&root.join(LOCAL)).unwrap());
+
+        let [one, two] = ["tl-test-one", "tl-test-two"].map(|name| {
+            let project = LocalProject::bucket(&root, name.into(), "main".into());
+            let Place::Bucket { bucket, pointer } = place(&project).unwrap() else { panic!("{name}") };
+            assert_eq!(bucket, profile(name, &root).unwrap(), "as in a transfer");
+            assert_eq!(bucket.location(), "r2://b", "without the name of the project");
+            pointer
+        });
+        assert_ne!(one, two, "equal names in two accounts are two buckets");
     }
 
     #[test]

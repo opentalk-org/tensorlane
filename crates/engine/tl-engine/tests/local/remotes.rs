@@ -14,11 +14,13 @@ use tl_types::{OriginId, OriginStore, ReadSet, RunStatus};
 use crate::rig::{Rig, caller, compile, editable, submission, target};
 use crate::stores::{Stores, request};
 
+mod ids;
+
 const REMOTE: &str = "remote:up/main";
 const SOURCE: &str = "external numbers: { x: int }\nlet a = double(numbers.x)\n";
 
 /// A store with some data, and an empty one that knows it.
-async fn pair() -> (Rig, tl_graph::Compilation, Rig) {
+pub async fn pair() -> (Rig, tl_graph::Compilation, Rig) {
     let up = Rig::new();
     let source = compile(&up.engine, SOURCE);
     up.run(&source).await;
@@ -320,8 +322,14 @@ async fn a_slice_brings_the_files_of_its_rows() {
 
 #[test]
 fn a_server_hands_out_versions_and_nothing_private() {
-    let given =
-        ["commits/0a.cbor", "packs/main/0a.pk", "refs/heads/exp/a", "refs/git/r1", "refs/_migrated_to"];
+    let given = [
+        "commits/0a.cbor",
+        "packs/main/0a.pk",
+        "refs/heads/exp/a",
+        "refs/git/r1",
+        "refs/_migrated_to",
+        "store.toml",
+    ];
     assert!(given.iter().all(|key| is_upstream(key)));
     let kept =
         ["refs/control/secrets", "refs/control/tokens", "refs/actors/a", "refs/runs/r1", "shared/x/y", "x"];

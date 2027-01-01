@@ -30,8 +30,10 @@ pub struct Discovered {
     /// directory itself).
     pub name: String,
     pub root: PathBuf,
-    /// A local store directory, or None for an `alias:project` store.
+    /// A local store directory, or None for another store.
     pub store: Option<PathBuf>,
+    /// The `[bucket.<name>]` with its store, which comes before the directory.
+    pub bucket: Option<String>,
     pub branch: String,
 }
 
@@ -126,11 +128,12 @@ pub fn discover(
             None => continue, // A name the browser cannot address.
         };
         let branch = selected.branch();
-        let store = match selected.location {
-            Location::Local(store) => Some(store),
-            Location::Remote { .. } => None,
+        let (store, bucket) = match selected.location {
+            Location::Local(store) => (Some(store), None),
+            Location::Bucket(name) => (None, Some(name)),
+            Location::Remote { .. } => (None, None),
         };
-        projects.push(Discovered { name, root: selected.root, store, branch });
+        projects.push(Discovered { name, root: selected.root, store, bucket, branch });
     }
     Ok((projects, truncated))
 }

@@ -41,11 +41,12 @@ fn an_app_gets_nothing_from_an_answer_with_an_error() {
 #[cfg(target_os = "linux")]
 #[test]
 fn only_the_process_that_wrote_a_record_is_told_to_stop() {
-    let asked = |name: &str| Asked {
+    let asked = |name: &str| LocalProject {
         name: name.into(),
         root: "/work".into(),
         store: "/work/.tensorlane".into(),
         branch: "main".into(),
+        bucket: None,
     };
     let started = |variable: Option<String>| {
         let mut command = std::process::Command::new("sleep");

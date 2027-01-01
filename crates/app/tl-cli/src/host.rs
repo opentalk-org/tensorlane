@@ -8,6 +8,7 @@ use std::{
 
 use async_trait::async_trait;
 use futures_util::future::BoxFuture;
+use serde::{Deserialize, Serialize};
 use tl_api::{
     ActorPeer, AppAccess, AppRequest, OpenActor, RemovalPreview, Reply, Resources, Secrets, Source, Tokens,
     Visitors,
@@ -18,8 +19,8 @@ use tl_run::{GcPolicy, StoreId};
 
 use crate::{auth::Endpoint, discover::Discovered};
 
-/// A checkout with its own store.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A checkout with a store that this machine opens by itself.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalProject {
     /// The name of its folder.
     pub name: String,
@@ -28,12 +29,19 @@ pub struct LocalProject {
     pub store: PathBuf,
     /// What a command uses that names no branch.
     pub branch: String,
+    /// The `[bucket.<name>]` whose store this uses instead of the directory.
+    pub bucket: Option<String>,
 }
 
 impl LocalProject {
-    pub(crate) fn new(root: &Path, store: PathBuf, branch: String) -> Self {
+    pub fn new(root: &Path, store: PathBuf, branch: String) -> Self {
         let name = root.file_name().and_then(|name| name.to_str()).unwrap_or("project").to_owned();
-        Self { name, root: root.to_owned(), store, branch }
+        Self { name, root: root.to_owned(), store, branch, bucket: None }
+    }
+
+    /// With the store of a `[bucket.<name>]`.
+    pub fn bucket(root: &Path, name: String, branch: String) -> Self {
+        Self { bucket: Some(name), ..Self::new(root, root.join(".tensorlane"), branch) }
     }
 }
 

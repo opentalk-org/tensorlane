@@ -181,8 +181,17 @@ fn from_environment() -> Result<Option<Endpoint>> {
     }
 }
 
+/// An alias that `alias:project` can name. `bucket:<name>` always is a bucket of the settings.
+fn usable(alias: &str) -> Result<()> {
+    if alias == "bucket" {
+        return Err(invalid("no login can be called bucket, which is reserved for [bucket.<name>] profiles"));
+    }
+    Ok(())
+}
+
 /// The saved login called `alias`, unless the environment has another one.
 pub(crate) fn remote(alias: &str) -> Result<Endpoint> {
+    usable(alias)?;
     match from_environment()? {
         Some(found) => Ok(found),
         None => {
@@ -254,6 +263,8 @@ pub(crate) fn project_of(alias: &str) -> Result<String> {
 
 /// Save a login once the server has taken its token.
 pub(crate) async fn login(name: Option<&str>, args: Login, json: bool) -> Result<u8> {
+    let name = name.unwrap_or("default");
+    usable(name)?;
     let mut login = Endpoint::read(&args.token_file)?.bind(&args.url)?;
     if let Some(path) = args.ca {
         let read = files::read(&path, MAX_CREDENTIAL);
@@ -267,7 +278,7 @@ pub(crate) async fn login(name: Option<&str>, args: Login, json: bool) -> Result
     if let ([only], None) = (projects.as_slice(), &login.project) {
         login.project = only["name"].as_str().map(str::to_owned);
     }
-    files::save(&location(name.unwrap_or("default"))?, &login)?;
+    files::save(&location(name)?, &login)?;
     applied(json)
 }
 
@@ -308,6 +319,14 @@ fn a_credential_without_a_token_is_refused() {
     assert_eq!(token(r#"{"token":"tl_abc","url":"https://a"}"#).unwrap(), "tl_abc");
     for bad in ["", "{", "{}", r#"{"token":null}"#, r#"{"token":""}"#, r#"{"url":"https://a","token":" "}"#] {
         assert!(matches!(token(bad), Err(Error::PermissionDenied(_))), "{bad}");
+    }
+}
+
+#[test]
+fn no_login_gets_in_the_way_of_a_bucket() {
+    for refused in [remote("bucket").map(drop), project_of("bucket").map(drop)] {
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("reserved for [bucket.<name>]"), "{refused}");
     }
 }
 

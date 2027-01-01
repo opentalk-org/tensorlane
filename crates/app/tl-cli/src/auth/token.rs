@@ -116,7 +116,7 @@ impl Token {
                     Location::Remote { alias, project } => {
                         Endpoint { project: Some(project.clone()), ..super::remote(alias)? }
                     }
-                    Location::Local(_) => Endpoint::default(),
+                    Location::Local(_) | Location::Bucket(_) => Endpoint::default(),
                 };
                 let endpoint = Endpoint { token: Some(secret), ..server };
                 let mut record = json!(endpoint);

@@ -6,6 +6,7 @@ use tl_core::{Error, Result, invalid};
 use tl_engine::{Bucket, BucketKeys, BucketService};
 
 use crate::paths::read_private;
+use tl_server::Wiped;
 
 /// Looks up a variable of the environment.
 pub(super) type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -68,9 +69,13 @@ pub(super) fn keys(env: Env<'_>, known: &[Names], place: &str) -> Result<BucketK
 
 /// The keys in a private file.
 pub(super) fn key_file(path: &Path) -> Result<BucketKeys> {
+    keys_in(read_private(path)?, path)
+}
+
+/// The keys in the contents of the file `path`, if there is one.
+pub(super) fn keys_in(text: Option<Wiped<Vec<u8>>>, path: &Path) -> Result<BucketKeys> {
     let place = path.display();
-    let text =
-        read_private(path)?.ok_or_else(|| invalid(format!("there are no bucket credentials at {place}")))?;
+    let text = text.ok_or_else(|| invalid(format!("there are no bucket credentials at {place}")))?;
     let text = std::str::from_utf8(&text).map_err(|_| invalid("bucket credentials are not UTF-8"))?;
     // The error of the parser would quote the file.
     let KeyFile { access_key_id: id, secret_access_key: secret, session_token: session } =

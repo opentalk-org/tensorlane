@@ -116,7 +116,7 @@ impl Extension for HostOperations {
             Operation::Program(program) => {
                 // Elsewhere nobody asked for a process that shows pages.
                 let Some(front) = &self.front else { return Ok(None) };
-                Reply::Program(front.apps.change(&self.local(), &self.name, program).await?)
+                Reply::Program(front.apps.change(&front.project, &self.name, program).await?)
             }
             _ => return Ok(None),
         };

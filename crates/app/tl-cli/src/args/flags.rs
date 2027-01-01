@@ -80,7 +80,7 @@ pub enum EditKind {
 
 #[derive(Args)]
 pub struct FetchArgs {
-    /// alias:project of a saved login, or the address of a store.
+    /// alias:project of a saved login, bucket:<name> of the settings, or the address of a store.
     pub remote: String,
     /// The branch there.
     #[arg(default_value = "main")]

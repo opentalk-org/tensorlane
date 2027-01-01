@@ -45,7 +45,7 @@ fn ordered(selected: &Selected, args: SelectionArgs, locked: bool) -> Result<Ord
     let cwd = cwd.canonicalize().map_err(runtime)?;
     let (target, commit) = match &selected.location {
         Location::Remote { .. } => hosted::target(&cwd, &args.target, &args.names)?,
-        Location::Local(_) => {
+        Location::Local(_) | Location::Bucket(_) => {
             let root = selected.root.canonicalize().map_err(runtime)?;
             (source::target(&root, &cwd, &args.target, &args.names)?, None)
         }
@@ -75,7 +75,7 @@ pub(crate) async fn plan(
 
 /// Whether this command only starts another process that carries the run. A run on a server needs none.
 pub(crate) fn hands_over(selected: &Selected, flags: &RunFlags) -> bool {
-    flags.detach && matches!(selected.location, Location::Local(_)) && !carries()
+    flags.detach && !matches!(selected.location, Location::Remote { .. }) && !carries()
 }
 
 /// Start this command again in a session of its own, and wait until its run has started.

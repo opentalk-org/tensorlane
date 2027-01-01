@@ -19,9 +19,10 @@ use crate::RemoteStore;
 use crate::migrate::home;
 
 /// Whether another store may read this object to fetch or pull a branch: branches, the data and sources behind them,
-/// and where the refs are. Secrets, tokens and runs stay out.
+/// which store this is and where its refs are. Secrets, tokens and runs stay out.
 pub fn is_upstream(key: &str) -> bool {
     is_committed(key)
+        || key == HEADER
         || key == RefKeys::migrated_to()
         || key.starts_with(RefKeys::heads())
         || key.starts_with(&RefKeys::git(""))
@@ -103,29 +104,34 @@ impl RemoteStore {
                 if let Some(bucket) = header.bucket {
                     return Err(invalid(format!("the data of {place} is in {bucket}, use that address")));
                 }
-                let objects = directory(root, host, &StoreId(header.store_id))?;
-                return Self::over(&place, Arc::new(objects)).await;
+                let id = StoreId(header.store_id);
+                let objects = directory(root, host, &id)?;
+                return Self::over(&place, Arc::new(objects), id).await;
             }
         }
         Err(missing(&place))
     }
 
     pub async fn in_bucket(bucket: &Bucket) -> Result<Self> {
-        let (place, objects) = (bucket.location(), bucket.open()?);
-        objects.head(HEADER).await?.ok_or_else(|| missing(&place))?;
-        Self::over(&place, Arc::new(objects)).await
+        Self::identified(&bucket.location(), Arc::new(bucket.open()?)).await
     }
 
     /// The store of a project that `tl server` serves at `https://host`. It is read-only.
     pub async fn on_server(server: &str, project: &str, token: &str, ca: Option<&[u8]>) -> Result<Self> {
         let objects = HttpObjects::new(server, project, token, ca)?;
-        Self::over(&format!("{server}/{project}"), Arc::new(objects)).await
+        Self::identified(&format!("{server}/{project}"), Arc::new(objects)).await
     }
 
-    async fn over(place: &str, objects: Arc<dyn Objects>) -> Result<Self> {
+    async fn identified(place: &str, objects: Arc<dyn Objects>) -> Result<Self> {
+        let (header, _) = objects.get(HEADER).await?.ok_or_else(|| missing(place))?;
+        let id = StoreId(Header::parse(&header)?.store_id);
+        Self::over(place, objects, id).await
+    }
+
+    async fn over(place: &str, objects: Arc<dyn Objects>, id: StoreId) -> Result<Self> {
         let refs = ObjectRefs::new(objects.clone());
         match home(refs.get(RefKeys::migrated_to()).await?.body.as_deref()) {
-            Some(RefsBackend::Object) => Ok(Self { objects, refs: Arc::new(refs) }),
+            Some(RefsBackend::Object) => Ok(Self { objects, refs: Arc::new(refs), store_id: Some(id) }),
             Some(RefsBackend::Postgres) => {
                 Err(invalid(format!("the refs of {place} are in PostgreSQL, which only its own hosts reach")))
             }

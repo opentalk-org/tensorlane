@@ -68,7 +68,11 @@ pub(super) async fn launch(
 ) -> std::result::Result<Running, Failed> {
     let mut command = Command::new(this_binary()?);
     command.args(["--json", "app", "run", "--until-stdin-closes"]).arg(format!("--branch={branch}"));
-    command.arg("--store").arg(std::path::absolute(&project.store).map_err(runtime)?).args(["--", name]);
+    let store = match &project.bucket {
+        Some(bucket) => format!("bucket:{bucket}").into(),
+        None => std::path::absolute(&project.store).map_err(runtime)?,
+    };
+    command.arg("--store").arg(store).args(["--", name]);
     command.current_dir(&project.root).kill_on_drop(true);
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     // Ctrl+C in the terminal is for the window, which then stops its apps in order.

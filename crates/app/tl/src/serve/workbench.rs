@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tl_api::Visitors;
-use tl_cli::{Discovered, announce};
+use tl_cli::{Discovered, LocalProject, announce};
 use tl_core::{Result, invalid, runtime};
 use tl_engine::{Place, ProjectStore};
 use tl_server::{Assets, Door, Listed, Server, ServerConfig, random_token};
@@ -65,6 +65,7 @@ pub fn assets() -> Result<Option<Assets>> {
 
 /// What a window has for the project that it opened itself.
 pub struct Foreground {
+    pub project: LocalProject,
     pub apps: Arc<Apps>,
     /// SDKs and apps find the window here, where they would find a background server. Gone once somebody removed the
     /// data of the project.
@@ -95,8 +96,8 @@ async fn show(only: Discovered, siblings: &Arc<Siblings>, apps: &Arc<Apps>) -> R
         let listed = vec![Beside::listed(only, siblings.clone(), apps.clone())];
         return Ok(Shown { alone: None, listed, control });
     };
-    let opened = Arc::new(Project::open(&project.root, store, Setup::local()?)?);
-    let front = Arc::new(Foreground { apps: apps.clone(), seat: Mutex::new(Some(seat)) });
+    let opened = Arc::new(Project::open(&project.root, store, Setup::local(&project.root)?)?);
+    let front = Arc::new(Foreground { project, apps: apps.clone(), seat: Mutex::new(Some(seat)) });
     Ok(Shown { alone: Some(Alone { project: opened, front }), listed: Vec::new(), control })
 }
 

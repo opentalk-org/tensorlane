@@ -121,7 +121,7 @@ async fn prepare(
 ) -> Result<(tl_repo::Scratch, usize)> {
     let store = match &selected.location {
         Location::Local(store) => store.clone(),
-        Location::Remote { .. } => selected.root.join(".tensorlane"),
+        Location::Remote { .. } | Location::Bucket(_) => selected.root.join(".tensorlane"),
     };
     let root = selected.root.clone();
     let (checkout, inputs) = blocking(move || {

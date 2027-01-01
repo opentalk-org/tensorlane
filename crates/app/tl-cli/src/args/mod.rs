@@ -31,7 +31,7 @@ pub(crate) use hidden::Hidden;
 #[derive(Parser)]
 #[command(version, about = "Work with Tensorlane projects")]
 pub struct Invocation {
-    /// Local store path or hosted alias:project.
+    /// Local store path, hosted alias:project or bucket:<name> of a [bucket.<name>] in the settings.
     #[arg(long, global = true)]
     pub store: Option<String>,
     /// Data branch.
@@ -152,9 +152,12 @@ pub(crate) enum Command {
     Push {
         /// The selected branch by default.
         source: Option<String>,
-        /// alias:project of a saved login, or the address of a store.
+        /// alias:project of a saved login, bucket:<name> of the settings, or the address of a store.
         #[arg(long)]
         to: String,
+        /// Only the rows of this query over one table.
+        #[arg(long, value_name = "QUERY")]
+        slice: Option<String>,
     },
     /// Materialize a read-only view of a table for others, or revoke one with `share revoke ID`.
     Share(ShareArgs),

@@ -12,7 +12,7 @@ use tl_exec::Feed;
 use tl_graph::{Compilation, OpNode, PersistMode, PortId, Schema};
 use tl_objects::Objects;
 use tl_refs::{ObjectRefs, PostgresRefs, RefListEntry, Refs, RefsBackend};
-use tl_run::GitRun;
+use tl_run::{GitRun, StoreId};
 use tl_types::{
     ActorCheckpoint, CasToken, Emitted, LogLine, OriginId, PackReceipt, StageWork, TableRoot, TargetKey,
     WorkUnit,
@@ -231,6 +231,8 @@ pub trait UnitExecutor: Send + Sync {
 pub struct RemoteStore {
     pub objects: Arc<dyn Objects>,
     pub refs: Arc<dyn Refs>,
+    /// What the store says it is, which no other one at the same address does. An opener that cannot tell leaves it out.
+    pub store_id: Option<StoreId>,
 }
 
 #[async_trait]

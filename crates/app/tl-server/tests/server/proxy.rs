@@ -76,7 +76,7 @@ async fn a_worker_reaches_the_objects_below_its_prefix_only() {
 #[tokio::test(flavor = "multi_thread")]
 async fn another_store_reads_versions_with_a_token_for_all_data() {
     let host = Host::new().await;
-    for key in ["commits/0a.cbor", "refs/heads/main", "refs/control/secrets"] {
+    for key in ["commits/0a.cbor", "refs/heads/main", "store.toml", "refs/control/secrets"] {
         host.shelf.objects.lock().unwrap().insert(key.into(), "data".into());
     }
     let access = |permissions: &[Permission]| Access {
@@ -92,10 +92,13 @@ async fn another_store_reads_versions_with_a_token_for_all_data() {
     let get = async |key: &str, token: &str| {
         host.raw("GET", &format!("/v1/demo/objects/{key}"), Some(token)).await.0
     };
-    for key in ["commits/0a.cbor", "refs/heads/main"] {
+    for key in ["commits/0a.cbor", "refs/heads/main", "store.toml"] {
         assert_eq!((get(key, &all).await, get(key, OPERATOR).await), (200, 200), "{key}");
         assert_eq!((get(key, &viewer).await, get(key, &limited).await), (403, 403), "{key}");
-        assert_eq!(host.raw("PUT", &format!("/v1/demo/objects/{key}"), Some(&all)).await.0, 403, "{key}");
+        for method in ["PUT", "DELETE"] {
+            let refused = host.raw(method, &format!("/v1/demo/objects/{key}"), Some(&all)).await.0;
+            assert_eq!(refused, 403, "{method} {key}");
+        }
     }
     assert_eq!(get("commits/0b.cbor", &all).await, 404);
     assert_eq!(get("refs/control/secrets", OPERATOR).await, 403);

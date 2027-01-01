@@ -4,9 +4,8 @@ mod tests;
 
 use serde_json::{Value, json};
 use tl_api::{Json, Removal, RemovalPreview};
-use tl_cli::LocalProject;
 use tl_core::{Error, Map, Result, Set, runtime};
-use tl_engine::{Collection, Engine, Keeper, Place, StorageBreakdown, StoredTable, StoredVersion};
+use tl_engine::{Collection, Engine, Keeper, StorageBreakdown, StoredTable, StoredVersion};
 use tl_run::{Caller, CommitId, Eviction, GcPolicy, RunId};
 
 use super::HostOperations;
@@ -188,14 +187,6 @@ impl HostOperations {
         serde_json::from_value(json!({ "evicted": evicted, "truncated": false })).map_err(runtime)
     }
 
-    pub(super) fn local(&self) -> LocalProject {
-        let root = self.project.root.clone();
-        // A bucket keeps it under the name of its folder.
-        let name = root.file_name().and_then(|name| name.to_str()).unwrap_or("project").to_owned();
-        let (Place::Disk(store) | Place::Bucket { pointer: store, .. }) = &self.project.store.place;
-        LocalProject { name, root, store: store.clone(), branch: String::new() }
-    }
-
     /// What a removal would delete, or nothing once it is done.
     pub(super) async fn remove(&self, asked: &Removal) -> Result<Option<RemovalPreview>> {
         // The data of a hosted project belongs to whoever configured the server, and a background server only
@@ -209,7 +200,7 @@ impl HostOperations {
         let Some(held) = &*seat else {
             return Err(Error::NotFound(format!("{} has no data", self.name)));
         };
-        let preview = removal::answer(&self.local(), &self.name, asked, Some(held), &front.apps).await?;
+        let preview = removal::answer(&front.project, &self.name, asked, Some(held), &front.apps).await?;
         if preview.is_none() && asked.confirmed()?.is_some() {
             // The store is gone. Whoever makes a new one gets an owner of its own.
             *seat = None;

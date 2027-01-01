@@ -47,6 +47,8 @@ fn every_documented_command_parses() {
         "tl fetch default:demo exp/hosted",
         "tl pull default:demo exp/hosted --slice SELECT",
         "tl push default:demo/exp/hosted --to default:demo --branch staging",
+        "tl push exp/v1 --to bucket:company --slice SELECT",
+        "tl push bucket:personal/exp/v1 --to bucket:company",
         "tl share a.tlane:t --ref main --where x --columns a,b",
         "tl share revoke s-1",
         "tl revoke-share s-1",
@@ -136,6 +138,14 @@ fn a_collection_is_manual_unless_told_otherwise() {
         let Command::Gc { mode, .. } = command(line) else { panic!("{line}") };
         assert_eq!(mode, expected, "{line}");
     }
+}
+
+#[test]
+fn a_push_may_take_a_slice() {
+    let Command::Push { slice, .. } = command("tl push --to bucket:a --slice SELECT") else { panic!() };
+    assert_eq!(slice.as_deref(), Some("SELECT"));
+    let Command::Push { slice, .. } = command("tl push --to bucket:a") else { panic!() };
+    assert_eq!(slice, None);
 }
 
 #[test]

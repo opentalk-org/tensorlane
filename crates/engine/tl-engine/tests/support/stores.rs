@@ -8,11 +8,12 @@ use tl_core::{Error, Map, Result, runtime};
 use tl_engine::{MigratableRefs, RefsOpener, RemoteOpener, RemoteStore, TransferRequest};
 use tl_objects::Objects;
 use tl_refs::{ObjectRefs, PostgresRefs, PostgresRefsConfig, RefListEntry, RefState, Refs, RefsBackend};
+use tl_run::StoreId;
 use tl_types::CasToken;
 
 use super::rig::objects;
 
-/// Stores by their address.
+/// Stores by their address. One with a file `id` says what it is.
 #[derive(Default)]
 pub struct Stores(pub Map<String, std::path::PathBuf>);
 
@@ -21,7 +22,8 @@ impl RemoteOpener for Stores {
     async fn open(&self, url: &str) -> Result<RemoteStore> {
         let dir = self.0.get(url).ok_or_else(|| Error::NotFound(url.into()))?;
         let objects = objects(dir);
-        Ok(RemoteStore { refs: Arc::new(ObjectRefs::new(objects.clone())), objects })
+        let store_id = std::fs::read_to_string(dir.join("id")).ok().map(StoreId);
+        Ok(RemoteStore { refs: Arc::new(ObjectRefs::new(objects.clone())), objects, store_id })
     }
 }
 

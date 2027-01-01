@@ -25,6 +25,29 @@ fn a_pulled_branch_is_worked_on_and_pushed_back() {
 }
 
 #[test]
+fn a_push_may_copy_only_the_rows_of_a_query() {
+    let desk = Desk::new();
+    desk.write("q.tlane", SQL);
+    desk.run("q.tlane:big --branch exp/a");
+    let other = desk.beside("other");
+    other.tl("branch").ok();
+    let push = |slice: &str| {
+        let mut command = desk.command(&format!("push exp/a --to file://{}", other.root.display()));
+        command.args(["--slice", slice]);
+        crate::desk::finish(command, "")
+    };
+    let rows = |query: &str| {
+        let mut command = desk.command("--json --branch exp/a sql");
+        command.arg(query).current_dir(&other.root);
+        crate::desk::finish(command, "")
+    };
+    push("SELECT id, n FROM \"q.tlane:raw\" WHERE n < 3").ok();
+    assert_eq!(rows("SELECT id, n FROM \"q.tlane:raw\"").json(), json!([{ "id": 1, "n": 2 }]));
+    rows("SELECT id FROM \"q.tlane:big\"").failed();
+    assert!(push("SELECT 1").failed().contains("has to read a table"));
+}
+
+#[test]
 fn a_branch_of_a_server_is_fetched_without_its_data() {
     let desk = Desk::new();
     desk.write("q.tlane", SQL);
@@ -49,6 +72,43 @@ fn a_branch_of_a_server_is_fetched_without_its_data() {
     assert!(other.tl("fetch c:audio missing").failed().contains("no branch missing"));
     assert_eq!(other.tl("--json fetch c:audio").json(), fetched);
     assert!(other.tl("push main --to c:audio").code != 0, "a server takes no objects");
+    assert_eq!(server.stop(), Some(0));
+}
+
+#[test]
+fn the_address_of_a_server_stands_for_one_store() {
+    let desk = Desk::new();
+    desk.write("q.tlane", SQL);
+    desk.commit();
+    let server = hosted(&desk, CONFIG, &[]);
+    desk.run("q.tlane:big --store c:audio");
+    let ask = |root: &std::path::Path, line: &str, last: &str| {
+        let mut command = desk.command(line);
+        command.arg(last).current_dir(root);
+        crate::desk::finish(command, "")
+    };
+    let other = desk.beside("other");
+    other.tl("fetch c:audio").ok();
+    let query = "SELECT m FROM \"remote:c-audio/main\".\"q.tlane:big\"";
+    assert_eq!(ask(&other.root, "--json sql", query).json(), json!([{ "m": 50 }]));
+
+    // The store behind the server, opened where it is.
+    let behind = desk.folder().join("state/stores/audio");
+    let pull = format!("--store {} pull c:audio main --slice", behind.display());
+    let refused = ask(desk.root(), &pull, "SELECT * FROM \"q.tlane:raw\" WHERE n > 3").failed();
+    assert!(refused.contains("cannot use --slice when pulling within the same store"), "{refused}");
+    let rows = desk.sql("SELECT n FROM \"q.tlane:raw\" ORDER BY n", &["--store", "c:audio"]);
+    assert_eq!(rows, json!([{ "n": 2 }, { "n": 5 }]));
+
+    let address = server.said["url"].as_str().unwrap().trim_start_matches("http://").to_owned();
+    assert_eq!(server.stop(), Some(0));
+    std::fs::rename(&behind, desk.folder().join("before")).unwrap();
+    let server = hosted(&desk, &CONFIG.replace("127.0.0.1:0", &address), &[]);
+    desk.run("q.tlane:big --store c:audio");
+    for refused in [ask(&other.root, "sql", query), other.tl("fetch c:audio")] {
+        let refused = refused.failed();
+        assert!(refused.contains("another store"), "{refused}");
+    }
     assert_eq!(server.stop(), Some(0));
 }
 

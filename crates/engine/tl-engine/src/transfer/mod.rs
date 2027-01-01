@@ -17,7 +17,7 @@ use tl_types::{Commit, OriginId, OriginStore, ReadSet};
 
 use crate::engine::LocalEngine;
 use crate::meter::Metered;
-use crate::plan::{REMOTE, Resolved, origin_of, self_contained, writable};
+use crate::plan::{REMOTE, origin_of, self_contained, writable};
 use crate::refs::{Relation, Side, clean, move_head, names, relation};
 use crate::run::{same_data, update_ref};
 use crate::{TransferOutcome, TransferRequest, access};
@@ -25,6 +25,7 @@ use crate::{TransferOutcome, TransferRequest, access};
 /// A store that this engine opened next to its own.
 struct Remote {
     origin: OriginId,
+    store_id: Option<StoreId>,
     /// Its tables, seen as their own local store.
     tables: TableStore,
     refs: Arc<dyn Refs>,
@@ -54,22 +55,29 @@ impl LocalEngine {
         let opener = self.services().remotes.as_ref();
         let opener = opener.ok_or_else(|| invalid("this engine cannot open other stores"))?;
         let store = opener.open(&req.remote_url).await?;
-        let origin = origin_of(&req.remote_url);
+        let origin = origin_of(&req.remote_url, store.store_id.as_ref());
         self.stores().register(origin, store.objects.clone())?;
         let router = ObjectRouter::new(Arc::new(Metered::new(store.objects, None)));
-        let store_id = StoreId(format!("{origin:016x}"));
         // Only what a slice writes goes through this kernel, so it needs no cache of its own.
         let scratch = tempfile::tempdir().map_err(runtime)?;
         let slab = SlabConfig {
             dir: scratch.path().to_owned(),
-            store_id,
+            store_id: StoreId(format!("{origin:016x}")),
             max_bytes: 0,
             ring_files: 1,
             segment_bytes: 4 << 20,
         };
         let storage = KernelStorage::open(router.clone(), StorageConfig { slab }, None)?;
         let tables = TableStore::new(storage, router, store.refs.clone());
-        Ok(Remote { origin, tables, refs: store.refs, _scratch: scratch })
+        Ok(Remote { origin, store_id: store.store_id, tables, refs: store.refs, _scratch: scratch })
+    }
+
+    /// Selected rows would replace the very table that they are from, under whatever address the store has.
+    fn apart(&self, remote: &Remote, doing: &str) -> Result<()> {
+        match remote.store_id.as_ref() == Some(&self.config().store_id) {
+            true => Err(invalid(format!("cannot use --slice when {doing} within the same store"))),
+            false => Ok(()),
+        }
     }
 
     /// Make a branch of another store readable as `remote:<remote>/<branch>`, without copying anything.
@@ -107,11 +115,14 @@ impl LocalEngine {
         req: &TransferRequest,
         head: Option<&CommitId>,
     ) -> Result<Option<Commit>> {
-        let ours = |origin: Option<OriginId>| match origin == Some(remote.origin) {
+        // Before the ID of a store counted there was only its address. Such a name is for the first store that comes.
+        let same = [remote.origin, origin_of(&req.remote_url, None)];
+        let ours = |origin: Option<OriginId>| match origin.is_some_and(|origin| same.contains(&origin)) {
             true => Ok(()),
             // An address comes last, since messages are cut there.
             false => Err(invalid(format!(
-                "the remote {} already is another store than {}",
+                "the remote {} already is another store, so this one needs an address or a bucket profile of its own, \
+                 and not {}",
                 req.remote, req.remote_url
             ))),
         };
@@ -151,6 +162,7 @@ impl LocalEngine {
         let refs = self.stores().refs().clone();
         let ours = Side { origin: 0, tables: self.stores().tables(), refs: &*refs, name: "this store" };
         if let Some(sql) = &req.slice_sql {
+            self.apart(&remote, "pulling")?;
             let (id, theirs) = upstream(&remote, &req).await?;
             let theirs = imported(theirs, remote.origin, &req.remote_url);
             let tally = Arc::new(Tally::default());
@@ -177,8 +189,15 @@ impl LocalEngine {
             refs: &*remote.refs,
             name: &req.remote,
         };
+        if req.slice_sql.is_some() {
+            self.apart(&remote, "pushing")?;
+        }
+        // A tag or a commit would become a branch over there.
+        let id = self.stores().tables().resolve_head(&req.branch).await?.0;
+        let id = id.ok_or_else(|| Error::NotFound(format!("this store has no branch {}", req.branch)))?;
+        let commit = self.commit(&id).await?;
+        writable(&req.branch, &commit)?;
         if let Some(sql) = &req.slice_sql {
-            let Resolved { id, commit, .. } = self.resolve(&req.branch).await?;
             let tally = Arc::new(Tally::default());
             let commit = tally.count(self.slice(sql, (id, commit), &sink, &req.branch)).await?;
             let objects_copied = tally.puts();
@@ -186,7 +205,6 @@ impl LocalEngine {
         }
         let refs = self.stores().refs().clone();
         let ours = Side { origin: 0, tables: self.stores().tables(), refs: &*refs, name: "this store" };
-        writable(&req.branch, &self.resolve(&req.branch).await?.commit)?;
         let (commit, objects_copied) = self.forward(&ours, &sink, &req.branch).await?;
         Ok(TransferOutcome { origin: remote.origin, commit, git: String::new(), objects_copied })
     }

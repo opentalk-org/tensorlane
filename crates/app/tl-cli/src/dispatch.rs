@@ -84,8 +84,8 @@ impl Invocation {
                 commands::hand_over(json).await
             }
             // The store of the source is all that this needs, wherever it runs.
-            Command::Push { source: Some(source), to } if source.contains(':') => {
-                commands::push_from(&host, &source, branch, &to, json).await
+            Command::Push { source: Some(source), to, slice } if source.contains(':') => {
+                commands::push_from(&host, &source, branch, &to, slice.as_deref(), json).await
             }
             command => Self { command, json, locked, store, branch }.on_project(host).await,
         }
@@ -124,9 +124,10 @@ impl Invocation {
             }
             Command::Fetch(from) => commands::fetch(place, &from, json).await,
             Command::Pull { from, slice } => commands::pull(place, &from, slice.as_deref(), json).await,
-            Command::Push { source, to } => {
+            Command::Push { source, to, slice } => {
                 let source = source.unwrap_or(branch);
-                commands::push(place, &selected.location, &source, named.as_deref(), &to, json).await
+                let (named, slice) = (named.as_deref(), slice.as_deref());
+                commands::push(place, &selected.location, &source, named, &to, slice, json).await
             }
             Command::Share(args) => commands::share(place, args, branch, json).await,
             Command::RevokeShare { id } => commands::revoke(place, &id, json).await,

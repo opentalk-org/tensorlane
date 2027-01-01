@@ -36,9 +36,10 @@ pub struct Setup {
 }
 
 impl Setup {
-    /// A project of this machine alone, with the inputs that the environment names.
-    pub fn local() -> Result<Self> {
-        Ok(Self { inputs: crate::store::inputs()?, compute: true, member: None, remotes: Remotes::Local })
+    /// The project at `root` of this machine alone, with the inputs that the environment names.
+    pub fn local(root: &Path) -> Result<Self> {
+        let remotes = Remotes::Local(root.to_owned());
+        Ok(Self { inputs: crate::store::inputs()?, compute: true, member: None, remotes })
     }
 }
 

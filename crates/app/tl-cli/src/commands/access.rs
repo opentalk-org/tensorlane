@@ -60,7 +60,7 @@ pub(crate) async fn secret(place: &dyn Place, request: Secrets, json: bool) -> R
 pub(crate) async fn api(selected: &Selected, host: &Arc<dyn LocalHost>) -> Result<u8> {
     let (endpoint, project) = match &selected.location {
         Location::Remote { alias, project } => (crate::auth::remote(alias)?, project.clone()),
-        Location::Local(_) => {
+        Location::Local(_) | Location::Bucket(_) => {
             let local = selected.local("tl api")?;
             let endpoint = host.endpoint(&local).await?;
             let project = endpoint.project.clone().unwrap_or(local.name);

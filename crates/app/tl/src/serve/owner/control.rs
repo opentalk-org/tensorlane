@@ -23,7 +23,10 @@ use tokio::net::UnixListener;
 use tokio::time::{sleep, timeout};
 
 #[cfg(target_os = "linux")]
-use super::{ASKED, Asked};
+use tl_cli::LocalProject;
+
+#[cfg(target_os = "linux")]
+use super::ASKED;
 use super::{Files, Record};
 #[cfg(any(test, not(target_os = "linux")))]
 use crate::paths::private_dir;
@@ -58,7 +61,8 @@ fn runs(record: &Record) -> bool {
     // Each background owner was started with a description of its project.
     let Ok(variables) = std::fs::read(format!("/proc/{}/environ", record.pid)) else { return false };
     let asked = variables.split(|byte| *byte == 0).find_map(|variable| {
-        serde_json::from_slice::<Asked>(variable.strip_prefix(ASKED.as_bytes())?.strip_prefix(b"=")?).ok()
+        serde_json::from_slice::<LocalProject>(variable.strip_prefix(ASKED.as_bytes())?.strip_prefix(b"=")?)
+            .ok()
     });
     asked.is_some_and(|asked| asked.root == record.root && asked.name == record.project)
 }
