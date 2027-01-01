@@ -6,6 +6,7 @@ use arrow_array::RecordBatch;
 use tl_core::{Map, Result, runtime};
 use tl_exec::IteratorPositions;
 use tl_graph::OpNode;
+#[cfg(target_os = "linux")]
 use tl_mesh::SealedMemfd;
 use tokio::net::UnixStream;
 
@@ -28,7 +29,10 @@ impl Page {
     async fn send(&self, socket: &mut UnixStream) -> Result<()> {
         match self {
             Self::Whole(frame) => frame.send(socket).await,
+            #[cfg(target_os = "linux")]
             Self::Copied(data) => Frame::Shared(SealedMemfd::new(data)?).send(socket).await,
+            #[cfg(not(target_os = "linux"))]
+            Self::Copied(data) => Frame::Inline(data.clone()).send(socket).await,
         }
     }
 }

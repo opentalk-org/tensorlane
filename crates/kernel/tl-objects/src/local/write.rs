@@ -8,7 +8,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use futures_util::StreamExt;
-use rustix::fs::{AtFlags, FileType, FlockOperation, OFlags, flock, renameat, unlinkat};
+use rustix::fs::{AtFlags, FileType, FlockOperation, OFlags, flock, linkat, renameat, unlinkat};
 use tl_core::{Result, raw_hash, runtime};
 use tl_types::CasToken;
 use tokio::io::AsyncWriteExt;
@@ -35,7 +35,7 @@ pub(super) struct Unsynced {
 }
 
 /// A file under `.staging/`, removed on drop unless it was renamed into place.
-struct Staged {
+pub(super) struct Staged {
     dir: Dir,
     name: String,
     file: File,
@@ -114,10 +114,32 @@ impl Disk {
     }
 
     /// Place a payload and leave its fsync to the next commit. `data` is absent for a large stream.
-    fn finish(&self, mut staged: Staged, key: &str, data: Option<&[u8]>) -> Result<CasToken> {
+    pub(super) fn finish(&self, mut staged: Staged, key: &str, data: Option<&[u8]>) -> Result<CasToken> {
         self.place(&mut staged, key).map_err(|e| io_error(key, e))?;
         self.defer(|unsynced| unsynced.files.insert(key.to_owned()))?;
         staged.token(data).map_err(|e| io_error(key, e))
+    }
+
+    /// Place a large payload like `finish`, unless there is an object already.
+    pub(super) fn create(&self, mut staged: Staged, key: &str) -> Result<Option<CasToken>> {
+        // A conditional write that found nothing here must not replace this, so it has to wait.
+        let _lock = self.lock(key)?;
+        let link = || {
+            let (dir, name) = split(key);
+            // Unlike a rename, a link never replaces a file, not even one that a plain `put` just placed.
+            match linkat(&staged.dir, &staged.name, &self.root.create_dir(dir)?, name, AtFlags::empty()) {
+                Err(rustix::io::Errno::EXIST) => return Ok(false),
+                linked => linked?,
+            }
+            unlinkat(&staged.dir, &staged.name, AtFlags::empty())?;
+            Ok(true)
+        };
+        staged.placed = link().map_err(|e| io_error(key, e))?;
+        if !staged.placed {
+            return Ok(None);
+        }
+        self.defer(|unsynced| unsynced.files.insert(key.to_owned()))?;
+        staged.token(None).map(Some).map_err(|e| io_error(key, e))
     }
 
     fn defer(&self, change: impl FnOnce(&mut Unsynced) -> bool) -> Result<()> {
@@ -223,10 +245,10 @@ impl Disk {
 }
 
 impl LocalObjects {
-    /// Stream more than `HASH_LIMIT` bytes to disk.
-    pub(super) async fn put_stream(&self, key: String, len: u64, mut stream: ByteStream) -> Result<CasToken> {
+    /// Stream more than `HASH_LIMIT` bytes to disk. Nobody sees them before they are placed.
+    pub(super) async fn stage_stream(&self, key: &str, len: u64, mut stream: ByteStream) -> Result<Staged> {
         let staged = self.blocking(|disk| disk.stage().map_err(|e| io_error("staging", e))).await?;
-        let clone = staged.file.try_clone().map_err(|e| io_error(&key, e))?;
+        let clone = staged.file.try_clone().map_err(|e| io_error(key, e))?;
         let mut file = tokio::fs::File::from_std(clone);
         let mut written = 0;
         while let Some(chunk) = stream.next().await {
@@ -235,12 +257,12 @@ impl LocalObjects {
             if written > len {
                 break;
             }
-            file.write_all(&chunk).await.map_err(|e| io_error(&key, e))?;
+            file.write_all(&chunk).await.map_err(|e| io_error(key, e))?;
         }
         if written != len {
             return Err(runtime(format!("{key}: stream length differs from the declared {len} bytes")));
         }
-        file.flush().await.map_err(|e| io_error(&key, e))?;
-        self.blocking(move |disk| disk.finish(staged, &key, None)).await
+        file.flush().await.map_err(|e| io_error(key, e))?;
+        Ok(staged)
     }
 }

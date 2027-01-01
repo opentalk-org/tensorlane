@@ -17,7 +17,7 @@ use reqwest::{Method, StatusCode};
 use tl_core::{Error, Result, invalid, runtime};
 use tl_types::CasToken;
 
-use self::client::{ATTEMPTS, Body, Client, Reply, Request, backoff, code_error};
+use self::client::{ATTEMPTS, Body, Client, Condition, Reply, Request, backoff, code_error};
 use crate::keys::{check_key, check_prefix};
 use crate::{ByteStream, ObjectEntry, ObjectMeta, Objects, Payload, coalesce_ranges};
 
@@ -125,26 +125,16 @@ impl S3Objects {
         self.0.send(self.read(Method::HEAD, key, if_match)?).await?.ok(key).map(drop)
     }
 
-    async fn put_object(
-        &self,
-        key: &str,
-        data: Bytes,
-        condition: Option<(&'static str, String)>,
-    ) -> Result<Reply> {
+    async fn put_object(&self, key: &str, body: Body, condition: Option<Condition>) -> Result<Reply> {
         let mut request = Request::new(Method::PUT, Some(key));
         request.headers.extend(condition);
-        request.body = Body::Data(data);
+        request.body = body;
         self.0.send(request).await
     }
 
-    async fn put_if(
-        &self,
-        key: &str,
-        data: Bytes,
-        condition: (&'static str, String),
-    ) -> Result<Option<CasToken>> {
+    async fn put_if(&self, key: &str, body: Body, condition: Condition) -> Result<Option<CasToken>> {
         check_key(key)?;
-        let reply = self.put_object(key, data, Some(condition)).await?;
+        let reply = self.put_object(key, body, Some(condition)).await?;
         match reply.status {
             // Even if an earlier attempt of ours may have won: equal content does not tell who wrote it.
             StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT => Ok(None),
@@ -300,25 +290,31 @@ impl Objects for S3Objects {
         check_key(key)?;
         let len = data.len();
         if len > self.0.multipart_threshold {
-            return self.put_multipart(key, len, data.into_stream()).await;
+            let token = self.put_multipart(key, len, data.into_stream(), None).await?;
+            return token.ok_or_else(|| {
+                runtime(format!("{key}: object store refused an upload without a condition"))
+            });
         }
         let data = data.into_bytes().await?;
-        let reply = self.put_object(key, data, None).await?.ok(key)?;
+        let reply = self.put_object(key, Body::Data(data), None).await?.ok(key)?;
         self.0.token(&reply, reply.header("etag"))
     }
 
     async fn put_if_absent(&self, key: &str, data: Bytes) -> Result<Option<CasToken>> {
-        let condition = match self.0.provider {
-            Provider::S3 => ("if-none-match", "*".to_owned()),
-            // Generation 0 stands for an absent object.
-            Provider::Gcs => ("x-goog-if-generation-match", "0".to_owned()),
-        };
-        self.put_if(key, data, condition).await
+        self.put_if(key, Body::Data(data), self.0.if_absent()).await
+    }
+
+    async fn put_payload_if_absent(&self, key: &str, data: Payload) -> Result<Option<CasToken>> {
+        check_key(key)?;
+        match data.len() {
+            len if len > self.0.multipart_threshold => self.create_large(key, len, data.into_stream()).await,
+            _ => self.put_if_absent(key, data.into_bytes().await?).await,
+        }
     }
 
     async fn put_if_match(&self, key: &str, expected: &CasToken, data: Bytes) -> Result<Option<CasToken>> {
         match self.0.if_version(expected) {
-            Some(condition) => self.put_if(key, data, condition).await,
+            Some(condition) => self.put_if(key, Body::Data(data), condition).await,
             None => check_key(key).map(|()| None),
         }
     }

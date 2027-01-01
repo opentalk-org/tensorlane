@@ -1,4 +1,7 @@
 //! Objects for workers without storage credentials.
+mod nodes;
+mod revoked;
+
 use tl_api::{Access, Operation, Permission};
 use tl_server::ObjectScope;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

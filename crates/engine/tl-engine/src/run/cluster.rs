@@ -1,26 +1,28 @@
 //! Units that other peers run. The stage travels as one stored value, and receipts tell everything about results.
-use std::collections::VecDeque;
-use std::sync::{Arc, PoisonError};
+mod crew;
+mod needs;
+
+use std::sync::PoisonError;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_util::StreamExt;
 use serde::Serialize;
-use tl_core::{Error, Map, Result, Set, invalid, raw_hash, runtime};
+use tl_core::{Error, Map, Result, invalid, raw_hash, runtime};
 use tl_graph::OpNode;
-use tl_mesh::{LocalRunOwner, Mesh, OwnerEvent, RunOwner};
+use tl_mesh::{LocalRunOwner, Mesh, OwnerEvent, RunOwner, StageNeeds};
 use tl_storage::Storage;
 use tl_tables::{decode_cbor, encode_cbor};
 use tl_types::{
     Completion, Emitted, Extent, Journal, LogLine, PackReceipt, ParentOffset, PeerInfo, PortOutput,
-    PortRoutes, RunStatus, UnitDetails, UnitKey, UnitUsage, WorkUnit,
+    PortRoutes, RunStatus, UnitDetails, UnitUsage, WorkUnit,
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{MissedTickBehavior, interval};
 
+use self::crew::Crew;
+use self::needs::needs;
 use super::units::{Assignment, Job, UnitRun, cancelled, fatal, seconds, stopped, take, tally};
 use crate::engine::{Cluster, LocalEngine};
-use crate::progress::Assigned;
 
 /// Actor states above this size are stored, since a receipt has to fit into one message.
 const MAX_INLINE: usize = 256 << 10;
@@ -152,44 +154,6 @@ pub(super) async fn aided(cluster: &Cluster) -> Result<bool> {
     Ok(cluster.mesh.peers().await?.iter().any(|peer| peer.cpu_millis > 0 && peer.peer_id != own))
 }
 
-type Permit = OwnedSemaphorePermit;
-
-/// The units of one stage while peers have them.
-struct Crew {
-    keys: Map<u32, UnitKey>,
-    since: Instant,
-    /// How long each unit waited until some peer got it.
-    waits: Map<UnitKey, Duration>,
-    /// Whoever got a unit last.
-    workers: Map<UnitKey, String>,
-    at_work: Map<UnitKey, Assigned>,
-    /// Units without a receipt.
-    open: Set<UnitKey>,
-    done: Set<u32>,
-}
-
-impl Crew {
-    fn new(units: &[WorkUnit]) -> Self {
-        Self {
-            keys: units.iter().map(|unit| (unit.partition, unit.unit_key.clone())).collect(),
-            since: Instant::now(),
-            waits: Map::new(),
-            workers: Map::new(),
-            at_work: Map::new(),
-            open: units.iter().map(|unit| unit.unit_key.clone()).collect(),
-            done: Set::new(),
-        }
-    }
-}
-
-/// A part of the limit of a run. Never comes without one.
-async fn permit(limit: Option<&Arc<Semaphore>>) -> Result<Permit> {
-    match limit {
-        Some(limit) => limit.clone().acquire_owned().await.map_err(runtime),
-        None => std::future::pending().await,
-    }
-}
-
 impl Job {
     /// Run all units, on the peers of the mesh if there are any that work.
     pub async fn run(&self) -> Result<Vec<UnitRun>> {
@@ -211,6 +175,15 @@ impl Job {
 
     /// Hand all units to the peers of the mesh, and wait for their receipts.
     pub async fn run_on(&self, cluster: &Cluster) -> Result<Vec<UnitRun>> {
+        let done = self.hand_out(cluster).await;
+        if done.is_err() {
+            // Nobody waits for the rest any more. Without its run, the owner has forgotten the stage already.
+            let _forgotten = cluster.owner.seal_stage(&self.run_id, &self.stage);
+        }
+        done
+    }
+
+    async fn hand_out(&self, cluster: &Cluster) -> Result<Vec<UnitRun>> {
         let stage = store_value(&self.engine, &self.assignment.scope, &self.assignment).await?;
         let mut units = self.units();
         for unit in &mut units {
@@ -219,30 +192,29 @@ impl Job {
         let (run_id, owner) = (&self.run_id, &cluster.owner);
         let ports: Vec<_> = self.assignment.operation.outputs.keys().cloned().collect();
         owner.declare_ports(run_id, &self.stage, if ports.len() == 1 { &[] } else { &ports })?;
-        let mut events = owner.subscribe(run_id)?;
-        let mut waiting = VecDeque::from(units.clone());
-        // A unit has its part of the limit until its receipt is there.
-        let mut permits = Vec::new();
-        if self.limit.is_none() {
-            owner.enqueue(run_id, waiting.drain(..).collect())?;
+        let needs = needs(&self.assignment.operation.hints)?;
+        owner.declare_needs(run_id, &self.stage, needs.clone())?;
+        if let Some(limit) = &self.limit {
+            owner.limit_run(run_id, limit.clone())?;
         }
-        let mut stop = self.stop.clone();
+        let mut events = owner.subscribe(run_id)?;
         let mut crew = Crew::new(&units);
+        crew.has_staff(cluster.mesh.peers().await?, &needs);
+        owner.enqueue(run_id, units.clone())?;
+        let mut stop = self.stop.clone();
         // Events can get lost, receipts cannot.
         let mut lost = interval(self.engine.services().heartbeat);
         lost.set_missed_tick_behavior(MissedTickBehavior::Delay);
         while crew.done.len() < units.len() {
             let event = tokio::select! {
                 _ = lost.tick() => {
-                    self.catch_up(owner, &mut crew, &mut permits)?;
+                    self.catch_up(owner, &mut crew)?;
+                    if crew.stalled {
+                        self.expect_staff(cluster, &mut crew, &needs).await?;
+                    }
                     continue;
                 }
                 event = events.next() => event,
-                permit = permit(self.limit.as_ref()), if !waiting.is_empty() => {
-                    permits.push(permit?);
-                    owner.enqueue(run_id, waiting.pop_front().into_iter().collect())?;
-                    continue;
-                }
                 () = stopped(&mut stop) => return Err(cancelled()),
             };
             match event {
@@ -252,12 +224,19 @@ impl Job {
                         let assigned = self.live.assigned(&self.assignment.operation.id, &peer);
                         crew.waits.entry(unit.clone()).or_insert_with(|| crew.since.elapsed());
                         crew.at_work.insert(unit.clone(), assigned);
+                        // Without the store, the next look at the peers has to do.
+                        if let Ok(peers) = cluster.mesh.peers().await {
+                            crew.note_able(
+                                peers.iter().filter(|info| info.peer_id == peer && needs.fits(info)),
+                            );
+                        }
                         crew.workers.insert(unit, peer);
+                        crew.stalled = false;
                     }
                 }
                 Some(OwnerEvent::Receipt(receipt)) => {
                     if receipt.stage == self.stage {
-                        self.note(*receipt, &mut crew, &mut permits)?;
+                        self.note(*receipt, &mut crew)?;
                     }
                 }
                 Some(OwnerEvent::Progress { .. }) => {}
@@ -267,17 +246,19 @@ impl Job {
                     return Err(cancelled());
                 }
                 // Whoever worked on this may have left, and then nobody ever takes the rest.
-                Some(OwnerEvent::StallDetected { .. } | OwnerEvent::PeerLost(_))
-                    if !staffed(cluster).await? =>
-                {
+                Some(OwnerEvent::PeerLost(_)) if !staffed(cluster).await? => {
                     return Err(no_worker(&self.assignment.operation));
                 }
                 Some(OwnerEvent::Finished { .. }) | None => {
                     let error = owner.last_error(run_id)?;
                     return Err(error.unwrap_or_else(|| runtime("the run stopped early")));
                 }
-                Some(OwnerEvent::StallDetected { .. } | OwnerEvent::PeerLost(_)) => {
-                    self.catch_up(owner, &mut crew, &mut permits)?;
+                Some(OwnerEvent::PeerLost(_)) => self.catch_up(owner, &mut crew)?,
+                Some(OwnerEvent::StallDetected { .. }) => {
+                    self.catch_up(owner, &mut crew)?;
+                    // The owner says this once, so the check repeats until something happens.
+                    crew.stalled = true;
+                    self.expect_staff(cluster, &mut crew, &needs).await?;
                 }
             }
         }
@@ -297,18 +278,38 @@ impl Job {
         units.into_iter().map(run).collect()
     }
 
+    /// Fail if no live peer has what the rest of the stage needs. Nobody would ever take it.
+    async fn expect_staff(&self, cluster: &Cluster, crew: &mut Crew, needs: &StageNeeds) -> Result<()> {
+        // The peers known so far only answer if one of them will do.
+        if crew.done.len() == crew.keys.len()
+            || crew.has_staff(cluster.mesh.peers().await?, needs)
+            || crew.has_staff(cluster.mesh.peers_now().await?, needs)
+        {
+            return Ok(());
+        }
+        let (op, needs) = (&self.assignment.operation, needs.to_string());
+        if needs.is_empty() {
+            return Err(no_worker(op));
+        }
+        // The calls were never made, so a retry can make them once there is such a worker.
+        Err(Error::Call(format!(
+            "no live worker has what {} needs ({needs}); start one that does with `tl node`, or lower its `tune`",
+            op.id
+        )))
+    }
+
     /// Look for receipts whose event got lost.
-    fn catch_up(&self, owner: &LocalRunOwner, crew: &mut Crew, permits: &mut Vec<Permit>) -> Result<()> {
+    fn catch_up(&self, owner: &LocalRunOwner, crew: &mut Crew) -> Result<()> {
         let receipts = owner.accepted_receipts(&self.run_id, &self.stage)?;
-        receipts.into_iter().try_for_each(|receipt| self.note(receipt, crew, permits))
+        receipts.into_iter().try_for_each(|receipt| self.note(receipt, crew))
     }
 
     /// Note that a peer finished a unit, and tell whoever follows the run.
-    fn note(&self, receipt: PackReceipt, crew: &mut Crew, permits: &mut Vec<Permit>) -> Result<()> {
+    fn note(&self, receipt: PackReceipt, crew: &mut Crew) -> Result<()> {
         if !crew.done.insert(receipt.partition) {
             return Ok(());
         }
-        permits.pop();
+        crew.stalled = false;
         let node = &self.assignment.operation.id;
         let rows = self.assignment.rows(receipt.partition)?;
         let took = receipt.details.usage.as_ref().and_then(|usage| usage.worker_us).unwrap_or_default();

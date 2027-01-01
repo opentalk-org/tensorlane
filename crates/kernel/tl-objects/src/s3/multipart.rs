@@ -1,15 +1,15 @@
-//! Streaming multipart upload in bounded memory, aborted on failure and on cancellation.
-use std::sync::Arc;
+//! Streaming uploads in bounded memory. One in parts is aborted on failure and on cancellation.
+use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::Bytes;
-use futures_util::{TryStreamExt, stream};
+use futures_util::{StreamExt, TryStreamExt, stream};
 use reqwest::{Method, StatusCode};
 use tl_core::{Result, runtime};
 use tl_types::CasToken;
 
-use super::client::{Body, Client, Request};
+use super::client::{Body, Client, Condition, Request};
 use super::{Provider, S3Objects, xml};
-use crate::pieces::Pieces;
+use crate::pieces::{Pieces, exactly};
 use crate::{ByteStream, Objects};
 
 /// Parts of one upload in flight, and so held in memory.
@@ -44,14 +44,47 @@ impl Drop for Upload {
 }
 
 impl S3Objects {
-    pub(super) async fn put_multipart(&self, key: &str, len: u64, stream: ByteStream) -> Result<CasToken> {
+    /// Create an object that is too large for one buffered PUT.
+    pub(super) async fn create_large(
+        &self,
+        key: &str,
+        len: u64,
+        stream: ByteStream,
+    ) -> Result<Option<CasToken>> {
+        let condition = self.0.if_absent();
+        match self.0.provider {
+            Provider::S3 => self.put_multipart(key, len, stream, Some(condition)).await,
+            // GCS refuses conditions on every request of a multipart upload, so this is one long PUT.
+            Provider::Gcs => {
+                let fault = Arc::new(Mutex::new(None));
+                let noted = fault.clone();
+                let parts = exactly(len, stream).inspect_err(move |error| {
+                    *noted.lock().unwrap_or_else(PoisonError::into_inner) = Some(error.clone());
+                });
+                let body = Body::Once { len, parts: Mutex::new(Some(parts.boxed())) };
+                let created = self.put_if(key, body, condition).await;
+                // The connection only says that the body broke off, and the caller needs to know why.
+                let fault = fault.lock().unwrap_or_else(PoisonError::into_inner).take();
+                created.map_err(|error| fault.unwrap_or(error))
+            }
+        }
+    }
+
+    /// Upload in parts, or return `None` if the condition does not hold once all of them are there.
+    pub(super) async fn put_multipart(
+        &self,
+        key: &str,
+        len: u64,
+        stream: ByteStream,
+        condition: Option<Condition>,
+    ) -> Result<Option<CasToken>> {
         let mut request = Request::new(Method::POST, Some(key));
         request.query = vec![("uploads", String::new())];
         let created = self.0.send(request).await?.ok(key)?;
         let id = xml::parse::<xml::CreatedUpload>(&created.body)?.upload_id;
         let mut upload = Upload { client: self.0.clone(), key: key.to_owned(), id, open: true };
-        let result = self.fill(&upload, len, Pieces::new(stream)).await;
-        if result.is_err() {
+        let result = self.fill(&upload, len, Pieces::new(stream), condition).await;
+        if !matches!(result, Ok(Some(_))) {
             Upload::abort(&self.0, key, upload.id.clone()).await;
         }
         // Only now, so that a caller cancelled during the abort still leaves it to the guard.
@@ -59,7 +92,13 @@ impl S3Objects {
         result
     }
 
-    async fn fill(&self, upload: &Upload, len: u64, pieces: Pieces) -> Result<CasToken> {
+    async fn fill(
+        &self,
+        upload: &Upload,
+        len: u64,
+        pieces: Pieces,
+        condition: Option<Condition>,
+    ) -> Result<Option<CasToken>> {
         // Every part but the last has the same size, as R2 requires.
         let size = self.0.part_size.max(len.div_ceil(MAX_PARTS));
         let parts = stream::try_unfold((Some(pieces), 1, 0_u64), |(pieces, number, start)| async move {
@@ -78,7 +117,7 @@ impl S3Objects {
         let mut etags: Vec<(u64, String)> =
             parts.map_ok(send).try_buffer_unordered(PARALLEL_PARTS).try_collect().await?;
         etags.sort_unstable();
-        self.complete(upload, &etags).await
+        self.complete(upload, &etags, condition).await
     }
 
     async fn upload_part(&self, upload: &Upload, number: u64, piece: Bytes) -> Result<(u64, String)> {
@@ -90,28 +129,43 @@ impl S3Objects {
         Ok((number, etag.to_owned()))
     }
 
-    async fn complete(&self, upload: &Upload, etags: &[(u64, String)]) -> Result<CasToken> {
-        let key = &upload.key;
+    async fn complete(
+        &self,
+        upload: &Upload,
+        etags: &[(u64, String)],
+        condition: Option<Condition>,
+    ) -> Result<Option<CasToken>> {
+        let (key, conditional) = (&upload.key, condition.is_some());
         let mut request = Request::new(Method::POST, Some(key));
         request.query = vec![("uploadId", upload.id.clone())];
+        request.headers.extend(condition);
         request.body = Body::Signed(xml::complete_request(etags).into());
         let reply = self.0.send(request).await?;
-        if reply.status == StatusCode::NOT_FOUND
+        if conditional {
+            match reply.status {
+                StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT => return Ok(None),
+                // The reply to an earlier attempt was lost. It completed the upload, or R2 gave the upload up because
+                // the condition did not hold, and equal content does not tell which.
+                StatusCode::NOT_FOUND if self.head(key).await?.is_some() => return Ok(None),
+                _ => {}
+            }
+        } else if reply.status == StatusCode::NOT_FOUND
             && let Some(etag) = xml::multipart_etag(etags)
             && let Some(token) = self.stored(key, &etag).await?
         {
             // An earlier attempt completed the upload and its reply was lost.
-            return Ok(token);
+            return Ok(Some(token));
         }
         let reply = reply.ok(key)?;
         let etag = xml::parse::<xml::CompletedUpload>(&reply.body)?.etag;
-        match self.0.provider {
+        let token = match self.0.provider {
             Provider::S3 => self.0.token(&reply, Some(&etag)),
             // This is the one GCS write whose reply is not documented to name the generation.
             Provider::Gcs => self.stored(key, &etag).await?.ok_or_else(|| {
                 runtime(format!("{key}: another write replaced the upload before its generation was read"))
             }),
-        }
+        };
+        token.map(Some)
     }
 
     /// Token of the stored object if its ETag proves that it consists of exactly the uploaded parts.

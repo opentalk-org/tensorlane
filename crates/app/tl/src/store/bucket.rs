@@ -2,7 +2,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use tl_core::{Result, invalid};
+use tl_core::{Error, Result, invalid};
 use tl_engine::{Bucket, BucketKeys, BucketService};
 
 use crate::paths::read_private;
@@ -55,7 +55,8 @@ pub(super) fn process(name: &str) -> Option<String> {
 
 /// The first of these keys that is there. Parts of two of them never mix.
 pub(super) fn keys(env: Env<'_>, known: &[Names], place: &str) -> Result<BucketKeys> {
-    let missing = |name: &str| invalid(format!("{name} is not set, but {place} needs it"));
+    // Whoever has another way to the bucket can tell this from a mistake.
+    let missing = |name: &str| Error::NotFound(format!("{name} is not set, but {place} needs it"));
     let [id, secret, session] =
         known.iter().find(|[id, secret, _]| env(id).or_else(|| env(secret)).is_some()).unwrap_or(&known[0]);
     Ok(BucketKeys {
@@ -158,10 +159,11 @@ fn of_env(env: Env<'_>, service: BucketService, name: &str, prefix: &str) -> Res
     identifier("the name of a bucket", name)?;
     // Messages lose everything after the slashes of an address.
     let at = format!("bucket {name}");
+    // First, as somebody without any of this lacks the keys above all.
+    let keys = keys(env, names(service), &at)?;
     let (endpoint, region) = ambient(env, service)?;
     let (endpoint, region) =
         place(service, endpoint, region).map_err(|error| invalid(format!("{at}: {error}")))?;
-    let keys = keys(env, names(service), &at)?;
     Ok(Bucket { service, endpoint, region, name: name.to_owned(), prefix: prefix.to_owned(), keys })
 }
 
@@ -317,5 +319,17 @@ mod tests {
         }
         let account = [&ALL[..2], &[("TL_R2_ACCOUNT_ID", "a.example/")]].concat();
         assert!(open("r2://b", &account).0.is_err());
+    }
+
+    #[test]
+    fn missing_credentials_are_no_mistake_in_the_address() {
+        for url in ["r2://b/p", "s3://b/p", "gs://b/p"] {
+            assert!(matches!(open(url, &[]).0, Err(Error::NotFound(_))), "{url}");
+        }
+        for (url, set) in
+            [("ftp://b", &[][..]), ("s3://", &[]), ("s3://id:secret@b", &[]), ("s3://b", &ALL[3..6])]
+        {
+            assert!(!matches!(open(url, set).0, Err(Error::NotFound(_)) | Ok(_)), "{url}");
+        }
     }
 }

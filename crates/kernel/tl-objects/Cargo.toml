@@ -17,9 +17,10 @@ httpdate = "1"
 md-5 = "0.10"
 percent-encoding = "2"
 quick-xml = { version = "0.39", features = ["serialize"] }
-reqwest = { version = "0.12.28", default-features = false, features = ["http2", "rustls-tls-native-roots"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["http2", "rustls-tls-native-roots", "stream"] }
 rustix = { version = "1", features = ["fs"] }
 serde.workspace = true
+serde_json.workspace = true
 tl-core.workspace = true
 tl-types.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "rt", "sync", "time"] }

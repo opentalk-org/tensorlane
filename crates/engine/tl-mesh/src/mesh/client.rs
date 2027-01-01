@@ -1,4 +1,6 @@
 //! Requests from this node to others.
+use std::collections::hash_map::Entry;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,6 +11,7 @@ use tl_types::{Extent, PackId, PeerId, PeerInfo};
 use tokio::time::{Instant, timeout, timeout_at};
 
 use super::locality::Announcement;
+use super::members::{left, now_ms};
 use super::protocol::{Reply, Request};
 use super::{CALL, Node, pack_of};
 use crate::payload::PayloadRef;
@@ -57,23 +60,89 @@ impl Node {
         Ok(reply.map_err(|_| late())??)
     }
 
-    /// Tell connected peers directly that this one is alive. The refs are for everybody else.
-    pub(super) fn beat(self: Arc<Self>, info: PeerInfo) {
-        tokio::spawn(async move {
-            let Ok(peers) = self.members.live().await else { return };
-            let known =
-                peers.iter().filter(|p| p.peer_id != info.peer_id && self.links.connected(&p.peer_id));
-            let request = Request::Heartbeat(info.clone());
-            // A peer that misses a heartbeat finds the next one, or the ref.
-            join_all(known.map(|peer| timeout(CALL, self.call(peer, "", &request)))).await;
-        });
+    /// Tell connected peers that this one is alive, and the refs when that is due.
+    pub(super) async fn heartbeat(self: &Arc<Self>, info: PeerInfo) -> Result<()> {
+        if self.members.has_left() {
+            return Err(left());
+        }
+        let info = self.members.latest(info);
+        self.beat(&info, self.connected());
+        // Connected peers must not take a slow store for the end of this one.
+        let every = Duration::from_millis(self.config.heartbeat_interval_ms.max(10));
+        let mut announced = pin!(self.members.announce_if_due(info.clone()));
+        let news = loop {
+            tokio::select! {
+                news = &mut announced => break news?,
+                () = tokio::time::sleep(every) => {
+                    let mut pulse = self.members.current(info.clone());
+                    pulse.heartbeat_ms = pulse.heartbeat_ms.max(now_ms());
+                    self.beat(&pulse, self.connected());
+                }
+            }
+        };
+        if news {
+            // Others would find out with their next listing. A peer that just joined has to look for them first.
+            let weak = Arc::downgrade(self);
+            tokio::spawn(async move {
+                let Some(node) = weak.upgrade() else { return };
+                let Ok(Ok(peers)) = timeout(CALL, node.members.live()).await else { return };
+                if !node.members.has_left() {
+                    node.beat(&node.members.current(info), peers);
+                }
+            });
+        }
+        Ok(())
+    }
+
+    /// Tell `peers` directly that this one is alive. Each of them gets one heartbeat at a time, and then the
+    /// last of those that came up meanwhile. Waits for nobody.
+    pub(super) fn beat(self: &Arc<Self>, info: &PeerInfo, peers: Vec<PeerInfo>) {
+        for peer in peers.into_iter().filter(|peer| peer.peer_id != info.peer_id) {
+            match self.beating().entry(peer.peer_id.clone()) {
+                Entry::Occupied(mut next) => {
+                    next.insert(Some((info.clone(), peer)));
+                }
+                Entry::Vacant(idle) => {
+                    idle.insert(None);
+                    tokio::spawn(self.clone().beat_one(info.clone(), peer));
+                }
+            }
+        }
+    }
+
+    async fn beat_one(self: Arc<Self>, mut info: PeerInfo, mut peer: PeerInfo) {
+        loop {
+            if !self.members.has_left() {
+                // A peer that misses a heartbeat finds the next one, or the ref.
+                let _ = timeout(CALL, self.call(&peer, "", &Request::Heartbeat(info))).await;
+            }
+            let mut beating = self.beating();
+            match beating.get_mut(&peer.peer_id).and_then(Option::take) {
+                Some((next, target)) => {
+                    info = next;
+                    peer = target;
+                }
+                None => {
+                    beating.remove(&peer.peer_id);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// The peers that this node has used a connection to. The refs are for everybody else.
+    pub(super) fn connected(&self) -> Vec<PeerInfo> {
+        let mut peers = self.members.cached();
+        peers.retain(|peer| self.links.connected(&peer.peer_id));
+        peers
     }
 
     /// Send the packs of this node to every peer that does not know them yet.
-    pub(super) async fn announce_packs(self: Arc<Self>, refresh: Duration) {
+    pub(super) async fn announce_packs(self: Arc<Self>) {
+        let refresh = self.members.listing_interval().max(Duration::from_millis(10));
         loop {
             // New peers want to know old packs, so look again even if nothing changed here.
-            let _ = timeout(refresh.max(Duration::from_millis(10)), self.packs_changed.notified()).await;
+            let _ = timeout(refresh, self.packs_changed.notified()).await;
             let Ok(peers) = self.members.live().await else { continue };
             let live = |id: &str| peers.iter().any(|peer| peer.peer_id == id);
             self.packs().forget_unless(live);

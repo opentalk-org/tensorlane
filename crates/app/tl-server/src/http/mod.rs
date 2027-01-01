@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use hyper::body::Incoming;
 use hyper::{HeaderMap, Method, Request, Response};
-use tl_api::{About, Permission};
+use tl_api::{About, Access, Permission};
 use tl_core::{Error, invalid};
 
 pub(crate) use answer::{Answer, Body, Lines, finish, json, line, lines, plain, readable, record, streamed};
@@ -100,6 +100,9 @@ async fn serve(
         return Err(missing().into());
     };
     let way = Way::of(&request);
+    if name == "objects" {
+        return crate::proxy::list(server, &project, request).await;
+    }
     if let Some(key) = name.strip_prefix("objects/") {
         return crate::proxy::serve(server, &project, key, request).await;
     }
@@ -143,7 +146,7 @@ async fn serve(
         }
     };
     if name == "join" {
-        let admission = match may_join(server, &entry, way) {
+        let admission = match may_join(server, &entry.access, way) {
             Ok(admission) => admission,
             Err(error) => {
                 drain(body).await;
@@ -201,11 +204,16 @@ fn parse(body: &[u8]) -> tl_core::Result<Join> {
     serde_json::from_slice(body).map_err(|error| invalid(format!("join: {error}")))
 }
 
-/// Whether to let a worker in. The answer has its private key, and it then sees everything that runs in the project.
-fn may_join<'a>(server: &'a Server, entry: &Entry, way: Way) -> tl_core::Result<&'a dyn Admission> {
+/// Whether to let a worker in, or to the store. The answer has its private key, and it then sees everything that runs
+/// in the project.
+pub(crate) fn may_join<'a>(
+    server: &'a Server,
+    access: &Access,
+    way: Way,
+) -> tl_core::Result<&'a dyn Admission> {
     let missing = || Error::NotFound("this server has no cluster to join".into());
     let admission = server.admission.as_ref().ok_or_else(missing)?;
-    entry.allow(&Ask::Whole(&[Permission::Workers]))?;
+    Ask::Whole(&[Permission::Workers]).check(access)?;
     // A proxy in front of this server may have ended the TLS.
     let covered = server.url.as_ref().is_some_and(|url| url.starts_with("https://"));
     if !way.private && !covered {

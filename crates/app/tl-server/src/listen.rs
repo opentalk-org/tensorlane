@@ -1,6 +1,5 @@
 //! Connections: over TCP with or without TLS, or on a socket that only processes of this user may use.
 use std::fs::File;
-use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream as StdStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -36,13 +35,32 @@ pub struct Tls(TlsAcceptor);
 
 /// An address for the socket at `path`. The system limits addresses to 107 bytes, so a longer path goes through
 /// its directory, which has to stay open for as long as this process uses the address.
+#[cfg(target_os = "linux")]
 pub fn short_address(path: &Path) -> std::io::Result<(PathBuf, Option<File>)> {
+    use std::os::fd::AsRawFd;
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return Ok((path.into(), None)) };
     if path.as_os_str().len() < 108 {
         return Ok((path.into(), None));
     }
     let dir = File::open(dir)?;
     Ok((Path::new("/proc/self/fd").join(dir.as_raw_fd().to_string()).join(name), Some(dir)))
+}
+
+/// An address for the socket at `path`. Nothing but the path itself leads to a socket here.
+#[cfg(not(target_os = "linux"))]
+pub fn short_address(path: &Path) -> std::io::Result<(PathBuf, Option<File>)> {
+    whole_address(path).map(|address| (address, None))
+}
+
+/// `path`, if it fits into the 103 bytes that macOS and the BSDs have for the address of a socket.
+#[cfg(any(test, not(target_os = "linux")))]
+fn whole_address(path: &Path) -> std::io::Result<PathBuf> {
+    let len = path.as_os_str().len();
+    if len < 104 {
+        return Ok(path.into());
+    }
+    let message = format!("the path of a socket may have 103 bytes here, and {} has {len}", path.display());
+    Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, message))
 }
 
 /// Give `connect` a short address for the socket at `path`.
@@ -277,6 +295,16 @@ mod tests {
         assert!(matches!(same_user(own + 1, own), Err(Error::PermissionDenied(_))));
     }
 
+    #[test]
+    fn a_path_that_no_address_holds_is_an_error() {
+        let path = |len: usize| PathBuf::from(format!("/{}", "s".repeat(len - 1)));
+        assert_eq!(whole_address(&path(103)).unwrap(), path(103));
+        let error = whole_address(&path(104)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("103 bytes"));
+    }
+
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_socket_may_have_a_longer_path_than_the_system_allows() {
         let root = std::env::temp_dir().join(format!("tl-listen-{}", std::process::id()));

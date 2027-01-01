@@ -2,6 +2,7 @@
 // A list holding one byte range is what these calls take.
 #![allow(clippy::single_range_in_vec_init)]
 
+mod create;
 mod failures;
 mod support;
 

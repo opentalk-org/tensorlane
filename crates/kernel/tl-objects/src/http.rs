@@ -1,16 +1,23 @@
-//! The objects of a store behind `tl server`, which hands them out and takes none.
+//! The objects of a store behind `tl server`. What a token may do with them is up to the server.
+mod answer;
+mod body;
+mod upload;
+
 use std::ops::Range;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
-use reqwest::{Certificate, Client, Response, StatusCode, redirect};
+use reqwest::{Certificate, Client, Method, RequestBuilder, Response, StatusCode, redirect};
 use tl_core::{Error, Result, invalid, raw_hash, runtime};
 use tl_types::CasToken;
+use tokio::time::timeout;
 
-use crate::keys::check_key;
+use self::answer::{Listed, token, unexpected, version};
+use self::body::{Body, PAST, content_range};
+use crate::keys::{check_key, check_prefix};
 use crate::{ByteStream, ObjectEntry, ObjectMeta, Objects, Payload, coalesce_ranges};
 
 const ATTEMPTS: u32 = 3;
@@ -18,13 +25,17 @@ const PAUSE: Duration = Duration::from_millis(100);
 const CONNECT: Duration = Duration::from_secs(10);
 /// How long the server may stay silent within an answer.
 const SILENCE: Duration = Duration::from_secs(60);
-const PARALLEL_READS: usize = 16;
+const PARALLEL: usize = 16;
+/// Most keys that the server lists at once.
+const PAGE: usize = 1000;
 /// Most bytes that one call reads into memory.
 const WHOLE: u64 = 1 << 30;
+/// Most bytes of a page of a list.
+const LISTING: u64 = 8 << 20;
 /// Everything but the unreserved characters of RFC 3986 and the slashes of a key.
 const ESCAPED: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'~').remove(b'/');
 
-/// Read-only object store over `GET /v1/<project>/objects/<key>`.
+/// Object store over `/v1/<project>/objects`.
 pub struct HttpObjects {
     http: Client,
     /// Address of the project, without a slash at the end.
@@ -36,10 +47,7 @@ impl HttpObjects {
     /// `server` is `https://host`, and `ca` a private trust root as PEM or DER.
     pub fn new(server: &str, project: &str, token: &str, ca: Option<&[u8]>) -> Result<Self> {
         // A redirect could take the token elsewhere.
-        let mut http = Client::builder()
-            .connect_timeout(CONNECT)
-            .read_timeout(SILENCE)
-            .redirect(redirect::Policy::none());
+        let mut http = Client::builder().connect_timeout(CONNECT).redirect(redirect::Policy::none());
         if let Some(ca) = ca {
             let root = Certificate::from_pem(ca).or_else(|_| Certificate::from_der(ca));
             let root = root.map_err(|_| invalid("the login has a bad certificate"))?;
@@ -53,35 +61,23 @@ impl HttpObjects {
         })
     }
 
-    /// The answer for a key, or `None` if there is no such object. Its status fits the question, and nothing of its
-    /// body was read. Asking twice is safe, so a passing failure is tried again.
-    async fn ask(&self, key: &str, range: Option<Range<u64>>) -> Result<Option<Response>> {
-        check_key(key)?;
+    fn request(&self, method: Method, key: &str) -> RequestBuilder {
         let url = format!("{}/objects/{}", self.project, utf8_percent_encode(key, ESCAPED));
+        self.http.request(method, url)
+    }
+
+    /// The answer to a request that is safe to repeat, so a passing failure is tried again. Nothing of its body was
+    /// read. `patience` is how long the answer may take to begin.
+    async fn send(
+        &self,
+        what: &str,
+        patience: Duration,
+        request: impl Fn() -> RequestBuilder + Send + Sync,
+    ) -> Result<Response> {
         for attempt in 1.. {
-            let mut request = self.http.get(&url).bearer_auth(&self.token);
-            if let Some(Range { start, end }) = &range {
-                request = request.header("range", format!("bytes={start}-{}", end - 1));
-            }
-            let error = match request.send().await {
-                Ok(reply) => match reply.status() {
-                    StatusCode::OK if range.is_none() => return Ok(Some(reply)),
-                    StatusCode::PARTIAL_CONTENT | StatusCode::RANGE_NOT_SATISFIABLE if range.is_some() => {
-                        return Ok(Some(reply));
-                    }
-                    StatusCode::NOT_FOUND => return Ok(None),
-                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
-                        return Err(Error::PermissionDenied(format!(
-                            "{} does not let this login read its store",
-                            self.project
-                        )));
-                    }
-                    status if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS => {
-                        runtime(format!("{key}: the server answered {status}"))
-                    }
-                    status => return Err(runtime(format!("{key}: the server answered {status}"))),
-                },
-                Err(error) => runtime(format!("no answer from {}: {}", self.project, error.without_url())),
+            let error = match self.once(what, patience, request()).await? {
+                Ok(reply) => return Ok(reply),
+                Err(passing) => passing,
             };
             if attempt == ATTEMPTS {
                 return Err(error);
@@ -91,10 +87,76 @@ impl HttpObjects {
         unreachable!("the last attempt returns")
     }
 
+    /// One attempt. The inner error is one that may pass.
+    async fn once(
+        &self,
+        what: &str,
+        patience: Duration,
+        request: RequestBuilder,
+    ) -> Result<std::result::Result<Response, Error>> {
+        let sent = timeout(patience, request.bearer_auth(&self.token).send()).await;
+        let reply = match sent {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(error)) => {
+                let error = error.without_url();
+                return Ok(Err(runtime(format!("no answer from {}: {error}", self.project))));
+            }
+            Err(_) => return Ok(Err(runtime(format!("no answer from {} in time", self.project)))),
+        };
+        match reply.status() {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(Error::PermissionDenied(format!(
+                "{} does not give this login that access to its store: {what}",
+                self.project
+            ))),
+            status if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS => {
+                Ok(Err(unexpected(what, status)))
+            }
+            _ => Ok(Ok(reply)),
+        }
+    }
+
+    /// The answer for a key, or `None` if there is no such object. Its status fits the question.
+    async fn ask(
+        &self,
+        key: &str,
+        range: Option<&Range<u64>>,
+        if_match: Option<&CasToken>,
+    ) -> Result<Option<Response>> {
+        check_key(key)?;
+        let version = if_match.map(version).transpose()?;
+        let request = || {
+            let mut request = self.request(Method::GET, key);
+            if let Some(Range { start, end }) = range {
+                request = request.header("range", format!("bytes={start}-{}", end - 1));
+            }
+            match version {
+                Some(version) => request.header("if-match", version),
+                None => request,
+            }
+        };
+        let reply = self.send(key, SILENCE, request).await?;
+        match reply.status() {
+            StatusCode::OK if range.is_none() => Ok(Some(reply)),
+            StatusCode::PARTIAL_CONTENT | StatusCode::RANGE_NOT_SATISFIABLE if range.is_some() => {
+                Ok(Some(reply))
+            }
+            StatusCode::NOT_FOUND => Ok(None),
+            // The object was replaced, perhaps while the server opened it.
+            StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT => Err(Error::PlanStale),
+            status => Err(unexpected(key, status)),
+        }
+    }
+
     /// The body of an object, or exactly `range` of it. `most` bounds one whose length the server does not tell. Every
     /// read of content comes through here.
-    async fn open(&self, key: &str, range: Option<Range<u64>>, most: u64) -> Result<Option<Body>> {
-        let Some(reply) = self.ask(key, range.clone()).await? else { return Ok(None) };
+    async fn open(
+        &self,
+        key: &str,
+        range: Option<Range<u64>>,
+        if_match: Option<&CasToken>,
+        most: u64,
+    ) -> Result<Option<Body>> {
+        let Some(reply) = self.ask(key, range.as_ref(), if_match).await? else { return Ok(None) };
         let fault = |what: &str| runtime(format!("{key}: {what}"));
         let told = reply.content_length();
         let expected = match &range {
@@ -102,8 +164,8 @@ impl HttpObjects {
             Some(range) => {
                 match content_range(&reply) {
                     _ if reply.status() == StatusCode::RANGE_NOT_SATISFIABLE => return Err(fault(PAST)),
-                    Some((Some(part), _)) if part == *range => {}
-                    Some((Some(part), size)) if part.start == range.start && part.end == size => {
+                    Some((part, _)) if part == *range => {}
+                    Some((part, size)) if part.start == range.start && part.end == size => {
                         return Err(fault(PAST));
                     }
                     _ => return Err(fault("the server answered with another byte range")),
@@ -118,106 +180,59 @@ impl HttpObjects {
         Ok(Some(Body { reply, key: key.to_owned(), left, exact }))
     }
 
-    async fn read_exact(&self, key: &str, range: Range<u64>) -> Result<Bytes> {
-        let body = self.open(key, Some(range), WHOLE).await?.ok_or_else(|| Error::NotFound(key.into()))?;
-        body.collect().await
+    async fn read_exact(&self, key: &str, range: Range<u64>, if_match: Option<&CasToken>) -> Result<Bytes> {
+        let body = self.open(key, Some(range), if_match, WHOLE).await?;
+        body.ok_or_else(|| Error::NotFound(key.into()))?.collect().await
     }
-}
 
-const PAST: &str = "byte range past the end";
-/// Most memory that is taken for an answer before any of it is there.
-const ROOM: u64 = 4 << 20;
-
-/// The part of the object that an answer has, and the size of the whole. A range that starts behind the end has no
-/// part.
-fn content_range(reply: &Response) -> Option<(Option<Range<u64>>, u64)> {
-    let text = reply.headers().get("content-range")?.to_str().ok()?;
-    let (part, size) = text.strip_prefix("bytes ")?.split_once('/')?;
-    let size = size.parse().ok()?;
-    if part == "*" {
-        return Some((None, size));
+    /// Fail unless `if_match` is the current version, for reads that need no content.
+    async fn check_version(&self, key: &str, if_match: Option<&CasToken>) -> Result<()> {
+        let Some(expected) = if_match else { return Ok(()) };
+        let found = self.head(key).await?.ok_or_else(|| Error::NotFound(key.into()))?;
+        if found.token == *expected { Ok(()) } else { Err(Error::PlanStale) }
     }
-    let (first, last) = part.split_once('-')?;
-    let (start, end) = (first.parse().ok()?, last.parse::<u64>().ok()?.checked_add(1)?);
-    (start < end && end <= size).then_some((Some(start..end), size))
-}
 
-/// Content that is checked while it comes. No byte beyond the expected ones is ever handed on.
-struct Body {
-    reply: Response,
-    key: String,
-    /// Bytes that may still come.
-    left: u64,
-    /// Whether all of them have to.
-    exact: bool,
-}
-
-impl Body {
-    async fn next(&mut self) -> Result<Option<Bytes>> {
-        let part = self.reply.chunk().await.map_err(cut)?;
-        let len = part.as_ref().map_or(0, |part| part.len() as u64);
-        self.left = self
-            .left
-            .checked_sub(len)
-            .ok_or_else(|| runtime(format!("{}: the answer is longer than it may be", self.key)))?;
-        if part.is_none() && self.exact && self.left > 0 {
-            return Err(runtime(format!("{}: the answer ended too early", self.key)));
+    async fn listing(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<Response> {
+        let text = |text: &str| utf8_percent_encode(text, NON_ALPHANUMERIC).to_string();
+        let mut url = format!("{}/objects?prefix={}&limit={limit}", self.project, text(prefix));
+        if let Some(after) = after {
+            url += &format!("&after={}", text(after));
         }
-        Ok(part)
+        let reply = self.send("list", SILENCE, || self.http.get(&url)).await?;
+        if reply.status() == StatusCode::OK { Ok(reply) } else { Err(unexpected("list", reply.status())) }
     }
-
-    async fn collect(mut self) -> Result<Bytes> {
-        // The length is only what the server claims, so more room than this waits for the bytes themselves.
-        let room = if self.exact { self.left.min(ROOM) } else { 0 };
-        let mut all = BytesMut::with_capacity(room as usize);
-        while let Some(part) = self.next().await? {
-            all.extend_from_slice(&part);
-        }
-        Ok(all.freeze())
-    }
-}
-
-fn cut(error: reqwest::Error) -> Error {
-    runtime(format!("the answer of the server was cut short: {}", error.without_url()))
-}
-
-/// Nobody can hold on to a version of an object that the server replaces.
-fn unversioned(if_match: Option<&CasToken>) -> Result<()> {
-    if_match.map_or(Ok(()), |_| Err(invalid("a server hands out no versions of an object")))
-}
-
-fn read_only<T>() -> Result<T> {
-    Err(Error::PermissionDenied(
-        "a store is read-only through its server, use the address of its bucket to change it".into(),
-    ))
 }
 
 #[async_trait]
 impl Objects for HttpObjects {
     async fn head(&self, key: &str) -> Result<Option<ObjectMeta>> {
-        let Some(reply) = self.ask(key, Some(0..1)).await? else { return Ok(None) };
-        let len = match (reply.status(), content_range(&reply)) {
-            (StatusCode::PARTIAL_CONTENT, Some((Some(Range { start: 0, end: 1 }), len))) => {
-                // A connection with an unread body cannot serve the next request.
-                Body { reply, key: key.to_owned(), left: 1, exact: true }.collect().await?;
-                len
-            }
-            // An empty object has no first byte.
-            (StatusCode::RANGE_NOT_SATISFIABLE, Some((None, 0))) => 0,
-            _ => return Err(runtime(format!("{key}: the answer has no size"))),
-        };
-        // Only `get` sees the content, which is what names a version here.
-        Ok(Some(ObjectMeta { len, token: CasToken::default() }))
+        check_key(key)?;
+        let reply = self.send(key, SILENCE, || self.request(Method::HEAD, key)).await?;
+        match reply.status() {
+            StatusCode::OK => {}
+            StatusCode::NOT_FOUND => return Ok(None),
+            status => return Err(unexpected(key, status)),
+        }
+        // There is no body, so only the header itself tells the length.
+        let len = reply.headers().get("content-length").and_then(|len| len.to_str().ok()?.parse().ok());
+        let len = len.ok_or_else(|| runtime(format!("{key}: the answer has no size")))?;
+        Ok(Some(ObjectMeta { len, token: token(&reply).unwrap_or_default() }))
     }
 
     async fn get(&self, key: &str) -> Result<Option<(Bytes, CasToken)>> {
-        let Some(body) = self.open(key, None, WHOLE).await? else { return Ok(None) };
+        let Some(body) = self.open(key, None, None, WHOLE).await? else { return Ok(None) };
         if body.left > WHOLE {
             return Err(runtime(format!("{key}: an object of {} bytes is only read in parts", body.left)));
         }
+        let token = token(&body.reply);
         let body = body.collect().await?;
-        let etag = raw_hash(&body).iter().map(|byte| format!("{byte:02x}")).collect();
-        Ok(Some((body, CasToken { etag, provider_gen: None })))
+        // Without a version the content names itself, which is enough to compare two reads.
+        let named = || CasToken {
+            etag: raw_hash(&body).iter().map(|byte| format!("{byte:02x}")).collect(),
+            provider_gen: None,
+        };
+        let token = token.unwrap_or_else(named);
+        Ok(Some((body, token)))
     }
 
     async fn get_ranges(
@@ -226,7 +241,6 @@ impl Objects for HttpObjects {
         ranges: &[Range<u64>],
         if_match: Option<&CasToken>,
     ) -> Result<Vec<Bytes>> {
-        unversioned(if_match)?;
         check_key(key)?;
         let plan = coalesce_ranges(ranges)?;
         let total =
@@ -234,8 +248,11 @@ impl Objects for HttpObjects {
         if total > WHOLE {
             return Err(invalid(format!("{key}: {total} bytes are too many for one read")));
         }
-        let reads = plan.fetches().iter().cloned().map(|range| self.read_exact(key, range));
-        let bodies: Vec<Bytes> = stream::iter(reads).buffered(PARALLEL_READS).try_collect().await?;
+        if plan.fetches().is_empty() {
+            self.check_version(key, if_match).await?;
+        }
+        let reads = plan.fetches().iter().cloned().map(|range| self.read_exact(key, range, if_match));
+        let bodies: Vec<Bytes> = stream::iter(reads).buffered(PARALLEL).try_collect().await?;
         plan.slice(&bodies)
     }
 
@@ -245,14 +262,17 @@ impl Objects for HttpObjects {
         range: Option<Range<u64>>,
         if_match: Option<&CasToken>,
     ) -> Result<ByteStream> {
-        unversioned(if_match)?;
         check_key(key)?;
         match &range {
             Some(range) if range.start > range.end => return Err(invalid("reversed byte range")),
-            Some(range) if range.is_empty() => return Ok(stream::empty().boxed()),
+            Some(range) if range.is_empty() => {
+                self.check_version(key, if_match).await?;
+                return Ok(stream::empty().boxed());
+            }
             _ => {}
         }
-        let body = self.open(key, range, u64::MAX).await?.ok_or_else(|| Error::NotFound(key.into()))?;
+        let body = self.open(key, range, if_match, u64::MAX).await?;
+        let body = body.ok_or_else(|| Error::NotFound(key.into()))?;
         let parts =
             stream::try_unfold(
                 body,
@@ -261,27 +281,83 @@ impl Objects for HttpObjects {
         Ok(parts.boxed())
     }
 
-    async fn put(&self, _: &str, _: Payload) -> Result<CasToken> {
-        read_only()
+    async fn put(&self, key: &str, data: Payload) -> Result<CasToken> {
+        let len = data.len();
+        let (reply, sent) = self.upload(key, data, None).await?;
+        match reply.status() {
+            // Nobody replaces what is written without a condition, so its version may stay unknown.
+            StatusCode::NO_CONTENT => Ok(token(&reply).unwrap_or_default()),
+            // The server replaces no object that never changes. Equal values share one, and an earlier attempt may
+            // have written it, but only its content tells.
+            StatusCode::PRECONDITION_FAILED => {
+                let there = self.stored(key, len, sent).await?;
+                there.ok_or_else(|| runtime(format!("{key}: there is another object already")))
+            }
+            status => Err(unexpected(key, status)),
+        }
     }
 
-    async fn put_if_absent(&self, _: &str, _: Bytes) -> Result<Option<CasToken>> {
-        read_only()
+    async fn put_if_absent(&self, key: &str, data: Bytes) -> Result<Option<CasToken>> {
+        self.put_payload_if_absent(key, Payload::Bytes(data)).await
     }
 
-    async fn put_if_match(&self, _: &str, _: &CasToken, _: Bytes) -> Result<Option<CasToken>> {
-        read_only()
+    async fn put_payload_if_absent(&self, key: &str, data: Payload) -> Result<Option<CasToken>> {
+        self.swap(key, data, ("if-none-match", "*")).await
     }
 
-    async fn delete_batch(&self, _: &[String]) -> Result<u64> {
-        read_only()
+    async fn put_if_match(&self, key: &str, expected: &CasToken, data: Bytes) -> Result<Option<CasToken>> {
+        self.swap(key, Payload::Bytes(data), ("if-match", version(expected)?)).await
     }
 
-    async fn list(&self, _: &str, _: Option<&str>, _: usize) -> Result<Vec<ObjectEntry>> {
-        Err(invalid("a server does not list the objects of its stores"))
+    async fn delete_batch(&self, keys: &[String]) -> Result<u64> {
+        keys.iter().try_for_each(|key| check_key(key))?;
+        let delete = |key: &String| {
+            let key = key.clone();
+            async move {
+                let reply = self.send(&key, SILENCE, || self.request(Method::DELETE, &key)).await?;
+                let done = reply.status() == StatusCode::NO_CONTENT;
+                if done { Ok(1) } else { Err(unexpected(&key, reply.status())) }
+            }
+        };
+        let deletes: Vec<_> = keys.iter().map(delete).collect();
+        stream::iter(deletes)
+            .buffer_unordered(PARALLEL)
+            .try_fold(0, |sum, one| async move { Ok(sum + one) })
+            .await
+    }
+
+    async fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<Vec<ObjectEntry>> {
+        check_prefix(prefix)?;
+        let (mut entries, mut after) = (Vec::new(), after.map(str::to_owned));
+        while entries.len() < limit {
+            let most = (limit - entries.len()).min(PAGE);
+            let reply = self.listing(prefix, after.as_deref(), most).await?;
+            let body = Body { reply, key: "list".into(), left: LISTING, exact: false }.collect().await?;
+            let page: Vec<Listed> = serde_json::from_slice(&body).map_err(runtime)?;
+            if page.len() > most {
+                return Err(runtime("the server lists more objects than it was asked for"));
+            }
+            let last = page.len() < most;
+            for Listed { key, size, modified_ms } in page {
+                // Whoever goes on after the last key must not come by the same ones again.
+                if !key.starts_with(prefix) || after.as_ref().is_some_and(|after| key <= *after) {
+                    return Err(runtime("the server lists objects that nobody asked for"));
+                }
+                after = Some(key.clone());
+                entries.push(ObjectEntry { key, len: size, modified_ms });
+            }
+            if last {
+                break;
+            }
+        }
+        Ok(entries)
     }
 
     async fn server_time_ms(&self) -> Result<u64> {
-        Err(invalid("a server does not tell the clock of its stores"))
+        let reply = self.listing("", None, 0).await?;
+        let time = reply.headers().get("tl-store-time").and_then(|time| time.to_str().ok()?.parse().ok());
+        // A connection with an unread body cannot serve the next request.
+        Body { reply, key: "list".into(), left: LISTING, exact: false }.collect().await?;
+        time.ok_or_else(|| runtime("the server does not tell the clock of its store"))
     }
 }

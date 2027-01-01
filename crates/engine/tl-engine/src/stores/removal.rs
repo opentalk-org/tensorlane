@@ -11,7 +11,8 @@ use tl_types::{RunRecord, RunStatus};
 
 use super::documents::is_build;
 use super::header::HEADER;
-use super::project::{ORIGINS, Place, ProjectStore, StoreHost};
+use super::place::{ORIGINS, Place};
+use super::project::{Attached, ProjectStore, StoreHost};
 
 /// What the refs of a store say while it is deleted. Nobody can write them then.
 pub(super) const REMOVED: &str = "removed";
@@ -117,7 +118,7 @@ impl ProjectStore {
             return Ok(None);
         }
         check_directory(&place)?;
-        let (store, moved) = Self::attach(place.clone(), host).await?;
+        let Attached { store, moved } = Self::attach(place.clone(), host).await?;
         // Only the usual way knows the other places of refs.
         let partly = moved.as_deref() == Some(REMOVED.as_bytes());
         if partly { Ok(Some(store)) } else { Self::open(place, host).await.map(Some) }

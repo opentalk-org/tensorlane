@@ -1,6 +1,6 @@
 //! State of one run in its owner's memory. No I/O.
-use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use tl_core::{Error, Map, Result, invalid};
@@ -9,8 +9,11 @@ use tl_types::{PackReceipt, PeerId, RunRecord, RunStatus, StageId, WorkUnit};
 use tokio::sync::broadcast;
 use tokio::time::Instant;
 
+use super::StageNeeds;
 use super::checkpoint::Checkpoint;
 use super::fold::{Expected, Ports, check, is_complete, is_stored, merge, parents};
+use super::permits::Permits;
+use super::queue::Queue;
 use crate::OwnerEvent;
 
 /// Events that a slow subscriber may be behind before it skips some.
@@ -22,6 +25,7 @@ const RETRY_MS: u64 = 100;
 pub(super) struct Stage {
     pub expected: Map<u32, Expected>,
     pub ports: Ports,
+    pub needs: StageNeeds,
     /// Accepted receipts by partition and attempt.
     pub receipts: Map<(u32, u32), PackReceipt>,
     /// Its outputs are sealed. Late receipts are welcome and ignored.
@@ -33,7 +37,8 @@ pub(super) struct Run {
     pub started: Instant,
     pub checkpoint: Arc<Checkpoint>,
     pub events: broadcast::Sender<OwnerEvent>,
-    pub queue: VecDeque<WorkUnit>,
+    pub queue: Queue,
+    pub permits: Permits,
     pub in_flight: HashMap<PeerId, Map<(StageId, u32), WorkUnit>>,
     pub stages: Map<StageId, Stage>,
     /// The latest failure that did not stop the run.
@@ -55,7 +60,8 @@ impl Run {
             started: now,
             checkpoint: Arc::default(),
             events: broadcast::channel(EVENTS).0,
-            queue: VecDeque::new(),
+            queue: Queue::default(),
+            permits: Permits::default(),
             in_flight: HashMap::new(),
             stages: Map::new(),
             last_error: None,
@@ -130,11 +136,38 @@ impl Run {
         Ok(())
     }
 
-    /// Forget the receipts of a stage whose outputs are sealed.
-    pub fn seal(&mut self, stage: &str) {
-        if let Some(stage) = self.stages.get_mut(stage) {
-            *stage = Stage { sealed: true, ..Stage::default() };
+    /// Say what `stage` asks of peers. Must come before its units.
+    pub fn declare_needs(&mut self, stage: &str, needs: StageNeeds) -> Result<()> {
+        let known = self.stages.entry(stage.to_owned()).or_default();
+        if known.needs != needs && !known.expected.is_empty() {
+            return Err(invalid(format!("stage {stage:?} has started with other needs")));
         }
+        known.needs = needs;
+        Ok(())
+    }
+
+    pub fn needs(&self, stage: &str) -> &StageNeeds {
+        static NOTHING: LazyLock<StageNeeds> = LazyLock::new(StageNeeds::default);
+        self.stages.get(stage).map_or(&NOTHING, |stage| &stage.needs)
+    }
+
+    /// Units that left their peer count towards the limit of the run no longer.
+    fn release(&mut self) {
+        self.permits.shrink(self.in_flight.values().map(Map::len).sum());
+    }
+
+    /// Forget the receipts of a stage whose outputs are sealed or that was given up, and hand out no more of it. Peers
+    /// that still have units of it stay busy until they report.
+    pub fn seal(&mut self, stage: &str) {
+        if let Some(known) = self.stages.get_mut(stage) {
+            *known = Stage { sealed: true, ..Stage::default() };
+            self.queue.retain(stage, |_| false);
+            self.exhausted.take_if(|unit| unit.stage == stage);
+        }
+    }
+
+    fn is_sealed(&self, stage: &str) -> bool {
+        self.stages.get(stage).is_some_and(|stage| stage.sealed)
     }
 
     /// Record a receipt, from `worker` if that is known. Repeated ones, and those of a partition that is
@@ -145,9 +178,19 @@ impl Run {
             let stage = &receipt.stage;
             invalid(format!("attempt {attempt} of unit {partition} of stage {stage:?} was not handed out"))
         };
-        let Stage { expected, ports, receipts, sealed } =
+        let Stage { expected, ports, receipts, sealed, .. } =
             self.stages.get_mut(&receipt.stage).ok_or_else(unknown)?;
         if *sealed {
+            // Nobody needs it, but its peer has room again.
+            let slot = (receipt.stage, partition);
+            self.in_flight.retain(|peer, units| {
+                let reported = worker.is_none_or(|worker| worker == peer);
+                if reported && units.get(&slot).is_some_and(|unit| unit.attempt == attempt) {
+                    units.remove(&slot);
+                }
+                !units.is_empty()
+            });
+            self.release();
             return Ok(());
         }
         let expected = expected.get_mut(&partition).ok_or_else(unknown)?;
@@ -204,7 +247,8 @@ impl Run {
             !units.is_empty()
         });
         let other = |unit: &WorkUnit| unit.stage != slot.0 || unit.partition != partition || !settled(unit);
-        self.queue.retain(other);
+        self.release();
+        self.queue.retain(&slot.0, other);
         self.exhausted = self.exhausted.take().filter(other);
         if new {
             self.progressed();
@@ -226,6 +270,7 @@ impl Run {
             expected.workers.insert(unit.attempt, peer.to_owned());
         }
         self.in_flight.entry(peer.to_owned()).or_default().insert(slot, unit.clone());
+        self.permits.use_spare();
         self.emit(OwnerEvent::Dispatched { unit: unit.unit_key.clone(), peer: peer.to_owned() });
     }
 
@@ -240,6 +285,10 @@ impl Run {
         units.remove(&slot);
         if units.is_empty() {
             self.in_flight.remove(peer);
+        }
+        self.release();
+        if self.is_sealed(&unit.stage) {
+            return true;
         }
         if refused {
             let stage = self.stages.get_mut(&unit.stage);
@@ -256,14 +305,16 @@ impl Run {
     /// Queue everything that `peer` had, as new attempts.
     pub fn lose(&mut self, peer: &str) -> Vec<WorkUnit> {
         let Some(units) = self.in_flight.remove(peer) else { return Vec::new() };
+        self.release();
         self.emit(OwnerEvent::PeerLost(peer.to_owned()));
         // The new attempts get the full time before the run counts as stalled again.
         self.progressed();
         self.retry(units.into_values().collect())
     }
 
-    /// Retries go first: later stages may wait for them.
+    /// Retries go first: later stages may wait for them. Returns those of stages that still need them.
     fn retry(&mut self, mut units: Vec<WorkUnit>) -> Vec<WorkUnit> {
+        units.retain(|unit| !self.is_sealed(&unit.stage));
         for unit in &mut units {
             unit.attempt += 1;
         }
@@ -289,7 +340,9 @@ impl Run {
     pub fn stop(&mut self, status: RunStatus) -> Vec<PeerId> {
         self.record.status = status;
         self.queue.clear();
-        self.in_flight.drain().map(|(peer, _)| peer).collect()
+        let peers = self.in_flight.drain().map(|(peer, _)| peer).collect();
+        self.release();
+        peers
     }
 
     pub fn finish(&mut self, status: RunStatus, commit: Option<CommitId>) {
@@ -301,67 +354,5 @@ impl Run {
 }
 
 #[cfg(test)]
-mod tests {
-    use serde::Deserialize;
-    use serde::de::value::{Error as Invalid, StrDeserializer};
-
-    use super::*;
-
-    fn unit(partition: u32) -> WorkUnit {
-        // The crate of `PersistMode` is not a dependency.
-        let persist = Deserialize::deserialize(StrDeserializer::<Invalid>::new("Stored")).unwrap();
-        WorkUnit {
-            run_id: "run".into(),
-            stage: "map".into(),
-            node: Default::default(),
-            partition,
-            attempt: 0,
-            unit_key: Default::default(),
-            persist,
-            inputs: Vec::new(),
-            selected_parents: None,
-            prefer_peers: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn a_refused_unit_does_not_hide_an_exhausted_one() {
-        let mut run = Run::new(RunRecord { run_id: "run".into(), ..RunRecord::default() });
-        run.enqueue(vec![unit(0), unit(1)], 10).unwrap();
-        run.queue.clear();
-        run.assign("a", &unit(0));
-        run.assign("b", &unit(1));
-        run.lose("a");
-        assert!(run.exhausted(2).is_none());
-        run.take_back("b", unit(1), true);
-        assert_eq!(run.queue.iter().map(|unit| unit.attempt).collect::<Vec<_>>(), [0, 1]);
-        assert_eq!(run.exhausted(1).map(|(unit, _)| unit.partition), Some(0), "it is second in the queue");
-    }
-
-    #[test]
-    fn a_unit_gets_all_its_attempts_whatever_number_the_first_has() {
-        for first in [0, 1] {
-            let mut run = Run::new(RunRecord { run_id: "run".into(), ..RunRecord::default() });
-            run.enqueue(vec![WorkUnit { attempt: first, ..unit(0) }], 10).unwrap();
-            for tries in 1..=8 {
-                let next = run.queue.pop_front().unwrap();
-                assert!(run.exhausted(8).is_none(), "attempt {tries} still runs");
-                run.assign("a", &next);
-                run.lose("a");
-            }
-            assert_eq!(run.exhausted(8).map(|(_, tried)| tried), Some(8));
-        }
-    }
-
-    #[test]
-    fn a_stall_is_reported_again_after_work_moved() {
-        let mut run = Run::new(RunRecord { run_id: "run".into(), ..RunRecord::default() });
-        run.enqueue(vec![unit(0)], 10).unwrap();
-        assert!(run.stall(Duration::ZERO).is_some() && run.stall(Duration::ZERO).is_none());
-        run.assign("a", &unit(0));
-        run.lose("a");
-        assert!(run.stall(Duration::ZERO).is_some());
-        run.stop(RunStatus::Failed);
-        assert!(run.stall(Duration::ZERO).is_none());
-    }
-}
+#[path = "run_tests.rs"]
+mod tests;

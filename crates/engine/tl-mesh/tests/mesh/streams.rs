@@ -48,9 +48,8 @@ async fn one_slot_without_overflow_is_enough() {
 #[tokio::test]
 async fn only_one_peer_reads_as_a_consumer() {
     let cluster = Cluster::new();
-    let short = Options { stale_ms: 300, ..Options::default() };
-    let (a, b) = (cluster.node_with("a", short.clone()).await, cluster.node_with("b", short.clone()).await);
-    let c = cluster.node_with("c", short).await;
+    let (a, b) = (cluster.node("a").await, cluster.node("b").await);
+    let c = cluster.node("c").await;
     for node in [&a, &c] {
         node.meet(&["b"]).await;
     }

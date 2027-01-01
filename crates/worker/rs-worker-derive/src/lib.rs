@@ -36,12 +36,12 @@ pub fn derive_record(input: TokenStream) -> TokenStream {
             }
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         impl<'a> ::rs_worker::BorrowRecord<'a, (#(&'a #types,)*)> for #name {
             fn borrow_fields(&'a self) -> (#(&'a #types,)*) { (#(&self.#ids,)*) }
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         impl<#(#params: ::rs_worker::Value + 'static),*> ::rs_worker::NestedRecord<(#(#params,)*)>
             for #name
         where
@@ -91,7 +91,7 @@ pub fn derive_route(input: TokenStream) -> TokenStream {
         return syn::Error::new_spanned(name, "empty route").into_compile_error().into();
     };
     quote! {
-        #[cfg(target_os="linux")]
+        #[cfg(unix)]
         impl ::rs_worker::RecordRoute for #name {
             fn read(input: &::rs_worker::Input,index: ::core::primitive::usize) -> ::std::io::Result<Self> {
                 match input.variant() {

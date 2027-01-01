@@ -6,7 +6,7 @@ use tl_core::{Result, invalid};
 use tl_objects::{InputFiles, LocalObjects};
 
 use super::bucket::Bucket;
-use super::project::Place;
+use super::place::Place;
 
 /// A place with input files, and how its files are named in the source.
 #[derive(Clone, Debug)]

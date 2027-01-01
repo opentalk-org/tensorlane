@@ -48,10 +48,36 @@ pub struct Node {
     pub info: PeerInfo,
 }
 
+impl Node {
+    /// Say again what this node offers, until it has heard that itself.
+    pub async fn beat(&self) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+        let info = PeerInfo { heartbeat_ms: now.as_millis() as u64, ..self.info.clone() };
+        self.mesh.heartbeat(&info).await.unwrap();
+        let heard = |peer: &PeerInfo| PeerInfo { incarnation: 0, ..peer.clone() } == info;
+        soon(async {
+            while !self.mesh.peers().await.unwrap().iter().any(heard) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+    }
+}
+
 /// What runs the units of a node, given its real worker.
 pub type Wrap = fn(Arc<Worker>) -> Arc<dyn UnitExecutor>;
 
 pub async fn node(dir: &Arc<TempDir>, authority: &Authority, peer: &str, wrap: Wrap) -> Node {
+    node_with(dir, authority, peer, wrap, OwnerConfig::default()).await
+}
+
+pub async fn node_with(
+    dir: &Arc<TempDir>,
+    authority: &Authority,
+    peer: &str,
+    wrap: Wrap,
+    owner: OwnerConfig,
+) -> Node {
     let own = dir.path().join(peer);
     std::fs::create_dir_all(&own).unwrap();
     let objects = objects(dir.path());
@@ -77,7 +103,7 @@ pub async fn node(dir: &Arc<TempDir>, authority: &Authority, peer: &str, wrap: W
     let stores = stores(&own, objects, refs.clone(), Some(mesh.clone()));
     let calls = Calls::usual();
     let worker = Arc::new(Worker::new(peer, &stores, &calls, &own));
-    let owner = Arc::new(LocalRunOwner::new(mesh.clone(), refs, OwnerConfig::default()).unwrap());
+    let owner = Arc::new(LocalRunOwner::new(mesh.clone(), refs, owner).unwrap());
     let engine = LocalEngine::builder(engine_config(), stores, wrap(worker)).cluster(mesh.clone(), owner);
     let engine = engine.build().unwrap();
     mesh.serve(engine.peer_service().unwrap(), Arc::new(engine.stores().storage().clone()));

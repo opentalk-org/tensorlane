@@ -1,6 +1,6 @@
 //! Sealed shared memory. The seals make a mapping immutable for both processes, so reading it is safe.
 use std::fs::File;
-use std::io::{self, BufWriter, Write};
+use std::io::{BufWriter, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
 use bytes::Bytes;
@@ -8,37 +8,11 @@ use memmap2::MmapOptions;
 use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, fcntl_get_seals, memfd_create};
 use tl_core::{Result, invalid, runtime};
 
-use crate::payload::{PayloadRef, write_batch};
+use super::bounded::Bounded;
+use crate::payload::{MAX_PAYLOAD, PayloadRef, write_batch};
 
 const SEALS: SealFlags =
     SealFlags::WRITE.union(SealFlags::GROW).union(SealFlags::SHRINK).union(SealFlags::SEAL);
-
-/// Fails the write that would pass its limit, before the bytes are stored anywhere.
-pub struct Bounded<W> {
-    out: W,
-    left: u64,
-}
-
-impl<W: Write> Bounded<W> {
-    pub fn new(out: W, limit: u64) -> Self {
-        Self { out, left: limit }
-    }
-}
-
-impl<W: Write> Write for Bounded<W> {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        if data.len() as u64 > self.left {
-            return Err(io::Error::other("the data exceeds its size limit"));
-        }
-        let written = self.out.write(data)?;
-        self.left -= written as u64;
-        Ok(written)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.out.flush()
-    }
-}
 
 /// A `memfd` that nobody can write, resize or unseal any more.
 #[derive(Debug)]
@@ -56,8 +30,11 @@ impl SealedMemfd {
     /// The bytes of a batch or of raw bytes. Handles and pointers have no bytes to share.
     pub(super) fn from_payload(payload: &PayloadRef) -> Result<Self> {
         match payload {
+            PayloadRef::Bytes(data) if data.len() as u64 > MAX_PAYLOAD => {
+                Err(invalid("the data exceeds its size limit"))
+            }
             PayloadRef::Bytes(data) => Self::new(data),
-            PayloadRef::Batch(batch) => Self::write(u64::MAX, |out| write_batch(out, batch)),
+            PayloadRef::Batch(batch) => Self::write(MAX_PAYLOAD, |out| write_batch(out, batch)),
             _ => Err(invalid("this payload has no bytes to share")),
         }
     }
@@ -120,7 +97,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_bounded_writer_stops_at_its_limit() {
+    fn shared_memory_stops_at_its_limit() {
         let fill =
             |out: &mut dyn Write| out.write_all(b"abc").and_then(|()| out.write_all(b"def")).map_err(runtime);
         let file = SealedMemfd::write(6, fill).unwrap();

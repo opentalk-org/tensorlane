@@ -3,6 +3,8 @@ mod bucket;
 mod documents;
 mod header;
 mod inputs;
+mod objects;
+mod place;
 mod project;
 mod remote;
 mod removal;
@@ -20,9 +22,11 @@ use tl_types::OriginId;
 use crate::meter::Metered;
 
 pub use bucket::{Bucket, BucketKeys, BucketService};
-pub use documents::{Document, ObjectStream};
+pub use documents::Document;
 pub use inputs::{InputPlace, input_files};
-pub use project::{Place, ProjectStore, StoreHost, StoreUse};
+pub use objects::ObjectStream;
+pub use place::Place;
+pub use project::{ProjectStore, StoreHost, StoreUse};
 pub use remote::is_upstream;
 pub use removal::Census;
 

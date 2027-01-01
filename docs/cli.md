@@ -245,7 +245,9 @@ With `ObjectRefs`, a bucket holding `store.toml`, `refs/`, `commits/`, `manifest
 
 For network access, set `tls_cert`, `tls_key` and the HTTPS origin `public_url`. Use `--ca` for a private trust root. Keep private keys and owner tokens in server-owned files with mode 0600. Use a separate alias per project. Run only trusted projects on a node. Native code has the worker account’s filesystem permissions.
 
-Set `TL_PEER_ADDR` to the reachable node address or `TL_PEER_RELAY=1` for outbound relay. Adjust capacity with `tl node --scale ops=2`. Use `tl node --drain` before shutdown.
+Set `TL_PEER_ADDR` to the reachable node address or `TL_PEER_RELAY=1` for outbound relay. On the server, set `relay_listen` to bind the peer relay on a reachable interface and `relay_addr` (`host:port`, non-wildcard) to advertise an external relay address; a loopback relay is not advertised when `public_url` is remote, and multi-project servers reject fixed relay ports and `relay_addr`. Adjust capacity with `tl node --scale ops=2`. Use `tl node --drain` before shutdown.
+
+A joined `tl node` opens the project store directly when matching local disk access or bucket credentials are present, and otherwise falls back to `tl-server`'s `/v1/<project>/objects/` proxy (verifying `store.toml` read-only first). Set `TL_OBJECT_PROXY=1` to always use the server proxy, or `TL_OBJECT_PROXY=0` to require direct storage access. Proxied nodes keep local Rust builds instead of uploading to `builds/*`.
 
 For named buckets, select `bucket = "recordings"` under the project and declare the provider, name, region and private credential file in `[bucket.recordings]`. Keep the location stable across migration, backup and restore.
 
@@ -255,7 +257,7 @@ Pipe values into `tl secret set NAME`. A trailing newline is significant. Rotate
 
 Keep the wrapping key outside both checkout and store. Set `TL_KEK_FILE` to a private file containing exactly 32 random bytes or use `TL_KEK_KEYRING` with Linux Secret Service. Keep an independent recovery copy.
 
-Treat role tokens as credentials. A node token permits joining only. Logout removes a local alias. Create scoped table/branch tokens with `tl auth token create --allow read=file.tlane:table` and revoke them with `tl auth token revoke <name|id>`. For cross-bucket sharing, materialize a read-only prefix with `tl share`. Revocation cannot recall authorized offline copies.
+Treat role tokens as credentials. A node token cannot call user APIs; it permits cluster joining and scoped worker object-proxy I/O only (`refs/control/*` is denied; `builds/*`, `refs/tags/*`, `refs/pins/*`, `refs/shares/*`, and store headers are read-only; immutable payloads are create-only; refs require CAS up to 1 MiB and reject branch-head tombstones; `DELETE` is restricted to `refs/peers/*`, `refs/runs/*`, and `inbox/*`; revocation cuts off active proxy transfers within 2 s). Logout removes a local alias. Create scoped table/branch tokens with `tl auth token create --allow read=file.tlane:table` and revoke them with `tl auth token revoke <name|id>`. For cross-bucket sharing, materialize a read-only prefix with `tl share`. Revocation cannot recall authorized offline copies.
 
 ### Backup and restore
 

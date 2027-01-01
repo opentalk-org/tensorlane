@@ -204,6 +204,12 @@ impl Bucket {
                 (200, vec![], body.into())
             }
             ("POST", _) => {
+                if self.gcs && seen.headers.keys().any(|name| name.contains("if-")) {
+                    return (400, vec![], error("NotImplemented"));
+                }
+                if let Some(refused) = self.precondition(seen, &key) {
+                    return refused;
+                }
                 let Some(parts) = self.uploads.remove(query("uploadId").unwrap()) else {
                     return (404, vec![], error("NoSuchUpload"));
                 };

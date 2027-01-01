@@ -115,6 +115,11 @@ pub trait Objects: Send + Sync {
     /// Create `key`, or return `None` when it already exists. After a lost reply both conditional writes
     /// can also return `None` for a write that took effect, so read the key again before deciding.
     async fn put_if_absent(&self, key: &str, data: Bytes) -> Result<Option<CasToken>>;
+    /// The same for a payload of any size, as durable as one of `put`. Every store that takes streams does this
+    /// without keeping all of a large one in memory. Others inherit this.
+    async fn put_payload_if_absent(&self, key: &str, data: Payload) -> Result<Option<CasToken>> {
+        self.put_if_absent(key, data.into_bytes().await?).await
+    }
     /// Replace the version `expected`, or return `None` when it is no longer current.
     async fn put_if_match(&self, key: &str, expected: &CasToken, data: Bytes) -> Result<Option<CasToken>>;
     /// Delete any number of keys (cloud stores send 1,000 per request with `Content-MD5`). Returns how

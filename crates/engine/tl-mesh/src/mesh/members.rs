@@ -1,7 +1,8 @@
 //! Who is in the cluster: `refs/peers/*`, kept fresh by heartbeats between peers. Only the refs say who is a
 //! member, so one that withdrew stays gone, whatever is still on its way from it.
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tl_core::{Error, Map, Result, raw_hash, runtime};
@@ -11,17 +12,39 @@ use tokio::time::Instant;
 
 const PAGE: usize = 1000;
 const CAS_ATTEMPTS: usize = 4;
+/// The refs are written for an unchanged peer, and listed, no more often than this. Object stores charge for
+/// both, and limit how often a key is written.
+const REF_INTERVAL: Duration = Duration::from_secs(10);
+/// A peer whose ref is this many intervals old is gone. Its ref and a listing of it are each up to one old.
+const INTERVALS_TO_STALE: u32 = 3;
+/// A listing serves for this many heartbeats, so that a mesh with fast ones also finds its peers fast.
+const HEARTBEATS_PER_LISTING: u32 = 10;
 
 pub(super) struct Members {
     refs: Arc<dyn Refs>,
-    refresh: Duration,
+    heartbeat: Duration,
+    ref_interval: Duration,
     stale_ms: u64,
-    listed: tokio::sync::Mutex<Option<(Instant, Map<PeerId, PeerInfo>)>>,
+    /// The refs as last listed. Never locked while the store is asked.
+    listed: Mutex<Option<Listed>>,
+    /// Held while the refs are listed, and by whoever changes `listed` in a way that an older listing must
+    /// not undo.
+    listing: tokio::sync::Mutex<()>,
+    /// A peer that the last listing does not have said something.
+    outdated: AtomicBool,
     /// Heartbeats that came directly from peers, or from this one.
     beats: Mutex<HashMap<PeerId, PeerInfo>>,
     heard: Mutex<HashMap<PeerId, Instant>>,
-    /// Whether this peer left. Held while its ref is written, so that a late heartbeat cannot undo that.
-    left: tokio::sync::Mutex<bool>,
+    /// Whether this peer left. Set before `own` is taken: nothing is written under `own` afterwards.
+    left: AtomicBool,
+    /// What the refs say about this peer since when, unless it has no ref or the last write failed. Held while
+    /// the ref is written, so that a late heartbeat cannot undo its withdrawal.
+    own: tokio::sync::Mutex<Option<(Instant, PeerInfo)>>,
+}
+
+struct Listed {
+    at: Instant,
+    peers: Map<PeerId, PeerInfo>,
 }
 
 pub(crate) fn now_ms() -> u64 {
@@ -29,23 +52,36 @@ pub(crate) fn now_ms() -> u64 {
 }
 
 impl Members {
-    pub fn new(refs: Arc<dyn Refs>, refresh: Duration, stale_ms: u64) -> Self {
-        let (listed, beats, heard, left) = Default::default();
-        Self { refs, refresh, stale_ms, listed, beats, heard, left }
+    pub fn new(refs: Arc<dyn Refs>, heartbeat: Duration, stale_ms: u64) -> Self {
+        let ref_interval = REF_INTERVAL.min(Duration::from_millis(stale_ms) / INTERVALS_TO_STALE);
+        let (listed, listing, outdated, beats, heard, left, own) = Default::default();
+        Self { refs, heartbeat, ref_interval, stale_ms, listed, listing, outdated, beats, heard, left, own }
     }
 
-    /// Live peers in order of their IDs. Lists the refs at most once per heartbeat interval.
+    /// How old a listing of the refs may become.
+    pub fn listing_interval(&self) -> Duration {
+        self.ref_interval.min(self.heartbeat * HEARTBEATS_PER_LISTING)
+    }
+
+    /// Live peers in order of their IDs. Lists the refs once per `listing_interval`, and after a peer that is
+    /// not in the last listing made itself known, at most once per heartbeat. What peers say directly is always
+    /// included.
     pub async fn live(&self) -> Result<Vec<PeerInfo>> {
-        let mut peers = {
-            let mut listed = self.listed.lock().await;
-            match &*listed {
-                Some((at, peers)) if at.elapsed() < self.refresh => peers.clone(),
-                _ => {
-                    let peers = self.list().await?;
-                    *listed = Some((Instant::now(), peers.clone()));
-                    peers
-                }
-            }
+        let outdated = self.outdated.load(Ordering::Relaxed);
+        self.list_after(if outdated { self.heartbeat } else { self.listing_interval() }).await?;
+        Ok(self.cached())
+    }
+
+    /// `live`, for whoever cannot wait until the next listing shows a new peer.
+    pub async fn now(&self) -> Result<Vec<PeerInfo>> {
+        self.list_after(Duration::ZERO).await?;
+        Ok(self.cached())
+    }
+
+    /// `live` as far as it is known without asking the store.
+    pub fn cached(&self) -> Vec<PeerInfo> {
+        let Some(mut peers) = self.listed().as_ref().map(|listed| listed.peers.clone()) else {
+            return Vec::new();
         };
         let oldest = now_ms().saturating_sub(self.stale_ms);
         let mut beats = self.beats.lock().unwrap_or_else(PoisonError::into_inner);
@@ -54,18 +90,31 @@ impl Members {
             // The refs know best which start of a peer is the current one.
             if let Some(known) = peers.get_mut(&info.peer_id)
                 && known.incarnation == info.incarnation
-                && known.heartbeat_ms < info.heartbeat_ms
+                && known.heartbeat_ms <= info.heartbeat_ms
             {
                 known.clone_from(info);
             }
         }
-        Ok(peers.into_values().filter(|info| info.heartbeat_ms >= oldest).collect())
+        peers.into_values().filter(|info| info.heartbeat_ms >= oldest).collect()
     }
 
-    /// `live`, for whoever cannot wait until the next listing shows a new peer.
-    pub async fn now(&self) -> Result<Vec<PeerInfo>> {
-        *self.listed.lock().await = None;
-        self.live().await
+    fn listed(&self) -> MutexGuard<'_, Option<Listed>> {
+        self.listed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// List the refs unless the last listing is younger than `age`.
+    async fn list_after(&self, age: Duration) -> Result<()> {
+        let _listing = self.listing.lock().await;
+        if self.listed().as_ref().is_some_and(|listed| listed.at.elapsed() < age) {
+            return Ok(());
+        }
+        // Whoever speaks up while the store answers may have come too late for it.
+        let outdated = self.outdated.swap(false, Ordering::Relaxed);
+        let peers = self.list().await.inspect_err(|_| {
+            self.outdated.fetch_or(outdated, Ordering::Relaxed);
+        })?;
+        *self.listed() = Some(Listed { at: Instant::now(), peers });
+        Ok(())
     }
 
     async fn list(&self) -> Result<Map<PeerId, PeerInfo>> {
@@ -84,32 +133,56 @@ impl Members {
         }
     }
 
+    /// A live peer. One that is unknown may have joined since the last listing.
     pub async fn get(&self, peer: &str) -> Result<PeerInfo> {
-        let found = self.live().await?.into_iter().find(|info| info.peer_id == peer);
-        found.ok_or_else(|| Error::NotFound(format!("no live peer {peer:?}")))
+        let find = |peers: Vec<PeerInfo>| peers.into_iter().find(|info| info.peer_id == peer);
+        if let Some(found) = find(self.live().await?) {
+            return Ok(found);
+        }
+        self.list_after(self.heartbeat).await?;
+        find(self.cached()).ok_or_else(|| Error::NotFound(format!("no live peer {peer:?}")))
     }
 
-    /// Announce this peer to all others through the refs.
-    pub async fn announce(&self, info: &PeerInfo) -> Result<()> {
-        let left = self.left.lock().await;
-        if *left {
-            return Err(runtime("this peer left the cluster"));
+    pub fn has_left(&self) -> bool {
+        self.left.load(Ordering::SeqCst)
+    }
+
+    /// Announce this peer to all others through the refs: at first, when it changes, and often enough that it
+    /// does not become stale. Returns whether the refs got something other than a newer time.
+    pub async fn announce_if_due(&self, info: PeerInfo) -> Result<bool> {
+        let mut own = self.own.lock().await;
+        if self.has_left() {
+            return Err(left());
         }
-        let body = encode_cbor(info)?.into();
+        // Another heartbeat may have brought a newer state while this one waited.
+        let info = self.current(info);
+        let news = own.as_ref().is_none_or(|(_, last)| differs(last, &info));
+        if !news && own.as_ref().is_some_and(|(at, _)| at.elapsed() < self.ref_interval) {
+            return Ok(false);
+        }
+        // Until the write succeeds, every heartbeat tries again: it may or may not have arrived.
+        *own = None;
+        let at = Instant::now();
+        let body = encode_cbor(&info)?.into();
         write_ref(&*self.refs, &RefKeys::peer(&info.peer_id), Some(body)).await?;
-        if let Some((_, peers)) = &mut *self.listed.lock().await {
-            peers.insert(info.peer_id.clone(), info.clone());
+        *own = Some((at, info.clone()));
+        let _listing = self.listing.lock().await;
+        if let Some(listed) = &mut *self.listed() {
+            listed.peers.insert(info.peer_id.clone(), info);
         }
-        Ok(())
+        Ok(news)
     }
 
     /// Remove this peer, unless another start of it took its place.
     pub async fn withdraw(&self, peer: &str, incarnation: u64) -> Result<()> {
-        *self.left.lock().await = true;
+        self.left.store(true, Ordering::SeqCst);
+        // Wait for a write in progress. None follows.
+        *self.own.lock().await = None;
         let removed = self.remove(peer, incarnation).await;
         self.beats.lock().unwrap_or_else(PoisonError::into_inner).remove(peer);
         // Last, as a listing that was in progress may still show this peer.
-        *self.listed.lock().await = None;
+        let _listing = self.listing.lock().await;
+        *self.listed() = None;
         removed
     }
 
@@ -126,9 +199,45 @@ impl Members {
         Err(runtime(format!("{key} keeps changing")))
     }
 
+    /// Take in what a peer said about itself.
     pub fn beat(&self, info: PeerInfo) {
+        let known = self.listed().as_ref().is_some_and(|listed| {
+            listed.peers.get(&info.peer_id).is_some_and(|known| known.incarnation == info.incarnation)
+        });
+        if !known {
+            self.outdated.store(true, Ordering::Relaxed);
+        }
+        self.latest(info);
+    }
+
+    /// Return the newest recorded state for this incarnation, advancing only if `fallback` is strictly newer.
+    pub fn current(&self, fallback: PeerInfo) -> PeerInfo {
         let mut beats = self.beats.lock().unwrap_or_else(PoisonError::into_inner);
-        beats.insert(info.peer_id.clone(), info);
+        match beats.get(&fallback.peer_id) {
+            Some(last)
+                if last.incarnation == fallback.incarnation && last.heartbeat_ms >= fallback.heartbeat_ms =>
+            {
+                last.clone()
+            }
+            _ => {
+                beats.insert(fallback.peer_id.clone(), fallback.clone());
+                fallback
+            }
+        }
+    }
+
+    /// Remember `info`, and return it or what is already known to be newer. Heartbeats may overtake each other.
+    pub fn latest(&self, info: PeerInfo) -> PeerInfo {
+        let mut beats = self.beats.lock().unwrap_or_else(PoisonError::into_inner);
+        match beats.get(&info.peer_id) {
+            Some(last) if last.incarnation == info.incarnation && last.heartbeat_ms > info.heartbeat_ms => {
+                last.clone()
+            }
+            _ => {
+                beats.insert(info.peer_id.clone(), info.clone());
+                info
+            }
+        }
     }
 
     pub fn hear(&self, peer: &str) {
@@ -144,6 +253,34 @@ impl Members {
     pub fn forget_unless(&self, live: impl Fn(&str) -> bool) {
         self.heard.lock().unwrap_or_else(PoisonError::into_inner).retain(|peer, _| live(peer));
     }
+}
+
+pub(super) fn left() -> Error {
+    runtime("this peer left the cluster")
+}
+
+/// Whether peers that only read the refs should hear about `new` at once. Free memory and disk always move a
+/// little, and only a change by a quarter matters.
+fn differs(old: &PeerInfo, new: &PeerInfo) -> bool {
+    let PeerInfo {
+        peer_id,
+        addr,
+        region,
+        labels,
+        cpu_millis,
+        ram_bytes,
+        gpu_millis,
+        vram_bytes,
+        free_disk_bytes,
+        heartbeat_ms: _,
+        incarnation,
+    } = new;
+    let moved = |old: u64, new: u64| old != new && old.abs_diff(new) >= old.div_ceil(4);
+    (peer_id, addr, region, labels) != (&old.peer_id, &old.addr, &old.region, &old.labels)
+        || (cpu_millis, gpu_millis, vram_bytes, incarnation)
+            != (&old.cpu_millis, &old.gpu_millis, &old.vram_bytes, &old.incarnation)
+        || moved(old.ram_bytes, *ram_bytes)
+        || moved(old.free_disk_bytes, *free_disk_bytes)
 }
 
 /// Replace a ref that has a single writer. Conflicts only come from its own repeated writes.
@@ -168,65 +305,5 @@ pub(super) fn rendezvous(peers: Vec<PeerInfo>, key: &str) -> Option<PeerInfo> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn peers(ids: impl IntoIterator<Item = usize>) -> Vec<PeerInfo> {
-        ids.into_iter().map(|i| PeerInfo { peer_id: format!("peer-{i}"), ..PeerInfo::default() }).collect()
-    }
-
-    #[test]
-    fn branches_have_one_home_and_only_move_when_it_leaves() {
-        let home = |peers: Vec<PeerInfo>, branch: &str| rendezvous(peers, branch).unwrap().peer_id;
-        let mut loads = HashMap::<_, u32>::new();
-        for i in 0..1_000 {
-            let branch = format!("exp/{i}");
-            let owner = home(peers(0..8), &branch);
-            assert_eq!(owner, home(peers((0..8).rev()), &branch), "listing order does not matter");
-            let without_3 = home(peers((0..8).filter(|&i| i != 3)), &branch);
-            assert!(owner == "peer-3" || owner == without_3);
-            *loads.entry(owner).or_default() += 1;
-        }
-        assert!(loads.len() == 8 && loads.values().all(|&load| load > 80), "{loads:?}");
-        assert_eq!(rendezvous(Vec::new(), "main"), None);
-    }
-
-    #[tokio::test]
-    async fn only_the_refs_add_members() {
-        use tl_objects::{LocalObjects, LocalObjectsConfig};
-        let dir = tempfile::tempdir().unwrap();
-        let config =
-            LocalObjectsConfig { root: dir.path().join("store"), lock_dir: dir.path().join("locks") };
-        let refs: Arc<dyn Refs> =
-            Arc::new(tl_refs::ObjectRefs::new(Arc::new(LocalObjects::open(config).unwrap())));
-        // The refs are read every time.
-        let members = || Members::new(refs.clone(), Duration::ZERO, 60_000);
-        let (own, other) = (members(), members());
-        let info = |incarnation, later| PeerInfo {
-            peer_id: "a".into(),
-            heartbeat_ms: now_ms() + later,
-            incarnation,
-            ..PeerInfo::default()
-        };
-        let seen = async || other.live().await.unwrap().first().map(|info| info.heartbeat_ms);
-        let announced = info(1, 0);
-        own.announce(&announced).await.unwrap();
-        let (direct, earlier_start) = (info(1, 5000), info(9, 9000));
-        other.beat(direct.clone());
-        assert_eq!(seen().await, Some(direct.heartbeat_ms), "a newer heartbeat counts");
-        other.beat(earlier_start);
-        assert_eq!(seen().await, Some(announced.heartbeat_ms), "one of another start does not");
-        own.withdraw("a", 2).await.unwrap();
-        assert!(seen().await.is_some(), "somebody else's ref");
-        own.withdraw("a", 1).await.unwrap();
-        other.beat(direct);
-        assert_eq!(seen().await, None, "it left, although its heartbeat is fresh");
-
-        // The usual listing is as old as its interval allows, and whoever needs a new peer looks again.
-        let slow = Members::new(refs.clone(), Duration::from_secs(3600), 60_000);
-        assert!(slow.live().await.unwrap().is_empty());
-        members().announce(&announced).await.unwrap();
-        assert!(slow.live().await.unwrap().is_empty());
-        assert_eq!((slow.now().await.unwrap().len(), slow.live().await.unwrap().len()), (1, 1));
-    }
-}
+#[path = "members_tests.rs"]
+mod tests;

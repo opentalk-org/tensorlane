@@ -155,6 +155,33 @@ async fn conditional_writes_have_one_winner() {
     assert_eq!(files(&dir.path().join("store/.staging")), 0);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn large_payloads_are_created_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = "packs/s/a.pk";
+    for round in 0..10 {
+        let writers: Vec<_> = (0..8_u8)
+            .map(|byte| {
+                // Every other one is small, and takes the way of a ref.
+                let (store, len) = (open(dir.path()), if byte % 2 == 0 { 3 << 20 } else { 9 });
+                let data = Bytes::from(vec![byte; len]);
+                let parts: Vec<_> = data.chunks(300_000).map(|c| Ok(Bytes::copy_from_slice(c))).collect();
+                let payload = Payload::Stream { len: len as u64, stream: Box::pin(stream::iter(parts)) };
+                (data, tokio::spawn(async move { store.put_payload_if_absent(key, payload).await.unwrap() }))
+            })
+            .collect();
+        let mut winners = Vec::new();
+        for (data, writer) in writers {
+            winners.extend(writer.await.unwrap().map(|token| (data, token)));
+        }
+        assert_eq!(winners.len(), 1, "round {round}");
+        let store = open(dir.path());
+        assert_eq!(store.get(key).await.unwrap(), winners.pop());
+        assert_eq!(["locks", "store/.staging"].map(|left| files(&dir.path().join(left))), [0, 0]);
+        store.delete_batch(&[key.into()]).await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn deletes_and_recreates() {
     let dir = tempfile::tempdir().unwrap();

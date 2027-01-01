@@ -1,6 +1,6 @@
-//! Re-chunk a payload stream into exact sizes in bounded memory.
+//! Exact sizes of a payload stream and its pieces, in bounded memory.
 use bytes::{Bytes, BytesMut};
-use futures_util::StreamExt;
+use futures_util::{StreamExt, stream};
 use tl_core::{Result, runtime};
 
 use crate::ByteStream;
@@ -54,4 +54,17 @@ impl Pieces {
         }
         Ok(())
     }
+}
+
+/// An upload that fails unless it has `len` bytes, so that a server never takes a part for the whole.
+pub(crate) fn exactly(len: u64, parts: ByteStream) -> ByteStream {
+    let next = |(mut parts, left): (ByteStream, u64)| async move {
+        let Some(part) = parts.next().await.transpose()? else {
+            return if left == 0 { Ok(None) } else { Err(runtime("stream ended early")) };
+        };
+        let left = left.checked_sub(part.len() as u64);
+        let left = left.ok_or_else(|| runtime("stream is longer than declared"))?;
+        Ok(Some((part, (parts, left))))
+    };
+    stream::try_unfold((parts, len), next).boxed()
 }

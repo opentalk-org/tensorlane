@@ -1,13 +1,13 @@
 //! A directory blob: an uncompressed GNU tar whose bytes only depend on the names and contents of its files.
 //! Every child is opened relative to its open directory, so nothing outside can get in, and links and special
 //! files are refused.
-use std::fs::{File, read_dir};
+use std::ffi::OsString;
+use std::fs::File;
 use std::io::{Read, Seek, Write};
-use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
+use rustix::fs::{Mode, OFlags};
 use tl_core::{Result, invalid, runtime};
 use tl_mesh::Bounded;
 
@@ -17,11 +17,68 @@ const MAX_DEPTH: usize = 64;
 /// Names that fill the field of a header are written in front of it.
 const NAME: usize = 100;
 
+const READ: OFlags = OFlags::RDONLY.union(OFlags::CLOEXEC).union(OFlags::NONBLOCK);
+
 /// Open `path` below `dir`, without following any link.
+#[cfg(target_os = "linux")]
 pub(super) fn open_below(dir: &File, path: &Path) -> Result<File> {
-    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    use rustix::fs::{ResolveFlags, openat2};
     let resolve = ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS;
-    openat2(dir, path, flags, Mode::empty(), resolve).map(File::from).map_err(runtime)
+    openat2(dir, path, READ, Mode::empty(), resolve).map(File::from).map_err(runtime)
+}
+
+/// The names in the open `dir`, in any order.
+#[cfg(target_os = "linux")]
+fn names(dir: &File) -> Result<impl Iterator<Item = Result<OsString>>> {
+    use std::os::fd::AsRawFd;
+    let entries = std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd())).map_err(runtime)?;
+    Ok(entries.map(|entry| Ok(entry.map_err(runtime)?.file_name())))
+}
+
+#[cfg(not(target_os = "linux"))]
+use portable::names;
+#[cfg(not(target_os = "linux"))]
+pub(super) use portable::open_below;
+
+/// The same with what every Unix has.
+#[cfg(any(test, not(target_os = "linux")))]
+mod portable {
+    use std::ffi::OsStr;
+    use std::path::Component;
+
+    use rustix::fs::{Dir, openat};
+
+    use super::*;
+
+    /// Enter one directory at a time, as the kernel cannot refuse links within a longer path.
+    pub fn open_below(dir: &File, path: &Path) -> Result<File> {
+        let flags = READ | OFlags::NOFOLLOW;
+        // Also reopens `dir` itself for a path without names.
+        let mut file = File::from(openat(dir, ".", flags, Mode::empty()).map_err(runtime)?);
+        for part in path.components() {
+            match part {
+                Component::CurDir => {}
+                Component::Normal(name) => {
+                    file = openat(&file, name, flags, Mode::empty()).map_err(runtime)?.into();
+                }
+                _ => return Err(invalid("expected a path below its directory")),
+            }
+        }
+        Ok(file)
+    }
+
+    pub fn names(dir: &File) -> Result<impl Iterator<Item = Result<OsString>>> {
+        // Reads through a descriptor of its own, so the position of `dir` stays.
+        let entries = Dir::read_from(dir).map_err(runtime)?;
+        let name = |entry: rustix::io::Result<rustix::fs::DirEntry>| match entry {
+            Ok(entry) => match entry.file_name().to_bytes() {
+                b"." | b".." => None,
+                name => Some(Ok(OsStr::from_bytes(name).to_owned())),
+            },
+            Err(error) => Some(Err(runtime(error))),
+        };
+        Ok(entries.filter_map(name))
+    }
 }
 
 /// Pack `dir` into an unnamed file in `scratch`, which the worker cannot reach, of at most `limit` bytes.
@@ -51,9 +108,9 @@ fn append(out: &mut impl Write, file: &File, name: &[u8], depth: usize, left: &m
     }
     header(out, name, b'5', 0o755, 0)?;
     let mut entries = Vec::new();
-    for entry in read_dir(format!("/proc/self/fd/{}", file.as_raw_fd())).map_err(runtime)? {
+    for entry in names(file)? {
         *left = left.checked_sub(1).ok_or_else(|| invalid("a directory blob holds at most 16384 entries"))?;
-        entries.push(entry.map_err(runtime)?.file_name());
+        entries.push(entry?);
     }
     entries.sort_unstable();
     for entry in entries {
@@ -153,5 +210,30 @@ mod tests {
         std::fs::remove_file(dir.path().join("large")).unwrap();
         std::os::unix::fs::symlink("/etc/passwd", dir.path().join("link")).unwrap();
         assert!(pack(dir.path()).is_err());
+    }
+
+    #[test]
+    fn the_portable_walk_stays_below_its_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("a/b/file"), "data").unwrap();
+        std::fs::write(temp.path().join("outside"), "secret").unwrap();
+        std::os::unix::fs::symlink("b", root.join("a/link")).unwrap();
+        std::os::unix::fs::symlink("b/file", root.join("a/last")).unwrap();
+        let dir = File::open(&root).unwrap();
+        for path in ["a/b/file", "./a/./b/file"] {
+            let file = portable::open_below(&dir, Path::new(path)).unwrap();
+            assert_eq!(std::io::read_to_string(file).unwrap(), "data");
+        }
+        for path in ["/etc/passwd", "../outside", "a/../../outside", "a/link/file", "a/last", "a/none"] {
+            assert!(portable::open_below(&dir, Path::new(path)).is_err(), "{path}");
+        }
+        let inner = portable::open_below(&dir, Path::new("a")).unwrap();
+        for _ in 0..2 {
+            let mut names = portable::names(&inner).unwrap().collect::<Result<Vec<_>>>().unwrap();
+            names.sort_unstable();
+            assert_eq!(names, ["b", "last", "link"]);
+        }
     }
 }

@@ -1,5 +1,4 @@
 //! The store of one project: where it is, and its objects and refs.
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -7,13 +6,13 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use tl_core::{Error, Result, invalid, runtime};
 use tl_mesh::PeerMesh;
-use tl_objects::{InputFiles, LocalObjects, LocalObjectsConfig, Objects, S3Objects};
+use tl_objects::{InputFiles, Objects};
 use tl_refs::{ObjectRefs, PostgresRefs, PostgresRefsConfig, RefKeys, Refs, RefsBackend};
 use tl_run::{GcPolicy, StoreId};
 use tl_storage::{PeerFetcher, SlabConfig, StorageConfig};
 
-use super::bucket::Bucket;
 use super::header::{HEADER, Header};
+use super::place::Place;
 use super::removal::REMOVED;
 use super::{EngineStores, StoresConfig};
 use crate::migrate::home;
@@ -24,20 +23,6 @@ const CONNECTIONS: u32 = 16;
 const SLAB: u64 = 32 << 30;
 const SEGMENT: usize = 4 << 20;
 const RING: usize = 4;
-
-pub(super) const ORIGINS: &str = "origins";
-
-/// Where the objects of a store are.
-#[derive(Clone, Debug)]
-pub enum Place {
-    Disk(PathBuf),
-    /// A prefix of a bucket. The directory only remembers which one, so that a change of settings cannot
-    /// silently start an empty store.
-    Bucket {
-        bucket: Bucket,
-        pointer: PathBuf,
-    },
-}
 
 /// What this machine has for stores, wherever they are.
 #[derive(Clone)]
@@ -68,86 +53,8 @@ pub struct ProjectStore {
     host: StoreHost,
     objects: Arc<dyn Objects>,
     refs: Arc<dyn Refs>,
-}
-
-impl Place {
-    /// The part of `bucket` for `project`, or `dir` without one.
-    pub fn of(dir: &Path, bucket: Option<Bucket>, project: &str) -> Result<Self> {
-        Ok(match bucket {
-            None => Self::Disk(dir.to_owned()),
-            Some(bucket) => Self::Bucket { bucket: bucket.at(project)?, pointer: dir.to_owned() },
-        })
-    }
-
-    pub(super) fn dir(&self) -> &Path {
-        match self {
-            Self::Disk(dir) | Self::Bucket { pointer: dir, .. } => dir,
-        }
-    }
-
-    /// Repositories with the sources of versions that this store fetched, one for each other store.
-    pub fn origins(&self) -> PathBuf {
-        self.dir().join(ORIGINS)
-    }
-
-    /// The URL of the bucket, if it is one.
-    pub fn bucket(&self) -> Option<String> {
-        match self {
-            Self::Disk(_) => None,
-            Self::Bucket { bucket, .. } => Some(bucket.location()),
-        }
-    }
-
-    /// The store that the directory names, or `None` before the first use. Fails if it belongs to another place.
-    pub fn known(&self) -> Result<Option<StoreId>> {
-        Ok(self.header()?.map(|header| StoreId(header.store_id)))
-    }
-
-    /// What the directory says about its store, or `None` before the first use.
-    fn header(&self) -> Result<Option<Header>> {
-        let Some(header) = Header::read(&self.dir().join(HEADER))? else { return Ok(None) };
-        if header.bucket.as_deref().map(|bucket| bucket.trim_end_matches('/')) != self.bucket().as_deref() {
-            let kept = header.bucket.as_deref().unwrap_or("its own directory");
-            let asked = self.bucket().unwrap_or_else(|| "none".into());
-            return Err(invalid(format!(
-                "this store keeps its data in {kept}, but the settings name the bucket {asked}; changing them \
-                 does not move data, so choose a fresh store"
-            )));
-        }
-        Ok(Some(header))
-    }
-
-    fn objects(&self, host: &StoreHost, id: &StoreId) -> Result<Arc<dyn Objects>> {
-        Ok(match self {
-            Self::Disk(root) => Arc::new(directory(root, host, id)?),
-            Self::Bucket { bucket, .. } => Arc::new(bucket.open()?),
-        })
-    }
-
-    async fn create(&self) -> Result<Header> {
-        fs::create_dir_all(self.dir())
-            .map_err(|error| runtime(format!("{error}: {}", self.dir().display())))?;
-        let mut header = Header::fresh();
-        if let Self::Bucket { bucket, .. } = self {
-            header = header_of(&bucket.open()?, header).await?;
-            header.bucket = self.bucket();
-        }
-        header.create(&self.dir().join(HEADER))
-    }
-}
-
-pub(super) fn directory(root: &Path, host: &StoreHost, id: &StoreId) -> Result<LocalObjects> {
-    LocalObjects::open(LocalObjectsConfig { root: root.to_owned(), lock_dir: host.locks(id) })
-}
-
-/// The header of a bucket, which a store on another machine may have written before.
-async fn header_of(objects: &S3Objects, fresh: Header) -> Result<Header> {
-    let body = Bytes::from(fresh.text()?);
-    if objects.put_if_absent(HEADER, body).await?.is_some() {
-        return Ok(fresh);
-    }
-    let found = objects.get(HEADER).await?.ok_or_else(|| runtime("the bucket lost its store.toml"))?;
-    Header::parse(&found.0)
+    /// Whether a server hands out the objects, which takes no executables from its nodes.
+    served: bool,
 }
 
 impl StoreHost {
@@ -198,36 +105,74 @@ async fn unused(refs: &ObjectRefs) -> Result<bool> {
     }
 }
 
-impl ProjectStore {
-    /// Open the store, and create it if there is none.
-    pub async fn open(place: Place, host: &StoreHost) -> Result<Self> {
-        let (store, moved) = Self::attach(place, host).await?;
+/// A store with its refs in object storage, and where they are instead.
+pub(super) struct Attached {
+    pub store: ProjectStore,
+    pub moved: Option<Bytes>,
+}
+
+impl Attached {
+    async fn new(id: StoreId, place: Place, objects: Arc<dyn Objects>, host: &StoreHost) -> Result<Self> {
+        let refs = Arc::new(ObjectRefs::new(objects.clone()));
+        // A cutover leaves the name of the new backend behind the closed one.
+        let moved = refs.get(RefKeys::migrated_to()).await?.body;
+        let host = host.clone();
+        Ok(Self {
+            store: ProjectStore {
+                id,
+                place,
+                backend: RefsBackend::Object,
+                host,
+                objects,
+                refs,
+                served: false,
+            },
+            moved,
+        })
+    }
+
+    /// The store with its refs where they are now.
+    async fn settle(self) -> Result<ProjectStore> {
+        let Self { store, moved } = self;
         if moved.as_deref() == Some(REMOVED.as_bytes()) {
             return Err(invalid("this store is deleted in part, finish that with tl store rm"));
         }
         match home(moved.as_deref()) {
             Some(RefsBackend::Object) => Ok(store),
             Some(RefsBackend::Postgres) => {
-                let refs = Arc::new(host.database(&store.objects, &store.id, true).await?);
-                Ok(Self { refs, backend: RefsBackend::Postgres, ..store })
+                let refs = Arc::new(store.host.database(&store.objects, &store.id, true).await?);
+                Ok(ProjectStore { refs, backend: RefsBackend::Postgres, ..store })
             }
             None => Err(invalid("the refs of this store are in a place that this version does not know")),
         }
     }
+}
 
-    /// The store with its refs in object storage, and where they are instead.
-    pub(super) async fn attach(place: Place, host: &StoreHost) -> Result<(Self, Option<Bytes>)> {
+impl ProjectStore {
+    /// Open the store, and create it if there is none.
+    pub async fn open(place: Place, host: &StoreHost) -> Result<Self> {
+        Self::attach(place, host).await?.settle().await
+    }
+
+    /// The store behind `objects`, which a server hands out. This machine keeps what belongs to it in `dir`, and
+    /// that is its `place`.
+    pub async fn over(objects: Arc<dyn Objects>, dir: &Path, host: &StoreHost) -> Result<Self> {
+        let header = objects.get(HEADER).await?;
+        let (header, _) = header.ok_or_else(|| Error::NotFound(format!("the store has no {HEADER}")))?;
+        let id = StoreId(Header::parse(&header)?.store_id);
+        let mut attached = Attached::new(id, Place::Disk(dir.to_owned()), objects, host).await?;
+        attached.store.served = true;
+        attached.settle().await
+    }
+
+    pub(super) async fn attach(place: Place, host: &StoreHost) -> Result<Attached> {
         let header = match place.header()? {
             Some(header) => header,
             None => place.create().await?,
         };
         let id = StoreId(header.store_id);
         let objects = place.objects(host, &id)?;
-        let refs = Arc::new(ObjectRefs::new(objects.clone()));
-        // A cutover leaves the name of the new backend behind the closed one.
-        let moved = refs.get(RefKeys::migrated_to()).await?.body;
-        let store = Self { id, place, backend: RefsBackend::Object, host: host.clone(), objects, refs };
-        Ok((store, moved))
+        Attached::new(id, place, objects, host).await
     }
 
     /// Keep the refs of a store in PostgreSQL that has none yet.
@@ -272,6 +217,10 @@ impl ProjectStore {
 
     pub fn refs(&self) -> &Arc<dyn Refs> {
         &self.refs
+    }
+
+    pub(super) fn is_served(&self) -> bool {
+        self.served
     }
 
     pub(super) fn host(&self) -> &StoreHost {

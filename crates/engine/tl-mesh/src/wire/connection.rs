@@ -86,15 +86,16 @@ pub(crate) enum Accepted {
 }
 
 fn tune(socket: &TcpStream) -> std::io::Result<()> {
-    use rustix::net::sockopt::{
-        set_socket_keepalive, set_tcp_keepcnt, set_tcp_keepidle, set_tcp_keepintvl, set_tcp_user_timeout,
-    };
+    use rustix::net::sockopt::{set_socket_keepalive, set_tcp_keepcnt, set_tcp_keepidle, set_tcp_keepintvl};
     socket.set_nodelay(true)?;
     set_socket_keepalive(socket, true)?;
     set_tcp_keepidle(socket, PROBE)?;
     set_tcp_keepintvl(socket, PROBE)?;
     set_tcp_keepcnt(socket, SILENCE.as_secs() as u32)?;
-    Ok(set_tcp_user_timeout(socket, SILENCE.as_millis() as u32)?)
+    // Keepalive probes stop while data is unacknowledged. Elsewhere that waits for the retransmissions to give up.
+    #[cfg(target_os = "linux")]
+    rustix::net::sockopt::set_tcp_user_timeout(socket, SILENCE.as_millis() as u32)?;
+    Ok(())
 }
 
 async fn h2_client(io: impl AsyncRead + AsyncWrite + Send + Unpin + 'static) -> Wire<Connection> {

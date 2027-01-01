@@ -2,6 +2,9 @@
 mod checkpoint;
 mod dispatch;
 mod fold;
+mod needs;
+mod permits;
+mod queue;
 mod run;
 mod tasks;
 
@@ -16,11 +19,12 @@ use tl_refs::Refs;
 use tl_run::{CommitId, RunId};
 use tl_types::{Completion, FailedRunRecord, PackReceipt, PeerId, PeerInfo, RunRecord, RunStatus, WorkUnit};
 use tokio::sync::broadcast::{self, error::RecvError};
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use self::checkpoint::{Salvage, Saved};
+pub use self::needs::StageNeeds;
 use self::run::Run;
 use crate::{Mesh, OwnerEvent, OwnerEventStream, RunOwner};
 
@@ -75,6 +79,23 @@ struct State {
     runs: HashMap<RunId, Run>,
     peers: HashMap<PeerId, PeerInfo>,
     avoid: HashMap<PeerId, Avoid>,
+    /// Bumped when the first run starts after an idle gap so an older refresh cannot overwrite cleared peers.
+    peer_epoch: u64,
+}
+
+impl State {
+    fn start(&mut self, run_id: RunId, run: Run) -> Result<()> {
+        if self.runs.contains_key(&run_id) {
+            return Err(invalid(format!("run {run_id:?} has started already")));
+        }
+        if self.runs.is_empty() {
+            // Nobody followed the peers since the last run. `watch_peers` asks for them at once.
+            self.peers.clear();
+            self.peer_epoch = self.peer_epoch.wrapping_add(1);
+        }
+        self.runs.insert(run_id, run);
+        Ok(())
+    }
 }
 
 /// Why a peer gets no work for now.
@@ -113,7 +134,20 @@ impl LocalRunOwner {
         self.inner.run(run_id, |run| run.declare_ports(stage, ports.iter().cloned().collect()))?
     }
 
-    /// Free the receipts of a stage once its completions are safe elsewhere. It takes no more units.
+    /// Declare what a stage asks of peers, before its units are enqueued. They wait for as long as no peer has what
+    /// they need, and hold up no other work. A stage without declared needs runs on any peer.
+    pub fn declare_needs(&self, run_id: &str, stage: &str, needs: StageNeeds) -> Result<()> {
+        self.inner.run(run_id, |run| run.declare_needs(stage, needs))?
+    }
+
+    /// Let peers have only as many units of a run at once as `limit` has permits. Other work may share it. A unit takes
+    /// its permit when it goes to a peer, and gives it back with its receipt.
+    pub fn limit_run(&self, run_id: &str, limit: Arc<Semaphore>) -> Result<()> {
+        self.inner.run(run_id, |run| run.permits.limit(limit))
+    }
+
+    /// Free the receipts of a stage once its completions are safe elsewhere, or give the stage up. Units that wait are
+    /// dropped, and it takes no more.
     pub fn seal_stage(&self, run_id: &str, stage: &str) -> Result<()> {
         self.inner.run(run_id, |run| run.seal(stage))
     }
@@ -271,10 +305,7 @@ impl RunOwner for LocalRunOwner {
         run.enqueue(units, self.inner.config.max_units)?;
         {
             let mut state = self.inner.state();
-            if state.runs.contains_key(&run_id) {
-                return Err(invalid(format!("run {run_id:?} has started already")));
-            }
-            state.runs.insert(run_id, run);
+            state.start(run_id, run)?;
             self.inner.count.send_replace(state.runs.len());
         }
         self.inner.ready.notify_one();

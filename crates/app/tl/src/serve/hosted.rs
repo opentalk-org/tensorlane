@@ -11,6 +11,7 @@ use tl_repo::GitRepository;
 use tl_server::{Admission, Door, Server, ServerConfig, random_token};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
+use url::{Host, Url};
 
 use super::authority::Authority;
 use super::cluster::{
@@ -70,6 +71,35 @@ impl Drop for Clustered {
     }
 }
 
+/// The host in `url`, unless only this machine reaches it.
+fn remote_host(url: &str) -> Option<String> {
+    let url = Url::parse(url).ok()?;
+    let host = url.host()?;
+    let here = match &host {
+        Host::Domain(name) => {
+            let name = name.trim_end_matches('.');
+            name == "localhost" || name.ends_with(".localhost")
+        }
+        Host::Ipv4(ip) => ip.is_loopback() || ip.is_unspecified(),
+        Host::Ipv6(ip) => ip.is_loopback() || ip.is_unspecified(),
+    };
+    (!here).then(|| host.to_string())
+}
+
+/// Where nodes reach a relay that listens at `bound`. `None` if nobody said which address of this machine that is, or if
+/// it is only for this machine while clients come from others.
+fn relay_address(bound: SocketAddr, named: Option<&str>, public_url: Option<&str>) -> Option<String> {
+    if let Some(named) = named {
+        return Some(named.to_owned());
+    }
+    match public_url.and_then(remote_host) {
+        Some(host) if bound.ip().is_unspecified() => Some(format!("{host}:{}", bound.port())),
+        Some(_) if bound.ip().is_loopback() => None,
+        None if bound.ip().is_unspecified() => None,
+        _ => Some(bound.to_string()),
+    }
+}
+
 /// Join the project with a mesh, and let others in.
 async fn cluster(
     root: &Path,
@@ -80,9 +110,19 @@ async fn cluster(
 ) -> Result<(Clustered, Cluster)> {
     let authority = Arc::new(Authority::of(&store, config.certificate_lifetime()).await?);
     let (id, place) = (store.id.clone(), location(&store.place)?);
-    let door = PeerListener::bind((listen.ip(), 0).into()).await?;
+    let at = config.relay_listen.unwrap_or_else(|| (listen.ip(), 0).into());
+    let door =
+        PeerListener::bind(at).await.map_err(|error| runtime(format!("the relay at {at}: {error}")))?;
     let (server_id, relay_id) = (peer_id("server"), peer_id("relay"));
-    let at = format!("{relay_id}@{}", door.local_addr());
+    let at = relay_address(door.local_addr(), config.relay_addr.as_deref(), config.public_url.as_deref());
+    if at.is_none() {
+        eprintln!(
+            "the relay listens at {}, which is no address for other machines: nodes there with TL_PEER_RELAY=1 need \
+             relay_listen, and relay_addr if public_url does not name this machine",
+            door.local_addr()
+        );
+    }
+    let at = at.map(|at| format!("{relay_id}@{at}"));
     let relay = Arc::new(Relay::start(door, authority.certify(&relay_id)?.into())?);
     let shared = shared_inputs(&inputs);
     let part = Part {
@@ -110,7 +150,7 @@ async fn cluster(
             }
         })
     };
-    let cluster = Cluster { authority, store: id, location: place, relay: Some(at), inputs: shared };
+    let cluster = Cluster { authority, store: id, location: place, relay: at, inputs: shared };
     Ok((Clustered { joined, _relay: relay, renewing }, cluster))
 }
 
@@ -207,4 +247,42 @@ fn say(url: &str, gateways: Option<&Gateways>, json: bool) -> Result<()> {
         }
     }
     out.flush().map_err(runtime)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(bound: &str, named: Option<&str>, url: Option<&str>) -> Option<String> {
+        relay_address(bound.parse().unwrap(), named, url)
+    }
+
+    #[test]
+    fn nodes_hear_an_address_of_the_relay_that_they_can_reach() {
+        let url = Some("https://tl.example.com/");
+        for bound in ["127.0.0.1:5", "0.0.0.0:5", "10.0.0.1:5"] {
+            assert_eq!(at(bound, Some("relay.example.com:9"), url).unwrap(), "relay.example.com:9");
+        }
+        for bound in ["0.0.0.0:5", "[::]:5"] {
+            assert_eq!(at(bound, None, url).unwrap(), "tl.example.com:5");
+            assert_eq!(at(bound, None, Some("https://[2001:db8::1]:443")).unwrap(), "[2001:db8::1]:5");
+            for local in [None, Some("http://127.0.0.1:7750"), Some("http://0.0.0.0:7750")] {
+                assert_eq!(at(bound, None, local), None, "nobody knows which address that is");
+            }
+        }
+        assert_eq!(at("10.0.0.1:5", None, url).unwrap(), "10.0.0.1:5");
+    }
+
+    #[test]
+    fn a_relay_of_this_machine_is_only_for_this_machine() {
+        for bound in ["127.0.0.1:5", "[::1]:5"] {
+            assert_eq!(at(bound, None, Some("https://tl.example.com")), None);
+            assert_eq!(at(bound, None, Some("https://203.0.113.7:7750")), None);
+            for url in ["http://127.0.0.1:7750", "https://localhost", "https://a.localhost", "http://[::1]:1"]
+            {
+                assert_eq!(at(bound, None, Some(url)).unwrap(), bound, "{url}");
+            }
+            assert_eq!(at(bound, None, None).unwrap(), bound);
+        }
+    }
 }

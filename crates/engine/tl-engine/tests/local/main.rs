@@ -10,6 +10,7 @@ mod fusion;
 mod inbox;
 mod migration;
 mod peers;
+mod placement;
 mod refresh;
 mod remotes;
 mod reports;

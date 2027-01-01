@@ -260,7 +260,7 @@ impl<T: Value> Value for Vec<T> {
             return T::read_range(&items, range(bytes.value_offsets()));
         }
         // A byte value above the inline limit arrives as a stored descriptor.
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         if array
             .as_any()
             .downcast_ref::<arrow_array::FixedSizeBinaryArray>()

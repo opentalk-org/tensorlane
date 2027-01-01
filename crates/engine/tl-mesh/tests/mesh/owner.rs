@@ -10,16 +10,16 @@ use tl_types::{AutoDropRecord, Extent, FailedRunRecord, ParentOffset, RunRecord,
 
 use crate::support::{Cluster, Node, Options, persist, receipt, soon, unit};
 
-fn owner(cluster: &Cluster, node: &Node, config: OwnerConfig) -> LocalRunOwner {
+pub fn owner(cluster: &Cluster, node: &Node, config: OwnerConfig) -> LocalRunOwner {
     LocalRunOwner::new(node.mesh.clone(), cluster.refs.clone(), config).unwrap()
 }
 
-fn record(run: &str) -> RunRecord {
+pub fn record(run: &str) -> RunRecord {
     let (run_id, branch, owner_peer_id) = (run.into(), "main".into(), "a".into());
     RunRecord { run_id, branch, owner_peer_id, run_epoch: 1, ..RunRecord::default() }
 }
 
-fn units(run: &str, stage: &str, count: u32) -> Vec<WorkUnit> {
+pub fn units(run: &str, stage: &str, count: u32) -> Vec<WorkUnit> {
     (0..count).map(|partition| unit(run, stage, partition)).collect()
 }
 
@@ -36,7 +36,7 @@ async fn until(events: &mut OwnerEventStream, wanted: impl Fn(&OwnerEvent) -> bo
 }
 
 /// Units that reached `node`, once there are at least `count`.
-async fn work(node: &Node, count: usize) -> Vec<WorkUnit> {
+pub async fn work(node: &Node, count: usize) -> Vec<WorkUnit> {
     let taken = |service: &crate::support::Service| {
         let units = service.units.lock().unwrap();
         (units.len() >= count).then(|| units.iter().map(|(_, unit)| unit.clone()).collect())

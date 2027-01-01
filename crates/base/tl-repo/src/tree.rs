@@ -2,7 +2,7 @@
 use std::{
     fs::{self, File, Metadata},
     io::{Read, Write},
-    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 use tl_core::{Map, Result, Set, invalid, repo_path, runtime};
@@ -12,6 +12,7 @@ use tl_source::Vfs;
 use crate::{
     Dependency, WorkingTree,
     git::{Blobs, git, utf8, verify_type},
+    output::{is_source, open_source},
 };
 
 /// Replacements and in-place edits (even with restored mtime) invalidate a read.
@@ -142,10 +143,10 @@ pub fn visible(root: &Path, exclude: Option<&Path>) -> Result<Map<String, Entry>
 }
 
 pub fn open_file(root: &Path, path: &str, stamp: Stamp) -> Result<File> {
-    let full = root.join(repo_path(path)?);
-    let file = File::open(&full).map_err(|_| invalid(format!("cannot open {path}")))?;
+    let relative = Path::new(repo_path(path)?);
+    let file = open_source(root, relative).map_err(|_| invalid(format!("cannot open {path}")))?;
     stamp.check(&file)?;
-    if fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok().as_ref() != Some(&full) {
+    if !is_source(&file, &root.join(relative)) {
         return Err(invalid(format!("path escapes or changed in checkout: {path}")));
     }
     Ok(file)

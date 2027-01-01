@@ -1,5 +1,5 @@
 //! The configuration of `tl server`.
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -21,6 +21,10 @@ pub struct Config {
     pub tls_key: Option<PathBuf>,
     /// The address that clients use.
     pub public_url: Option<String>,
+    /// Where the relay for nodes that nobody can connect to listens, if not beside the peer of the server.
+    pub relay_listen: Option<SocketAddr>,
+    /// `<host>:<port>` at which nodes reach the relay, if that is not where it listens.
+    pub relay_addr: Option<String>,
     #[serde(default)]
     pub refs: Refs,
     pub project: Map<String, ProjectConfig>,
@@ -124,6 +128,17 @@ impl Config {
         if config.certificate_hours == 0 {
             return Err(invalid("certificate_hours has to be at least 1"));
         }
+        if let Some(address) = &config.relay_addr {
+            check_relay(address)?;
+        }
+        let fixed =
+            config.relay_listen.is_some_and(|address| address.port() != 0) || config.relay_addr.is_some();
+        if fixed && config.project.len() > 1 {
+            return Err(invalid(
+                "every project has a relay of its own, which cannot share an address: leave relay_addr out and give \
+                 relay_listen the port 0, or run a server for each project",
+            ));
+        }
         for (name, project) in &config.project {
             let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
             if name.starts_with('.') || !name.chars().all(plain) || name == CONTROL {
@@ -211,6 +226,30 @@ impl Config {
 
 const CONTROL: &str = "control";
 
+/// Fail unless `address` is `<host>:<port>`, with brackets around an IPv6 address. One that stands for all addresses of
+/// a machine leads nowhere.
+fn check_relay(address: &str) -> Result<()> {
+    let named = |host: &str| {
+        !host.is_empty()
+            && !host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_unspecified())
+            && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    let valid = address.rsplit_once(':').is_some_and(|(host, port)| {
+        let v6 = host.strip_prefix('[').and_then(|host| host.strip_suffix(']'));
+        let host = v6.map_or_else(
+            || named(host),
+            |host| host.parse::<Ipv6Addr>().is_ok_and(|ip| !ip.is_unspecified()),
+        );
+        host && port.bytes().all(|byte| byte.is_ascii_digit())
+            && port.parse::<u16>().is_ok_and(|port| port > 0)
+    });
+    if valid {
+        Ok(())
+    } else {
+        Err(invalid(format!("expected relay_addr as <host>:<port>, not {address:?}")))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,6 +285,48 @@ mod tests {
             "[control]\nplace = \"here\"\n",
         ] {
             assert!(Config::parse(&format!("{DOCUMENTED}\n{extra}")).is_err(), "{extra}");
+        }
+    }
+
+    #[test]
+    fn the_address_of_a_relay_is_a_host_and_a_port() {
+        let with = |line: &str| Config::parse(&format!("{line}\n{DOCUMENTED}"));
+        for address in ["relay.example.com:7751", "203.0.113.7:1", "[2001:db8::1]:65535"] {
+            let config = with(&format!("relay_addr = {address:?}")).unwrap();
+            assert_eq!(config.relay_addr.as_deref(), Some(address));
+        }
+        for address in [
+            "",
+            "host",
+            ":1",
+            "host:",
+            "host:0",
+            "host:65536",
+            "host:+1",
+            "a@host:1",
+            "ho st:1",
+            "host:1\n",
+            "h\0:1",
+            "2001:db8::1:7751",
+            "[host]:1",
+            "https://host:1",
+            "host:1/x",
+            "0.0.0.0:7751",
+            "[::]:7751",
+        ] {
+            let text = toml::Value::String(address.into());
+            assert!(with(&format!("relay_addr = {text}")).is_err(), "{address:?}");
+        }
+        assert_eq!(with("relay_listen = \"0.0.0.0:7751\"").unwrap().relay_listen.unwrap().port(), 7751);
+        assert!(with("relay_listen = \"host:7751\"").is_err());
+    }
+
+    #[test]
+    fn projects_cannot_share_the_address_of_a_relay() {
+        let with = |line: &str| Config::parse(&format!("{line}\n{DOCUMENTED}\n[project.x]\n"));
+        assert!(with("relay_listen = \"0.0.0.0:0\"").is_ok());
+        for line in ["relay_listen = \"0.0.0.0:7751\"", "relay_addr = \"host:7751\""] {
+            assert!(with(line).err().unwrap().to_string().contains("relay of its own"), "{line}");
         }
     }
 

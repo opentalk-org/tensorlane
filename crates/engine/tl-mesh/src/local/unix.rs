@@ -1,28 +1,29 @@
 //! Shared memory and CUDA handles between two processes of one user. Every message is one packet of a
-//! Unix socket, and the bytes of a batch travel as a sealed `memfd` attached to it.
+//! Unix socket, and the bytes of a batch travel as a sealed `memfd` attached to it. Systems without these send
+//! both over a stream.
 use std::collections::{HashMap, VecDeque};
-use std::io::{self, IoSlice, IoSliceMut};
-use std::mem::MaybeUninit;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use bytes::{BufMut, Bytes};
-use rustix::net::{
-    AddressFamily, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
-    SendAncillaryMessage, SendFlags, SocketFlags, SocketType, recvmsg, sendmsg, socketpair, sockopt,
-};
 use tl_core::{Error, Result, invalid, runtime};
-use tokio::io::unix::AsyncFd;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
-use super::memfd::SealedMemfd;
+use super::SealedMemfd;
+#[cfg(target_os = "linux")]
+use super::packets::Carrier;
+#[cfg(not(target_os = "linux"))]
+use super::stream::Carrier;
 use crate::LocalTransport;
 use crate::credit::{Credit, CreditWindow, SharedWindow, until};
 use crate::payload::{CUDA_HANDLE_BYTES, Form, MAX_PAYLOAD, PayloadRef, cuda_handle};
 
-const MAX_PACKET: usize = 16 << 10;
+#[cfg(test)]
+mod tests;
+
+pub(super) const MAX_PACKET: usize = 16 << 10;
 const CREDIT: u8 = 0;
 const HEADER: usize = 20;
 /// Larger payloads are copied into shared memory on a blocking thread.
@@ -36,7 +37,7 @@ pub struct UnixTransport {
 }
 
 struct Shared {
-    socket: AsyncFd<OwnedFd>,
+    carrier: Carrier,
     window: Credit,
     state: Mutex<State>,
 }
@@ -46,6 +47,8 @@ struct Shared {
 struct State {
     channels: HashMap<String, Arc<Channel>>,
     closed: Option<Error>,
+    /// Nothing can be sent any more, while the other process may still have sent something.
+    unsendable: Option<Error>,
 }
 
 struct Channel {
@@ -70,6 +73,14 @@ struct Packet {
     inline: Bytes,
 }
 
+/// A payload that took its credit, before the shared memory that belongs to it is here.
+struct Arrival {
+    channel: Arc<Channel>,
+    form: Form,
+    inline: Bytes,
+    credit: Credit,
+}
+
 impl Packet {
     fn new(payload: &PayloadRef) -> Result<Self> {
         let form = match payload {
@@ -92,24 +103,24 @@ impl Packet {
 impl UnixTransport {
     /// Two connected ends, one to be inherited by a worker process.
     pub fn pair() -> Result<(OwnedFd, OwnedFd)> {
-        socketpair(AddressFamily::UNIX, SocketType::SEQPACKET, SocketFlags::CLOEXEC, None).map_err(runtime)
+        Carrier::pair()
     }
 
     /// Use one end of `pair`. Both processes must belong to the same user and use the same `window`.
     pub fn new(socket: OwnedFd, window: Credit) -> Result<Self> {
         CreditWindow::new(window)?;
-        let peer = sockopt::socket_peercred(&socket).map_err(runtime)?;
-        if peer.uid != rustix::process::getuid() {
-            return Err(Error::PermissionDenied("the other process belongs to another user".into()));
-        }
-        rustix::io::ioctl_fionbio(&socket, true).map_err(runtime)?;
-        #[expect(deprecated, reason = "sound for an `OwnedFd`, and its replacement is unsafe to call")]
-        let socket = AsyncFd::new(socket).map_err(runtime)?;
-        let shared = Arc::new(Shared { socket, window, state: Mutex::default() });
+        let shared = Arc::new(Shared { carrier: Carrier::new(socket)?, window, state: Mutex::default() });
         let reader = tokio::spawn({
             let shared = shared.clone();
             async move {
-                let Err(error) = shared.read_all().await;
+                let sending = async {
+                    shared.stop_sending(shared.carrier.broken().await);
+                    std::future::pending().await
+                };
+                let error = tokio::select! {
+                    Err(error) = shared.read_all() => error,
+                    error = sending => error,
+                };
                 shared.close(error);
             }
         });
@@ -129,11 +140,9 @@ impl UnixTransport {
             return Err(invalid(format!("a payload of {} bytes must be stored, not sent", sealed.size())));
         }
         let lease = entry.sending.take(sealed.size()).await;
-        self.shared.check()?;
+        self.shared.check_sending()?;
         let packet = packet(sealed.form as u8, channel, lease.credit(), &sealed.inline)?;
-        self.shared.send(&packet, sealed.memfd.as_ref()).await?;
-        lease.commit();
-        Ok(())
+        self.shared.carrier.send(packet, sealed.memfd.as_ref(), || lease.commit()).await
     }
 
     /// The next payload of `channel`. Asking for it releases the previous one. A channel has one reader at a
@@ -145,8 +154,8 @@ impl UnixTransport {
         let owed = entry.received().release()?;
         if let Some(credit) = owed {
             // A sender that finished and left does not need it. What it sent is still here.
-            let _ = self.shared.send(&packet(CREDIT, channel, credit, &[])?, None).await;
-            entry.received().owed = None;
+            let packet = packet(CREDIT, channel, credit, &[])?;
+            let _ = self.shared.carrier.send(packet, None, || entry.received().owed = None).await;
         }
         let Packet { form, memfd, inline } = until(&entry.arrived, || {
             let mut received = entry.received();
@@ -255,6 +264,18 @@ impl Shared {
         self.state().closed.clone().map_or(Ok(()), Err)
     }
 
+    fn check_sending(&self) -> Result<()> {
+        let state = self.state();
+        state.closed.clone().or_else(|| state.unsendable.clone()).map_or(Ok(()), Err)
+    }
+
+    /// Fail everybody who sends, now and later. Nobody would return the credit that they wait for.
+    fn stop_sending(&self, error: Error) {
+        let mut state = self.state();
+        state.unsendable = Some(error);
+        state.channels.values().for_each(|channel| channel.sending.open());
+    }
+
     /// Fail everybody who waits, now and later.
     fn close(&self, error: Error) {
         let mut state = self.state();
@@ -265,88 +286,44 @@ impl Shared {
         }
     }
 
-    async fn send(&self, packet: &[u8], memfd: Option<&SealedMemfd>) -> Result<()> {
-        let send = |socket: &OwnedFd| {
-            let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
-            let fds = memfd.map(|memfd| [memfd.as_fd()]);
-            let mut control = SendAncillaryBuffer::new(&mut space);
-            if let Some(fds) = &fds
-                && !control.push(SendAncillaryMessage::ScmRights(fds))
-            {
-                return Err(io::Error::other("descriptor does not fit"));
-            }
-            Ok(sendmsg(socket, &[IoSlice::new(packet)], &mut control, SendFlags::NOSIGNAL)?)
-        };
-        loop {
-            let mut ready = self.socket.writable().await.map_err(runtime)?;
-            // A packet is sent whole or not at all.
-            if let Ok(sent) = ready.try_io(|socket| send(socket.get_ref())) {
-                return sent.map(drop).map_err(runtime);
-            }
-        }
-    }
-
     async fn read_all(&self) -> Result<std::convert::Infallible> {
         let mut buffer = vec![0; MAX_PACKET];
         loop {
-            let mut ready = self.socket.readable().await.map_err(runtime)?;
-            let Ok(received) = ready.try_io(|socket| receive(socket.get_ref(), &mut buffer)) else {
-                continue;
-            };
-            let (len, memfd) = received.map_err(runtime)?;
-            if len == 0 {
-                return Err(runtime("the other process closed the local transport"));
-            }
-            self.accept(&buffer[..len], memfd)?;
+            let received = self.carrier.recv(&mut buffer, |packet, shared| self.admit(packet, shared));
+            let (Some(Arrival { channel, form, inline, credit }), memfd) = received.await? else { continue };
+            channel.received().queue.push_back((Packet { form, memfd, inline }, credit));
+            channel.arrived.notify_waiters();
         }
     }
 
-    fn accept(&self, packet: &[u8], memfd: Option<OwnedFd>) -> Result<()> {
+    /// Check `packet`, which comes with `shared` bytes, and take its credit. Returned credit brings no payload.
+    fn admit(&self, packet: &[u8], shared: Option<u64>) -> Result<Option<Arrival>> {
         let malformed = || runtime("malformed local transport packet");
         let (head, rest) = packet.split_at_checked(HEADER).ok_or_else(malformed)?;
         let word = |at: usize| u64::from_le_bytes(std::array::from_fn(|i| head[at + i]));
         let credit = Credit { frames: word(4), bytes: word(12) };
         let name = usize::from(u16::from_le_bytes([head[2], head[3]]));
         let (name, inline) = rest.split_at_checked(name).ok_or_else(malformed)?;
-        let channel = self.channel(std::str::from_utf8(name).map_err(runtime)?)?;
-        if head[0] == CREDIT {
-            return channel.sending.give(credit);
-        }
-        let form = Form::from_tag(head[0])?;
-        let memfd = memfd.map(SealedMemfd::from_fd).transpose()?;
-        if memfd.is_some() != matches!(form, Form::Batch | Form::Bytes) {
+        let form = if head[0] == CREDIT { None } else { Some(Form::from_tag(head[0])?) };
+        // Bytes come in one place, and returned credit has none at all.
+        let sound = match form {
+            None => shared.is_none() && inline.is_empty(),
+            Some(Form::Batch | Form::Bytes) => shared.is_some() && inline.is_empty(),
+            Some(_) => shared.is_none(),
+        };
+        if head[1] != 0 || !sound {
             return Err(malformed());
         }
-        let packet = Packet { form, memfd, inline: Bytes::copy_from_slice(inline) };
-        let mut received = channel.received();
+        let channel = self.channel(std::str::from_utf8(name).map_err(runtime)?)?;
+        let Some(form) = form else { return channel.sending.give(credit).map(|()| None) };
         // Trust the size of the memory itself, not what the packet says about it.
-        let cost = received.window.cost(packet.size());
-        if packet.size() > MAX_PAYLOAD || credit != cost || !received.window.take(cost) {
+        let size = shared.unwrap_or(inline.len() as u64);
+        let mut received = channel.received();
+        let cost = received.window.cost(size);
+        if size > MAX_PAYLOAD || credit != cost || !received.window.take(cost) {
             return Err(runtime("the other process sent more than the window allows"));
         }
-        received.queue.push_back((packet, cost));
         drop(received);
-        channel.arrived.notify_waiters();
-        Ok(())
+        Ok(Some(Arrival { channel, form, inline: Bytes::copy_from_slice(inline), credit: cost }))
     }
-}
-
-fn receive(socket: &OwnedFd, buffer: &mut [u8]) -> io::Result<(usize, Option<OwnedFd>)> {
-    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
-    let mut control = RecvAncillaryBuffer::new(&mut space);
-    let message = recvmsg(socket, &mut [IoSliceMut::new(buffer)], &mut control, RecvFlags::CMSG_CLOEXEC)?;
-    if message.flags.intersects(ReturnFlags::CTRUNC | ReturnFlags::TRUNC) {
-        return Err(io::Error::other("local transport packet is too large"));
-    }
-    // Alignment leaves space for a second descriptor, so the kernel does not report one as truncated.
-    let mut fds = Vec::new();
-    for part in control.drain() {
-        if let RecvAncillaryMessage::ScmRights(received) = part {
-            fds.extend(received);
-        }
-    }
-    if fds.len() > 1 {
-        return Err(io::Error::other("a local transport packet carries at most one descriptor"));
-    }
-    Ok((message.bytes, fds.pop()))
 }

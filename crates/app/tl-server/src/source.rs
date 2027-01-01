@@ -6,7 +6,7 @@ use bytes::Bytes;
 use futures::stream::BoxStream;
 use serde::Serialize;
 use tl_api::{Operation, Reply, SchemaApp, Source};
-use tl_core::{Map, Result, Set, invalid};
+use tl_core::{Error, Map, Result, Set, invalid};
 use tl_engine::ProjectStore;
 use tl_graph::Compilation;
 use tl_run::{Caller, GcPolicy, GitRun, Preview, StoreId};
@@ -153,17 +153,109 @@ pub trait ObjectProxy: Send + Sync {
     async fn get(&self, key: &str, range: Option<std::ops::Range<u64>>) -> Result<Option<ObjectBody>>;
     /// Store an object once `body` has ended without an error. A part of one never becomes visible.
     async fn put(&self, key: &str, size: Option<u64>, body: BoxStream<'static, Result<Bytes>>) -> Result<()>;
+
+    /// The same for an object that still has the version `expected`, or is not there without one. Returns its new
+    /// version, or `None` if somebody else was faster.
+    async fn swap(
+        &self,
+        _key: &str,
+        _expected: Option<&str>,
+        _body: BoxStream<'static, Result<Bytes>>,
+    ) -> Result<Option<String>> {
+        Err(whole_store())
+    }
+
+    /// Store an object that never changes. Returns its version, or `None` if there is one already, which stays.
+    async fn create(
+        &self,
+        _key: &str,
+        _size: Option<u64>,
+        _body: BoxStream<'static, Result<Bytes>>,
+    ) -> Result<Option<String>> {
+        Err(whole_store())
+    }
+
+    async fn delete(&self, _key: &str) -> Result<()> {
+        Err(whole_store())
+    }
+
+    /// Up to `limit` objects after `after` in the order of their keys, of those that `shown` admits. Fewer end the
+    /// list.
+    async fn list(
+        &self,
+        _prefix: &str,
+        _after: Option<&str>,
+        _limit: usize,
+        _shown: &(dyn for<'k> Fn(&'k str) -> bool + Send + Sync),
+    ) -> Result<Vec<ObjectEntry>> {
+        Err(whole_store())
+    }
+
+    /// The clock that dates the objects.
+    async fn time_ms(&self) -> Result<u64> {
+        Err(whole_store())
+    }
+}
+
+fn whole_store() -> Error {
+    invalid("this project only gives and takes single objects")
+}
+
+/// An object in a list.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ObjectEntry {
+    pub key: String,
+    pub size: u64,
+    pub modified_ms: u64,
 }
 
 #[async_trait]
 impl ObjectProxy for ProjectStore {
     async fn get(&self, key: &str, range: Option<std::ops::Range<u64>>) -> Result<Option<ObjectBody>> {
         let found = self.read_object(key, range).await?;
-        Ok(found.map(|found| ObjectBody { size: found.size, data: found.data }))
+        Ok(found.map(|found| ObjectBody { size: found.size, version: Some(found.version), data: found.data }))
     }
 
     async fn put(&self, key: &str, size: Option<u64>, body: BoxStream<'static, Result<Bytes>>) -> Result<()> {
         self.write_object(key, size, body).await
+    }
+
+    async fn swap(
+        &self,
+        key: &str,
+        expected: Option<&str>,
+        body: BoxStream<'static, Result<Bytes>>,
+    ) -> Result<Option<String>> {
+        self.swap_object(key, expected, body).await
+    }
+
+    async fn create(
+        &self,
+        key: &str,
+        size: Option<u64>,
+        body: BoxStream<'static, Result<Bytes>>,
+    ) -> Result<Option<String>> {
+        self.create_object(key, size, body).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<()> {
+        self.delete_object(key).await
+    }
+
+    async fn list(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+        shown: &(dyn for<'k> Fn(&'k str) -> bool + Send + Sync),
+    ) -> Result<Vec<ObjectEntry>> {
+        let found = self.list_objects(prefix, after, limit, shown).await?;
+        let found = found.into_iter();
+        Ok(found.map(|it| ObjectEntry { key: it.key, size: it.len, modified_ms: it.modified_ms }).collect())
+    }
+
+    async fn time_ms(&self) -> Result<u64> {
+        self.server_time_ms().await
     }
 }
 
@@ -196,6 +288,8 @@ pub trait Admission: Send + Sync {
 pub struct ObjectBody {
     /// Size of the whole object.
     pub size: u64,
+    /// Names what is read, if the store tells versions apart.
+    pub version: Option<String>,
     pub data: BoxStream<'static, Result<Bytes>>,
 }
 

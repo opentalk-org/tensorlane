@@ -6,7 +6,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::StreamExt;
 use tl_core::Error;
-use tl_objects::{HttpObjects, Objects};
+use tl_objects::{HttpObjects, Objects, Payload};
 
 const KEY: &str = "packs/main/a.pk";
 const CHUNKED: &str = "transfer-encoding: chunked";
@@ -97,10 +97,10 @@ async fn a_wrong_status_is_refused_before_its_body() {
     // These bodies never come.
     let ignored = store("200 OK", &["content-length: 5"], "");
     refused(both(&ignored).await, "the server answered 200");
-    assert!(soon(ignored.head(KEY)).await.is_err());
     let part = store("206 Partial Content", &["content-range: bytes 0-4/9", "content-length: 5"], "");
     assert!(soon(part.get(KEY)).await.unwrap_err().to_string().contains("the server answered 206"));
     assert!(streamed(&part, None).await.1.unwrap().contains("the server answered 206"));
+    assert!(soon(part.head(KEY)).await.unwrap_err().to_string().contains("the server answered 206"));
     let past = store("416 Range Not Satisfiable", &["content-range: bytes */2", "content-length: 5"], "");
     refused(both(&past).await, "past the end");
 }
@@ -183,34 +183,69 @@ async fn a_stream_of_unknown_length_has_no_bound() {
 }
 
 #[tokio::test]
-async fn the_size_of_an_object_comes_from_its_first_byte() {
-    let some = store("206 Partial Content", &["content-range: bytes 0-0/9", "content-length: 1"], "h");
-    assert_eq!(soon(some.head(KEY)).await.unwrap().unwrap().len, 9);
-    let empty = store("416 Range Not Satisfiable", &["content-range: bytes */0", "content-length: 0"], "");
-    assert_eq!(soon(empty.head(KEY)).await.unwrap().unwrap().len, 0);
-    let short = store("206 Partial Content", &["content-range: bytes 0-0/9", CHUNKED], "0\r\n\r\n");
-    assert!(soon(short.head(KEY)).await.unwrap_err().to_string().contains("ended too early"));
-    let odd = store("206 Partial Content", &["content-range: bytes 1-1/9", "content-length: 1"], "h");
-    assert!(soon(odd.head(KEY)).await.is_err());
+async fn the_size_of_an_object_comes_from_the_headers_alone() {
+    // Nothing follows the headers of an answer to `HEAD`, whatever they say.
+    for len in [0, 9, 5 << 30] {
+        let some = store("200 OK", &[&format!("content-length: {len}"), "etag: \"v\""], "");
+        let meta = soon(some.head(KEY)).await.unwrap().unwrap();
+        assert_eq!((meta.len, meta.token.etag.as_str()), (len, "\"v\""));
+    }
+    let missing = store("404 Not Found", &["content-length: 0"], "");
+    assert!(soon(missing.head(KEY)).await.unwrap().is_none());
+    let silent = store("200 OK", &[CHUNKED], "");
+    assert!(soon(silent.head(KEY)).await.unwrap_err().to_string().contains("no size"));
+}
+
+/// A store behind a server that takes one connection, and gives these answers on it in turn.
+fn connected(answers: &'static [&'static str]) -> HttpObjects {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        // The body comes later than its headers, so a reader that ignores it leaves it unread.
+        for answer in answers.iter().cycle() {
+            let (headers, body) = answer.split_once("\r\n\r\n").unwrap();
+            if serve(&mut stream, &format!("{headers}\r\n\r\n")).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            stream.write_all(body.as_bytes()).unwrap();
+        }
+    });
+    HttpObjects::new(&format!("http://{address}"), "p", "token", None).unwrap()
 }
 
 #[tokio::test]
-async fn sizes_are_asked_for_over_one_connection() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    // Nobody accepts a second connection.
-    std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let answer =
-            "HTTP/1.1 206 Partial Content\r\ncontent-range: bytes 0-0/9\r\ncontent-length: 1\r\n\r\n";
-        while serve(&mut stream, answer).is_ok() {
-            // The byte comes later than its headers, so a reader that ignores it leaves it unread.
-            std::thread::sleep(Duration::from_millis(20));
-            stream.write_all(b"h").unwrap();
-        }
-    });
-    let store = HttpObjects::new(&format!("http://{address}"), "p", "token", None).unwrap();
+async fn sizes_and_the_time_are_asked_for_over_one_connection() {
+    let store = connected(&[
+        "HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\n",
+        "HTTP/1.1 200 OK\r\ntl-store-time: 7\r\ncontent-length: 2\r\n\r\n[]",
+    ]);
     for _ in 0..5 {
         assert_eq!(soon(store.head(KEY)).await.unwrap().unwrap().len, 9);
+        assert_eq!(soon(store.server_time_ms()).await.unwrap(), 7);
+    }
+}
+
+#[tokio::test]
+async fn a_list_has_no_more_than_was_asked_for() {
+    let body = r#"[{"key":"packs/a","size":1,"modified_ms":1},{"key":"packs/b","size":1,"modified_ms":1}]"#;
+    let store = store("200 OK", &[&format!("content-length: {}", body.len())], body);
+    assert_eq!(soon(store.list("packs/", None, 2)).await.unwrap().len(), 2);
+    let error = soon(store.list("packs/", None, 1)).await.unwrap_err();
+    assert!(error.to_string().contains("more objects"), "{error}");
+}
+
+#[tokio::test]
+async fn an_object_that_is_there_already_is_only_taken_for_the_same_one() {
+    let store = connected(&[
+        "HTTP/1.1 412 Precondition Failed\r\ncontent-length: 0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\netag: \"v\"\r\ncontent-length: 5\r\n\r\nhello",
+    ]);
+    assert_eq!(soon(store.put(KEY, Payload::Bytes("hello".into()))).await.unwrap().etag, "\"v\"");
+    // The same length proves nothing.
+    for other in ["other", "hell"] {
+        let error = soon(store.put(KEY, Payload::Bytes(other.into()))).await.unwrap_err();
+        assert!(error.to_string().contains("another object"), "{error}");
     }
 }

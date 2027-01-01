@@ -10,5 +10,10 @@ tl-core.workspace = true
 tl-run.workspace = true
 tl-source.workspace = true
 
+# `openat` and its kin, which std lacks. Linux reaches open directories through `/proc` instead.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
+rustix = { version = "1", features = ["fs"] }
 serde_json.workspace = true

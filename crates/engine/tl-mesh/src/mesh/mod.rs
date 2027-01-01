@@ -9,6 +9,7 @@ mod protocol;
 mod serve;
 mod shuffle;
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -91,6 +92,8 @@ struct Node {
     links: Links,
     refs: Arc<dyn Refs>,
     members: Members,
+    /// Peers that are being sent a heartbeat, with the next (self, target) pair to send.
+    beating: Mutex<HashMap<PeerId, Option<(PeerInfo, PeerInfo)>>>,
     packs: Mutex<Locality>,
     packs_changed: Notify,
     shuffles: Shuffles,
@@ -121,7 +124,7 @@ impl PeerMesh {
         let tls = Arc::new(Tls::new(identity)?);
         let PeerListener { tcp, udp, .. } = listener;
         let quic = quic_endpoint(&tls, udp)?;
-        let refresh = Duration::from_millis(mesh.heartbeat_interval_ms);
+        let heartbeat = Duration::from_millis(mesh.heartbeat_interval_ms);
         let links =
             Links::new(tls.clone(), quic.clone(), mesh.region.clone(), relay.clone(), connections_per_peer);
         let started = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_nanos() as u64);
@@ -129,7 +132,8 @@ impl PeerMesh {
             incarnation: started.max(1),
             window,
             links,
-            members: Members::new(refs.clone(), refresh, mesh.stale_owner_ms),
+            members: Members::new(refs.clone(), heartbeat, mesh.stale_owner_ms),
+            beating: Mutex::default(),
             refs: refs.clone(),
             packs: Mutex::default(),
             packs_changed: Notify::new(),
@@ -140,7 +144,7 @@ impl PeerMesh {
         });
         let mut tasks = JoinSet::new();
         tasks.spawn(listen(tls.clone(), tcp, Some(quic), node.clone()));
-        tasks.spawn(node.clone().announce_packs(refresh));
+        tasks.spawn(node.clone().announce_packs());
         if let Some(relay) = relay {
             tasks.spawn(wait_at_relay(tls.clone(), relay, node.clone()));
         }
@@ -225,6 +229,10 @@ impl PeerMesh {
 }
 
 impl Node {
+    fn beating(&self) -> MutexGuard<'_, HashMap<PeerId, Option<(PeerInfo, PeerInfo)>>> {
+        self.beating.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn packs(&self) -> MutexGuard<'_, Locality> {
         self.packs.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -293,9 +301,7 @@ impl Mesh for PeerMesh {
             return Err(invalid("a peer can only announce itself"));
         }
         let info = PeerInfo { incarnation: self.node.incarnation, ..info.clone() };
-        self.node.members.announce(&info).await?;
-        self.node.clone().beat(info);
-        Ok(())
+        self.node.heartbeat(info).await
     }
 
     async fn dispatch(&self, peer: &str, unit: WorkUnit) -> Result<()> {

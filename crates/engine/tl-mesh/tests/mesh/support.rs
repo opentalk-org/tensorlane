@@ -182,18 +182,22 @@ impl Cluster {
     }
 }
 
+pub fn now_ms() -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+    now.as_millis() as u64
+}
+
 impl Node {
     pub async fn beat(&self) {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
-        let info = PeerInfo { heartbeat_ms: now.as_millis() as u64, ..self.info.clone() };
+        let info = PeerInfo { heartbeat_ms: now_ms(), ..self.info.clone() };
         self.mesh.heartbeat(&info).await.unwrap();
     }
 
-    /// Wait until this node knows all of `peers`.
+    /// Wait until this node knows all of `peers`. Does not wait for its next regular listing of the refs.
     pub async fn meet(&self, peers: &[&str]) {
         soon(async {
             loop {
-                let known = self.mesh.peers().await.unwrap();
+                let known = self.mesh.peers_now().await.unwrap();
                 if peers.iter().all(|peer| known.iter().any(|info| info.peer_id == *peer)) {
                     return;
                 }

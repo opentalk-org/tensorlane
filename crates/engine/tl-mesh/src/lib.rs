@@ -26,7 +26,7 @@ use tl_types::{
 pub use credit::{Credit, CreditWindow};
 pub use local::{Bounded, InProcessReceiver, InProcessSender, SealedMemfd, UnixTransport, in_process};
 pub use mesh::{PeerMesh, PeerMeshConfig, ShuffleProducer, ShuffleSpec};
-pub use owner::{LocalRunOwner, OwnerConfig};
+pub use owner::{LocalRunOwner, OwnerConfig, StageNeeds};
 pub use payload::{CUDA_HANDLE_BYTES, PayloadRef, SpoolFrame};
 pub use spool::{Overflow, PartitionSpool, SpoolConfig, SpoolCursor, hash_partition};
 pub use wire::{PeerIdentity, PeerListener, Relay, RelayAddr};

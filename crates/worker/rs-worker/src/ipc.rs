@@ -1,29 +1,43 @@
 //! The operator executable has no engine dependency. Each frame carries one
 //! complete Arrow batch, either in a sealed anonymous file or on the socket.
+//! Only Linux has such files. Elsewhere every batch is on the socket.
 use arrow_array::RecordBatch;
 use arrow_buffer::Buffer;
 use arrow_ipc::{reader::StreamDecoder, writer::StreamWriter};
-use bytes::Bytes;
-use memmap2::Mmap;
-use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, fcntl_get_seals, memfd_create};
-use rustix::net::{
-    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
-    SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
-};
-use std::fs::File;
-use std::io::{self, Error, IoSlice, IoSliceMut, Read, Result, Write};
+use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, recvmsg};
+use std::io::{self, Error, IoSliceMut, Read, Result, Write};
 use std::mem::MaybeUninit;
-use std::os::{
-    fd::{AsFd, OwnedFd},
-    unix::net::UnixStream,
-};
+use std::os::{fd::OwnedFd, unix::net::UnixStream};
+
+#[cfg(target_os = "linux")]
+mod sealed;
 
 pub(super) const FRAME: usize = 256 << 20;
 const CONTROL: usize = 16 << 20;
 const EOS: &[u8] = &[255, 255, 255, 255, 0, 0, 0, 0];
 
-fn seals() -> SealFlags {
-    SealFlags::WRITE | SealFlags::SHRINK | SealFlags::GROW | SealFlags::SEAL
+/// Received descriptors stay out of other processes. Elsewhere `message` sees to that itself.
+#[cfg(target_os = "linux")]
+const RECEIVE: RecvFlags = RecvFlags::CMSG_CLOEXEC;
+#[cfg(not(target_os = "linux"))]
+const RECEIVE: RecvFlags = RecvFlags::empty();
+
+/// Batches that need what only Linux has.
+#[cfg(not(target_os = "linux"))]
+mod sealed {
+    use super::*;
+
+    fn unsupported() -> Error {
+        Error::new(io::ErrorKind::Unsupported, "batches in sealed shared memory need Linux")
+    }
+
+    pub fn open(_: OwnedFd) -> Result<Buffer> {
+        Err(unsupported())
+    }
+
+    pub fn send(_: &UnixStream, _: &RecordBatch) -> Result<()> {
+        Err(unsupported())
+    }
 }
 
 fn read(socket: &mut UnixStream, first: u8, limit: usize) -> Result<Vec<u8>> {
@@ -56,28 +70,28 @@ fn message(socket: &UnixStream) -> Result<Option<(u8, Option<OwnedFd>)>> {
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut ctl = RecvAncillaryBuffer::new(&mut space);
     let mut tag = [0];
-    let msg = recvmsg(socket, &mut [IoSliceMut::new(&mut tag)], &mut ctl, RecvFlags::CMSG_CLOEXEC)?;
+    let msg = recvmsg(socket, &mut [IoSliceMut::new(&mut tag)], &mut ctl, RECEIVE)?;
     let invalid = || Error::other("invalid worker descriptor");
-    if msg.flags.contains(ReturnFlags::CTRUNC) {
-        return Err(invalid());
-    }
-    let mut messages = ctl.drain();
-    let fd = match messages.next() {
-        Some(RecvAncillaryMessage::ScmRights(mut fds)) => {
-            let fd = fds.next().ok_or_else(invalid)?;
-            if fds.next().is_some() || messages.next().is_some() {
-                return Err(invalid());
-            }
-            Some(fd)
+    // Take ownership first, so that rejected descriptors are closed.
+    let (mut fds, mut other) = (Vec::new(), false);
+    for item in ctl.drain() {
+        match item {
+            RecvAncillaryMessage::ScmRights(received) => fds.extend(received),
+            _ => other = true,
         }
-        None if msg.bytes == 0 => return Ok(None),
-        None => None,
-        _ => return Err(invalid()),
-    };
-    if msg.bytes != 1 {
+    }
+    #[cfg(not(target_os = "linux"))]
+    for fd in &fds {
+        rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC)?;
+    }
+    if msg.flags.contains(ReturnFlags::CTRUNC) || other || fds.len() > 1 {
         return Err(invalid());
     }
-    Ok(Some((tag[0], fd)))
+    match (msg.bytes, fds.pop()) {
+        (0, None) => Ok(None),
+        (1, fd) => Ok(Some((tag[0], fd))),
+        _ => Err(invalid()),
+    }
 }
 
 pub fn turn(socket: &UnixStream) -> Result<Option<UnixStream>> {
@@ -102,20 +116,15 @@ pub fn eof(socket: &mut UnixStream) -> Result<()> {
 }
 
 fn receive(socket: &mut UnixStream) -> Result<(Buffer, bool)> {
-    let fd = match message(socket)? {
+    match message(socket)? {
         Some((b'B', None)) => {
             let mut first = [0];
             socket.read_exact(&mut first)?;
-            return Ok((Buffer::from_vec(read(socket, first[0], FRAME)?), false));
+            Ok((Buffer::from_vec(read(socket, first[0], FRAME)?), false))
         }
-        Some((b'F', Some(fd))) if fcntl_get_seals(&fd)?.contains(seals()) => fd,
-        _ => return Err(Error::other("expected bounded sealed descriptor")),
-    };
-    let file = File::from(fd);
-    if !(1..=FRAME as u64).contains(&file.metadata()?.len()) {
-        return Err(Error::other("invalid worker input size"));
+        Some((b'F', Some(fd))) => Ok((sealed::open(fd)?, true)),
+        _ => Err(Error::other("expected bounded sealed descriptor")),
     }
-    Ok((Buffer::from(Bytes::from_owner(Mmap::map_if_safe(&file)?)), true))
 }
 
 pub fn batch(socket: &mut UnixStream) -> Result<(RecordBatch, bool)> {
@@ -152,23 +161,31 @@ fn encode(out: impl Write, batch: &RecordBatch) -> Result<()> {
 }
 
 pub fn send(socket: &mut UnixStream, shared: bool, batch: &RecordBatch) -> Result<()> {
-    if !shared {
-        let mut bytes = Vec::new();
-        encode(&mut bytes, batch)?;
-        return reply(socket, b'B', &bytes);
+    if shared {
+        return sealed::send(socket, batch);
     }
-    let file = File::from(memfd_create("tl-output", MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING)?);
-    // Arrow writes each message piece separately: buffer them so a frame
-    // reaches its descriptor in one write.
-    encode(io::BufWriter::with_capacity(1 << 16, &file), batch)?;
-    fcntl_add_seals(&file, seals())?;
-    let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
-    let mut ctl = SendAncillaryBuffer::new(&mut space);
-    let fds = [file.as_fd()];
-    if !ctl.push(SendAncillaryMessage::ScmRights(&fds))
-        || sendmsg(socket, &[IoSlice::new(b"F")], &mut ctl, SendFlags::NOSIGNAL)? != 1
-    {
-        return Err(Error::other("descriptor transfer failed"));
+    let mut bytes = Vec::new();
+    encode(&mut bytes, batch)?;
+    reply(socket, b'B', &bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{ArrayRef, Int64Array};
+    use std::sync::Arc;
+
+    #[test]
+    fn a_batch_travels_on_the_socket_and_shared_memory_needs_linux() {
+        let column: ArrayRef = Arc::new(Int64Array::from_iter_values(0..5));
+        let sent = RecordBatch::try_from_iter([("value", column)]).unwrap();
+        let (mut near, mut far) = UnixStream::pair().unwrap();
+        send(&mut near, false, &sent).unwrap();
+        assert_eq!(batch(&mut far).unwrap(), (sent.clone(), false));
+        assert_eq!(send(&mut near, true, &sent).is_ok(), cfg!(target_os = "linux"));
+        // A tag that promises a descriptor, without one.
+        let (mut near, mut far) = UnixStream::pair().unwrap();
+        near.write_all(b"F").unwrap();
+        assert!(batch(&mut far).is_err());
     }
-    Ok(())
 }

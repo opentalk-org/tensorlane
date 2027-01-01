@@ -3,13 +3,12 @@
 use crate::{
     Dependency, Repository, WorkingTree,
     git::{command, git, input, output, resolve, revision, tree_id, utf8, verify_objects, verify_type},
+    output::lend,
     project::{checkout_root, prefix},
     tree::{Entry, Stamp, index_path, index_stamp, open_file, visible},
 };
 use std::{
-    fs::File,
     io::Write,
-    os::fd::AsRawFd,
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -328,15 +327,10 @@ fn staged(root: &Path, head: &GitRevision, mounts: impl Iterator<Item = String>)
 /// Pass open descriptors to Git in bounded groups. Reopening paths by name
 /// here would permit a symlink substitution between validation and hashing.
 fn hash_files(root: &Path, paths: &[(&str, Stamp)], blobs: &mut Map<String, (Stamp, String)>) -> Result<()> {
-    let mut files: Vec<File> = Vec::with_capacity(paths.len());
-    let mut cmd = command(root);
-    cmd.args(["hash-object", "-w", "--no-filters", "--"]);
-    for &(path, stamp) in paths {
-        let file = open_file(root, path, stamp)?;
-        cmd.arg(format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd()));
-        files.push(file);
-    }
-    let out = output(&mut cmd)?;
+    let open = |&(path, stamp): &(&str, Stamp)| open_file(root, path, stamp);
+    let files = paths.iter().map(open).collect::<Result<Vec<_>>>()?;
+    let (_kept, names) = lend(&files)?;
+    let out = output(command(root).args(["hash-object", "-w", "--no-filters", "--"]).args(names))?;
     if !out.status.success() {
         return Err(invalid("could not write snapshot blobs from open files"));
     }

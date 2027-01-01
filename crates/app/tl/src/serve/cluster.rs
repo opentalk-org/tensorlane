@@ -24,6 +24,7 @@ use crate::project::{Member, Project, Setup};
 use crate::source::blocking;
 use crate::store::Remotes;
 
+/// Connected peers hear from this one this often. The mesh writes to the refs less often.
 const HEARTBEAT: Duration = Duration::from_secs(1);
 const STALE_MS: u64 = 30_000;
 /// In flight to a node for each stream.

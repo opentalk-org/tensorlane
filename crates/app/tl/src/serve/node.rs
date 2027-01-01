@@ -1,14 +1,14 @@
 //! `tl node`: a worker that joins the project of a server, and the commands that change a running one.
+mod storage;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use tl_cli::Endpoint;
-use tl_core::{Error, Result, digest, invalid, runtime};
-use tl_engine::{InputPlace, Place, ProjectStore};
+use tl_core::{Error, Result, invalid, runtime};
+use tl_engine::InputPlace;
 use tl_mesh::RelayAddr;
-use tl_repo::GitRepository;
-use tl_run::StoreId;
 use tl_server::check_peer;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
+use self::storage::open;
 use super::cluster::{Joined, Part, Welcome, address, join, renewal, shared_inputs};
 use super::stopped;
 use crate::paths::{cache, lock_file, private_dir, private_socket};
@@ -78,40 +79,6 @@ fn inputs(welcome: &Welcome) -> Result<Vec<InputPlace>> {
     Ok(found)
 }
 
-/// Where this node keeps what belongs to a store. The server chose its ID, which is no path.
-fn place(id: &StoreId) -> Result<PathBuf> {
-    Ok(cache()?.join("nodes").join(&digest("node-store-v1", [&id.0])[..32]))
-}
-
-async fn open(welcome: &Welcome) -> Result<(PathBuf, ProjectStore)> {
-    let own = place(&welcome.store)?;
-    private_dir(&own)?;
-    let place = if welcome.location.contains("://") {
-        Place::Bucket { bucket: bucket_at(&welcome.location)?, pointer: own.join("store") }
-    } else {
-        let dir = PathBuf::from(&welcome.location);
-        if Place::Disk(dir.clone()).known()?.is_none() {
-            return Err(invalid(format!(
-                "the store of {} is a directory of the server that this machine does not have; use a bucket \
-                 for nodes elsewhere: {}",
-                welcome.project,
-                dir.display()
-            )));
-        }
-        Place::Disk(dir)
-    };
-    let store = crate::store::open(place).await?;
-    if store.id != welcome.store {
-        return Err(invalid("this is not the store that the server means"));
-    }
-    // Code arrives through the store.
-    let source = own.join("source.git");
-    if !source.exists() {
-        GitRepository::init_sources(&source)?;
-    }
-    Ok((source, store))
-}
-
 #[cfg(target_os = "linux")]
 fn hostname() -> std::io::Result<String> {
     std::fs::read_to_string("/proc/sys/kernel/hostname")
@@ -143,7 +110,7 @@ fn folder() -> Result<PathBuf> {
 /// Become a peer of the server.
 async fn enter(join_as: &Endpoint) -> Result<(Arc<Joined>, Member)> {
     let welcome = ask(join_as, None).await?;
-    let (source, store) = open(&welcome).await?;
+    let (source, store) = open(&welcome, join_as).await?;
     let hidden = std::env::var("TL_PEER_RELAY").is_ok_and(|value| value == "1");
     let relay = match (&welcome.relay, hidden) {
         (Some(relay), true) => Some(RelayAddr::parse(relay)?),
@@ -292,20 +259,5 @@ async fn tell(socket: &Path, command: &str) -> Result<()> {
         "ok" => Ok(()),
         "" => Err(runtime("the node stopped before it was done")),
         other => Err(invalid(other)),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_server_cannot_choose_where_a_node_writes() {
-        let nodes = cache().unwrap().join("nodes");
-        for id in ["../../.ssh", "/etc", "s1"] {
-            let place = place(&StoreId(id.into())).unwrap();
-            assert_eq!(place.parent(), Some(nodes.as_path()), "{id}");
-            assert!(!place.to_string_lossy().contains(".."), "{id}");
-        }
     }
 }

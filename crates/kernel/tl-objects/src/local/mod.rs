@@ -281,7 +281,10 @@ impl Objects for LocalObjects {
         check_key(key)?;
         let key = key.to_owned();
         match data {
-            Payload::Stream { len, stream } if len > HASH_LIMIT => self.put_stream(key, len, stream).await,
+            Payload::Stream { len, stream } if len > HASH_LIMIT => {
+                let staged = self.stage_stream(&key, len, stream).await?;
+                self.blocking(move |disk| disk.finish(staged, &key, None)).await
+            }
             small => {
                 let data = small.into_bytes().await?;
                 self.blocking(move |disk| disk.put(&key, &data)).await
@@ -292,6 +295,18 @@ impl Objects for LocalObjects {
     async fn put_if_absent(&self, key: &str, data: Bytes) -> Result<Option<CasToken>> {
         let key = key.to_owned();
         self.blocking(move |disk| disk.put_if(&key, None, &data)).await
+    }
+
+    async fn put_payload_if_absent(&self, key: &str, data: Payload) -> Result<Option<CasToken>> {
+        check_key(key)?;
+        let key = key.to_owned();
+        match data {
+            Payload::Stream { len, stream } if len > HASH_LIMIT => {
+                let staged = self.stage_stream(&key, len, stream).await?;
+                self.blocking(move |disk| disk.create(staged, &key)).await
+            }
+            small => self.put_if_absent(&key, small.into_bytes().await?).await,
+        }
     }
 
     async fn put_if_match(&self, key: &str, expected: &CasToken, data: Bytes) -> Result<Option<CasToken>> {

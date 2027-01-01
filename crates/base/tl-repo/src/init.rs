@@ -3,8 +3,8 @@
 use crate::{
     WorkingTree,
     git::{command, git, output, resolve, utf8},
-    output::{anchored, parent},
-    project::{checkout_root, top_level},
+    output::{anchored, create_repository, is_at, parent},
+    project::{checkout_root, nearest_root, top_level},
     tree::{Entry, Stamp},
 };
 use std::{
@@ -52,11 +52,8 @@ fn project(fixed: &Path, dir: &Path) -> Result<PathBuf> {
     Ok(if root.join("tl.toml").symlink_metadata().is_ok() { root } else { dir.to_owned() })
 }
 
-fn destination(dir: &Path) -> Result<PathBuf> {
-    if dir.as_os_str().is_empty() {
-        return Err(invalid("expected a project directory"));
-    }
-    let path = std::env::current_dir().map_err(runtime)?.join(dir);
+/// Where the absolute `path` lies below the root of the filesystem.
+fn below_root(path: &Path) -> Result<PathBuf> {
     let mut relative = PathBuf::new();
     for component in path.components() {
         match component {
@@ -68,13 +65,34 @@ fn destination(dir: &Path) -> Result<PathBuf> {
     if relative.as_os_str().is_empty() {
         return Err(invalid("cannot initialize the filesystem root"));
     }
+    Ok(relative)
+}
+
+/// Follow the links above the directory `relative`, such as `/tmp` and `/var` on macOS. One inside a checkout
+/// stays, and so does the directory itself if it is one, for `parent` to refuse.
+fn follow(relative: &Path) -> Result<PathBuf> {
+    let mut path = PathBuf::from("/");
+    for name in relative.parent().into_iter().flatten() {
+        let linked = path.join(name);
+        let outside = linked.is_symlink() && nearest_root(&path).is_err();
+        path = if outside { linked.canonicalize().map_err(runtime)? } else { linked };
+    }
+    Ok(path.join(relative.file_name().unwrap_or_default()))
+}
+
+fn destination(dir: &Path) -> Result<PathBuf> {
+    if dir.as_os_str().is_empty() {
+        return Err(invalid("expected a project directory"));
+    }
+    let path = std::env::current_dir().map_err(runtime)?.join(dir);
+    let relative = below_root(&follow(&below_root(&path)?)?)?;
     // Check each component before descent, including the parents of a new directory.
     let root = Path::new("/");
     let handle = parent(root, &relative)?;
-    let dir = root.join(relative);
+    let dir = root.join(&relative);
     handle.lock().map_err(runtime)?;
-    let fixed = anchored(&handle);
-    if fixed.canonicalize().map_err(runtime)? != dir {
+    let fixed = anchored(&handle, &dir);
+    if !is_at(&handle, root, &relative)? {
         return Err(invalid("project directory changed"));
     }
     if let Ok(checkout) = top_level(&fixed) {
@@ -89,8 +107,8 @@ fn destination(dir: &Path) -> Result<PathBuf> {
     {
         return Err(invalid("expected a Git checkout or an empty directory"));
     }
-    git(&fixed, &["init", "--quiet", "--template="])?;
-    if checkout_root(&fixed)? != dir {
+    create_repository(&handle, &dir, &["init", "--quiet", "--template="])?;
+    if checkout_root(&fixed)? != dir || !is_at(&handle, root, &relative)? {
         return Err(invalid("project directory changed during Git initialization"));
     }
     Ok(dir)
@@ -117,10 +135,11 @@ pub fn init(directory: &Path, with_ops: bool) -> Result<PathBuf> {
     let root = destination(directory)?;
     let handle = File::open(&root).map_err(runtime)?;
     handle.lock().map_err(runtime)?;
-    if anchored(&handle).canonicalize().map_err(runtime)? != root {
+    let (base, below) = (Path::new("/"), root.strip_prefix("/").map_err(runtime)?);
+    if !is_at(&handle, base, below)? {
         return Err(invalid("project directory changed"));
     }
-    let fixed = anchored(&handle);
+    let fixed = anchored(&handle, &root);
     let top = top_level(&fixed)?;
     if top.join(".git").symlink_metadata().map_err(runtime)?.is_symlink() {
         return Err(invalid("linked Git directory"));
@@ -191,6 +210,37 @@ pub fn init(directory: &Path, with_ops: bool) -> Result<PathBuf> {
     if original != rules.len() {
         changes.insert(".gitignore".into(), rules);
     }
+    if !is_at(&handle, base, below)? {
+        return Err(invalid("project directory changed"));
+    }
     tree.write(&changes)?;
     Ok(root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn links_lead_to_a_project_but_not_out_of_a_checkout() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let (real, link) = (base.join("real"), base.join("link"));
+        fs::create_dir(&real).unwrap();
+        symlink(&real, &link).unwrap();
+        // As below `/tmp` on macOS, for a new directory, one in a new directory, and a finished project.
+        for name in ["new", "deep/new", "new"] {
+            assert_eq!(init(&link.join(name), false).unwrap(), real.join(name));
+            assert!(real.join(name).join(".git/HEAD").is_file() && real.join(name).join("tl.toml").is_file());
+        }
+
+        assert!(init(&link, false).is_err(), "the directory itself is a link");
+        fs::create_dir(base.join("outside")).unwrap();
+        symlink(base.join("outside"), real.join("new/escape")).unwrap();
+        assert!(init(&link.join("new/escape/project"), false).is_err());
+        assert_eq!(fs::read_dir(base.join("outside")).unwrap().count(), 0);
+        symlink(real.join("new/.git"), base.join("git")).unwrap();
+        assert!(init(&base.join("git/project"), false).is_err());
+    }
 }

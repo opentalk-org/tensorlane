@@ -25,7 +25,7 @@ impl ObjectProxy for Shelf {
         let size = body.len() as u64;
         let range = range.map_or(0..size, |range| range.start.min(size)..range.end.min(size));
         let parts = [Ok(body.slice(range.start as usize..range.end as usize))];
-        Ok(Some(ObjectBody { size, data: stream::iter(parts).boxed() }))
+        Ok(Some(ObjectBody { size, version: None, data: stream::iter(parts).boxed() }))
     }
 
     async fn put(

@@ -31,6 +31,11 @@ tl-tables.workspace = true
 tl-types.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 
+# Memory of the host and of this process without unsafe code. Linux reads `/proc` itself.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+memory-stats = "1.2"
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 rs-worker = { path = "../rs-worker" }

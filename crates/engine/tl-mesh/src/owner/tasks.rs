@@ -5,14 +5,12 @@ use std::time::Duration;
 
 use futures_util::future::join_all;
 use tl_core::{Error, Result, Set, runtime};
-use tl_types::{PackId, PeerId, PeerInfo, WorkUnit};
+use tl_types::{PeerId, PeerInfo, WorkUnit};
 use tokio::time::{Instant, sleep, timeout};
 
 use super::checkpoint::INTERVAL;
-use super::dispatch::Room;
-use super::{Avoid, Inner, State};
+use super::{Avoid, Inner};
 use crate::OwnerEvent;
-use crate::mesh::pack_of;
 
 const TICK: Duration = Duration::from_millis(100);
 /// Workers that cannot be told to stop within this time stop by themselves, as their owner falls silent.
@@ -26,32 +24,13 @@ fn refused(error: &Error) -> Option<Duration> {
     }
 }
 
-impl State {
-    fn room(&self, prefetch: usize) -> Room {
-        let load = |peer: &PeerId| {
-            let runs = self.runs.values().filter_map(|run| run.in_flight.get(peer));
-            runs.map(|units| units.len()).sum::<usize>()
-        };
-        let usable = |peer: &&PeerId| !self.avoid.contains_key(*peer);
-        // One without a processor takes no work, for example because it is about to leave.
-        let working = self.peers.iter().filter(|(_, info)| info.cpu_millis > 0);
-        let peers = working.map(|(peer, _)| peer).filter(usable);
-        Room::new(peers.map(|peer| (peer.clone(), prefetch.saturating_sub(load(peer)))))
-    }
-
-    /// Take units from the queues, in turns, so that a large run does not hold up a small one.
-    fn take(&mut self, count: usize) -> Vec<WorkUnit> {
-        let mut units = Vec::new();
-        while units.len() < count {
-            let before = units.len();
-            let left = count - before;
-            units.extend(self.runs.values_mut().filter_map(|run| run.queue.pop_front()).take(left));
-            if units.len() == before {
-                break;
-            }
-        }
-        units
-    }
+/// Whether the same peers offer the same, whenever they said so.
+fn offers_same(before: &HashMap<PeerId, PeerInfo>, now: &HashMap<PeerId, PeerInfo>) -> bool {
+    let same = |new: &PeerInfo| {
+        let old = before.get(&new.peer_id);
+        old.is_some_and(|old| PeerInfo { heartbeat_ms: old.heartbeat_ms, ..new.clone() } == *old)
+    };
+    before.len() == now.len() && now.values().all(same)
 }
 
 impl Inner {
@@ -68,37 +47,34 @@ impl Inner {
         }
     }
 
-    /// Give queued units to the peers with room. Returns false when there is nothing more to do.
+    /// Give queued units to the peers with room. Returns false when none went out, so that the caller sleeps until
+    /// something changes. Units stay in their queue until they have a peer, which keeps their order.
     async fn hand_out_some(self: &Arc<Self>) -> bool {
-        let (mut room, units) = {
-            let mut state = self.state();
-            let room = state.room(self.config.prefetch);
-            let units = state.take(room.total());
-            (room, units)
-        };
-        if units.is_empty() {
-            return false;
-        }
-        let packs: Set<PackId> = units.iter().flat_map(|unit| &unit.inputs).filter_map(pack_of).collect();
+        let prefetch = self.config.prefetch;
+        let packs = self.state().packs_of_next(prefetch);
         let mut holders = HashMap::new();
         for pack in packs {
             // Only a hint. Without it the input comes from the store.
             holders.insert(pack, self.mesh.locate_pack(pack).await.unwrap_or_default());
         }
-        let mut state = self.state();
-        for unit in units {
-            // The run may have stopped in the meantime.
-            let Some(run) = state.runs.get_mut(&unit.run_id).filter(|run| run.is_active()) else { continue };
-            match room.pick(&unit, &holders) {
-                Some(peer) => {
-                    run.assign(&peer, &unit);
-                    // On its own, so that a slow peer does not hold up the others.
-                    tokio::spawn(self.clone().dispatch(peer, unit));
-                }
-                None => run.queue.push_front(unit),
-            }
+        let (dealt, held_back) = {
+            let mut state = self.state();
+            (state.deal(prefetch, &holders), state.held_back())
+        };
+        for (run_id, limit) in held_back {
+            let owner = self.clone();
+            tokio::spawn(async move {
+                let permit = limit.acquire_owned().await.ok();
+                let _ended = owner.run(&run_id, |run| run.permits.arrived(permit));
+                owner.ready.notify_one();
+            });
         }
-        true
+        let any = !dealt.is_empty();
+        for (peer, unit) in dealt {
+            // On its own, so that a slow peer does not hold up the others.
+            tokio::spawn(self.clone().dispatch(peer, unit));
+        }
+        any
     }
 
     async fn dispatch(self: Arc<Self>, peer: PeerId, unit: WorkUnit) {
@@ -127,6 +103,8 @@ impl Inner {
 
     /// Tell `peers` to stop working for a run.
     pub(super) async fn halt(&self, run_id: &str, peers: Vec<PeerId>) {
+        // What they had left room for other runs.
+        self.ready.notify_one();
         let addrs: Set<String> = {
             let state = self.state();
             peers.iter().filter_map(|peer| Some(state.peers.get(peer)?.addr.clone())).collect()
@@ -188,6 +166,7 @@ impl Inner {
     pub(super) async fn watch_peers(self: Arc<Self>) {
         loop {
             self.wait_for_run().await;
+            let epoch = self.state().peer_epoch;
             // Without the store, work goes on with the peers that are known.
             if let Ok(live) = self.mesh.peers().await {
                 let live: HashMap<_, _> = live.into_iter().map(|info| (info.peer_id.clone(), info)).collect();
@@ -195,13 +174,21 @@ impl Inner {
                     self.lose(&peer).await;
                 }
                 let mut state = self.state();
+                // A new run started after an idle gap while this refresh was in flight; re-fetch immediately.
+                if state.peer_epoch != epoch {
+                    continue;
+                }
+                let avoided = state.avoid.len();
                 state.avoid.retain(|peer, avoid| match avoid {
                     Avoid::Until(at) => *at > Instant::now(),
                     Avoid::Heartbeat(old) => live.get(peer).is_some_and(|info| info.heartbeat_ms <= *old),
                 });
+                // Everything else that makes room tells so itself.
+                if avoided != state.avoid.len() || !offers_same(&state.peers, &live) {
+                    self.ready.notify_one();
+                }
                 state.peers = live;
             }
-            self.ready.notify_one();
             sleep(TICK).await;
         }
     }

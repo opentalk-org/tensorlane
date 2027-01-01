@@ -3,29 +3,29 @@ use bytes::Bytes;
 use std::{fmt, io, ops::Range};
 
 /// Use the same timestamp types as the worker's Arrow adapter.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub use chrono;
 pub use half::f16;
 pub use rs_worker_derive::{Record, Route};
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod blob;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod groups;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod input;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod ipc;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod process;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub use input::Input;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[doc(hidden)]
 pub use process::records::{
     Borrow as BorrowRecord, Nested as NestedRecord, Route as RecordRoute, Row as RecordRow,
 };
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 pub use process::{Call, Columns, Value, serve};
 
 /// Microseconds from the Unix epoch, in UTC.
@@ -87,9 +87,9 @@ pub struct Blob(Body);
 #[derive(Clone)]
 enum Body {
     Owned(Bytes),
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     Remote(std::sync::Arc<input::Link>, [u8; 52]),
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     Hidden,
 }
 
@@ -109,9 +109,9 @@ impl Blob {
     pub fn len(&self) -> u64 {
         match &self.0 {
             Body::Owned(bytes) => bytes.len() as u64,
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             Body::Remote(_, descriptor) => u64::from_le_bytes(descriptor[44..].try_into().unwrap()),
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             Body::Hidden => 0,
         }
     }
@@ -122,7 +122,7 @@ impl Blob {
 
     /// A read-only file for this invocation when the node mounted FUSE.
     /// Inline values and workers without a mount use `read_range`.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     pub fn mounted_path(&self) -> io::Result<Option<std::path::PathBuf>> {
         if let Body::Remote(link, descriptor) = &self.0
             && std::env::var_os("TL_FUSE").as_deref() == Some(std::ffi::OsStr::new("1"))
@@ -138,16 +138,16 @@ impl Blob {
         }
         match &self.0 {
             Body::Owned(bytes) => Ok(bytes.slice(range.start as usize..range.end as usize)),
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             Body::Remote(link, descriptor) => blob::read(link, descriptor, range),
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             Body::Hidden => Ok(Bytes::new()),
         }
     }
 }
 
 /// Construct the isolated worker entry from checked, named operator calls.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[macro_export]
 macro_rules! worker {
     ($entry:literal, $call:ident, {$($symbol:literal => $body:block),+ $(,)?}) => {

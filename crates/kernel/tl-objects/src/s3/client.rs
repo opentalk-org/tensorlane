@@ -1,4 +1,5 @@
 //! One signed, bounded and retried S3 request.
+use std::sync::{Mutex as Slot, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use aws_credential_types::Credentials;
@@ -10,12 +11,13 @@ use aws_sigv4::http_request::{
 use aws_sigv4::sign::v4;
 use bytes::{Bytes, BytesMut};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
-use reqwest::header::{HeaderMap, HeaderValue};
+use reqwest::header::{CONTENT_LENGTH, HeaderMap, HeaderValue};
 use reqwest::{Method, StatusCode, Url};
 use tl_core::{Error, Result, invalid, runtime};
 use tokio::sync::{Mutex, Semaphore};
 
 use super::{Provider, S3ObjectsConfig, xml};
+use crate::ByteStream;
 use crate::keys::check_key;
 use tl_types::CasToken;
 
@@ -26,6 +28,10 @@ const MAX_BACKOFF: Duration = Duration::from_secs(3);
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(10);
 /// Refresh temporary credentials this long before they expire.
 const EXPIRY_MARGIN: Duration = Duration::from_secs(60);
+/// How long a reply may stay away. Also covers sending the body, so a slow link needs time for a whole part.
+const SILENCE: Duration = Duration::from_secs(120);
+/// The slowest stream that is not given up sends this much each second.
+const SLOWEST: u64 = 128 << 10;
 const STREAM_WINDOW: u32 = 8 << 20;
 /// Most memory reserved on the word of a `Content-Length` header.
 const MAX_RESERVE: u64 = 16 << 20;
@@ -37,6 +43,8 @@ const ESCAPED_PATH: &AsciiSet = &ESCAPED.remove(b'/');
 
 pub(super) struct Client {
     http: reqwest::Client,
+    /// The same without `SILENCE`, for a body that takes longer than that.
+    patient: reqwest::Client,
     bucket: String,
     /// Empty or ending in `/`.
     pub prefix: String,
@@ -55,7 +63,12 @@ pub(super) enum Body {
     Signed(Bytes),
     /// Object data, sent as `UNSIGNED-PAYLOAD` so that it is not hashed twice.
     Data(Bytes),
+    /// The same as a stream of `len` bytes. What was read of it is gone, so there is only one attempt.
+    Once { len: u64, parts: Slot<Option<ByteStream>> },
 }
+
+/// A header that makes a request fail unless it holds.
+pub(super) type Condition = (&'static str, String);
 
 pub(super) struct Request<'a> {
     pub method: Method,
@@ -162,20 +175,20 @@ impl Client {
         // One HTTP/2 connection carries every stream, so its window must cover them all: hyper's 5 MiB
         // default caps a whole node at 25 MB/s over a 200 ms link.
         let window = u64::from(STREAM_WINDOW) * config.max_streams as u64;
-        let http = reqwest::Client::builder()
-            .user_agent("tensorlane")
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            // Also covers sending the body, so a slow link needs time for a whole part.
-            .read_timeout(Duration::from_secs(120))
-            .http2_initial_stream_window_size(STREAM_WINDOW)
-            .http2_initial_connection_window_size(window.min((1 << 31) - 1) as u32)
-            .http2_keep_alive_interval(Duration::from_secs(15))
-            .pool_max_idle_per_host(config.max_streams)
-            .build()
-            .map_err(|e| runtime(e.without_url()))?;
+        let http = || {
+            reqwest::Client::builder()
+                .user_agent("tensorlane")
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(10))
+                .http2_initial_stream_window_size(STREAM_WINDOW)
+                .http2_initial_connection_window_size(window.min((1 << 31) - 1) as u32)
+                .http2_keep_alive_interval(Duration::from_secs(15))
+                .pool_max_idle_per_host(config.max_streams)
+        };
+        let build = |http: reqwest::ClientBuilder| http.build().map_err(|e| runtime(e.without_url()));
         Ok(Self {
-            http,
+            http: build(http().read_timeout(SILENCE))?,
+            patient: build(http())?,
             bucket: format!("{endpoint}/{}", utf8_percent_encode(&config.bucket, ESCAPED)),
             prefix,
             region: config.region,
@@ -192,6 +205,7 @@ impl Client {
     /// Send until a conclusive reply arrives. It may describe the effect of an earlier attempt whose
     /// reply was lost.
     pub async fn send(&self, request: Request<'_>) -> Result<Reply> {
+        let attempts = if matches!(request.body, Body::Once { .. }) { 1 } else { ATTEMPTS };
         let mut attempt = 1;
         loop {
             let (error, wait) = match self.attempt(&request).await {
@@ -205,7 +219,7 @@ impl Client {
                 Err(Failure::Transport(error)) => (error, Duration::ZERO),
                 Err(Failure::Fatal(error)) => return Err(error),
             };
-            if attempt == ATTEMPTS {
+            if attempt == attempts {
                 return Err(error);
             }
             tokio::time::sleep(backoff(attempt).max(wait)).await;
@@ -217,12 +231,19 @@ impl Client {
         let transport = |e: reqwest::Error| Failure::Transport(runtime(e.without_url()));
         let _stream = self.streams.acquire().await.map_err(|e| Failure::Fatal(runtime(e)))?;
         let headers = self.sign(request).await.map_err(Failure::Fatal)?;
-        let body = match &request.body {
-            Body::Signed(body) | Body::Data(body) => body.clone(),
-        };
-        let sent = self.http.request(request.method.clone(), self.url(request)).headers(headers);
+        let http = if matches!(request.body, Body::Once { .. }) { &self.patient } else { &self.http };
+        let sent = http.request(request.method.clone(), self.url(request)).headers(headers);
         let has_body = matches!(request.method, Method::PUT | Method::POST);
-        let sent = if has_body { sent.body(body) } else { sent };
+        let sent = match &request.body {
+            Body::Signed(body) | Body::Data(body) if has_body => sent.body(body.clone()),
+            Body::Signed(_) | Body::Data(_) => sent,
+            Body::Once { len, parts } => {
+                let parts = parts.lock().unwrap_or_else(PoisonError::into_inner).take();
+                let parts = parts.ok_or_else(|| Failure::Fatal(runtime("a stream is only sent once")))?;
+                let patience = SILENCE + Duration::from_secs(len / SLOWEST);
+                sent.timeout(patience).header(CONTENT_LENGTH, *len).body(reqwest::Body::wrap_stream(parts))
+            }
+        };
         let mut response = sent.send().await.map_err(transport)?;
         let (status, headers) = (response.status(), std::mem::take(response.headers_mut()));
         if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
@@ -294,7 +315,7 @@ impl Client {
             .into();
         let body = match &request.body {
             Body::Signed(body) => SignableBody::Bytes(body),
-            Body::Data(_) => SignableBody::UnsignedPayload,
+            Body::Data(_) | Body::Once { .. } => SignableBody::UnsignedPayload,
         };
         let url = self.url(request);
         let extra = request.headers.iter().map(|(name, value)| (*name, value.as_str()));
@@ -326,9 +347,18 @@ impl Client {
         Ok(CasToken { etag, provider_gen })
     }
 
+    /// Header that makes a request apply only if there is no object.
+    pub fn if_absent(&self) -> Condition {
+        match self.provider {
+            Provider::S3 => ("if-none-match", "*".to_owned()),
+            // Generation 0 stands for an absent object.
+            Provider::Gcs => ("x-goog-if-generation-match", "0".to_owned()),
+        }
+    }
+
     /// Header that makes a request apply only to the version `token`, or `None` if this provider cannot
     /// have issued it. Generation 0 and the ETag `*` have other meanings in a condition.
-    pub fn if_version(&self, token: &CasToken) -> Option<(&'static str, String)> {
+    pub fn if_version(&self, token: &CasToken) -> Option<Condition> {
         match (self.provider, &token.provider_gen) {
             (Provider::S3, None) if !matches!(token.etag.as_str(), "" | "*") => {
                 Some(("if-match", token.etag.clone()))
