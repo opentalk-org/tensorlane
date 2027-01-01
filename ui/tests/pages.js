@@ -143,7 +143,7 @@ try {
   await start.getByLabel('Show as list').click()
   await start.locator('.chg-table').nth(1).waitFor()
   const heads = n => start.locator('.chg-table').nth(n).locator('th').allInnerTexts()
-  assert.deepEqual(await heads(0), ['Operation', 'Computes', 'Because of'])
+  assert.deepEqual(await heads(0), ['Operation', 'Computes', 'Reason'])
   assert.deepEqual([(await heads(1)).at(0), (await heads(1)).at(-1)], ['Table', 'Computed by'])
   assert.equal(await start.locator('.chg-table .chg-item-of').first().innerText(), 'nums', 'a whole table goes without its columns')
   await start.locator('.chg-side .chg-sec').filter({ hasText: /Operations\s*\(1 / }).waitFor()
@@ -151,31 +151,33 @@ try {
   await start.locator('.chg-table .chg-link').filter({ hasText: 'nums' }).first().click()
   assert.match(await start.locator('.chg-aside .chg-pairs').innerText(), /value/)
   assert.equal(await start.locator('.chg-table').count(), 2, 'the list stays beside the details')
-  // New operations and tables say what they are: what they read, their code, their columns, and rows or none stored.
+  // New operations and tables say what they are and why they run: what they read, their code, their columns, and rows or none stored.
+  // Details use the same words, never take an output for a reader, and show each whole way a change came. An inline value has a place in the source, yet is no input to name.
   assert.deepEqual(await start.evaluate(async () => {
-    const { overview } = await import('/workbench/views/changes/data.js'), { operations, tables } = await import('/workbench/views/changes/impact.js')
+    const { overview, opDetail, tableDetail } = await import('/workbench/views/changes/data.js'), { operations, tables } = await import('/workbench/views/changes/impact.js')
     const node = (id, inputs, table, line) => ({ id, name: id, kind: 'Compute', op_hash: id, keep: id, inputs: inputs.map(id => ({ id, ordinal: 0 })), tables: [table], source: { file: 'ops.py', line }, status: 'unstored' })
     const table = (name, node, rows) => ({ name, rows, schema: [{ name: 'v', displayType: 'int' }], row: { node }, producers: { v: { node, column: 0 } } })
+    const inline = { id: 'i', name: 'Input', kind: 'Input', op_hash: 'i', inputs: [], tables: [], path: 'p.tlane', range: { start: { line: 1 } } }
     const a = { nodes: [node('f', [], 'p.tlane:x', 3)], tables: [table('p.tlane:x', 'f', 4)] }
-    const b = { nodes: [...a.nodes, node('g', ['f'], 'p.tlane:y', 9)], tables: [...a.tables, table('p.tlane:y', 'g', null)] }
-    const text = (before, after, run) => {
-      const side = { before, after, list: {}, local: false }, ops = operations({ ...side, run })
-      const list = overview({ ...side, ops, tables: tables(side), files: [], pick() {}, openFile() {} })
-      return [...list.querySelectorAll('tr')].map(tr => [...tr.children].map(c => c.textContent).join(' | '))
-    }
-    const none = { nodes: [], tables: [] }
+    const b = { nodes: [...a.nodes, inline, { ...node('g', ['f', 'i'], 'p.tlane:y', 9), args: [{ name: 'lr', value: '0.15' }, { name: 'steps', value: '12' }], constructor: [{ name: 'size', value: '8' }] }], tables: [...a.tables, table('p.tlane:y', 'g', null)] }
+    const compare = (before, after, run, side = { before, after, list: {}, local: false }) => ({ ...side, ops: operations({ ...side, run }), tables: tables(side), files: [], pick() {}, openFile() {} })
+    const text = (...sides) => [...overview(compare(...sides)).querySelectorAll('tr')].map(tr => [...tr.children].map(c => c.textContent).join(' | '))
+    const parts = detail => [...detail.querySelectorAll('.chg-part')].map(p => [...p.children].map(c => c.textContent).join(': ')).filter(t => !/^(Code|Columns)/.test(t))
+    const none = { nodes: [], tables: [] }, all = compare(none, b), about = (id, ctx = all) => parts(opDetail(ctx.ops.find(op => op.id === id), ctx))
     const ran = { ops: new Map([['g', { calls: 1, rows_in: 4, rows_out: 0, rows_cached: 0, worker_s: 0, failed: 1, errors: 0 }]]) }
-    return [text(none, b), text(a, b, { ops: new Map() }), text(a, b, ran).at(-1)]
-  }), [['Operation | Reads | Computes | Code', 'f |  | x | ops.py:3', 'g | x | y | ops.py:9', 'Table | Columns | Computed by | Rows', 'x | v | f | 4', 'y | v | g | not stored'],
-    ['Operation | Reads | Computes | Code', 'g | x | y | ops.py:9', 'Table | Columns | Computed by | Rows', 'y | v | g | not stored'], 'y | v | g | failed'])
-  // A change that began in two places shows two whole ways here.
-  assert.deepEqual(await start.evaluate(async () => {
-    const { opDetail } = await import('/workbench/views/changes/data.js')
     const made = (id, inputs) => ({ id, name: id, status: 'recomputes', edited: !inputs.length, reasons: [inputs.length ? 'an input changed' : 'operation code changed'],
       sites: { old: [], new: [] }, node: { id, kind: 'Compute', inputs: inputs.map(id => ({ id })) } })
+    // In a narrow pane the list scrolls, and no column closes.
+    const pane = document.body.appendChild(Object.assign(document.createElement('div'), { className: 'chg-pane', style: 'position:fixed;width:760px' })), gone = compare(b, none)
+    pane.append(overview(compare(none, b, ran))); const narrowest = Math.min(...[...pane.querySelectorAll('th')].map(e => e.offsetWidth)); pane.remove()
     const ops = [made('a', []), made('b', []), made('c', ['a', 'b'])]
-    return [...opDetail(ops[2], { ops, tables: [], files: [] }).querySelectorAll('.chg-refs')].map(e => e.textContent)
-  }), ['a→c', 'b→c'])
+    return [text(none, b), text(a, b, { ops: new Map() }), text(a, b, ran).at(-1), about('f'), about('g'), parts(tableDetail(all.tables[0], all)), parts(opDetail(ops[2], { ops, tables: [], files: [] })),
+      text(b, none).slice(0, 3), about('f', gone), about('f', { ...all, tables: [] }), narrowest]
+  }), [['Operation | Reads | Computes | Reason | Code', 'f |  | x | new operation | ops.py:3', 'g | x | y | new operation | ops.py:9', 'Table | Columns | Computed by | Rows', 'x | v | f | 4', 'y | v | g | not stored'],
+    ['Operation | Reads | Computes | Reason | Code', 'g | x | y | new operation | ops.py:9', 'Table | Columns | Computed by | Rows', 'y | v | g | not stored'], 'y | v | g | failed',
+    ['Reason: new operation', 'Computes: x', 'Read by: g'], ['Reason: new operation', 'Reads: x', 'Constructor: size8', 'Arguments: lr0.15steps12', 'Computes: y'], ['Reason: new table', 'Read by: g'],
+    ['Reason: a, b', 'Change started at: a→c: b→c', 'Reads: ab'],
+    ['Operation | Computes | Reason', 'f | x | operation removed', 'g | y | operation removed'], ['Reason: operation removed', 'Computes: x'], ['Reason: new operation', 'Read by: g'], 92])
   await start.getByLabel('Show as graph').click()
   await start.locator('.chg-graph').waitFor()
   assert.equal(await start.locator('.chg-view').getByRole('button', { name: /^(Run|Try 50 rows)$/ }).count(), 0, 'Changes only shows changes')

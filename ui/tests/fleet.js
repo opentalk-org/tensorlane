@@ -19,7 +19,7 @@ const tl = (...args) => execFileSync(binary, args, { cwd, env, encoding: 'utf8',
 const GPU = 'gpu-worker-eu-central-1a-8xh100-spot-0f3a9c1be77d4215', GONE = 'deadbeef'.repeat(4)
 const BAD = 'Import a word as a number'
 const TITLE = 'Nightly embedding refresh over the full multilingual corpus with new filters'
-let browser, session, services = [], samples = 0
+let browser, session, services = [], queries = 0, lookups = {}, samples = 0
 
 /** A full GPU node beside the real one: throttled, with a counter this page does not know. */
 function gpuNode(real) {
@@ -52,9 +52,14 @@ try {
   await page.route('**/Resources', async route => {
     const [line, end] = (await (await route.fetch()).text()).split('\n'), { Resources } = JSON.parse(line)
     Resources.nodes[GPU] = gpuNode(Object.values(Resources.nodes)[0])
+    Resources.health.active_queries = queries
     await route.fulfill({ body: `${JSON.stringify({ Resources })}\n${end}\n` })
   })
   await page.route('**/OnlineServices', route => route.fulfill({ body: `${JSON.stringify({ OnlineServices: services })}\n"Done"\n` }))
+  await page.route('**/Telemetry', async route => {
+    const [line, end] = (await (await route.fetch()).text()).split('\n'), { Telemetry } = JSON.parse(line)
+    await route.fulfill({ body: `${JSON.stringify({ Telemetry: { ...Telemetry, cache_hits: 0, cache_misses: 0, ...lookups } })}\n${end}\n` })
+  })
   await page.route('**/Sql', route => /FROM calls/.test(route.request().postData())
     ? answer(route, { Rows: [{ id: GPU, leases: 9, run_id: GONE, status: 'partial', git_sha: 'abc', run_message: '', commit: 'c', started: 1000, finished: 1075 }] }) : route.continue())
   await page.goto(JSON.parse(line.value).url)
@@ -62,10 +67,17 @@ try {
   const local = page.locator('.fleet-node[data-node="local"]'), gpu = page.locator(`.fleet-node[data-node="${GPU}"]`)
   await gpu.waitFor()
 
-  // No services: a zero in the summary and no table.
-  const strip = page.locator('.fleet-strip')
-  assert.match(await strip.innerText(), /Online services\s*0/)
+  // An idle fleet: the summary leaves out what does not exist or has not happened.
+  const strip = page.locator('.fleet-strip'), queryFact = strip.locator('.fleet-fact').filter({ hasText: 'Active queries' })
+  const idle = await strip.innerText()
+  assert.match(idle, /Active runs\s*0/)
+  assert.match(idle, /Store\s*[0-9a-f]{8}/)
+  assert.doesNotMatch(idle, /Online services|Cache hits|Coordinator|Worker slots|Execution slots|term 0|0 of 0/)
+  assert.match(await queryFact.innerText(), /^Active queries\s*0$/)
+  assert.equal(await queryFact.locator('.fleet-meter').count(), 0)
   assert.equal(await page.locator('.fleet-services').count(), 0)
+  const columns = await page.locator('.fleet-nodes th').allTextContents()
+  assert.ok(columns.includes('CPU') && !columns.includes('Slots'), `node columns: ${columns}`)
 
   // A node opens to its runs, newest first, each with its own result.
   const detail = page.locator('.fleet-more'), jobs = detail.locator('.fleet-runs tbody tr')
@@ -107,10 +119,15 @@ try {
   // Services: bounded queues as meters, dropped shadow rows marked, actions in reach.
   services = [{ name: 'ranker', pool_label: 'gpu', replicas: 8, qps: 41.2, p50_ms: 8, p99_ms: 47, in_flight: 63, retained_bytes: 1 << 20,
     shadow_target: 'logs.tlane:shadow', shadow_flushed: 90, shadow_dropped: 17 }]
+  queries = 2
+  lookups = { cache_hits: 17, cache_misses: 3 }
   await page.locator('#fleet-reload').click()
   const service = page.locator('.fleet-services tbody tr')
   await service.waitFor()
   assert.match(await strip.innerText(), /Online services\s*1/)
+  assert.match(await strip.innerText(), /Cache hits\s*85%\s*17 of 20/)
+  assert.match(await queryFact.innerText(), /^Active queries\s*2\s*\/\s*\d+$/)
+  assert.equal(await queryFact.locator('.fleet-meter').count(), 1)
   assert.equal(await service.locator('.fleet-meter.fail').count(), 1)
   assert.match(await service.locator('.bad').innerText(), /dropped 17/)
   await fits('.fleet-svc-actions')

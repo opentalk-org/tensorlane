@@ -10,16 +10,16 @@ import { statusOf } from '../runs/graph.js'
 import { meter, pair } from './meter.js'
 import { duration, reading } from './summary.js'
 
-const COLUMNS = ['Node', 'Health', 'Seen', 'Slots', 'CPU', 'Memory', 'Disk', 'GPU', 'VRAM', 'Payload I/O', 'Uploads', 'Leases', 'History']
+const COLUMNS = ['Node', 'Health', 'Seen', 'CPU', 'Memory', 'Disk', 'GPU', 'VRAM', 'Payload I/O', 'Uploads', 'Leases', 'History']
 
 /** `local-<store>` is the coordinator's own worker pool. */
 const nodeName = id => id.startsWith('local-') ? ['local', short(id.slice(6))] : [id, null]
 
 /** The coordinator's lease state of a live node: lost and drained nodes leave the list. */
 const HEALTH = {
-  ready: ['succeeded', 'At least one compute slot can take a lease'],
-  busy: ['running', 'Every compute slot holds a lease'],
-  closed: ['idle', 'No compute slot: scaled to zero, or too small for one default lease'],
+  ready: ['succeeded', 'Available for work'],
+  busy: ['running', 'At capacity'],
+  closed: ['idle', 'Not accepting work'],
 }
 /** GPU share in devices from thousandths of a device: 500 → "0.5 GPU". */
 const gpus = millis => `${+(millis / 1000).toFixed(3)} GPU`
@@ -49,7 +49,6 @@ export function nodesTable(nodes, { rates, open, history, historyError, toggle }
       // process's own resident size is in the tooltip.
       const ramUsed = Math.max(0, n.ram_bytes - (u.available_ram_bytes ?? n.ram_bytes))
       const diskUsed = Math.max(0, n.disk_bytes - (u.free_disk_bytes ?? n.disk_bytes))
-      const busy = n.slots - n.available
       return [
         h('tr.fleet-node', { class: isOpen ? 'open' : '', 'data-node': id, onClick: () => toggle(id) },
           h('td.fleet-name', { title: id }, icon(isOpen ? 'down' : 'chevron', 'fleet-chev'), icon('server', 'fleet-srv'),
@@ -58,7 +57,6 @@ export function nodesTable(nodes, { rates, open, history, historyError, toggle }
             h('span.fleet-health.' + dot, h('i.dot.' + dot), n.health ?? '-')),
           h('td.num', { title: n.last_seen_ms ? 'Last heartbeat or sample at ' + new Date(n.last_seen_ms).toLocaleString() : 'Not reported' },
             seen(n.last_seen_ms)),
-          h('td.fleet-cap', meter(busy, n.slots), h('span.num', `${count(busy)} / ${count(n.slots)}`)),
           h('td.fleet-cap', { title: rate?.util == null ? 'CPU use appears after a second sample' : `${Math.round(rate.util * 100)}% of ${n.cpu_millis / 1000} cores` },
             meter(rate?.util == null ? null : rate.util, rate?.util == null ? 0 : 1, true),
             h('span.num', rate?.util == null ? '' : `${Math.round(Math.min(1, rate.util) * 100)}%, `, `${+(n.cpu_millis / 1000).toFixed(2)} cores`)),

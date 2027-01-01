@@ -1,5 +1,5 @@
-// Fleet header: coordinator scheduler capacity, and the live run on the
-// branch head (progress and Cancel).
+// Fleet header: work in flight and the store, and the live run on the branch
+// head (progress and Cancel).
 import { h, icon } from '../../lib/h.js'
 import { state } from '../../lib/store.js'
 import { live, load } from '../../host.js'
@@ -25,18 +25,19 @@ export const duration = ms => {
   return `${Math.floor(s / 3600)}h ${Math.floor(s / 60) % 60}m`
 }
 
-/** Scheduler capacity (slots are admission permits, not CPU use) and work,
- *  any services and telemetry the server reports, then the coordinator. */
+/** Work in flight, any services and telemetry the server reports, then the
+ *  store. Query slots are only a cap, so their meter shows while queries run. */
 export function summary(r, extra = []) {
-  const busy = r.execution_slots - r.available_slots
   const hl = r.health || {}
   return h('div.fleet-strip',
-    fact('Execution slots', meter(busy, r.execution_slots), pair(busy, r.execution_slots, count)),
-    fact('Active runs', reading(hl.active_runs)),
-    fact('Active queries', meter(hl.active_queries, r.query_slots), pair(hl.active_queries, r.query_slots, count)),
+    fact('Active runs', reading(hl.active_runs ?? 0)),
+    fact('Active queries', hl.active_queries > 0 && r.query_slots
+      ? [meter(hl.active_queries, r.query_slots), pair(hl.active_queries, r.query_slots, count)]
+      : reading(hl.active_queries ?? 0)),
     r.recovery && fact('Recovery', r.recovery.stalled_runs ? h('span.bad', count(r.recovery.stalled_runs), ' stalled') : h('span.faint', 'no stalled runs')),
     ...extra,
-    fact('Coordinator', h('code', { title: 'store ' + (hl.store ?? '') }, short(hl.store)), h('span.faint', 'term ', count(hl.owner_term))))
+    hl.store && fact('Store', h('code', { title: hl.store }, short(hl.store)),
+      hl.owner_term > 0 && h('span.faint', 'term ', count(hl.owner_term))))
 }
 
 /** The live run on the branch head: progress, its leases and Cancel. Nothing when idle. */

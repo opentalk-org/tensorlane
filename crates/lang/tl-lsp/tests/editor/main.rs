@@ -1,3 +1,4 @@
+mod args;
 mod check;
 mod contracts;
 mod deps;

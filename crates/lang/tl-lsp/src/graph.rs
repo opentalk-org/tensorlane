@@ -1,10 +1,12 @@
 //! Local presentation only. Never serialize the executable graph, credentials,
-//! literal arguments, source bytes or storage locations to an editor.
+//! source bytes or storage locations to an editor. Of constant arguments, show
+//! bounded previews only, and of secrets only the name.
 use super::{Text, Value, index::Index, json};
 use tl_core::{Map, Set};
 use tl_graph::{Compilation, ComputeShape, InvocationScope, NodeId, OpKind, OpNode};
 use tl_leaf::Sources;
 
+mod args;
 mod loops;
 mod node;
 mod statements;
@@ -117,7 +119,9 @@ pub(super) struct Project {
     presets: Vec<String>,
     /// The project's own pins; a mounted override still reports the pin it replaces.
     deps: Map<String, Value>,
-    definitions: node::Definitions,
+    /// Where each called function is defined.
+    definitions: node::Called<Value>,
+    signatures: args::Signatures,
 }
 
 impl Project {
@@ -128,6 +132,7 @@ impl Project {
             presets: manifest.run.into_keys().collect(),
             deps: lock.deps.into_iter().map(|(alias, pin)| (alias, pinned(pin))).collect(),
             definitions: Default::default(),
+            signatures: Default::default(),
         })
     }
 }
@@ -289,7 +294,7 @@ pub(super) fn project(
         }
         tables.push(table);
     }
-    let renderer = node::Nodes::new(sources, c, labels, chains, &project.definitions, (&files, &active));
+    let renderer = node::Nodes::new(sources, c, labels, chains, project, (&files, &active));
     let mut nodes = Vec::new();
     for &id in &active {
         let Some(n) = c.graph.nodes.get(id) else { continue };

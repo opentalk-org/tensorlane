@@ -19,8 +19,8 @@ export function telemetryFacts(telemetry) {
   const loop = (telemetry.recent_loop_metrics || []).at(-1)
   const hits = telemetry.cache_hits ?? 0, lookups = hits + (telemetry.cache_misses ?? 0)
   return [
-    telemetry.total_commits != null && fact('Cache hits',
-      h('span.num', { class: lookups ? '' : 'faint' }, lookups ? `${Math.round(100 * hits / lookups)}%` : '-'),
+    lookups > 0 && fact('Cache hits',
+      h('span.num', `${Math.round(100 * hits / lookups)}%`),
       h('span.faint', `${count(hits)} of ${count(lookups)}`)),
     loop && fact('Loop ' + loop.op,
       h('span.num', 'iter ', count(loop.iteration)),
@@ -38,8 +38,8 @@ export function telemetryFacts(telemetry) {
   ].filter(Boolean)
 }
 
-/** How many services run, for the summary strip; null when the server did not answer. */
-export const serviceFact = services => services && fact('Online services', reading(services.length))
+/** How many services run, for the summary strip. Nothing when none run or the server did not answer. */
+export const serviceFact = services => services?.length > 0 && fact('Online services', reading(services.length))
 
 export function onlineServicesTable(services, onRefresh) {
   async function scale(svc) {

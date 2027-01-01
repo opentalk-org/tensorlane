@@ -97,6 +97,8 @@
  *   runtime?: string,
  *   shape?: string,
  *   invocation?: string,
+ *   args?: Array<{ name: string, value: string }>,
+ *   constructor?: Array<{ name: string, value: string }>,
  *   actor?: boolean,
  *   keep?: string | null,
  *   path?: string,

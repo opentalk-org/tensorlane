@@ -1,6 +1,8 @@
 //! One operation of `tensorlane/graph`, in the same shape at module level and
 //! inside a loop body.
-use super::{Labels, definition, invocation, kind, loops, render_schema, statements::Statements};
+use super::{
+    Labels, Project, args, definition, invocation, kind, loops, render_schema, statements::Statements,
+};
 use crate::{Value, expansion::Documents, json};
 use std::sync::{Mutex, PoisonError};
 use tl_core::{Map, Result, Set};
@@ -9,8 +11,30 @@ use tl_graph::{
 };
 use tl_leaf::Sources;
 
-/// Where the called functions of a snapshot are defined, by file and name.
-pub(super) type Definitions = Mutex<Map<(String, String), Value>>;
+/// What a snapshot knows of its called functions, by file and name.
+/// None is a function that its source does not have.
+pub(super) type Called<T> = Mutex<Map<(String, String), Option<T>>>;
+
+/// Nobody waits while a file is parsed. Requests share what is known, so one
+/// whose snapshot was withdrawn midway leaves no miss to the others.
+pub(super) fn called<T: Clone>(
+    known: &Called<T>,
+    sources: &Sources<'_>,
+    file: &str,
+    symbol: &str,
+    find: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    let called = (file.to_owned(), symbol.to_owned());
+    let known = || known.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(found) = known().get(&called) {
+        return found.clone();
+    }
+    let found = find();
+    if found.is_some() || sources.ensure_current().is_ok() {
+        known().insert(called, found.clone());
+    }
+    found
+}
 
 pub(crate) struct Nodes<'a> {
     pub c: &'a Compilation,
@@ -20,7 +44,9 @@ pub(crate) struct Nodes<'a> {
     pub selectors: Map<&'a NodeId, &'a String>,
     pub chains: Documents<'a>,
     pub statements: Statements<'a>,
-    definitions: &'a Definitions,
+    pub(super) project: &'a Project,
+    /// The operations that make the rows of a module-level table.
+    pub(super) named: Set<&'a NodeId>,
     /// The open files and the module-level operations that the graph shows.
     shown: (&'a Set<&'a str>, &'a Set<&'a NodeId>),
 }
@@ -31,7 +57,7 @@ impl<'a> Nodes<'a> {
         c: &'a Compilation,
         labels: &'a Labels,
         chains: Documents<'a>,
-        definitions: &'a Definitions,
+        project: &'a Project,
         shown: (&'a Set<&'a str>, &'a Set<&'a NodeId>),
     ) -> Self {
         let selectors = c
@@ -42,19 +68,8 @@ impl<'a> Nodes<'a> {
             .map(|(name, ids)| (ids.first().unwrap(), name))
             .collect();
         let statements = Statements::new(sources, &c.names.spans);
-        Self { c, sources, labels, selectors, chains, statements, definitions, shown }
-    }
-
-    /// Where a called function is defined. Nobody waits while a file is parsed, and only what was found is kept.
-    fn definition(&self, n: &OpNode, file: &str, symbol: &str) -> Option<Value> {
-        let called = (file.to_owned(), symbol.to_owned());
-        let known = || self.definitions.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(found) = known().get(&called) {
-            return Some(found.clone());
-        }
-        let found = definition(self.sources, n)?;
-        known().insert(called, found.clone());
-        Some(found)
+        let named = c.names.tables.values().map(|t| &t.row.node).collect();
+        Self { c, sources, labels, selectors, chains, statements, project, named, shown }
     }
 
     /// `scopes` resolve input columns: the loop body, if any, then the module
@@ -124,8 +139,11 @@ impl<'a> Nodes<'a> {
             node["order"] = json!(call.order);
             node["definition"] = json!(call.file);
             // Null when the source has no such declaration.
-            node["source"] = json!(self.definition(n, &call.file, &call.symbol));
+            let find = || definition(self.sources, n);
+            node["source"] =
+                json!(called(&self.project.definitions, self.sources, &call.file, &call.symbol, find));
             node["keys"] = json!(call.key);
+            args::render(self, scopes, owner, n, call, &mut node);
             if *shape != ComputeShape::Reduce
                 && let Some(selector) = self.selectors.get(id)
             {

@@ -113,11 +113,14 @@ button.chg-ref { cursor: pointer; } button.chg-ref:is(:hover, :focus-visible) { 
 .chg-list { --name: 200px; --what: 340px; padding: 0 20px 40px; }
 .chg-list h3 { display: flex; align-items: baseline; gap: 8px; margin: 0 0 8px; padding-top: 20px; font-size: 13px; font-weight: 600; line-height: 20px; color: var(--fg-0); } .chg-list h3 .chg-count { font-size: 12.5px; font-weight: 400; color: var(--fg-2); }
 .chg-list section + section h3 { padding-top: 32px; }
-.chg-table { width: calc(100% + 16px); max-width: 1336px; margin: 0 -8px; border-collapse: collapse; table-layout: fixed; font: 12.5px/18px var(--mono); }
+/* One column, .c-rest or .c-code, takes the room the others leave. The table is never so narrow that this is under 170px (150 beside four numbers): the pane scrolls instead. */
+.chg-table { --mid: var(--what); --more: 0px; --nums: 0px; --rest: 170px; width: calc(100% + 16px); min-width: calc(var(--name) + 8px + var(--mid) + var(--more) + var(--nums) + var(--rest)); max-width: 1336px; margin: 0 -8px; border-collapse: collapse; table-layout: fixed; font: 12.5px/18px var(--mono); }
 .chg-table th { position: sticky; top: 0; z-index: 1; height: 24px; padding: 0 16px 0 0; background: var(--bg-1); color: var(--fg-3); font: 11.5px var(--font); text-align: left; white-space: nowrap; }
 .chg-table td { height: 28px; padding: 5px 16px 5px 0; vertical-align: top; color: var(--fg-1); }
 .chg-table :is(th, td):first-child { padding-left: 8px; } .chg-table td:first-child { border-radius: 4px 0 0 4px; } .chg-table td:last-child { border-radius: 0 4px 4px 0; }
-.chg-table .c-name { width: calc(var(--name) + 8px); } .chg-table .c-status { width: 96px; } .chg-table .c-what { width: var(--what); } .chg-table .c-reads, .chg-table .c-reads ~ .c-what { width: calc(var(--what) * .8); } .chg-table .num { width: 92px; padding-right: 8px; text-align: right; font-variant-numeric: tabular-nums; }
+.chg-table .c-name { width: calc(var(--name) + 8px); } .chg-table .c-status { width: 96px; } .chg-table .c-what { width: var(--mid); } .chg-table .c-reads, .chg-table .c-reads ~ .c-what { width: calc(var(--what) * .58); } .chg-table .c-reason { width: 136px; } .chg-table :is(.c-reads, .c-reads ~ td:not(.num)) { overflow-wrap: anywhere; } .chg-table :is(.c-reads, .c-reads ~ .c-what) .chg-nb { white-space: normal; } .chg-table .num { width: 92px; padding-right: 8px; text-align: right; font-variant-numeric: tabular-nums; }
+.chg-table:has(.c-status) { --more: 96px; } .chg-table:has(.c-volume) { --more: 266px; } .chg-table:has(.c-reads) { --mid: calc(var(--what) * 1.16 + 136px); }
+.chg-table:has(th.num) { --nums: 92px; } .chg-table:has(th.num ~ th.num) { --nums: 184px; } .chg-table:has(th.num ~ th.num ~ th.num) { --nums: 276px; } .chg-table:has(th.num ~ th.num ~ th.num ~ th.num) { --nums: 368px; --mid: calc(var(--what) * .8); --rest: 150px; }
 .chg-table tbody tr { cursor: pointer; } .chg-table tbody tr:hover { background: var(--bg-3); } .chg-table tbody tr[aria-selected=true] { background: var(--accent-soft); }
 .chg-fn { display: flex; align-items: flex-start; gap: 8px; max-width: 100%; padding: 0; border: 0; background: none; color: var(--fg-0); font: inherit; text-align: left; cursor: pointer; } .chg-fn span { min-width: 0; overflow-wrap: anywhere; } .chg-fn .glyph { margin-top: 1px; }
 .chg-root { color: var(--accent); }

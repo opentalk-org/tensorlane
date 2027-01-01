@@ -128,9 +128,7 @@ export function render(_tab, root) {
 
   function onRun() {
     const nodes = state.run?.live?.nodes
-    if (live(state.run) && nodes && Object.keys(nodes).length) accept({ ...resources, nodes,
-      execution_slots: Object.values(nodes).reduce((a, n) => a + n.slots, 0),
-      available_slots: Object.values(nodes).reduce((a, n) => a + n.available, 0) })
+    if (live(state.run) && nodes && Object.keys(nodes).length) accept({ ...resources, nodes })
     else paint()
   }
   // Progress ticks refresh nodes only; this also refreshes coordinator health
