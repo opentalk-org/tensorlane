@@ -201,7 +201,7 @@ impl StageResolver for Requests {
                     memory_bytes: 512 << 20,
                     scratch_bytes: 4 << 30,
                     timeout: Some(Duration::from_secs(60)),
-                    frames: FrameMode::Memfd,
+                    frames: FrameMode::default(),
                     logs: false,
                 })?))
             } else {

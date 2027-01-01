@@ -68,15 +68,44 @@ fn only_the_process_that_wrote_a_record_is_told_to_stop() {
             project: "demo".into(),
             token: String::new(),
         };
-        let told = record.terminate().unwrap();
+        let dummy = Files { store: StoreId("s".into()), place: PathBuf::new() };
+        let told = control::terminate(&record, &dummy).unwrap();
         if !told {
             assert!(child.try_wait().unwrap().is_none(), "it still runs");
             child.kill().unwrap();
         }
         child.wait().unwrap();
-        assert!(!record.terminate().unwrap(), "it is gone");
+        assert!(!control::terminate(&record, &dummy).unwrap(), "it is gone");
         told
     };
     let described = |name| Some(serde_json::to_string(&asked(name)).unwrap());
     assert_eq!([told(None), told(described("other")), told(described("demo"))], [false, false, true]);
+}
+
+#[test]
+fn long_socket_paths_fall_back_to_a_private_short_directory() {
+    let short = PathBuf::from("/tmp/owner-short");
+    assert_eq!(control::short_socket_path(&short, "sock").unwrap(), PathBuf::from("/tmp/owner-short.sock"));
+    let long_a = PathBuf::from(format!("/{}/a/owner", "d".repeat(100)));
+    let long_b = PathBuf::from(format!("/{}/b/owner", "d".repeat(100)));
+    let sock_a = control::short_socket_path(&long_a, "sock").unwrap();
+    let sock_b = control::short_socket_path(&long_b, "sock").unwrap();
+    assert!(sock_a.as_os_str().len() < 104, "{}", sock_a.display());
+    assert_ne!(sock_a, sock_b, "distinct homes do not collide");
+    assert_eq!(sock_a.extension().and_then(|e| e.to_str()), Some("sock"));
+}
+
+#[tokio::test]
+async fn control_socket_stops_only_for_the_matching_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("owner.ctl");
+    assert!(!control::request_stop(&path, "secret").unwrap(), "missing socket reports gone");
+    let listener = private_socket(&path).unwrap();
+    let waiter = tokio::spawn(control::wait_stop(listener, "expected-token".into()));
+    assert!(control::request_stop(&path, "wrong-token").unwrap());
+    assert!(control::request_stop(&path, "expected-token-extra").unwrap());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!waiter.is_finished(), "wrong tokens do not stop the owner");
+    assert!(control::request_stop(&path, "expected-token").unwrap());
+    tokio::time::timeout(Duration::from_secs(2), waiter).await.unwrap().unwrap();
 }

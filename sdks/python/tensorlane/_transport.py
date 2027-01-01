@@ -76,7 +76,7 @@ def receive_batch(sock):
         elif tag == b"B" and not fds:
             source = pa.BufferReader(frame(sock))
         else:
-            raise ValueError("expected one Arrow frame")
+            raise ValueError(f"expected one Arrow frame (tag={tag!r}, fds={len(fds)}, flags={flags:#x})")
         with source, pa.ipc.open_stream(source) as reader:
             batch = reader.read_next_batch()
             # Arrow also accepts EOF without a trailer. A worker frame must end

@@ -1,5 +1,6 @@
 //! The background server of a local store, for SDKs and apps. It starts when somebody needs it, answers only this
 //! user on a Unix socket, and ends when nobody has used it for a while.
+mod control;
 #[cfg(test)]
 mod tests;
 
@@ -11,9 +12,6 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use futures_util::future::BoxFuture;
-use rustix::process::Pid;
-#[cfg(target_os = "linux")]
-use rustix::process::{PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 use serde::{Deserialize, Serialize};
 use tl_api::{AppAccess, AppRequest, Reply};
 use tl_cli::{Endpoint, LocalProject};
@@ -80,6 +78,15 @@ impl Files {
         self.place.with_extension(kind)
     }
 
+    fn socket(&self) -> Result<PathBuf> {
+        control::socket_path(&self.place, "sock")
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn control(&self) -> Result<PathBuf> {
+        control::socket_path(&self.place, "ctl")
+    }
+
     /// The owner holds this lock for as long as it lives.
     fn lock(&self) -> Result<Option<File>> {
         let file = lock_file(&self.with("lock"))?;
@@ -101,40 +108,6 @@ impl Files {
             return Err(runtime(format!("the server of another store holds {}", self.place.display())));
         }
         Ok(Some(owner))
-    }
-}
-
-impl Record {
-    /// Whether the process with this ID is the one that wrote the record, and not another that got the ID later.
-    #[cfg(target_os = "linux")]
-    fn runs(&self) -> bool {
-        // Each background owner was started with a description of its project.
-        let Ok(variables) = std::fs::read(format!("/proc/{}/environ", self.pid)) else { return false };
-        let asked = variables.split(|byte| *byte == 0).find_map(|variable| {
-            serde_json::from_slice::<Asked>(variable.strip_prefix(ASKED.as_bytes())?.strip_prefix(b"=")?).ok()
-        });
-        asked.is_some_and(|asked| asked.root == self.root && asked.name == self.project)
-    }
-
-    /// Ask the owner to stop. Says whether it was still there.
-    #[cfg(target_os = "linux")]
-    fn terminate(&self) -> Result<bool> {
-        let pid = Pid::from_raw(self.pid).ok_or_else(|| runtime("invalid owner record"))?;
-        // What this refers to stays the same process, also when that ends between the check and the signal.
-        let Ok(process) = pidfd_open(pid, PidfdFlags::empty()) else { return Ok(false) };
-        Ok(self.runs() && pidfd_send_signal(process, Signal::TERM).is_ok())
-    }
-
-    /// Off Linux there is no race-free way to verify PID identity before signaling, so refuse to signal blindly.
-    #[cfg(not(target_os = "linux"))]
-    fn terminate(&self) -> Result<bool> {
-        let _ = Some(self.pid)
-            .filter(|&pid| pid > 0)
-            .and_then(Pid::from_raw)
-            .ok_or_else(|| runtime("invalid owner record"))?;
-        Err(runtime(
-            "cannot verify background owner identity off Linux; stop the existing `tl` process manually",
-        ))
     }
 }
 
@@ -166,7 +139,7 @@ async fn stop(id: &StoreId, only: Option<i32>) -> Result<()> {
             if owner.window {
                 return Err(invalid("tl ui serves this store, stop it first"));
             }
-            if owner.terminate()? {
+            if control::terminate(&owner, &files)? {
                 told = Some(owner.pid);
             }
         }
@@ -197,7 +170,7 @@ async fn ensure(local: &LocalProject, id: &StoreId) -> Result<(Record, PathBuf)>
                 let path = owner.root.display();
                 return Err(invalid(format!("this store is served already with the code of {path}")));
             }
-            let socket = files.with("sock");
+            let socket = files.socket()?;
             if owner.build != build && !owner.window {
                 stop(id, Some(owner.pid)).await?;
                 child = None;
@@ -313,15 +286,22 @@ impl Seat {
     pub fn take(id: &StoreId) -> Result<Option<Self>> {
         let files = Files::of(id)?;
         let Some(lock) = files.lock()? else { return Ok(None) };
-        for old in ["json", "sock"] {
-            let _none = std::fs::remove_file(files.with(old));
-        }
+        let _none = std::fs::remove_file(files.with("json"));
+        let _none = std::fs::remove_file(files.socket()?);
+        #[cfg(not(target_os = "linux"))]
+        let _none = std::fs::remove_file(files.control()?);
         Ok(Some(Self { files, _lock: lock }))
+    }
+
+    /// Listen on the authenticated shutdown socket (non-Linux background owners only).
+    #[cfg(not(target_os = "linux"))]
+    fn open_control(&self) -> Result<tokio::net::UnixListener> {
+        private_socket(&self.files.control()?)
     }
 
     /// Listen, and then say so.
     pub fn open(&self, root: &Path, project: &str, token: &str, window: bool) -> Result<Door> {
-        let listener = private_socket(&self.files.with("sock"))?;
+        let listener = private_socket(&self.files.socket()?)?;
         let record = Record {
             pid: i32::try_from(std::process::id()).map_err(runtime)?,
             store: self.files.store.clone(),
@@ -338,8 +318,13 @@ impl Seat {
 
 impl Drop for Seat {
     fn drop(&mut self) {
-        for file in ["json", "sock"] {
-            let _none = std::fs::remove_file(self.files.with(file));
+        let _none = std::fs::remove_file(self.files.with("json"));
+        if let Ok(socket) = self.files.socket() {
+            let _none = std::fs::remove_file(socket);
+        }
+        #[cfg(not(target_os = "linux"))]
+        if let Ok(ctl) = self.files.control() {
+            let _none = std::fs::remove_file(ctl);
         }
     }
 }
@@ -379,6 +364,8 @@ async fn own(asked: &str) -> Result<()> {
         assets: None,
         url: None,
     })?;
+    #[cfg(not(target_os = "linux"))]
+    let ctl = seat.open_control()?;
     let door = seat.open(&root, &name, &token, false)?;
     let unused = async {
         loop {
@@ -392,7 +379,14 @@ async fn own(asked: &str) -> Result<()> {
         }
     };
     let stop = async {
+        #[cfg(target_os = "linux")]
         tokio::select! { () = stopped => {}, () = unused => {} }
+        #[cfg(not(target_os = "linux"))]
+        tokio::select! {
+            () = stopped => {},
+            () = unused => {},
+            () = control::wait_stop(ctl, token.clone()) => {},
+        }
     };
     let ended = server.clone().serve(door, stop).await;
     project.executor.worker.stop().await;

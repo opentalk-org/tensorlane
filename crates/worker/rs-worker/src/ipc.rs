@@ -95,14 +95,13 @@ fn message(socket: &UnixStream) -> Result<Option<(u8, Option<OwnedFd>)>> {
 }
 
 pub fn turn(socket: &UnixStream) -> Result<Option<UnixStream>> {
-    use rustix::net::{AddressFamily, SocketType, getpeername, sockopt};
+    use rustix::net::{SocketType, sockopt};
     match message(socket)? {
         None => Ok(None),
-        Some((b'T', Some(fd)))
-            if sockopt::socket_type(&fd)? == SocketType::STREAM
-                && getpeername(&fd)?.is_some_and(|peer| peer.address_family() == AddressFamily::UNIX) =>
-        {
-            Ok(Some(UnixStream::from(fd)))
+        Some((b'T', Some(fd))) if matches!(sockopt::socket_type(&fd), Ok(SocketType::STREAM)) => {
+            let stream = UnixStream::from(fd);
+            // `peer_addr` checks `AF_UNIX` on unnamed macOS socketpairs where `rustix::getpeername` returns `None`.
+            stream.peer_addr().map(|_| Some(stream)).map_err(|_| Error::other("expected one worker socket"))
         }
         _ => Err(Error::other("expected one worker socket")),
     }
@@ -187,5 +186,44 @@ mod tests {
         let (mut near, mut far) = UnixStream::pair().unwrap();
         near.write_all(b"F").unwrap();
         assert!(batch(&mut far).is_err());
+    }
+
+    #[test]
+    fn turn_accepts_a_unix_stream_pair_and_rejects_other_descriptors() {
+        use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
+        use std::io::IoSlice;
+        use std::net::{TcpListener, TcpStream};
+        use std::os::fd::AsFd;
+        use std::os::unix::net::UnixDatagram;
+
+        let pass = |control: &UnixStream, fd: std::os::fd::BorrowedFd<'_>| {
+            let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+            let mut ctl = SendAncillaryBuffer::new(&mut space);
+            let fds = [fd];
+            assert!(ctl.push(SendAncillaryMessage::ScmRights(&fds)));
+            assert_eq!(sendmsg(control, &[IoSlice::new(b"T")], &mut ctl, SendFlags::empty()).unwrap(), 1);
+        };
+
+        let (host, worker) = UnixStream::pair().unwrap();
+        let (mut peer, sent) = UnixStream::pair().unwrap();
+        pass(&host, sent.as_fd());
+        let mut received = turn(&worker).unwrap().unwrap();
+        peer.write_all(b"ok").unwrap();
+        let mut got = [0; 2];
+        received.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"ok");
+
+        let (dgram, _other) = UnixDatagram::pair().unwrap();
+        pass(&host, dgram.as_fd());
+        assert!(turn(&worker).is_err(), "datagram socket rejected");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        pass(&host, tcp.as_fd());
+        assert!(turn(&worker).is_err(), "TCP stream rejected");
+
+        let file = std::fs::File::open("/dev/null").unwrap();
+        pass(&host, file.as_fd());
+        assert!(turn(&worker).is_err(), "regular file rejected");
     }
 }

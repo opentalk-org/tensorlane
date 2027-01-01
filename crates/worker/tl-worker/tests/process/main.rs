@@ -33,7 +33,7 @@ fn process(op: OpNode, change: impl FnOnce(&mut ProcessConfig)) -> Arc<Subproces
         memory_bytes: 512 * MIB,
         scratch_bytes: 4 << 30,
         timeout: Some(support::LIMIT),
-        frames: FrameMode::Memfd,
+        frames: FrameMode::default(),
         logs: false,
     };
     change(&mut config);
@@ -227,6 +227,9 @@ fn main() {
             Ok(mode) => peer::serve(&mode),
             Err(_) => rs_worker::serve("ops", operators::operators),
         };
+        if let Err(error) = &served {
+            eprintln!("worker error: {error}");
+        }
         std::process::exit(i32::from(served.is_err()));
     }
     let names: Vec<_> = std::env::args().skip(1).filter(|arg| !arg.starts_with('-')).collect();

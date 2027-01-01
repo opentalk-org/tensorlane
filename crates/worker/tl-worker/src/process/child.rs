@@ -32,7 +32,6 @@ use crate::lease::Lease;
 const EXIT: Duration = Duration::from_secs(1);
 const MEMORY_INTERVAL: Duration = Duration::from_millis(200);
 /// Processes that one worker may have.
-#[cfg(target_os = "linux")]
 const MAX_PROCESSES: usize = 4096;
 /// Directories inside each other in the scratch space of a worker.
 const MAX_DEPTH: u32 = 128;
@@ -336,11 +335,10 @@ pub(super) fn family(pid: u32) -> Result<(u64, Set<u32>)> {
     Ok((bytes, seen))
 }
 
-/// Without `/proc` only the process itself is known and its memory counts as none, so nothing enforces a memory
-/// reservation here. Scratch space is still watched, and the whole group is still killed at the end.
+/// Without `/proc`, `sysinfo` walks the live process table to measure RSS for the worker and its descendants.
 #[cfg(not(target_os = "linux"))]
 pub(super) fn family(pid: u32) -> Result<(u64, Set<u32>)> {
-    Ok((0, Set::from([pid])))
+    crate::capacity::family(pid, MAX_PROCESSES)
 }
 
 #[cfg(test)]
@@ -379,7 +377,6 @@ mod tests {
         child.stop().await;
     }
 
-    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn memory_counts_the_whole_tree() {
         let mut child = shell("read x", 0);

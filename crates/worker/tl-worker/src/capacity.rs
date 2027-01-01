@@ -17,6 +17,8 @@ use linux as system;
 pub(crate) use linux::kilobytes;
 #[cfg(not(target_os = "linux"))]
 use portable as system;
+#[cfg(not(target_os = "linux"))]
+pub(crate) use portable::family;
 
 /// GPUs are not visible in `/proc` beyond their number, so the host states them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

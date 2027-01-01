@@ -124,7 +124,7 @@ fn python_with(op: OpNode, dir: &TempDir, secrets: Map<String, Secret>) -> Subpr
         memory_bytes: 512 << 20,
         scratch_bytes: 4 << 30,
         timeout: Some(support::LIMIT),
-        frames: FrameMode::Memfd,
+        frames: FrameMode::default(),
         logs: false,
     })
     .unwrap()
@@ -135,9 +135,22 @@ async fn a_function_maps_a_batch() {
     let Some(dir) = source() else { return };
     let text: ArrayRef = Arc::new(StringArray::from(vec!["a", "b"]));
     let input = RecordBatch::try_from_iter([("pos:0", text)]).unwrap();
-    let shout = python(operation("shout"), &dir);
-    let output = soon(shout.invoke(&unit("", "shout", PersistMode::Ephemeral), input)).await.unwrap();
-    assert_eq!(output.column(0).as_string::<i32>().iter().flatten().collect::<Vec<_>>(), ["A", "B"]);
+    for frames in [FrameMode::default(), FrameMode::Inline] {
+        let shout = SubprocessOp::new(ProcessConfig {
+            launch: Launch::python(PYTHON, dir.path()),
+            operation: Arc::new(operation("shout")),
+            secrets: Map::new(),
+            memory_bytes: 512 << 20,
+            scratch_bytes: 4 << 30,
+            timeout: Some(support::LIMIT),
+            frames,
+            logs: false,
+        })
+        .unwrap();
+        let output =
+            soon(shout.invoke(&unit("", "shout", PersistMode::Ephemeral), input.clone())).await.unwrap();
+        assert_eq!(output.column(0).as_string::<i32>().iter().flatten().collect::<Vec<_>>(), ["A", "B"]);
+    }
 }
 
 #[tokio::test]

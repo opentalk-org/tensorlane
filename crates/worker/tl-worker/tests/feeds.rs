@@ -52,7 +52,7 @@ fn counter(dir: &TempDir) -> SubprocessOp {
         memory_bytes: 512 << 20,
         scratch_bytes: 4 << 30,
         timeout: Some(support::LIMIT),
-        frames: FrameMode::Memfd,
+        frames: FrameMode::default(),
         logs: false,
     })
     .unwrap()

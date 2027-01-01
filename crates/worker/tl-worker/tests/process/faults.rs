@@ -123,7 +123,7 @@ pub async fn a_process_without_memory_is_refused() {
         memory_bytes: 0,
         scratch_bytes: 0,
         timeout: None,
-        frames: FrameMode::Memfd,
+        frames: FrameMode::default(),
         logs: false,
     };
     assert!(SubprocessOp::new(config).is_err());

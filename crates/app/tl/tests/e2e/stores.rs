@@ -39,12 +39,15 @@ fn commands_share_one_background_server() {
     assert_eq!(mode(&owners), 0o700);
     let kinds = std::fs::read_dir(&owners).unwrap().map(|entry| entry.unwrap().path());
     let kinds: Vec<_> = kinds.inspect(|path| assert_eq!(mode(path), 0o600, "{}", path.display())).collect();
-    for kind in ["sock", "log", "json", "lock"] {
+    for kind in ["log", "json", "lock"] {
         assert!(
             kinds.iter().any(|path| path.extension().is_some_and(|known| known == kind)),
             "{kind}: {kinds:?}"
         );
     }
+    let socket = std::path::Path::new(first["url"].as_str().unwrap().strip_prefix("unix:").unwrap());
+    assert_eq!(mode(socket), 0o600, "{}", socket.display());
+    assert_eq!(mode(socket.parent().unwrap()), 0o700, "{}", socket.display());
     // Removing the store ends its server, and the next one starts afresh.
     desk.write("q.tlane", SQL);
     desk.run("q.tlane:big");
