@@ -1,14 +1,14 @@
-import "pipelines/tts-benchmark/graph/render.tlane" as render
+import "graph/render.tlane" as render
 
-from "pipelines/tts-benchmark/benchmark/audio.py" import describe
-from "pipelines/tts-benchmark/models/speech/tts/inflect.py" import InflectSynthesis
-from "pipelines/tts-benchmark/models/speech/tts/kokoro.py" import KokoroSynthesis
-from "pipelines/tts-benchmark/models/speech/tts/moss_tts_nano.py" import MossTTSNanoSynthesis
-from "pipelines/tts-benchmark/models/speech/tts/moss_tts_nano_voices.py" import MossTTSNanoVoicesSynthesis
-from "pipelines/tts-benchmark/models/speech/tts/piper.py" import PiperSynthesis
-from "pipelines/tts-benchmark/models/speech/tts/sanotts_amy.py" import SanoTTSAmySynthesis
-from "pipelines/tts-benchmark/models/speech/tts/sanotts_heart_nano.py" import SanoTTSHeartNanoSynthesis
-from "pipelines/tts-benchmark/models/speech/tts/supertonic.py" import SupertonicSynthesis
+from "benchmark/audio.py" import describe
+from "models/speech/tts/inflect.py" import InflectSynthesis
+from "models/speech/tts/kokoro.py" import KokoroSynthesis
+from "models/speech/tts/moss_tts_nano.py" import MossTTSNanoSynthesis
+from "models/speech/tts/moss_tts_nano_voices.py" import MossTTSNanoVoicesSynthesis
+from "models/speech/tts/piper.py" import PiperSynthesis
+from "models/speech/tts/sanotts_amy.py" import SanoTTSAmySynthesis
+from "models/speech/tts/sanotts_heart_nano.py" import SanoTTSHeartNanoSynthesis
+from "models/speech/tts/supertonic.py" import SupertonicSynthesis
 
 // Keep the large waveform out of scoring and listening tables.
 type Take {

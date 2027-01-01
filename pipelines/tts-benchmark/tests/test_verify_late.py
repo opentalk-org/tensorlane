@@ -12,13 +12,13 @@ try:
 except ModuleNotFoundError as e:
     raise unittest.SkipTest("CPU PyTorch required for neural batching tests") from e
 
-from ..models.audio.wav import decode_wav_bytes, encode_wav_bytes
-from ..models.common.runtime import GenerationLimitError
-from ..models.speech.tts.cloning.omnivoice import OmniVoice
-from ..models.speech.tts.codec.parler import _CodeGeneration, _decode_codes
-from ..models.speech.tts.moss_tts_nano import MossTTSNano
-from ..models.speech.tts.moss_tts_nano_voices import MossTTSNanoVoices
-from ..models.speech.tts.provider_batches import excitation_noise
+from models.audio.wav import decode_wav_bytes, encode_wav_bytes
+from models.common.runtime import GenerationLimitError
+from models.speech.tts.cloning.omnivoice import OmniVoice
+from models.speech.tts.codec.parler import _CodeGeneration, _decode_codes
+from models.speech.tts.moss_tts_nano import MossTTSNano
+from models.speech.tts.moss_tts_nano_voices import MossTTSNanoVoices
+from models.speech.tts.provider_batches import excitation_noise
 
 
 def projection(inputs, outputs, calls):
@@ -219,7 +219,7 @@ class ReleasedMoss(unittest.TestCase):
         "set SANO_WEIGHTS to generate two clone references",
     )
     def test_cloning(self):
-        from ..models.speech.tts.sanotts_amy import SanoTTSAmy
+        from models.speech.tts.sanotts_amy import SanoTTSAmy
 
         references = SanoTTSAmy(Path(os.environ["SANO_WEIGHTS"]) / "amy-en-1p46m")(
             [

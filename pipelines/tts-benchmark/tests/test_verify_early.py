@@ -7,16 +7,16 @@ from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
 
-from ..models.audio.wav import encode_wav_bytes
-from ..models.speech.tts.cloning.chatterbox_audio import _watermark_spectra
-from ..models.speech.tts.codec.dia import Dia
-from ..models.speech.tts.codec.echo import LATENT, SAMPLE_RATE, Echo
-from ..models.speech.tts.codec.fish_15 import Fish15
-from ..models.speech.tts.codec.fish_s2 import FishS2
-from ..models.speech.tts.multimodal.audio8 import Audio8
-from ..models.speech.tts.multimodal.audio8_fast import Audio8Fast
-from ..models.speech.tts.multimodal.audio8_realistic import Audio8Realistic
-from ..models.speech.tts.multimodal.lfm3_audio import LFM3Audio, _synthesize_frames
+from models.audio.wav import encode_wav_bytes
+from models.speech.tts.cloning.chatterbox_audio import _watermark_spectra
+from models.speech.tts.codec.dia import Dia
+from models.speech.tts.codec.echo import LATENT, SAMPLE_RATE, Echo
+from models.speech.tts.codec.fish_15 import Fish15
+from models.speech.tts.codec.fish_s2 import FishS2
+from models.speech.tts.multimodal.audio8 import Audio8
+from models.speech.tts.multimodal.audio8_fast import Audio8Fast
+from models.speech.tts.multimodal.audio8_realistic import Audio8Realistic
+from models.speech.tts.multimodal.lfm3_audio import LFM3Audio, _synthesize_frames
 
 try:
     import torch

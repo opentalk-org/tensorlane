@@ -10,7 +10,6 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 EXPLICIT_DOC_FILES = [
     ROOT / "README.md",
     ROOT / "AGENTS.md",
-    ROOT / "NEXT.md",
     ROOT / "editors/README.md",
     ROOT / "editors/vscode/README.md",
     ROOT / "benches/parity/DESIGN.md",

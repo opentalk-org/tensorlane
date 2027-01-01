@@ -44,6 +44,6 @@ Share generated field order, types, and nullability with leaf functions. Buildin
 
 Standalone maturin workspace inside `crates/worker/tl-python` (excluded from root `Cargo.toml`). Python supplies user functions and value conversion; Rust owns scheduling, accounting, and transport. Installing the client SDK alone requires neither PyArrow nor `tl-python`.
 
-## Migration and Proof
+## API Index
 
-See [NEXT.md](../../NEXT.md) for the full 40-crate disposition (kept crates, `old/` reference quarantine, and phased cutover). Refresh [the API index](../api.md) with `uv run scripts/api.py` after public changes.
+Refresh [the API index](../api.md) with `uv run scripts/api.py` after public changes.

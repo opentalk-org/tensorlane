@@ -7,10 +7,10 @@ from tempfile import TemporaryDirectory
 
 import pyarrow as pa
 
-from ..benchmark.speakers import compare_speakers
-from ..models.audio.recordings import conditioning, recording_hash
-from ..models.common.sampling import sample_seed
-from ..models.speech.analysis.metrics import transcription
+from benchmark.speakers import compare_speakers
+from models.audio.recordings import conditioning, recording_hash
+from models.common.sampling import sample_seed
+from models.speech.analysis.metrics import transcription
 from .test_pipeline import query, table
 
 

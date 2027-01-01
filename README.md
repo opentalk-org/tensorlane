@@ -2,7 +2,7 @@
 
 Tensorlane is a declarative, incremental, distributed computation engine. Pipelines are written in `.tlane` files; typed Python or Rust functions run as leaf operations.
 
-Start with the [rewrite plan](NEXT.md), [architecture](docs/architecture.md), [storage and data plane](docs/storage.md), [crate boundaries](docs/crates/README.md), [library API index](docs/api.md), or [CLI specification](docs/cli.md#commands).
+Start with the [architecture](docs/architecture.md), [storage and data plane](docs/storage.md), [crate boundaries](docs/crates/README.md), [library API index](docs/api.md), or [CLI specification](docs/cli.md#commands).
 
 ## Define a pipeline
 
@@ -109,5 +109,5 @@ node ui/tests/grammar.js
 | Define operation inputs and outputs | [Grouping & batching](docs/language.md#grouping-and-cogrouping) · [Multiple outputs](docs/language.md#multiple-outputs-tuples-and-unions) |
 | Configure a project, R2, or CLI commands | [CLI](docs/cli.md) · [Configuration](docs/cli.md#configuration) · [Persistence](docs/language.md#persistence-temp-auto-store-and-disk) |
 | Understand storage, caching & P2P | [Storage & data plane](docs/storage.md) · [Layout](docs/storage.md#layout) · [Publication](docs/storage.md#publication) · [Recovery](docs/storage.md#recovery-and-migration) |
-| Trace the architecture & rewrite | [Architecture](docs/architecture.md) · [Crate boundaries](docs/crates/README.md) · [Rewrite plan](NEXT.md) |
+| Trace the architecture | [Architecture](docs/architecture.md) · [Crate boundaries](docs/crates/README.md) |
 | Check acceptance criteria & workloads | [Requirements](docs/requirements.md) · [Performance](docs/requirements.md#performance) · [50B-row target](docs/requirements.md#scale-verification) · [Verification & 50 workloads](docs/verification.md) |

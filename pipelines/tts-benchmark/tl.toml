@@ -1,0 +1,17 @@
+[run.coverage]
+targets = ["graph/inputs.tlane:coverage", "graph/inputs.tlane:excluded"]
+
+[run.audio]
+targets = ["graph/synthesis.tlane:clips"]
+
+[run.accuracy]
+targets = ["graph/accuracy.tlane:wer"]
+
+[run.quality]
+targets = ["graph/leaderboard.tlane:leaderboard", "graph/leaderboard.tlane:failures"]
+
+[run.comparison]
+targets = ["graph/report.tlane:comparison"]
+
+[run.listening]
+targets = ["graph/listening.tlane:ratings"]

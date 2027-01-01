@@ -1,6 +1,6 @@
-import "pipelines/tts-benchmark/graph/inputs.tlane" as inputs
+import "graph/inputs.tlane" as inputs
 
-from "pipelines/tts-benchmark/models/common/sampling.py" import sample_seed
+from "models/common/sampling.py" import sample_seed
 
 // Pair random streams by prompt and trial before attaching any model or reference blobs.
 let trials = inputs.requests extend {

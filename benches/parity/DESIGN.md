@@ -135,7 +135,7 @@ read, `@ref`; transfers: `fetch` metadata only, `pull --slice`, `push` sends onl
 repacking under active readers keep runs responsive (`docs/requirements.md#storage-and-reclamation`, `#scale-verification`); OOM split; missing-secret rejection
 ≤ 1 s (`docs/requirements.md#execution-and-security`).
 
-**R. Real pipeline parity** (scaled from testing_pipelines/, each with a hand-written baseline):
+**R. Real pipeline parity** (scaled from pipelines/suites/, each with a hand-written baseline):
 1. Media/audio prep (`ml/pipeline2_multimodal_blobs`, TTS `transcribe @batch<=32`): 500 × 4 MiB clips →
    normalize → segment → features tensor → batch embed. ★ at 100 clips.
 2. RAG ingestion (`ml/p1_rag_doc_ingestion`) at 50k docs, plus one-document edit rerun.

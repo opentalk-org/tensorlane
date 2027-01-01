@@ -7,9 +7,9 @@ from pathlib import Path
 
 import numpy as np
 
-from ..models.audio.wav import decode_wav_bytes
-from ..models.speech.tts.piper import DEFAULT_VOICES, Piper
-from ..models.speech.tts.piper_graph import _noise
+from models.audio.wav import decode_wav_bytes
+from models.speech.tts.piper import DEFAULT_VOICES, Piper
+from models.speech.tts.piper_graph import _noise
 
 
 class PiperTest(unittest.TestCase):

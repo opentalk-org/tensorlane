@@ -1,6 +1,6 @@
-import "pipelines/tts-benchmark/graph/catalog.tlane" as catalog
+import "graph/catalog.tlane" as catalog
 
-from "pipelines/tts-benchmark/models/audio/recordings.py" import recording_hash
+from "models/audio/recordings.py" import recording_hash
 
 type Prompt {
   key prompt_id: str
@@ -23,7 +23,7 @@ external variants: {
   reference_text: str?
   target_audio: blob?
 }
-let prompts: Prompt = jsonl("pipelines/tts-benchmark/data/prompts.jsonl")
+let prompts: Prompt = jsonl("data/prompts.jsonl")
 let seeds = [17, 43]
 let recordings = variants extend {
   reference_hash = recording_hash(variants.reference_audio)

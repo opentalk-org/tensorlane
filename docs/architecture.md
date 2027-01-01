@@ -23,7 +23,7 @@ Kernel     tl-objects (Local/S3/R2/GCS) | tl-refs (ObjectRefs / 3-table Postgres
 Base       tl-core, tl-source, tl-run, tl-graph, tl-api, tl-repo, tl-columns, tl-types
 ```
 
-Inside `engine/`, sibling crates never import each other; only `tl-engine` connects them, and `engine/` never imports `worker/`. See [crate boundaries](crates/README.md) and [NEXT.md](../NEXT.md).
+Inside `engine/`, sibling crates never import each other; only `tl-engine` connects them, and `engine/` never imports `worker/`. See [crate boundaries](crates/README.md).
 
 ## Planning and Reads
 

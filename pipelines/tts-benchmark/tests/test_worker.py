@@ -9,9 +9,9 @@ import wave
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from ..models.audio.recordings import conditioning, recording_hash
-from ..models.common.synthesis import Synthesis
-from ..models.speech.analysis.normalization import normalize_words
+from models.audio.recordings import conditioning, recording_hash
+from models.common.synthesis import Synthesis
+from models.speech.analysis.normalization import normalize_words
 
 
 def recording(sample):
@@ -34,7 +34,7 @@ class Recordings:
 
 class WorkerWeights(unittest.TestCase):
     def test_scoring_checkpoint_cache_is_verified(self):
-        from ..models.speech.analysis.assets import checkpoint
+        from models.speech.analysis.assets import checkpoint
 
         with TemporaryDirectory() as root:
             directory = Path(root)

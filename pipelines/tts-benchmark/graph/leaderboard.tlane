@@ -1,5 +1,5 @@
-import "pipelines/tts-benchmark/graph/inputs.tlane" as inputs
-import "pipelines/tts-benchmark/graph/metrics.tlane" as metrics
+import "graph/inputs.tlane" as inputs
+import "graph/metrics.tlane" as metrics
 
 // Preserve the planned population and keep an absent result distinct from zero edits.
 let takes = sql`

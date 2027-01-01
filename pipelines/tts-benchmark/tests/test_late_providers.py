@@ -6,18 +6,18 @@ import inspect
 import unittest
 from pathlib import Path
 
-from ..models.common.runtime import RefCache
-from ..models.speech.tts.cloning.step_editx import StepEditX
-from ..models.speech.tts.codec.parler import _override_multinomial, _sampler
-from ..models.speech.tts.external.phonon_31m import Phonon31M
-from ..models.speech.tts.external.ribt import Ribt
-from ..models.speech.tts.external.scyllasband import ScyllasBand
-from ..models.speech.tts.external.voxtral import Voxtral
-from ..models.speech.tts.external.woof import Woof
-from ..models.speech.tts.external.zonos3_mini import Zonos3Mini
-from ..models.speech.tts.flow.sopro_semantic import _sample_semantic_batch
-from ..models.speech.tts.multimodal.qwen_generation import _sample_logits_per_row
-from ..models.speech.tts.provider_batches import by_shape, complete
+from models.common.runtime import RefCache
+from models.speech.tts.cloning.step_editx import StepEditX
+from models.speech.tts.codec.parler import _override_multinomial, _sampler
+from models.speech.tts.external.phonon_31m import Phonon31M
+from models.speech.tts.external.ribt import Ribt
+from models.speech.tts.external.scyllasband import ScyllasBand
+from models.speech.tts.external.voxtral import Voxtral
+from models.speech.tts.external.woof import Woof
+from models.speech.tts.external.zonos3_mini import Zonos3Mini
+from models.speech.tts.flow.sopro_semantic import _sample_semantic_batch
+from models.speech.tts.multimodal.qwen_generation import _sample_logits_per_row
+from models.speech.tts.provider_batches import by_shape, complete
 
 
 class ProviderGuards(unittest.TestCase):

@@ -8,11 +8,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from ..models.audio.wav import encode_wav_bytes
-from ..models.speech.tts.external.linnet import Linnet
-from ..models.speech.tts.external.ribt import Ribt
-from ..models.speech.tts.external.zonos3_mini import Zonos3Mini
-from ..models.speech.tts.flow.longcat_3p5b import LongCat3p5B
+from models.audio.wav import encode_wav_bytes
+from models.speech.tts.external.linnet import Linnet
+from models.speech.tts.external.ribt import Ribt
+from models.speech.tts.external.zonos3_mini import Zonos3Mini
+from models.speech.tts.flow.longcat_3p5b import LongCat3p5B
 
 
 class ProviderAssets(unittest.TestCase):

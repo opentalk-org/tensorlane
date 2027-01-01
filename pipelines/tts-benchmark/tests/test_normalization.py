@@ -7,9 +7,9 @@ from math import gcd
 import numpy as np
 from scipy.signal import resample_poly
 
-from ..models.speech.analysis.metrics import transcription
-from ..models.speech.analysis.normalization import normalize_words
-from ..models.speech.analysis.waveforms import Resampler, open_source
+from models.speech.analysis.metrics import transcription
+from models.speech.analysis.normalization import normalize_words
+from models.speech.analysis.waveforms import Resampler, open_source
 
 
 class TranscriptNormalization(unittest.TestCase):

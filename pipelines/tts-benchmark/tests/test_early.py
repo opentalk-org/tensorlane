@@ -9,8 +9,8 @@ try:
 except ImportError:
     torch = None
 
-from ..models.speech.tts.autoregressive import causal_mask
-from ..models.speech.tts.cloning.coqui_decoder import _residual, interpolate_valid
+from models.speech.tts.autoregressive import causal_mask
+from models.speech.tts.cloning.coqui_decoder import _residual, interpolate_valid
 
 
 @unittest.skipIf(torch is None, "requires torch")

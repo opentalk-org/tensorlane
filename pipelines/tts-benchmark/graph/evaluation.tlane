@@ -1,14 +1,14 @@
-import "pipelines/tts-benchmark/graph/synthesis.tlane" as synthesis
+import "graph/synthesis.tlane" as synthesis
 
-from "pipelines/tts-benchmark/models/common/sampling.py" import sample_seed
-from "pipelines/tts-benchmark/models/speech/analysis/emotion.py" import Emotion
-from "pipelines/tts-benchmark/models/speech/analysis/events.py" import AudioSet
-from "pipelines/tts-benchmark/models/speech/analysis/metrics.py" import pitch_stats, event_peak, speech_intervals, decode_phones
-from "pipelines/tts-benchmark/models/speech/analysis/mos.py" import UTMOS
-from "pipelines/tts-benchmark/models/speech/analysis/nisqa.py" import NISQA
-from "pipelines/tts-benchmark/models/speech/analysis/phonemes.py" import Phones
-from "pipelines/tts-benchmark/models/speech/analysis/signal.py" import JDC
-from "pipelines/tts-benchmark/models/speech/analysis/vad.py" import Silero
+from "models/common/sampling.py" import sample_seed
+from "models/speech/analysis/emotion.py" import Emotion
+from "models/speech/analysis/events.py" import AudioSet
+from "models/speech/analysis/metrics.py" import pitch_stats, event_peak, speech_intervals, decode_phones
+from "models/speech/analysis/mos.py" import UTMOS
+from "models/speech/analysis/nisqa.py" import NISQA
+from "models/speech/analysis/phonemes.py" import Phones
+from "models/speech/analysis/signal.py" import JDC
+from "models/speech/analysis/vad.py" import Silero
 
 op speech = Silero(device = "cpu")
 op pitch = JDC(device = "cpu")

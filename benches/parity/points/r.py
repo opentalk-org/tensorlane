@@ -1,4 +1,4 @@
-"""R: real pipeline shapes scaled from testing_pipelines/, each against a hand-written script.
+"""R: real pipeline shapes scaled from pipelines/suites/, each against a hand-written script.
 R1 media prep, R2 RAG ingestion, R3 telemetry FFT + SQL join, R4 crawler, R5 100-op DAG."""
 
 from .base import MIB, Point, add

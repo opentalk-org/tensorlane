@@ -9,10 +9,10 @@ try:
 except ModuleNotFoundError as e:
     raise unittest.SkipTest("CPU PyTorch required for neural batching tests") from e
 
-from ..models.audio.wav import decode_wav_bytes, encode_wav_bytes
-from ..models.speech.tts.cloning.index_inference import _bigvgan_batch, _cfm_batch
-from ..models.speech.tts.codec.miotts_01b import MioTTS01B
-from ..models.speech.tts.inference import (
+from models.audio.wav import decode_wav_bytes, encode_wav_bytes
+from models.speech.tts.cloning.index_inference import _bigvgan_batch, _cfm_batch
+from models.speech.tts.codec.miotts_01b import MioTTS01B
+from models.speech.tts.inference import (
     chunk_seeds,
     exact_groups,
     ordered,
@@ -21,7 +21,7 @@ from ..models.speech.tts.inference import (
     single_only,
     torch_override,
 )
-from ..models.speech.tts.multimodal.maya1 import _sampler
+from models.speech.tts.multimodal.maya1 import _sampler
 
 
 class MiddleTTS(unittest.TestCase):
@@ -156,15 +156,15 @@ class MiddleTTS(unittest.TestCase):
     def test_incompatible_requests_fail_before_loading(self):
         import inspect
 
-        from ..models.speech.tts.acoustic.hojo_40m import Hojo40M
-        from ..models.speech.tts.acoustic.hojo_80m import Hojo80M
-        from ..models.speech.tts.acoustic.kittentts2 import KittenTTS2
-        from ..models.speech.tts.cloning.metavoice import MetaVoice
-        from ..models.speech.tts.cloning.miratts import MiraTTS
-        from ..models.speech.tts.codec.outetts import OuteTTS
-        from ..models.speech.tts.external.linnet import Linnet
-        from ..models.speech.tts.multimodal.higgs_v3 import HiggsV3
-        from ..models.speech.tts.multimodal.ming import Ming
+        from models.speech.tts.acoustic.hojo_40m import Hojo40M
+        from models.speech.tts.acoustic.hojo_80m import Hojo80M
+        from models.speech.tts.acoustic.kittentts2 import KittenTTS2
+        from models.speech.tts.cloning.metavoice import MetaVoice
+        from models.speech.tts.cloning.miratts import MiraTTS
+        from models.speech.tts.codec.outetts import OuteTTS
+        from models.speech.tts.external.linnet import Linnet
+        from models.speech.tts.multimodal.higgs_v3 import HiggsV3
+        from models.speech.tts.multimodal.ming import Ming
 
         data = {
             "text": ["one", "two"],

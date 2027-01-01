@@ -14,11 +14,11 @@ import numpy as np
 import pyarrow as pa
 from datafusion import SessionContext
 
-from ..benchmark.audio import describe
-from ..benchmark.listening import elo
-from ..models.audio.wav import encode_wav_bytes, signal_stats
-from ..models.speech.analysis import metrics as m
-from ..models.speech.analysis.arrays import save
+from benchmark.audio import describe
+from benchmark.listening import elo
+from models.audio.wav import encode_wav_bytes, signal_stats
+from models.speech.analysis import metrics as m
+from models.speech.analysis.arrays import save
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = ROOT.parents[1]
@@ -97,14 +97,13 @@ class Benchmark(unittest.TestCase):
         for package in ("benchmark", "models", "tests"):
             self.assertFalse(any((ROOT / package).rglob("*.tlane")))
         for name in ("tl.toml", "tl.lock", "ops/_types.py"):
-            self.assertTrue((REPO / name).is_file(), name)
-            self.assertFalse((ROOT / name).exists(), name)
-        presets = tomllib.loads((REPO / "tl.toml").read_text())["run"]
+            self.assertTrue((ROOT / name).is_file(), name)
+        presets = tomllib.loads((ROOT / "tl.toml").read_text())["run"]
         for name in ("audio", "coverage", "accuracy", "quality", "comparison", "listening"):
             for target in presets[name]["targets"]:
                 module, _ = target.split(":")
-                self.assertTrue(module.startswith("pipelines/tts-benchmark/graph/"), target)
-                self.assertTrue((REPO / module).is_file(), target)
+                self.assertTrue(module.startswith("graph/"), target)
+                self.assertTrue((ROOT / module).is_file(), target)
 
     def test_distribution_names_match_installed_packages(self):
         project = tomllib.loads((ROOT / "models/pyproject.toml").read_text())
@@ -120,14 +119,14 @@ class Benchmark(unittest.TestCase):
         graph = (ROOT / "graph/synthesis.tlane").read_text()
         operations = dict(re.findall(r"^op (\w+) = (\w+)\(", graph, re.MULTILINE))
         self.assertEqual(set(re.findall(r"\.\.\.(\w+)_clips,", graph)), enabled)
-        pins = tomllib.loads((REPO / "tl.lock").read_text())["packages"]
-        self.assertIn("pipelines/tts-benchmark/uv.lock", pins)
+        pins = tomllib.loads((ROOT / "tl.lock").read_text())["packages"]
+        self.assertIn("uv.lock", pins)
         render = (ROOT / "graph/render.tlane").read_text()
         for name in enabled:
             with self.subTest(provider=name):
                 shape, op = re.search(rf'let {name}_clips = render\.(\w+)\("{name}", (\w+)\)', graph).groups()
                 source = ROOT / f"models/speech/tts/{op}.py"
-                path = source.relative_to(REPO).as_posix()
+                path = source.relative_to(ROOT).as_posix()
                 if source.read_text().startswith("# /// script"):
                     self.assertIn(f"{path}.lock", pins)
                 cls = operations[op]
@@ -135,7 +134,7 @@ class Benchmark(unittest.TestCase):
                 body = render.split(f"fn {shape}(", 1)[1].split("return project", 1)[0]
                 self.assertIn("@batch<=", body)
                 self.assertNotIn("target_audio", body)
-                module = import_module(f"..models.speech.tts.{op}", __package__)
+                module = import_module(f"models.speech.tts.{op}", __package__)
                 worker = getattr(module, cls)()
                 inputs = list(inspect.signature(worker).parameters)
                 self.assertEqual(

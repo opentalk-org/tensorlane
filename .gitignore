@@ -1,5 +1,5 @@
 /target/
-/crates/tl-python/target/
+/crates/worker/tl-python/target/
 .tensorlane/
 tl.local.toml
 .venv/

@@ -8,9 +8,9 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
-from ..models.audio.wav import decode_wav_bytes
-from ..models.speech.tts.kokoro import Kokoro
-from ..models.speech.tts.kokoro_decoder import adain, inverse, spectrum, valid
+from models.audio.wav import decode_wav_bytes
+from models.speech.tts.kokoro import Kokoro
+from models.speech.tts.kokoro_decoder import adain, inverse, spectrum, valid
 
 
 class DecoderBoundaries(unittest.TestCase):

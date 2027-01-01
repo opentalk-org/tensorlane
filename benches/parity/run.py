@@ -2,7 +2,7 @@
 
     python3 benches/parity/run.py smoke|standard [--points P1,P2] [--retune] [--out DIR]
 
-Build first: `cargo build --release -p tl -p rs-worker`, a release build of crates/tl-python,
+Build first: `cargo build --release -p tl -p rs-worker`, a release build of crates/worker/tl-python,
 then `python3 benches/parity/prepare.py`. The command re-executes itself in a user + network
 namespace (no root). Results: DIR/trials.jsonl (every trial and point summary) and
 DIR/report.md. A calibration point runs before the first point and every `CALIBRATE_EVERY`

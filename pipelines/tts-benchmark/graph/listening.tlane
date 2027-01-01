@@ -1,7 +1,7 @@
-import "pipelines/tts-benchmark/graph/inputs.tlane" as inputs
-import "pipelines/tts-benchmark/graph/synthesis.tlane" as synthesis
+import "graph/inputs.tlane" as inputs
+import "graph/synthesis.tlane" as synthesis
 
-from "pipelines/tts-benchmark/benchmark/listening.py" import elo
+from "benchmark/listening.py" import elo
 
 type Rating {
   entrant: str

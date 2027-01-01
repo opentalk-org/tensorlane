@@ -14,7 +14,6 @@ Minimize the overhead of its guarantees relative to optimized, hand-written Pyth
 ## Repository structure
 
 - `crates/` holds Rust crates in six downward layers (`base/`, `lang/`, `kernel/`, `engine/`, `worker/`, `app/`), and the standalone `crates/worker/tl-python` extension. See [docs/crates/README.md](docs/crates/README.md).
-- `old/` holds quarantined legacy crates excluded from `Cargo.toml` for read-only reference during the rewrite — never import from, compile, or edit `old/`.
 - `sdks/` holds the client SDKs: `sdks/python/` with the Python worker adapter and tests, `sdks/js/` for JavaScript/TypeScript, which the Workbench also serves to custom views as `/tl.js`, and `sdks/rust/` (crate `tl-client`, in layer `app/`). `ui/` contains the Workbench. `editors/` contains editor integrations and the language grammar.
 - `pipelines/` holds real workloads. `benches/` holds performance benchmarks. `scripts/` contains verification and development tools.
 
@@ -83,7 +82,7 @@ Minimize the overhead of its guarantees relative to optimized, hand-written Pyth
 - Keep payloads, manifests, and commit history immutable. Make ref updates atomic via CAS, and keep publication and fenced TTL garbage collection crash-safe.
 - Support historical reads, multi-bucket `origin` references, and materialized chosen-data shares (`shared/<share_id>/`).
 - Default to zero-database object-storage CAS (`ObjectRefs`) locally and on R2/S3/GCS; support optional 3-table `PostgresRefs` (zero coordinator) for high-QPS multi-writer branches without rewriting payloads.
-- See [docs/storage.md](docs/storage.md) and [NEXT.md](NEXT.md) for the target architecture and crate boundaries.
+- See [docs/storage.md](docs/storage.md) and [docs/crates/README.md](docs/crates/README.md) for the target architecture and crate boundaries.
 
 ## Verification
 

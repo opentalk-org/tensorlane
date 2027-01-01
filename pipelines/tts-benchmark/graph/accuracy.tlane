@@ -1,8 +1,8 @@
-import "pipelines/tts-benchmark/graph/inputs.tlane" as inputs
-import "pipelines/tts-benchmark/graph/synthesis.tlane" as synthesis
+import "graph/inputs.tlane" as inputs
+import "graph/synthesis.tlane" as synthesis
 
-from "pipelines/tts-benchmark/models/speech/analysis/metrics.py" import transcription
-from "pipelines/tts-benchmark/models/speech/analysis/transcript.py" import Parakeet
+from "models/speech/analysis/metrics.py" import transcription
+from "models/speech/analysis/transcript.py" import Parakeet
 
 // A rubric edit changes scoring only. The text actually spoken stays in inputs.prompts.
 external corrections: {

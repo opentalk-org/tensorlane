@@ -5,8 +5,8 @@ import sys
 import unittest
 from pathlib import Path
 
-from ..models.audio.wav import decode_wav_bytes
-from ..models.speech.tts.supertonic import Supertonic, _chunk_text
+from models.audio.wav import decode_wav_bytes
+from models.speech.tts.supertonic import Supertonic, _chunk_text
 
 
 class SupertonicBatch(unittest.TestCase):

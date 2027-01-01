@@ -13,4 +13,4 @@ type Provider {
   accepts_voice: bool
 }
 
-let providers: Provider = jsonl("pipelines/tts-benchmark/data/providers.jsonl")
+let providers: Provider = jsonl("data/providers.jsonl")

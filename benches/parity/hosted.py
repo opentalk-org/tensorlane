@@ -1,4 +1,4 @@
-"""The hosted-sqlite-r2 deployment: `tl server` (SQLite catalog, payloads on the stub) and one
+"""The hosted deployment: `tl server` (payloads on the S3/R2 stub) and one
 joined `tl node`, over TLS pinned by the server's bootstrap identity, each with its own
 filesystem root. The client,
 the node and the server reach each other through the server port, which the lab shapes like

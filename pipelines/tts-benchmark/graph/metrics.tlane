@@ -1,8 +1,8 @@
-import "pipelines/tts-benchmark/graph/accuracy.tlane" as accuracy
-import "pipelines/tts-benchmark/graph/evaluation.tlane" as evaluation
-import "pipelines/tts-benchmark/graph/speakers.tlane" as speakers
+import "graph/accuracy.tlane" as accuracy
+import "graph/evaluation.tlane" as evaluation
+import "graph/speakers.tlane" as speakers
 
-from "pipelines/tts-benchmark/models/speech/analysis/metrics.py" import phonemize, ipa_distance
+from "models/speech/analysis/metrics.py" import phonemize, ipa_distance
 
 // Pronounce the reference once per prompt, independent of voice and take.
 let pronunciation = accuracy.targets extend {

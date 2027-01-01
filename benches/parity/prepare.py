@@ -1,7 +1,7 @@
 """Builds what a timed run needs: the stub, and a worker venv holding the release native module.
 
 `uv run --script benches/parity/prepare.py` after `cargo build --release -p tl -p rs-worker` and
-a release build of crates/tl-python. The venv is separate from the integration venv so timing
+a release build of crates/worker/tl-python. The venv is separate from the integration venv so timing
 never uses a debug extension."""
 
 import shutil
@@ -15,7 +15,7 @@ import stub  # noqa: E402
 ROOT = Path(__file__).resolve().parents[2]
 VENV = ROOT / "target/parity/venv"
 RUNNER = ROOT / "target/parity/runner"
-NATIVE = ROOT / "crates/tl-python/target/release/libtensorlane_native.so"
+NATIVE = ROOT / "crates/worker/tl-python/target/release/libtensorlane_native.so"
 WORKER_PACKAGES = ["pyarrow==26.0.1", "numpy==2.5.5"]
 # The baseline tournament's clients; pinned so a report names exactly what it raced.
 RUNNER_PACKAGES = WORKER_PACKAGES + ["boto3==1.45.5", "awscrt==0.38.3", "obstore==0.12.1"]

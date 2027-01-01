@@ -2,7 +2,7 @@
 
 from ops._types import Take
 
-from ..models.audio.wav import signal_stats
+from models.audio.wav import signal_stats
 
 
 def describe(variant_id: str, prompt_id: str, seed: int, audio: bytes) -> Take:

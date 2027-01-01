@@ -1,4 +1,4 @@
-//! SQL shapes copied from testing_pipelines: repeated slots, CTE joins,
+//! SQL shapes copied from pipelines/suites: repeated slots, CTE joins,
 //! derived window filters, window frames, constants and unqualified joins.
 use super::{Map, Result, bindings_only, lower, port, spec};
 

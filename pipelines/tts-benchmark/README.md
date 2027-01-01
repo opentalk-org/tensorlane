@@ -5,7 +5,7 @@ Each take has a unique combination of variant, prompt and seed. The leaderboard 
 
 ## Outputs
 
-This pipeline belongs to the repository's [Tensorlane project](../../tl.toml). The six presets select different parts of the same graph.
+This pipeline is a self-contained [Tensorlane project](tl.toml). The six presets select different parts of the same graph.
 
 | Preset | Output |
 | --- | --- |
@@ -16,19 +16,20 @@ This pipeline belongs to the repository's [Tensorlane project](../../tl.toml). T
 | [comparison](graph/report.tlane) | Quality, latency, throughput and RTF by hardware, precision and batch size |
 | [listening](graph/listening.tlane) | Elo ratings from accepted votes, separated by language, mode and dimension |
 
-Run these commands from the repository root. Use the [worker setup](../../docs/cli.md#planning-and-runs) before running a preset. Start with `coverage` and inspect the exclusions before requesting synthesis.
+Run these commands from `pipelines/tts-benchmark`. Use the [worker setup](../../docs/cli.md#planning-and-runs) before running a preset. Start with `coverage` and inspect the exclusions before requesting synthesis.
 
 ```bash
 cargo build --locked -p tl
-target/debug/tl fmt --check
-target/debug/tl check --locked --deny-warnings
-target/debug/tl plan comparison --locked --store ./pipelines/tts-benchmark/.tensorlane/store
-target/debug/tl run coverage --locked --store ./pipelines/tts-benchmark/.tensorlane/store
+cd pipelines/tts-benchmark
+../../target/debug/tl fmt --check
+../../target/debug/tl check --locked --deny-warnings
+../../target/debug/tl plan comparison --locked --store ./.tensorlane/store
+../../target/debug/tl run coverage --locked --store ./.tensorlane/store
 ```
 
-Use `tl check --codegen` after editing record declarations and `tl check --update-lock` after changing dependencies. The repository owns [generated records](../../ops/_types.py) and [dependency pins](../../tl.lock).
+Use `tl check --codegen` after editing record declarations and `tl check --update-lock` after changing dependencies. This project owns [generated records](ops/_types.py) and [dependency pins](tl.lock).
 
-The [isolated runner](../../old/tl/tests/host/tts.py) exercises the presets with an ineligible variant and separately checks English prompt selection. It does not load model weights. The quality graph uses `espeak` to phonemize references independently of voice eligibility. A worker searches only its own environment’s `bin` for this tool. Install a link there to a trusted executable in the runtime’s allowed paths. On a Nix installation with `espeak` on your shell path, use the following before starting a host.
+The isolated runner exercises the presets with an ineligible variant and separately checks English prompt selection. It does not load model weights. The quality graph uses `espeak` to phonemize references independently of voice eligibility. A worker searches only its own environment’s `bin` for this tool. Install a link there to a trusted executable in the runtime’s allowed paths. On a Nix installation with `espeak` on your shell path, use the following before starting a host.
 
 ```bash
 ln -s "$(readlink -f "$(command -v espeak)")" "$worker/bin/espeak"

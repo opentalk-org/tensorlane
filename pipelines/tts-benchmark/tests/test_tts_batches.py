@@ -6,21 +6,21 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from ..models.audio.wav import decode_wav_bytes
-from ..models.common.runtime import GenerationLimitError
-from ..models.speech.tts.acoustic.melotts import MeloTTS
-from ..models.speech.tts.acoustic.vibevoice_15b import (
+from models.audio.wav import decode_wav_bytes
+from models.common.runtime import GenerationLimitError
+from models.speech.tts.acoustic.melotts import MeloTTS
+from models.speech.tts.acoustic.vibevoice_15b import (
     _check_finished,
     _generation_batches,
     _reference_encoder,
 )
-from ..models.speech.tts.cloning.indextts25 import IndexTTS25
-from ..models.speech.tts.cloning.openvoice import OpenVoice
-from ..models.speech.tts.codec import soprano
-from ..models.speech.tts.codec.breeze_tts2 import BreezeTTS2
-from ..models.speech.tts.codec.echo import Echo, _encode_texts_batched
-from ..models.speech.tts.codec.fish_15_decode import _recent
-from ..models.speech.tts.flow.f5tts import _decode_mels
+from models.speech.tts.cloning.indextts25 import IndexTTS25
+from models.speech.tts.cloning.openvoice import OpenVoice
+from models.speech.tts.codec import soprano
+from models.speech.tts.codec.breeze_tts2 import BreezeTTS2
+from models.speech.tts.codec.echo import Echo, _encode_texts_batched
+from models.speech.tts.codec.fish_15_decode import _recent
+from models.speech.tts.flow.f5tts import _decode_mels
 
 try:
     import torch

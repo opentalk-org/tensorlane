@@ -7,8 +7,8 @@ from pathlib import Path
 
 import numpy as np
 
-from ..models.audio.wav import decode_wav_bytes
-from ..models.speech.tts.inflect import Inflect
+from models.audio.wav import decode_wav_bytes
+from models.speech.tts.inflect import Inflect
 
 
 @unittest.skipUnless(

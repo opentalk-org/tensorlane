@@ -1,5 +1,5 @@
-import "pipelines/tts-benchmark/graph/leaderboard.tlane" as quality
-import "pipelines/tts-benchmark/graph/performance.tlane" as timing
+import "graph/leaderboard.tlane" as quality
+import "graph/performance.tlane" as timing
 
 // Preserve quality ranks when timing is absent. Each hardware profile stays separate.
 let comparison = sql`

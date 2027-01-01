@@ -1,11 +1,11 @@
-import "pipelines/tts-benchmark/graph/inputs.tlane" as inputs
-import "pipelines/tts-benchmark/graph/synthesis.tlane" as synthesis
+import "graph/inputs.tlane" as inputs
+import "graph/synthesis.tlane" as synthesis
 
-from "pipelines/tts-benchmark/benchmark/speakers.py" import compare_speakers
-from "pipelines/tts-benchmark/models/audio/recordings.py" import read_recording
-from "pipelines/tts-benchmark/models/speech/analysis/ecapa.py" import ECAPA
-from "pipelines/tts-benchmark/models/speech/analysis/metrics.py" import drift, consistency
-from "pipelines/tts-benchmark/models/speech/analysis/speaker.py" import WeSpeaker
+from "benchmark/speakers.py" import compare_speakers
+from "models/audio/recordings.py" import read_recording
+from "models/speech/analysis/ecapa.py" import ECAPA
+from "models/speech/analysis/metrics.py" import drift, consistency
+from "models/speech/analysis/speaker.py" import WeSpeaker
 
 type SpeakerMatch {
   prompt_id: str

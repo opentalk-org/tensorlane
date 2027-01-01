@@ -2,7 +2,7 @@ from collections.abc import Iterator
 
 from ops._types import SpeakerMatch
 
-from ..models.speech.analysis.metrics import cosine
+from models.speech.analysis.metrics import cosine
 
 
 def compare_speakers(

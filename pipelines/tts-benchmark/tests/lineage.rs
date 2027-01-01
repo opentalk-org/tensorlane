@@ -17,9 +17,9 @@ fn ancestors(source: &Compilation, target: &str) -> BTreeSet<NodeId> {
 
 #[test]
 fn scoring_and_model_dependencies() {
-    let cwd = std::env::current_dir().unwrap();
+    let cwd = std::env::current_dir().unwrap().join("pipelines/tts-benchmark");
     let tree = WorkingTree::discover(&cwd).unwrap();
-    let path = |name: &str| format!("pipelines/tts-benchmark/{name}");
+    let path = |name: &str| name.to_owned();
     let mut compiler = tl_lang::Frontend::new(tl_sql::validate_view);
     let original = compiler.compile(&tree).unwrap();
     let audio = "graph/synthesis.tlane:clips.audio";

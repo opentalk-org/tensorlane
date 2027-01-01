@@ -9,20 +9,20 @@ from pathlib import Path
 
 import numpy as np
 
-from ..models.audio.wav import decode_wav_bytes
-from ..models.speech.analysis.arrays import read
-from ..models.speech.analysis.ecapa import ECAPA
-from ..models.speech.analysis.emotion import Emotion
-from ..models.speech.analysis.events import AudioSet
-from ..models.speech.analysis.mos import UTMOS
-from ..models.speech.analysis.nisqa import NISQA
-from ..models.speech.analysis.phonemes import Phones
-from ..models.speech.analysis.signal import JDC
-from ..models.speech.analysis.speaker import WeSpeaker
-from ..models.speech.analysis.transcript import Parakeet
-from ..models.speech.analysis.vad import Silero
-from ..models.speech.tts.sanotts_amy import SanoTTSAmySynthesis
-from ..models.speech.tts.sanotts_heart_nano import SanoTTSHeartNanoSynthesis
+from models.audio.wav import decode_wav_bytes
+from models.speech.analysis.arrays import read
+from models.speech.analysis.ecapa import ECAPA
+from models.speech.analysis.emotion import Emotion
+from models.speech.analysis.events import AudioSet
+from models.speech.analysis.mos import UTMOS
+from models.speech.analysis.nisqa import NISQA
+from models.speech.analysis.phonemes import Phones
+from models.speech.analysis.signal import JDC
+from models.speech.analysis.speaker import WeSpeaker
+from models.speech.analysis.transcript import Parakeet
+from models.speech.analysis.vad import Silero
+from models.speech.tts.sanotts_amy import SanoTTSAmySynthesis
+from models.speech.tts.sanotts_heart_nano import SanoTTSHeartNanoSynthesis
 
 TEXT = [
     "Hello.",
