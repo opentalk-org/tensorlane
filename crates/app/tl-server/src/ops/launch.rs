@@ -62,13 +62,21 @@ impl Order {
 
 /// The files whose code or data an operation uses, with those of the operations in a loop.
 fn reads<'a>(node: &'a OpNode, names: &'a SourceMap, files: &mut Set<&'a str>) {
+    let mut own = None;
     match &node.kind {
         OpKind::Loop { body, .. } => body.nodes.values().for_each(|node| reads(node, names, files)),
         OpKind::Input(InputSpec::External { uri, .. }) => files.extend([uri.as_str()]),
+        OpKind::Compute { call, .. } => {
+            files.insert(call.file.as_str());
+            own = Some(call.file.as_str());
+        }
         _ => {}
     }
-    let code = names.implementations.get(&node.op_hash).into_iter();
-    files.extend(code.flat_map(|code| &code.reaches).map(String::as_str));
+    let code = names
+        .implementations
+        .get(&node.op_hash)
+        .filter(|code| own.is_none_or(|file| code.reaches.iter().any(|reached| reached == file)));
+    files.extend(code.into_iter().flat_map(|code| &code.reaches).map(String::as_str));
 }
 
 fn preset_of<'a>(frozen: &'a Frozen, name: &str) -> Result<&'a Preset> {

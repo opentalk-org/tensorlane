@@ -2,7 +2,7 @@
 //! asks each time whether they changed.
 use std::fs::File;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
 use futures::{Stream, stream};
@@ -27,15 +27,33 @@ const FRAME_POLICY: HeaderValue = HeaderValue::from_static(
 /// Of a file, read at once.
 const PART: u64 = 256 << 10;
 
-/// Where the files are. A build has them all in `root`, and its source has the SDK elsewhere.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy)]
+struct Embedded {
+    /// By path, in order.
+    files: &'static [(&'static str, &'static [u8])],
+    /// Changes with any of them.
+    tag: &'static str,
+}
+
+/// Where the files are. The first page is `index.html` or `workbench/index.html`.
+#[derive(Clone)]
+enum Place {
+    /// A build has them all in `root`, and its source has the others elsewhere.
+    Disk {
+        root: PathBuf,
+        /// Answers below `/workbench/sdk/`.
+        sdk: Option<PathBuf>,
+        /// Has the `/highlights.scm` of the editors.
+        grammar: Option<PathBuf>,
+    },
+    /// This program has them.
+    Embedded(Embedded),
+}
+
+/// The files of the Workbench, and what its page may do here.
+#[derive(Clone)]
 pub struct Assets {
-    /// The first page is `index.html` or `workbench/index.html` in here.
-    pub root: PathBuf,
-    /// Answers below `/workbench/sdk/`.
-    pub sdk: Option<PathBuf>,
-    /// Has the `/highlights.scm` of the editors.
-    pub grammar: Option<PathBuf>,
+    place: Place,
     /// The first page lists the projects, even if there is only one.
     pub lists: bool,
     /// The host runs the apps of its projects on ports of their own, which the page then shows in frames.
@@ -58,10 +76,15 @@ fn kind(name: &str) -> Option<&'static str> {
     })
 }
 
-/// An open file, which nobody can replace any more.
+enum Content {
+    /// An open file, which nobody can replace any more.
+    File(File),
+    Embedded(&'static [u8]),
+}
+
 struct Found {
     kind: &'static str,
-    file: File,
+    content: Content,
     size: u64,
     /// Changes with the content.
     tag: String,
@@ -69,7 +92,7 @@ struct Found {
 
 /// A file below `root`. Each part is opened by itself and never through a link, so there is no path that leads
 /// anywhere else, even if somebody changes the directory meanwhile.
-fn open(root: &PathBuf, path: &str) -> Result<Option<Found>> {
+fn open(root: &Path, path: &str) -> Result<Option<Found>> {
     let safe = |part: &str| !part.is_empty() && !part.starts_with('.') && !part.contains(['\\', '\0']);
     let Some(kind) = kind(path).filter(|_| path.split('/').all(safe)) else { return Ok(None) };
     let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK;
@@ -85,20 +108,46 @@ fn open(root: &PathBuf, path: &str) -> Result<Option<Found>> {
     }
     let size = u64::try_from(stat.st_size).map_err(runtime)?;
     let tag = format!("\"{:x}-{:x}-{:x}.{:x}\"", stat.st_ino, size, stat.st_mtime, stat.st_mtime_nsec);
-    Ok(Some(Found { kind, file: at.into(), size, tag }))
+    Ok(Some(Found { kind, content: Content::File(at.into()), size, tag }))
 }
 
-impl Found {
-    /// The content, a part at a time.
-    fn parts(self) -> impl Stream<Item = Result<Bytes>> {
-        stream::try_unfold(self.file.take(self.size), |mut file| async move {
-            let read = move || {
-                let mut part = Vec::new();
-                file.by_ref().take(PART).read_to_end(&mut part).map_err(runtime)?;
-                Ok::<_, Error>((!part.is_empty()).then(|| (Bytes::from(part), file)))
-            };
-            tokio::task::spawn_blocking(read).await.map_err(runtime)?
+/// The first `size` bytes of a file, a part at a time.
+fn parts(file: File, size: u64) -> impl Stream<Item = Result<Bytes>> {
+    stream::try_unfold(file.take(size), |mut file| async move {
+        let read = move || {
+            let mut part = Vec::new();
+            file.by_ref().take(PART).read_to_end(&mut part).map_err(runtime)?;
+            Ok::<_, Error>((!part.is_empty()).then(|| (Bytes::from(part), file)))
+        };
+        tokio::task::spawn_blocking(read).await.map_err(runtime)?
+    })
+}
+
+impl Embedded {
+    fn open(self, path: &str) -> Option<Found> {
+        let kind = kind(path)?;
+        let at = self.files.binary_search_by_key(&path, |(name, _)| name).ok()?;
+        let bytes = self.files[at].1;
+        Some(Found {
+            kind,
+            content: Content::Embedded(bytes),
+            size: bytes.len() as u64,
+            tag: self.tag.to_owned(),
         })
+    }
+}
+
+impl Place {
+    fn open(&self, path: &str) -> Result<Option<Found>> {
+        let (root, sdk, grammar) = match self {
+            Self::Embedded(files) => return Ok(files.open(path)),
+            Self::Disk { root, sdk, grammar } => (root, sdk, grammar),
+        };
+        match (path.strip_prefix("workbench/sdk/"), sdk, grammar) {
+            (Some(rest), Some(sdk), _) => open(sdk, rest),
+            (_, _, Some(grammar)) if path == "highlights.scm" => open(grammar, path),
+            _ => open(root, path),
+        }
     }
 }
 
@@ -128,26 +177,61 @@ fn policy(apps: bool, host: Option<&str>) -> HeaderValue {
 }
 
 impl Assets {
+    /// The Workbench of a checkout: its build if there is one, or else its source.
+    pub fn of(ui: &Path) -> Self {
+        let built = ui.join("dist");
+        let place = if built.is_dir() {
+            Place::Disk { root: built, sdk: None, grammar: None }
+        } else {
+            let beside = |path| ui.parent().map(|repository| repository.join(path));
+            Place::Disk {
+                root: ui.to_owned(),
+                sdk: beside("sdks/js"),
+                grammar: beside("editors/tree-sitter-tlane/queries"),
+            }
+        };
+        Self { place, lists: false, apps: false }
+    }
+
+    /// A Workbench inside this program. `files` are sorted by the path that serves them, and `etag` is a quoted tag
+    /// that changes with any of them.
+    pub fn embedded(files: &'static [(&'static str, &'static [u8])], etag: &'static str) -> Self {
+        assert!(files.is_sorted_by(|(a, _), (b, _)| a < b), "embedded files are not in order");
+        Self { place: Place::Embedded(Embedded { files, tag: etag }), lists: false, apps: false }
+    }
+
+    /// Whether there is a first page to serve.
+    pub fn has_page(&self) -> bool {
+        matches!(self.find("index.html"), Ok(Some(_)))
+    }
+
+    /// A file by its path, without holding up other requests while a disk works.
+    async fn look(self, path: String) -> Result<Option<Found>> {
+        match self.place {
+            Place::Embedded(_) => self.find(&path),
+            Place::Disk { .. } => {
+                tokio::task::spawn_blocking(move || self.find(&path)).await.map_err(runtime)?
+            }
+        }
+    }
+
     fn find(&self, path: &str) -> Result<Option<Found>> {
         if path.is_empty() || path == "index.html" {
-            return match open(&self.root, "index.html")? {
-                None => open(&self.root, "workbench/index.html"),
+            return match self.place.open("index.html")? {
+                None => self.place.open("workbench/index.html"),
                 found => Ok(found),
             };
         }
-        match (path.strip_prefix("workbench/sdk/"), &self.sdk, &self.grammar) {
-            (Some(rest), Some(sdk), _) => open(sdk, rest),
-            (_, _, Some(grammar)) if path == "highlights.scm" => open(grammar, path),
-            _ => open(&self.root, path),
-        }
+        self.place.open(path)
     }
 }
 
 impl Server {
     /// Any path that is no route of the API.
     pub(crate) async fn page<B>(&self, request: &Request<B>, path: &str) -> Response<Body> {
-        if request.method() != Method::GET {
-            return plain(405, "text/plain", "expected GET");
+        // The connection leaves out the body of an answer to HEAD.
+        if !matches!(*request.method(), Method::GET | Method::HEAD) {
+            return plain(405, "text/plain", "expected GET or HEAD");
         }
         if path == "/mode.json" {
             return crate::http::json(200, &self.mode());
@@ -162,14 +246,15 @@ impl Server {
         if name.len() != file.len() + 1 {
             return plain(404, "text/plain", "");
         }
-        match tokio::task::spawn_blocking(move || assets.find(&file)).await {
-            Ok(Ok(Some(found))) => {
+        match assets.look(file).await {
+            Ok(Some(found)) => {
                 let (tag, size) = (found.tag.parse::<HeaderValue>(), found.size);
                 let known = request.headers().get("if-none-match").zip(tag.as_ref().ok());
                 let same = known.is_some_and(|(known, tag)| known == tag);
-                let mut response = match same {
-                    true => plain(304, found.kind, ""),
-                    false => streamed(found.kind, found.parts()),
+                let mut response = match found.content {
+                    _ if same => plain(304, found.kind, ""),
+                    Content::File(file) => streamed(found.kind, parts(file, size)),
+                    Content::Embedded(bytes) => plain(200, found.kind, bytes),
                 };
                 let headers = response.headers_mut();
                 if !same {
@@ -181,8 +266,8 @@ impl Server {
                 headers.insert("content-security-policy", policy);
                 response
             }
-            Ok(Ok(None)) => plain(404, "text/plain", ""),
-            _ => plain(500, "text/plain", "the files of the Workbench cannot be read"),
+            Ok(None) => plain(404, "text/plain", ""),
+            Err(_) => plain(500, "text/plain", "the files of the Workbench cannot be read"),
         }
     }
 

@@ -162,7 +162,11 @@ pub(crate) fn join(file: &Path, server: Option<&str>) -> Result<Endpoint> {
 }
 
 fn location(alias: &str) -> Result<PathBuf> {
-    Ok(files::private_folder(LOGINS)?.join(tl_core::digest("alias", [alias])))
+    Ok(files::private_folder(LOGINS)?.join(file(alias)))
+}
+
+fn file(alias: &str) -> String {
+    tl_core::digest("alias", [alias])
 }
 
 fn from_environment() -> Result<Option<Endpoint>> {
@@ -268,10 +272,9 @@ pub(crate) async fn login(name: Option<&str>, args: Login, json: bool) -> Result
 }
 
 pub(crate) fn logout(name: Option<&str>, json: bool) -> Result<u8> {
-    fs::remove_file(location(name.unwrap_or("default"))?).map_err(|error| match error.kind() {
-        io::ErrorKind::NotFound => Error::NotFound("there is no such login".into()),
-        _ => runtime(error),
-    })?;
+    if !files::forget(LOGINS, &file(name.unwrap_or("default")))? {
+        return Err(Error::NotFound("there is no such login".into()));
+    }
     applied(json)
 }
 

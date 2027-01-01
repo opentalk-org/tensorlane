@@ -24,3 +24,8 @@ indexmap = "2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["fs"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

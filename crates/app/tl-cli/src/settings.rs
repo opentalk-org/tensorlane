@@ -1,14 +1,12 @@
 //! Which store and branch a command uses: flags, then the environment, then the settings files.
 use std::{
-    env, fs,
-    io::{self, Read},
-    os::unix::fs::OpenOptionsExt,
+    env, fs, io,
     path::{Path, PathBuf},
 };
 
 use tl_core::{Result, invalid, runtime};
 
-use crate::host::LocalProject;
+use crate::{files, host::LocalProject};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Location {
@@ -72,19 +70,22 @@ impl Selected {
     }
 }
 
+/// Most bytes of a settings file.
+const MAX_SETTINGS: u64 = 1 << 20;
+
 /// A settings file. One that is missing has no settings.
 pub(crate) fn file(path: &Path) -> Result<toml::Value> {
-    let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
-    let mut file = match fs::OpenOptions::new().read(true).custom_flags(flags.bits() as i32).open(path) {
-        Ok(file) if file.metadata().map_err(runtime)?.is_file() => file,
+    let place = path.display();
+    let text = match files::read_private(path, MAX_SETTINGS) {
+        Ok(text) => text,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Ok(toml::Value::Table(Default::default()));
         }
-        _ => return Err(invalid(format!("expected a regular settings file: {}", path.display()))),
+        Err(_) => return Err(invalid(format!("expected a regular settings file of at most 1 MiB: {place}"))),
     };
-    let mut text = String::new();
-    file.read_to_string(&mut text).map_err(runtime)?;
-    toml::from_str(&text).map_err(|_| invalid(format!("invalid settings in {}", path.display())))
+    let text = std::str::from_utf8(&text).ok();
+    text.and_then(|text| toml::from_str(text).ok())
+        .ok_or_else(|| invalid(format!("invalid settings in {place}")))
 }
 
 /// The tracked settings of a project. A folder without them has none.
@@ -115,8 +116,8 @@ pub(crate) fn selected(store: Option<String>, branch: Option<String>) -> Result<
 pub(crate) fn selected_in(dir: &Path, store: Option<String>, branch: Option<String>) -> Result<Selected> {
     let root = tl_repo::project_root(dir).unwrap_or_else(|_| dir.to_owned());
     let local = file(&root.join("tl.local.toml"))?;
-    let user = match env::var_os("HOME") {
-        Some(home) => file(&Path::new(&home).join(".config/tl/config.toml"))?,
+    let user = match files::user_settings() {
+        Some(path) => file(&path)?,
         None => toml::Value::Table(Default::default()),
     };
     let location = match store.or(environment("TL_STORE")?) {

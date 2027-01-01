@@ -8,7 +8,7 @@ pub(crate) use roots::roots_in;
 pub use roots::{allocate_files, allocate_roots};
 use schema::{DependencyStore, Lock, Manifest, PackageInputs};
 use tl_core::{Hash, Map, Result, invalid, repo_path};
-use tl_leaf::{Sources, decode_toml, package_hash_in, validate_lock, workspace};
+use tl_leaf::{Sources, decode_toml, package_hash_in, system_lock, validate_lock, workspace};
 use tl_source::Vfs;
 
 /// Apply the machine fallback only when the tracked project omits a branch.
@@ -160,13 +160,19 @@ pub fn parse_manifest(src: &str) -> Result<Manifest> {
             )));
         }
     }
-    for file in [cfg.python.as_ref().map(|p| &p.lockfile), cfg.rust.as_ref().map(|r| &r.lockfile)]
-        .into_iter()
-        .flatten()
-    {
+    let python = cfg.python.as_ref().map(|p| &p.lockfile);
+    let rust = cfg.rust.as_ref().map(|r| &r.lockfile);
+    let system = cfg.system.as_ref().map(|s| &s.lockfile);
+    for file in [python, rust, system].into_iter().flatten() {
         if !slug(file) || repo_path(file).is_err() {
             return Err(invalid("lockfiles must live in the repository root"));
         }
+        if !file.ends_with(".lock") || file == "tl.lock" {
+            return Err(invalid(format!("lockfile {file} must be named *.lock, and not tl.lock")));
+        }
+    }
+    if cfg.system.as_ref().and_then(|s| s.environment.as_ref()).is_some_and(|name| !slug(name)) {
+        return Err(invalid("invalid system environment name"));
     }
     Ok(cfg)
 }
@@ -230,6 +236,7 @@ pub(crate) fn project_at(vfs: &Sources<'_>, prefix: &str) -> Result<(Manifest, L
     if let Some(rs) = &cfg.rust {
         validate_lock(vfs, &format!("{prefix}{}", rs.lockfile))?;
     }
+    system_lock(vfs, prefix)?;
     Ok((cfg, pins))
 }
 
@@ -260,13 +267,15 @@ fn output_for(vfs: &Sources<'_>, cfg: &Manifest, path: &str) -> Result<Option<St
     if name.ends_with(".py") {
         return Ok(Some(format!("{path}.lock")));
     }
-    if workspace(vfs, dir, name)?.is_some() {
+    if name != "pixi.toml" && workspace(vfs, dir, name)?.is_some() {
         return Ok(None);
     }
     let output = match (dir, name) {
         ("", "Cargo.toml") => cfg.rust.as_ref().map_or_else(|| "Cargo.lock".into(), |r| r.lockfile.clone()),
+        ("", "pixi.toml") => cfg.system.as_ref().map_or_else(|| "pixi.lock".into(), |s| s.lockfile.clone()),
         ("", _) => cfg.python.as_ref().map_or_else(|| "uv.lock".into(), |p| p.lockfile.clone()),
         (_, "Cargo.toml") => format!("{dir}Cargo.lock"),
+        (_, "pixi.toml") => format!("{dir}pixi.lock"),
         _ => format!("{dir}uv.lock"),
     };
     Ok(Some(output))
@@ -277,7 +286,7 @@ fn packages_in(vfs: &Sources<'_>, cfg: &Manifest) -> Result<PackageInputs> {
     let mut inputs = PackageInputs::default();
     for file in vfs.paths().filter(|p| !p.starts_with('@')) {
         let name = file.rsplit('/').next().unwrap();
-        if matches!(name, "pyproject.toml" | "Cargo.toml")
+        if matches!(name, "pyproject.toml" | "Cargo.toml" | "pixi.toml")
             || (file.ends_with(".py") && vfs.text(file)?.lines().any(|s| s == "# /// script"))
         {
             inputs.hashes.insert(file.clone(), package_hash_in(vfs, file)?);

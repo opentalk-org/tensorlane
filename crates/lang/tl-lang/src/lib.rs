@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 pub use config::schema::{
     AppConfig, Dep, DependencyStore, Lock, Manifest, PackageInputs, Pin, Preset, Project, Python, Root, Rust,
+    System,
 };
 pub use config::{
     allocate_files, allocate_roots, inherited_workspace, lock, package_hash, package_inputs, parse_manifest,

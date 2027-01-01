@@ -7,7 +7,6 @@ use tl_graph::{ActorSpec, ComputeShape, NodeId, OpKind, OpNode, PersistMode, Run
 use tl_worker::OpProcess;
 
 use super::operators::{Operators, create};
-use crate::source::blocking;
 
 /// The actor as an operation without rows, which is how the worker describes a process.
 fn operation(id: &str, spec: ActorSpec) -> OpNode {
@@ -30,8 +29,8 @@ pub async fn invoke(operators: &Operators, turn: ActorTurn, feed: Option<Feed>) 
     let ActorTurn { checkpoint, state, method, payload, secrets } = turn;
     let actor = checkpoint.actor;
     let (spec, tree) = operators.catalog.actor(&actor).await?;
-    let (op, total) = (Arc::new(operation(&actor, spec)), operators.total);
-    let process = blocking(move || create(op, &tree, &secrets, &total)).await?;
+    let (op, store) = (Arc::new(operation(&actor, spec)), operators.catalog.store());
+    let process = create(op, &tree, &secrets, &operators.total, store).await?;
     let state = state.as_deref();
     let (state, reply) = match feed {
         None => process.invoke_actor(&actor, state, &method, &payload).await?,

@@ -29,6 +29,163 @@ fn a_project_is_made_checked_and_formatted_without_a_store() {
 }
 
 #[test]
+fn init_says_what_to_do_next() {
+    let desk = Desk::empty();
+    let next = "  tl run pipeline.tlane\n  tl ui\n";
+    let root = desk.root();
+    let said = desk.tl("init demo").ok();
+    let made = format!("Initialized Tensorlane project in {}\n\n", root.join("demo").display());
+    assert_eq!(said, format!("{made}  cd demo\n{next}"));
+    assert_eq!(desk.args(&["init", "it's new"]).ok().lines().nth(2), Some("  cd 'it'\\''s new'"));
+    assert_eq!(desk.args(&["init", "--", "-example"]).ok().lines().nth(2), Some("  cd ./-example"));
+    assert!(desk.tl("init --template other").failed().contains("minimal"));
+    assert!(exists(&root.join("demo/ops.py")));
+    let mut check = desk.command(&["check"]);
+    check.current_dir(root.join("demo"));
+    assert_eq!(Desk::finish(check, "").ok(), "Check passed\n");
+
+    let desk = Desk::empty();
+    let said = desk.tl("init --template minimal").ok();
+    let made = format!("Initialized Tensorlane project in {}\n\n", desk.root().display());
+    assert_eq!(said, format!("{made}{next}"), "it is the working directory");
+    assert!(!exists(&desk.root().join("ops.py")));
+    assert_eq!(desk.tl("check").ok(), "Check passed\n");
+}
+
+#[test]
+fn doctor_looks_only_at_the_machine_outside_a_project() {
+    let desk = Desk::empty();
+    let names = |health: &serde_json::Value| -> Vec<String> {
+        let checks = health["checks"].as_array().unwrap();
+        checks.iter().map(|check| check["name"].as_str().unwrap().to_owned()).collect()
+    };
+    let health = desk.tl("--json doctor --write-test").json();
+    let system = ["cli", "ui", "python_worker", "uv", "git", "pixi", "rust_worker"];
+    assert_eq!(names(&health), [&system[..], &["project", "write_access"]].concat());
+    assert_eq!((&health["store"], &health["write_tested"]), (&serde_json::Value::Null, &false.into()));
+    assert_eq!(health["checks"][8]["status"], "untested", "{health}");
+    assert!(desk.tl("doctor").ok().contains("tl init"));
+    assert_eq!(std::fs::read_dir(desk.root()).unwrap().count(), 0, "it creates no store");
+    assert!(!exists(&desk.home().join(".cache")) && !exists(&desk.home().join(".rustup/toolchains")));
+
+    // A project, or a store that somebody names, is opened as well.
+    desk.tl("init --template minimal").ok();
+    let health = desk.tl("--json doctor").json();
+    let found = names(&health);
+    assert!(
+        found.starts_with(&system.map(String::from)) && found.contains(&"payload_access".into()),
+        "{health}"
+    );
+    assert!(exists(&desk.root().join(".tensorlane")));
+    let desk = Desk::empty();
+    assert!(names(&desk.tl("--store own --json doctor").json()).contains(&"disk_headroom".into()));
+}
+
+#[test]
+fn doctor_says_how_to_repair_the_machine() {
+    let desk = Desk::empty();
+    let report = |variable: &str, value: &std::path::Path| {
+        let mut command = desk.command(&["--json", "doctor"]);
+        command.env(variable, value);
+        let said = Desk::finish(command, "");
+        let health: serde_json::Value = serde_json::from_str(&said.out).unwrap();
+        (said.code, health)
+    };
+    let nowhere = desk.root().join("nowhere");
+    for (variable, name) in
+        [("TL_UI", "ui"), ("TL_WORKER_PYTHON", "python_worker"), ("TL_RS_WORKER_RLIB", "rust_worker")]
+    {
+        let (code, health) = report(variable, &nowhere);
+        let check = health["checks"].as_array().unwrap().iter().find(|check| check["name"] == name).unwrap();
+        assert_eq!((code, &check["status"], &health["ok"]), (1, &"fail".into(), &false.into()), "{health}");
+        assert!(check["detail"].as_str().unwrap().contains(variable), "{health}");
+    }
+    // Without any tool, only Git is missed by every project.
+    let (code, health) = report("PATH", &nowhere);
+    let status = |name: &str| {
+        let checks = health["checks"].as_array().unwrap();
+        checks.iter().find(|check| check["name"] == name).unwrap()["status"].clone()
+    };
+    assert_eq!((code, status("git"), status("uv")), (1, "fail".into(), "warn".into()));
+    assert_eq!((status("rust_worker"), status("pixi")), ("ok".into(), "ok".into()));
+    for (name, body) in
+        [("pixi.toml", ""), ("pixi.lock", ""), ("tl.toml", "[system]\nlockfile = 'custom.lock'\n")]
+    {
+        let file = desk.root().join(name);
+        std::fs::write(&file, body).unwrap();
+        let (_, health) = report("PATH", &nowhere);
+        let checks = health["checks"].as_array().unwrap();
+        let pixi = checks.iter().find(|check| check["name"] == "pixi").unwrap();
+        assert_eq!(pixi["status"], "warn", "{name}: {health}");
+        assert!(pixi["detail"].as_str().unwrap().contains("https://pixi.sh"), "{health}");
+        std::fs::remove_file(file).unwrap();
+    }
+}
+
+#[test]
+fn doctor_runs_no_python_of_the_project() {
+    use std::os::unix::fs::PermissionsExt;
+    let desk = Desk::empty();
+    let python = desk.root().join(".venv/bin/python");
+    let seen = desk.root().join("seen");
+    let bring = || {
+        std::fs::create_dir_all(python.parent().unwrap()).unwrap();
+        std::fs::write(&python, format!("#!/bin/sh\nexport -p > '{}'\n", seen.display())).unwrap();
+        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let report = |variables: &[(&str, &std::ffi::OsStr)]| {
+        let mut command = desk.command(&["--json", "doctor"]);
+        command.env_remove("TL_WORKER_PYTHON").env_remove("VIRTUAL_ENV").env("SECRET", "hunter2");
+        command.envs(variables.iter().copied());
+        let health: serde_json::Value = serde_json::from_str(&Desk::finish(command, "").out).unwrap();
+        health["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["name"] == "python_worker")
+            .unwrap()
+            .clone()
+    };
+    bring();
+    let check = report(&[]);
+    assert!(check["detail"].as_str().unwrap().contains(".venv/bin/python is not trusted"), "{check}");
+    std::fs::remove_dir_all(desk.root().join(".venv")).unwrap();
+    desk.tl("init --template minimal").ok();
+    bring();
+    assert_eq!(report(&[])["detail"], check["detail"]);
+    assert!(!exists(&seen), "also not in a project");
+
+    // Somebody who names it trusts it, but it learns no secrets. A bare name comes from the PATH.
+    assert_eq!(report(&[("TL_WORKER_PYTHON", ".venv/bin/python".as_ref())])["status"], "ok");
+    assert!(!std::fs::read_to_string(&seen).unwrap().contains("hunter2"));
+    std::fs::remove_file(&seen).unwrap();
+    let inherited = std::env::var_os("PATH").unwrap();
+    let dirs = std::iter::once(python.parent().unwrap().to_owned()).chain(std::env::split_paths(&inherited));
+    let path = std::env::join_paths(dirs).unwrap();
+    assert_eq!(report(&[("TL_WORKER_PYTHON", "python".as_ref()), ("PATH", &path)])["status"], "ok");
+    assert!(exists(&seen));
+}
+
+#[test]
+fn doctor_leaves_nothing_of_its_write_test() {
+    let desk = Desk::empty();
+    desk.tl("init --template minimal").ok();
+    let tested = |line: &str| {
+        let health = desk.tl(line).json();
+        let checks = health["checks"].as_array().unwrap();
+        let wrote = checks.iter().find(|check| check["name"] == "write_access");
+        (health["write_tested"].clone(), wrote.map(|check| check["status"].clone()))
+    };
+    assert_eq!(tested("--json doctor"), (false.into(), None));
+    assert_eq!(tested("--json doctor --write-test"), (true.into(), Some("ok".into())));
+    let left = std::fs::read_dir(desk.root().join(".tensorlane")).unwrap();
+    for entry in left {
+        let name = entry.unwrap().file_name();
+        assert!(!name.to_string_lossy().contains("doctor"), "{name:?}");
+    }
+}
+
+#[test]
 fn errors_are_text_for_people_and_json_for_programs() {
     let desk = Desk::empty();
     let said = desk.tl("check");

@@ -3,6 +3,11 @@ name = "tl"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = ["embed-ui"]
+# The files of the Workbench inside the binary, see build.rs.
+embed-ui = []
+
 [dependencies]
 arrow-array.workspace = true
 async-trait.workspace = true

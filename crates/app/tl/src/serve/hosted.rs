@@ -119,6 +119,7 @@ pub async fn serve(path: &Path, listen: Option<SocketAddr>, json: bool) -> Resul
     let listen = listen.unwrap_or(config.listen);
     config.check_address(listen)?;
     let (tls, stopped) = (config.tls()?, stopped()?);
+    let assets = super::workbench::assets()?;
     private_dir(&config.root)?;
     let listener = TcpListener::bind(listen).await.map_err(|error| runtime(format!("{listen}: {error}")))?;
     let token =
@@ -167,7 +168,7 @@ pub async fn serve(path: &Path, listen: Option<SocketAddr>, json: bool) -> Resul
         listed: Vec::new(),
         admission,
         visitors: None,
-        assets: super::workbench::assets().ok(),
+        assets,
         url: config.public_url.clone(),
     })?;
     let gateways = gateways(&projects, &server, &token, tls.clone()).await?;

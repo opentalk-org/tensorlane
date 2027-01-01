@@ -60,7 +60,7 @@ pub(super) fn update(tree: &WorkingTree) -> Result<()> {
             if !output.ends_with(".lock") || output == "tl.lock" || changes.contains_key(&output) {
                 return Err(invalid("package locks require distinct .lock output paths"));
             }
-            let text = resolver.lock(&manifest)?;
+            let text = resolver.lock_as(&manifest, Some(&output))?;
             changes.insert(output, text);
         }
     }
@@ -94,6 +94,7 @@ pub(super) fn update(tree: &WorkingTree) -> Result<()> {
         .chain(["tl.toml"])
         .chain(cfg.python.iter().map(|p| p.lockfile.as_str()))
         .chain(cfg.rust.iter().map(|r| r.lockfile.as_str()))
+        .chain(cfg.system.iter().map(|s| s.lockfile.as_str()))
     {
         if tree.contains(path) && !staged.0.contains_key(path) {
             staged.add(path, tree.read(path)?)

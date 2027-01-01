@@ -29,6 +29,11 @@ export function portAt(el) {
 
 /** @param {Rect} a @param {Rect} b */
 export const meets = (a, b) => a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
+/** The rectangle around some. @param {Rect[]} rects @returns {Rect} */
+export function around(rects) {
+  const x = Math.min(...rects.map(r => r.x)), y = Math.min(...rects.map(r => r.y))
+  return { x, y, w: Math.max(...rects.map(r => r.x + r.w)) - x, h: Math.max(...rects.map(r => r.y + r.h)) - y }
+}
 /** @param {Rect} a @param {number} x @param {number} y @returns {Rect} */
 const grown = (a, x, y) => ({ x: a.x - x, y: a.y - y, w: a.w + 2 * x, h: a.h + 2 * y })
 const holds = (a, b) => a.x <= b.x && a.y <= b.y && a.x + a.w >= b.x + b.w && a.y + a.h >= b.y + b.h

@@ -6,7 +6,7 @@ import { scope } from '../lib/life.js'
 import { model as build, lineage } from './model.js'
 import { expand } from './loops.js'
 import { place, G } from './layout.js'
-import { scene, meets, portAt, FAR } from './scene.js'
+import { scene, around, meets, portAt, FAR } from './scene.js'
 import { minimap } from './minimap.js'
 import { describeGraph, dragging, toolbar } from './chrome.js'
 import { fnMatches, folding, seeded, topsOf } from './collapse.js'
@@ -37,7 +37,7 @@ export function render(tab, root, source = null) {
 
   const view = { k: 1, x: 0, y: 0 }
   let fitted = false   // laid out while hidden, it fits once shown
-  let m = null, size = { width: 0, height: 0 }, hover = null, port = null, query = '', laidOut = false
+  let m = null, size = { width: 0, height: 0 }, hover = null, port = null, query = '', laidOut = false, laying = false
   let boxes = [], reads = lineage([])
   let picked = null   // the collapsed box that is selected; the shared selection has no name for one
   const fold = folding({ drawn, relayout: () => relayout(false), chosen: () => chosenCard(), area: () => { measure(); return viewRect() }, center: (to, hidden) => center(to, hidden) })
@@ -52,6 +52,7 @@ export function render(tab, root, source = null) {
   // ---- model and layout -------------------------------------------------
   const relayout = sc.latest(async ({ active }, reset) => {
     const data = program()
+    laying = Boolean(data)
     if (!data) return fold.drop()
     try {
       // The shown cards keep their places until the new ones have theirs: a
@@ -85,7 +86,7 @@ export function render(tab, root, source = null) {
       if (!active()) return
       fold.drop()
       mount(root, failure(e, () => relayout(true)))
-    }
+    } finally { if (active()) laying = false }
   })
 
   /** Leave what belongs to the cards of the last layout. A pan goes on unless the view is `reset` too. */
@@ -366,15 +367,24 @@ export function render(tab, root, source = null) {
   resize.observe(viewport)
   /** The cards on screen, for `tl ui state`. */
   function describeView(all) {
-    if (!m || fold.moving) return { loading: !root.querySelector('.state strong') }
+    if (!m || laying || fold.moving) return { loading: laying || !root.querySelector('.state strong') }
     measure()
     const r = viewRect()
     return describeGraph(m, { seen: drawn.cards.filter(c => meets(c, r)).map(c => c.card), selected: selectedCard(), column: chosen().column, search: query, zoom: view.k, full: all })
   }
-  /** Center the selected card, close enough to read. */
-  function focus(name) {
-    const sel = selectedCard()
-    if (!sel) throw Error(`${name} has no card in this run's graph`)
+  /** Center the selected card, close enough to read, or fit the cards of `file`. */
+  function focus({ name, file }) {
+    const inside = file ? drawn.cards.filter(item => item.card.file === file) : [], sel = selectedCard()
+    if (file ? !inside.length : !sel) throw Error(file ? `${file} has no cards in this run's graph` : `${name} has no card in this run's graph`)
+    cancelAnimationFrame(fitting)   // it would show the whole graph again, in a hidden tab once that is seen
+    fitting = 0
+    fitted = true
+    if (file) {
+      measure()
+      const r = around(inside)
+      view.k = Math.min(1, Math.max(.12, Math.min((width - 80) / r.w, (height - 116) / r.h)))
+      return center({ x: r.x + r.w / 2, y: r.y + r.h / 2 }, false)
+    }
     if (view.k < FAR) zoomTo(.75)
     center(drawn.card(sel.id), false)
   }

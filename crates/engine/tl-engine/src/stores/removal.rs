@@ -9,14 +9,15 @@ use tl_run::RunId;
 use tl_tables::decode_cbor;
 use tl_types::{RunRecord, RunStatus};
 
+use super::documents::is_build;
 use super::header::HEADER;
 use super::project::{ORIGINS, Place, ProjectStore, StoreHost};
 
 /// What the refs of a store say while it is deleted. Nobody can write them then.
 pub(super) const REMOVED: &str = "removed";
 /// The only things that a store has.
-const KINDS: [&str; 10] =
-    ["blobs", "commits", "git", "inbox", "manifests", "packs", "refs", "shared", ORIGINS, HEADER];
+const KINDS: [&str; 11] =
+    ["blobs", "builds", "commits", "git", "inbox", "manifests", "packs", "refs", "shared", ORIGINS, HEADER];
 const PAGE: usize = 1000;
 /// Rounds of deletion. Each one has to make progress, and more than one is only needed after an error.
 const ROUNDS: usize = 16;
@@ -73,7 +74,9 @@ impl Listing {
     fn check_own(&self) -> Result<()> {
         let foreign = self.keys.iter().find(|key| {
             let kind = key.split('/').next().unwrap_or_default();
-            !KINDS.contains(&kind) || (key.contains('/') == (kind == HEADER))
+            !KINDS.contains(&kind)
+                || (key.contains('/') == (kind == HEADER))
+                || (kind == "builds" && !is_build(key))
         });
         match foreign {
             Some(key) => Err(invalid(format!("{key} is no part of a store, move it away first"))),
@@ -290,6 +293,38 @@ mod tests {
         fs::write(&notes, "mine").unwrap();
         assert!(store.census().await.is_err());
         fs::remove_file(notes).unwrap();
+        store.remove(&print(&store).await).await.unwrap();
+        assert_eq!(fs::read_dir(dir.path().join("store")).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn executables_of_operations_are_part_of_a_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path()).await;
+        let before = store.census().await.unwrap().unwrap();
+        store.put_build("x86_64-linux-gnu", "abc", Bytes::from_static(b"12345")).await.unwrap();
+        assert!(dir.path().join("store/builds/rust/x86_64-linux-gnu/abc").is_file());
+        let census = store.census().await.unwrap().unwrap();
+        assert_eq!((census.files, census.bytes), (before.files + 1, before.bytes + 5));
+        assert_eq!(store.remove(&before.print).await, Err(Error::PlanStale));
+
+        // Anything else there belongs to somebody, who has to move it away first.
+        let builds = dir.path().join("store/builds");
+        for name in [
+            "unrelated.txt",
+            "rust/notes",
+            "rust/x86_64-linux-gnu/notes.txt",
+            "rust/x86_64-linux-gnu/abc.d/x",
+            "python/x86_64-linux-gnu/abc",
+        ] {
+            let foreign = builds.join(name);
+            fs::create_dir_all(foreign.parent().unwrap()).unwrap();
+            fs::write(&foreign, "mine").unwrap();
+            let error = store.census().await.unwrap_err().to_string();
+            assert!(error.contains(&format!("builds/{name} is no part of a store")), "{error}");
+            assert!(store.remove(&census.print).await.is_err() && foreign.is_file(), "{name}");
+            fs::remove_file(foreign).unwrap();
+        }
         store.remove(&print(&store).await).await.unwrap();
         assert_eq!(fs::read_dir(dir.path().join("store")).unwrap().count(), 0);
     }

@@ -224,7 +224,7 @@ export function render(tab, root) {
       await reload({ keepSchema: true, jump })
       return t.rows
     },
-    open: (row, column) => select({ table: key, node: tableNode(), column, row, open: true }) }))
+    open: (row, column, { trace }) => select({ table: key, node: tableNode(), column, row, open: true, trace }) }))
   // Picking a version counts also when the page had it loaded: following may have moved these rows on.
   const picked = () => JSON.stringify([state.branch, state.commit, state.data?.commit])
   let loaded = picked()

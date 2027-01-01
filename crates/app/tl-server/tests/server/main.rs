@@ -23,6 +23,7 @@ mod secrets;
 mod shelf;
 mod spy;
 mod watch;
+mod workbench;
 #[allow(dead_code, reason = "the tests of the engine use the rest")]
 #[path = "../../../../engine/tl-engine/tests/support/worker.rs"]
 mod worker;

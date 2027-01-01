@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use tl_api::CollectionMode;
 
 use crate::{
@@ -47,15 +47,33 @@ pub struct Invocation {
     pub(crate) command: Command,
 }
 
+/// The files of a new project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum Template {
+    /// A table and a Python function that runs on it.
+    Default,
+    /// Only a table, which needs no Python.
+    Minimal,
+}
+
 #[derive(Subcommand)]
 pub(crate) enum Command {
     /// Print where the project answers HTTP, as JSON. The SDKs run this to
     /// connect to a folder or a saved login; it may print that login's token.
     Api,
-    /// Check the store, its workers, the disk and payload access. Nothing is written to test it.
-    Doctor,
+    /// Check this machine and, in a project or with --store, its store, workers, disk and payload access.
+    Doctor {
+        /// Also write a tiny object to the store and delete it again.
+        #[arg(long)]
+        write_test: bool,
+    },
     /// Initialize a project in a Git checkout or an empty directory.
-    Init { directory: Option<PathBuf> },
+    Init {
+        directory: Option<PathBuf>,
+        /// What a new project starts with.
+        #[arg(long, value_enum, default_value = "default")]
+        template: Template,
+    },
     /// Preview selected work against an immutable source snapshot.
     Plan(SelectionArgs),
     /// Run selected targets against an immutable source snapshot.

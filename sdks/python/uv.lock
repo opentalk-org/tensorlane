@@ -128,20 +128,20 @@ source = { editable = "." }
 [package.optional-dependencies]
 worker = [
     { name = "pyarrow" },
-    { name = "tl-python" },
+    { name = "tensorlane-native" },
 ]
 
 [package.dev-dependencies]
 dev = [
     { name = "pyarrow" },
     { name = "pytest" },
-    { name = "tl-python" },
+    { name = "tensorlane-native" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "pyarrow", marker = "extra == 'worker'", specifier = ">=18" },
-    { name = "tl-python", marker = "extra == 'worker'", directory = "../../crates/worker/tl-python" },
+    { name = "tensorlane-native", marker = "extra == 'worker'", directory = "../../crates/worker/tl-python" },
 ]
 provides-extras = ["worker"]
 
@@ -149,11 +149,11 @@ provides-extras = ["worker"]
 dev = [
     { name = "pyarrow", specifier = ">=18" },
     { name = "pytest", specifier = ">=8" },
-    { name = "tl-python", directory = "../../crates/worker/tl-python" },
+    { name = "tensorlane-native", directory = "../../crates/worker/tl-python" },
 ]
 
 [[package]]
-name = "tl-python"
+name = "tensorlane-native"
 version = "0.1.0"
 source = { directory = "../../crates/worker/tl-python" }
 dependencies = [

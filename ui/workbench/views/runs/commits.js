@@ -15,19 +15,18 @@ const emit = () => listeners.forEach(fn => fn())
 export function subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn) }
 export const status = () => ({ failed, more: [...cursors.values()].some(Boolean), busy })
 
-async function page(branch, from) {
-  const rows = await db(branch).log({ at: from, limit: PAGE })
+async function page(branch, from, limit = PAGE) {
+  const rows = await db(branch).log({ at: from, limit })
   for (const c of rows) if (!commits.has(c.commit)) commits.set(c.commit, c)
   const last = rows.at(-1)
-  cursors.set(branch, rows.length >= PAGE && last?.parent ? last.parent : null)
+  cursors.set(branch, rows.length >= limit && last?.parent ? last.parent : null)
 }
 
 /** Reload when the branches or the head move; otherwise keep what is loaded. */
-export async function refresh() {
-  const d = state.data
-  if (!d) return
-  const branches = (d.branches || []).map(b => typeof b === 'string' ? b : b.name)
-  const key = (d.branches || []).map(b => typeof b === 'string' ? b : b.name + '@' + b.commit).join(',')
+export async function refresh(list = state.data?.branches) {
+  if (!list) return
+  const branches = list.map(b => typeof b === 'string' ? b : b.name)
+  const key = list.map(b => typeof b === 'string' ? b : b.name + '@' + b.commit).join(',')
   if (key === loaded) return
   loaded = key
   commits = new Map(); cursors = new Map(); failed = null; busy = true
@@ -36,11 +35,13 @@ export async function refresh() {
   busy = false
   emit()
 }
-export async function more() {
+/** Load older runs, `limit` of each branch. */
+export async function more(limit = PAGE) {
   if (busy) return
   busy = true
+  failed = null
   emit()
-  try { await Promise.all([...cursors].filter(([, c]) => c).map(([b, c]) => page(b, c))) } catch (e) { failed = e }
+  try { await Promise.all([...cursors].filter(([, c]) => c).map(([b, c]) => page(b, c, limit))) } catch (e) { failed = e }
   busy = false
   emit()
 }
@@ -86,7 +87,7 @@ function titleOf(c, names) {
   return found.length > 2 ? `${found.slice(0, 2).join(', ')} +${found.length - 2}` : found.join(', ')
 }
 
-on(['data'], refresh)
+on(['data'], () => refresh())
 // Local changes come and go with the checkout, an active run with its progress.
 on(['local'], emit)
 let active = null

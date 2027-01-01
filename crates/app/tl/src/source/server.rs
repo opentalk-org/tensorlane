@@ -17,7 +17,8 @@ use tokio::sync::OnceCell;
 
 use super::compiled::Key;
 use super::shared::publish;
-use super::{Catalog, Compiled, Siblings, Version, blocking, mount, overrides, repository};
+use super::{Catalog, Compiled, Siblings, Tree, Version, blocking, mount, overrides, repository};
+use crate::build::rust;
 
 /// Sources that a bare repository keeps for requests which name them later.
 pub const STAGED: usize = 256;
@@ -29,6 +30,8 @@ pub struct ProjectSources {
     catalog: Arc<Catalog>,
     /// Where peers read the code from, in a cluster.
     shared: Option<ProjectStore>,
+    /// Whether code of the project runs here, its build scripts included.
+    compute: bool,
     /// Projects that this one may depend on.
     siblings: Arc<Siblings>,
     /// What other requests for this project have compiled.
@@ -42,9 +45,10 @@ impl ProjectSources {
         catalog: Arc<Catalog>,
         compiled: Arc<Compiled>,
         shared: Option<ProjectStore>,
+        compute: bool,
     ) -> Self {
         let store = engine.config().store_id.clone();
-        Self { root, store, engine, catalog, shared, siblings: Arc::default(), compiled }
+        Self { root, store, engine, catalog, shared, compute, siblings: Arc::default(), compiled }
     }
 
     /// The same code beside other projects.
@@ -93,7 +97,7 @@ impl ProjectSources {
         let checkouts: Map<_, _> = aliases.iter().map(|alias| (alias.clone(), other.clone())).collect();
         let replaced = aliases.iter().map(|alias| (alias.clone(), new.clone())).collect();
         let (root, catalog, shared) = (self.root.clone(), self.catalog.clone(), self.shared.clone());
-        let new = new.clone();
+        let (new, compute) = (new.clone(), self.compute);
         blocking(move || {
             let (upstream, repo) = (repository(&other)?, repository(&root)?);
             // Without a checkout there is only what somebody pushed.
@@ -106,7 +110,7 @@ impl ProjectSources {
                 Some(sha) => commit(&repo, sha.as_str(), &replaced, archive)?,
                 None => checkout(&repo, &replaced, archive)?,
             };
-            compile(&root, read, &catalog, shared)
+            compile(&root, read, &catalog, shared, compute)
         })
         .await
     }
@@ -203,6 +207,10 @@ struct Keeper {
     edit: Option<Arc<GitVfs>>,
     shared: Option<ProjectStore>,
     kept: OnceCell<GitRun>,
+    view: Arc<GitVfs>,
+    compilation: Arc<Compilation>,
+    /// Whether this process may build the code.
+    compute: bool,
 }
 
 #[async_trait]
@@ -228,8 +236,24 @@ impl Held for Keeper {
         // Collection may have dropped it since the last time.
         if let Some(store) = self.shared.as_ref().filter(|_| !git.git_sha.is_empty()) {
             publish(self.root.clone(), &git.git_sha, store).await?;
+            if self.compute {
+                self.precompile(store).await?;
+            }
         }
         Ok(git.clone())
+    }
+}
+
+impl Keeper {
+    /// Spare the workers the compiler. Only asks the store about what it still has. Otherwise this runs build scripts of the project, so only where its code may run.
+    async fn precompile(&self, store: &ProjectStore) -> Result<()> {
+        let graph = &self.compilation.graph;
+        if rust::operations(graph).is_empty() {
+            return Ok(());
+        }
+        let view = self.view.clone();
+        let tree = blocking(move || Tree::create(view)).await?;
+        rust::precompile(Arc::new(tree), graph, store).await
     }
 }
 
@@ -265,13 +289,28 @@ fn dependencies(view: &GitVfs) -> Result<Vec<Dependency>> {
     Ok(pins.deps.into_iter().map(pin).collect())
 }
 
-fn compile(root: &Path, read: Read, catalog: &Catalog, shared: Option<ProjectStore>) -> Result<Frozen> {
+fn compile(
+    root: &Path,
+    read: Read,
+    catalog: &Catalog,
+    shared: Option<ProjectStore>,
+    compute: bool,
+) -> Result<Frozen> {
     let Read { view, preview, edited, git, edit } = read;
     let version = Version::compile(view)?;
     catalog.learn(&version);
     let Version { view, manifest, compilation } = version;
     let actors = methods(&view, &compilation)?;
-    let held = Arc::new(Keeper { root: root.to_owned(), git, edit, shared, kept: OnceCell::new() });
+    let held = Arc::new(Keeper {
+        root: root.to_owned(),
+        git,
+        edit,
+        shared,
+        kept: OnceCell::new(),
+        view: view.clone(),
+        compilation: compilation.clone(),
+        compute,
+    });
     let presets = manifest.run.into_iter().map(|(name, preset)| {
         (name, Preset { targets: preset.targets, cache: preset.cache, branch: preset.branch })
     });
@@ -306,6 +345,7 @@ impl Sources for ProjectSources {
         };
         let (root, branch, replaced) = (self.root.clone(), branch.to_owned(), overrides.clone());
         let (catalog, compiled, shared) = (self.catalog.clone(), self.compiled.clone(), self.shared.clone());
+        let compute = self.compute;
         blocking(move || {
             let repo = repository(&root)?;
             let sha = match sha {
@@ -324,7 +364,7 @@ impl Sources for ProjectSources {
                     Some(sha) => commit(&repo, sha, &replaced, None)?,
                     None => checkout(&repo, &replaced, None)?,
                 };
-                compile(&root, read, &catalog, shared)
+                compile(&root, read, &catalog, shared, compute)
             };
             match key {
                 Some(key) => compiled.get(key, read),

@@ -11,7 +11,9 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use futures_util::future::BoxFuture;
-use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
+use rustix::process::Pid;
+#[cfg(target_os = "linux")]
+use rustix::process::{PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 use serde::{Deserialize, Serialize};
 use tl_api::{AppAccess, AppRequest, Reply};
 use tl_cli::{Endpoint, LocalProject};
@@ -104,6 +106,7 @@ impl Files {
 
 impl Record {
     /// Whether the process with this ID is the one that wrote the record, and not another that got the ID later.
+    #[cfg(target_os = "linux")]
     fn runs(&self) -> bool {
         // Each background owner was started with a description of its project.
         let Ok(variables) = std::fs::read(format!("/proc/{}/environ", self.pid)) else { return false };
@@ -114,11 +117,24 @@ impl Record {
     }
 
     /// Ask the owner to stop. Says whether it was still there.
+    #[cfg(target_os = "linux")]
     fn terminate(&self) -> Result<bool> {
         let pid = Pid::from_raw(self.pid).ok_or_else(|| runtime("invalid owner record"))?;
         // What this refers to stays the same process, also when that ends between the check and the signal.
         let Ok(process) = pidfd_open(pid, PidfdFlags::empty()) else { return Ok(false) };
         Ok(self.runs() && pidfd_send_signal(process, Signal::TERM).is_ok())
+    }
+
+    /// Off Linux there is no race-free way to verify PID identity before signaling, so refuse to signal blindly.
+    #[cfg(not(target_os = "linux"))]
+    fn terminate(&self) -> Result<bool> {
+        let _ = Some(self.pid)
+            .filter(|&pid| pid > 0)
+            .and_then(Pid::from_raw)
+            .ok_or_else(|| runtime("invalid owner record"))?;
+        Err(runtime(
+            "cannot verify background owner identity off Linux; stop the existing `tl` process manually",
+        ))
     }
 }
 

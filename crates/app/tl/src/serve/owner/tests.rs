@@ -38,6 +38,7 @@ fn an_app_gets_nothing_from_an_answer_with_an_error() {
 }
 
 /// The ID of an owner that crashed may belong to any other process by now.
+#[cfg(target_os = "linux")]
 #[test]
 fn only_the_process_that_wrote_a_record_is_told_to_stop() {
     let asked = |name: &str| Asked {

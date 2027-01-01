@@ -4,17 +4,22 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use tl_core::{Hash, Map, Result, digest, invalid};
-use tl_engine::SecretGrants;
+use tl_engine::{ProjectStore, SecretGrants};
 use tl_graph::{OpKind, OpNode, Runtime};
 use tl_worker::{AdmissionBudget, FrameMode, Launch, ProcessConfig, Secret, SubprocessOp};
 
 use super::capacity::{memory, scratch, timeout};
-use crate::build;
+use crate::build::{self, system::SystemEnv};
 use crate::source::{Catalog, Tree, blocking};
 
 const OPERATORS: usize = 64;
+/// Where the loader of this system looks for libraries first.
+#[cfg(target_os = "macos")]
+const LIBRARY_PATH: &str = "DYLD_LIBRARY_PATH";
+#[cfg(not(target_os = "macos"))]
+const LIBRARY_PATH: &str = "LD_LIBRARY_PATH";
 /// What a process sees of this environment. The rest could have credentials.
-const PASSED: [&str; 4] = ["LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES", "TZDIR"];
+const PASSED: [&str; 4] = [LIBRARY_PATH, "CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES", "TZDIR"];
 
 pub struct Operators {
     pub catalog: Arc<Catalog>,
@@ -40,25 +45,43 @@ fn key(op: &OpNode, tree: &Tree, secrets: &SecretGrants) -> Result<Hash> {
     Ok(digest("tl-operator", parts))
 }
 
-fn environment(interpreter: Option<&Path>) -> Map<String, String> {
-    let bin = interpreter.and_then(Path::parent).map(|dir| dir.display().to_string());
-    let path = bin.into_iter().chain(["/usr/local/bin:/usr/bin:/bin".into()]).collect::<Vec<_>>().join(":");
+/// Programs of the project come before those of its system environment, and both before those of this machine.
+/// Without an interpreter this is for an executable, which has to find the libraries that it was linked with.
+fn environment(interpreter: Option<&Path>, system: Option<&SystemEnv>) -> Map<String, String> {
+    let bins = [interpreter.and_then(Path::parent).map(Path::to_owned), system.map(SystemEnv::bin_dir)];
+    let bins = bins.into_iter().flatten().map(|dir| dir.display().to_string());
+    let path = bins.chain(["/usr/local/bin:/usr/bin:/bin".into()]).collect::<Vec<_>>().join(":");
     let passed = PASSED.iter().filter_map(|name| Some(((*name).to_owned(), std::env::var(name).ok()?)));
-    passed.chain([("PATH".to_owned(), path)]).collect()
+    let mut all: Map<_, _> = passed.chain([("PATH".to_owned(), path)]).collect();
+    if let Some(system) = system.filter(|_| interpreter.is_none()) {
+        let here = all.remove(LIBRARY_PATH).filter(|here| !here.is_empty());
+        let libraries = [system.prefix.join("lib").display().to_string()].into_iter().chain(here);
+        all.insert(LIBRARY_PATH.to_owned(), libraries.collect::<Vec<_>>().join(":"));
+    }
+    all
 }
 
-/// Build whatever the operation needs before its first process starts.
-fn launch(op: &OpNode, tree: &Tree) -> Result<Launch> {
+/// Build whatever the operation needs before its first process starts, or get it from `store`.
+async fn launch(op: &OpNode, tree: &Arc<Tree>, store: &ProjectStore) -> Result<Launch> {
     let OpKind::Compute { runtime, call, .. } = &op.kind else {
         return Err(invalid("only a compute operation runs in a process"));
     };
-    let mut launch = match runtime {
-        Runtime::Python => Launch::python(build::python::interpreter(&tree.dir)?, &tree.dir),
-        Runtime::Rust => Launch::rust(build::binary(tree, &call.file, &call.symbol)?, &tree.dir),
+    let (dir, python) = (tree.dir.clone(), matches!(runtime, Runtime::Python));
+    let (system, interpreter) = blocking(move || {
+        let interpreter = python.then(|| build::python::interpreter(&dir)).transpose()?;
+        Ok((build::system::environment(&dir)?, interpreter))
+    })
+    .await?;
+    let system = system.as_ref();
+    let env = environment(interpreter.as_deref(), system);
+    let launch = match interpreter {
+        Some(interpreter) => Launch::python(interpreter, &tree.dir),
+        None => {
+            let binary = build::rust::resolve(tree, &call.file, &call.symbol, Some(store), system).await?;
+            Launch::rust(binary, &tree.dir)
+        }
     };
-    let interpreter = matches!(runtime, Runtime::Python).then(|| launch.program.clone());
-    launch.env = environment(interpreter.as_deref());
-    Ok(launch)
+    Ok(Launch { env, ..launch })
 }
 
 /// Whether a node with this `TL_WORKER_LOGS` keeps what an operation prints. A value that means nothing is no
@@ -72,11 +95,12 @@ fn logged(setting: Option<&str>, secrets: bool) -> Result<bool> {
     }
 }
 
-pub fn create(
+pub async fn create(
     op: Arc<OpNode>,
-    tree: &Tree,
+    tree: &Arc<Tree>,
     secrets: &SecretGrants,
     total: &AdmissionBudget,
+    store: &ProjectStore,
 ) -> Result<SubprocessOp> {
     let secret = |(name, grant): (&String, &tl_engine::SecretGrant)| {
         let value = Secret::new(grant.value());
@@ -88,12 +112,12 @@ pub fn create(
     };
     let setting = std::env::var_os("TL_WORKER_LOGS").map(|value| value.to_string_lossy().into_owned());
     SubprocessOp::new(ProcessConfig {
-        launch: launch(&op, tree)?,
+        launch: launch(&op, tree, store).await?,
         secrets: secrets.iter().map(secret).collect(),
         memory_bytes: memory(&op.hints)?,
         scratch_bytes: scratch(&op.hints, total)?,
         timeout: timeout(&op.hints)?,
-        frames: FrameMode::Memfd,
+        frames: FrameMode::default(),
         logs: logged(setting.as_deref(), !op.secret_names().is_empty())?,
         operation: op,
     })
@@ -110,8 +134,7 @@ impl Operators {
         if let Some(found) = self.find(&key) {
             return Ok(found);
         }
-        let (secrets, total) = (secrets.clone(), self.total);
-        let made = Arc::new(blocking(move || create(op, &tree, &secrets, &total)).await?);
+        let made = Arc::new(create(op, &tree, secrets, &self.total, self.catalog.store()).await?);
         // Another unit may have been faster. All of them share its processes then.
         if let Some(found) = self.find(&key) {
             return Ok(found);
@@ -135,7 +158,39 @@ impl Operators {
 
 #[cfg(test)]
 mod tests {
-    use super::logged;
+    use super::*;
+
+    #[test]
+    fn tools_of_the_system_environment_come_before_those_of_this_machine() {
+        let system = SystemEnv { key: "k".into(), prefix: "/sys".into() };
+        let usual = "/usr/local/bin:/usr/bin:/bin";
+        let path = |interpreter: Option<&str>, system| {
+            let env = environment(interpreter.map(Path::new), system);
+            // Cargo sets others for tests. They stand for what could be a secret.
+            assert!(env.keys().all(|name| name == "PATH" || PASSED.contains(&name.as_str())), "{env:?}");
+            (env["PATH"].clone(), env.get(LIBRARY_PATH).cloned())
+        };
+        let here = std::env::var(LIBRARY_PATH).ok();
+        assert_eq!(path(None, None), (usual.into(), here.clone()));
+        assert_eq!(path(Some("/venv/bin/python"), None), (format!("/venv/bin:{usual}"), here.clone()));
+        let python = path(Some("/venv/bin/python"), Some(&system));
+        assert_eq!(python, (format!("/venv/bin:/sys/bin:{usual}"), here));
+        let (rust, libraries) = path(None, Some(&system));
+        assert_eq!(rust, format!("/sys/bin:{usual}"));
+        assert!(libraries.unwrap().split(':').next() == Some("/sys/lib"));
+    }
+
+    #[test]
+    fn an_executable_finds_the_libraries_of_its_system_environment() {
+        let system = SystemEnv { key: "k".into(), prefix: "/sys".into() };
+        let name = if cfg!(target_os = "macos") { "DYLD_LIBRARY_PATH" } else { "LD_LIBRARY_PATH" };
+        assert!(LIBRARY_PATH == name && PASSED.contains(&name));
+        let expected = match std::env::var(name) {
+            Ok(here) if !here.is_empty() => format!("/sys/lib:{here}"),
+            _ => "/sys/lib".to_owned(),
+        };
+        assert_eq!(environment(None, Some(&system))[name], expected);
+    }
 
     #[test]
     fn logs_are_on_unless_turned_off() {

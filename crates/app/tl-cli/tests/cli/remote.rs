@@ -123,7 +123,7 @@ async fn a_token_does_only_what_it_allows() {
         assert!(desk.tl("--store default:demo log").failed().contains("no saved login"), "it was not saved");
 
         login(desk, &address, None).ok();
-        let logins = desk.home().join(".config/tl/logins");
+        let logins = desk.home().join(".config/tensorlane/logins");
         use std::os::unix::fs::PermissionsExt;
         let mode = |path: &std::path::Path| path.metadata().unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&logins), 0o700);
@@ -149,7 +149,15 @@ async fn a_token_does_only_what_it_allows() {
         assert!(desk.tl("--store up:demo token ls").ok().contains("reader"));
         assert_eq!(desk.tl("--store up:demo token revoke reader").ok(), "Revoked\n");
         assert_ne!(desk.tl("--store reader:demo log").code, 0);
+        // As an older version left them. A command finds them there, and a logout deletes every copy.
+        let older = desk.home().join(".config/tl/logins");
+        std::fs::create_dir_all(older.parent().unwrap()).unwrap();
+        std::fs::rename(&logins, &older).unwrap();
+        desk.tl("--store up:demo log").ok();
+        let count = |dir| std::fs::read_dir(dir).unwrap().count();
+        let (before, kept) = (count(&older), count(&logins));
         desk.tl("auth --name up logout").ok();
+        assert_eq!((count(&older), count(&logins)), (before - 1, kept - 1));
         assert!(desk.tl("--store up:demo log").failed().contains("no saved login"));
 
         let mut variables = desk.command(&["--store", "any:demo", "log"]);

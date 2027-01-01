@@ -87,7 +87,7 @@ fn a_window_never_gets_the_token_of_the_environment() {
         with_token(&desk, &[args, &["--url", &url]].concat()).ok();
     }
     // The same for the windows of this machine, by their records.
-    let records = desk.home().join(".config/tl/ui");
+    let records = desk.home().join(".config/tensorlane/ui");
     std::fs::remove_file(records.join("link.json")).unwrap();
     let port = url.rsplit_once(':').unwrap().1;
     std::fs::write(records.join(format!("127.0.0.1-{port}.json")), json!({ "url": url }).to_string())
@@ -136,8 +136,9 @@ fn an_empty_list_of_tabs_says_whose_it_is() {
 fn only_this_account_may_use_the_records_of_windows() {
     use std::os::unix::fs::PermissionsExt;
     let desk = Desk::empty();
-    let records = desk.home().join(".config/tl/ui");
+    let records = desk.home().join(".config/tensorlane/ui");
     std::fs::create_dir_all(&records).unwrap();
     std::fs::set_permissions(&records, std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(desk.tl("ui tabs").failed().contains("other accounts can use ~/.config/tl/ui"));
+    let refused = desk.tl("ui tabs").failed();
+    assert!(refused.contains("other accounts can use tensorlane/ui"), "{refused}");
 }

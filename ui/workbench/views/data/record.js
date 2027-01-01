@@ -14,7 +14,7 @@ import { hexViewer } from '../../media/binary.js'
 
 const json = v => JSON.stringify(v, (_, x) => typeof x === 'bigint' ? x.toString() : x, 2)
 
-/** Load a row's lineage into `host` as one breadcrumb line, source first. */
+/** Load a row's lineage into `host` as one breadcrumb line, source first. Answers its `steps`, or the `error` that it shows. */
 export async function lineageInto(host, target, onStep) {
   mount(host, loading())
   try {
@@ -26,7 +26,11 @@ export async function lineageInto(host, target, onStep) {
         onClick: () => onStep(t),
       }, h('span', tableName(t.table) || short(t.node)), t.position != null && h('span.faint', '#' + count(t.position)))]),
     h('span.grow'), h('span.faint.mono', short(d.git_sha)))
-  } catch (e) { mount(host, h('span.err', e.message)) }
+    return { steps }
+  } catch (e) {
+    mount(host, h('span.err', e.message))
+    return { error: e.message }
+  }
 }
 
 /**
@@ -34,17 +38,23 @@ export async function lineageInto(host, target, onStep) {
  *   table?: string | null, step: (dir: number) => void }} open
  *   `table` is the stored table the row belongs to; without one it has no lineage.
  * @param {() => void} close
+ * @param {{ autoTrace?: boolean, onTrace?: (found: { loading?: boolean, steps?: any[], error?: string }) => void }} [options]
+ *   `autoTrace` shows the lineage at once, and `onTrace` hears of it.
  */
-export function record({ row, column, title, sub, columns, table, step }, close) {
+export function record({ row, column, title, sub, columns, table, step }, close, { autoTrace = false, onTrace = () => {} } = {}) {
   const types = new Map(columns.map(c => [c.name, c.type]))
   const keys = Object.keys(row).filter(k => !k.startsWith('_'))
   const fields = [...columns.map(c => c.name).filter(n => n in row), ...keys.filter(k => !types.has(k))]
   const lineage = table && h('div.rec-lineage', h('button.rec-link', { onClick: () => trace() }, icon('trace', 'small'), 'Show lineage'))
 
-  const trace = () => lineageInto(lineage, { table, position: row._ordinal ?? row._pos, id: row._id,
+  const trace = async () => {
+    onTrace({ loading: true })
+    onTrace(await lineageInto(lineage, { table, position: row._ordinal ?? row._pos, id: row._id,
     // System columns (`_id`, `_pos`) have no producer: trace the whole row.
     column: column?.startsWith('_') ? undefined : column },
-    t => { close(); go.data(t.table) })
+    t => { close(); go.data(t.table) }))
+  }
+  if (autoTrace && lineage) trace()
 
   const body = h('div.rec-fields', fields.map(f => h('div.rec-f', { class: f === column ? 'on' : '' },
     h('span.rec-k', { title: types.get(f) || '' }, f), h('div.rec-v', value(row[f], types.get(f))))))

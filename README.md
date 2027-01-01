@@ -1,113 +1,92 @@
-# Tensorlane
+<div align="center">
 
-Tensorlane is a declarative, incremental, distributed computation engine. Pipelines are written in `.tlane` files; typed Python or Rust functions run as leaf operations.
+<h1>Tensorlane</h1>
 
-Start with the [architecture](docs/architecture.md), [storage and data plane](docs/storage.md), [crate boundaries](docs/crates/README.md), [library API index](docs/api.md), or [CLI specification](docs/cli.md#commands).
+<p><strong>Incremental data and ML pipelines that never recompute what did not change.</strong></p>
 
-## Define a pipeline
+<p>
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="docs/language.md">Language</a> ·
+  <a href="docs/cli.md">CLI</a> ·
+  <a href="docs/architecture.md">Architecture</a> ·
+  <a href="sdks/README.md">SDKs</a>
+</p>
 
-```tlane
-from "ops.py" import price, summarize
-external orders: { key id: str, user: str, amount: float }
-let priced = orders extend { total = price(orders.amount) }
-let summaries = summarize(priced.total group by priced.user, @batch=64)
+</div>
+
+Write pipelines as typed tables, SQL queries, and plain Python or Rust functions. Tensorlane tracks dependencies per column and value, caches every output automatically, and runs the same code on your laptop or across a cluster.
+
+## Highlights
+
+- **Recompute only what changed:** edit one row, column, or function and only downstream results rerun. Cached steps skip storage reads altogether.
+- **Git-like versioning for data:** every run commits an immutable snapshot with branches, tags, time-travel SQL, run diffs, and `--try N` previews on a small slice.
+- **No database or coordinator to run:** works on local disk or directly on S3, R2, or GCS with no separate server to manage.
+- **Laptop to cluster, same code:** develop locally with one binary and scale out to remote workers without rewriting your pipeline.
+- **Workbench and editors included:** inspect graphs, rows, lineage, and diffs in `tl ui`, serve lightweight web apps with `tl app`, and get full IDE support via `tl lsp`.
+
+## Quickstart
+
+Install the CLI (includes the built-in Workbench UI and automatic Python worker setup):
+
+```sh
+curl -LsSf https://raw.githubusercontent.com/opentalk-org/tensorlane/main/scripts/install.sh | sh
 ```
 
-Write edits to `orders`. The derived table `priced` retains its rows and adds `total`. Each call to `summarize` gets 64 totals for one user, with a shorter final window if needed. Each result includes `user`. Use [`@batch<=64`](docs/language.md#windows-physical-batching-and-ranks) to process independent rows together. Choose `group all` or `group by` for one row domain and `cogroup all` or `cogroup by` for independent domains. See the [language guide](docs/language.md) for SQL, unions, loops, actors, and typed output ports.
+Check your environment, create a project, run it, and open the Workbench:
 
-## SDKs
-
-The clients are in [`sdks/`](sdks/README.md).
-
-| SDK | For | Code and guide |
-| --- | --- | --- |
-| Python client | Query, edit, run and share a project | [`sdks/python/tensorlane/sdk/`](sdks/python/tensorlane/sdk/) · [guide](sdks/python/README.md) |
-| JavaScript and TypeScript client | The same in browsers and Node, and as `/tl.js` in custom Workbench views | [`sdks/js/`](sdks/js/) · [guide](sdks/js/README.md) |
-| Rust client | The same with typed rows | [`sdks/rust/`](sdks/rust/) · [guide](sdks/rust/README.md) |
-| Python worker | Write operations in Python | [`sdks/python/tensorlane/`](sdks/python/tensorlane/) · [language guide](docs/language.md) |
-| Rust worker | Write operations in Rust | [`crates/worker/rs-worker/`](crates/worker/rs-worker/) · [operator records](docs/crates/README.md#rust-operator-records-rs-worker-rs-worker-derive) |
-
-The three clients have the same calls:
-
-```python
-import tensorlane as tl
-db = tl.connect("https://tl.company.com/demo", token="tl_…")
-rows = db.sql("SELECT * FROM metrics").all()
+```sh
+tl doctor
+tl init demo && cd demo
+tl run pipeline.tlane
+tl ui
 ```
 
-```js
-import { connect } from 'tensorlane'
-const db = connect('https://tl.company.com/demo', { token: 'tl_…' })
-const rows = await db.sql('SELECT * FROM metrics').all()
-```
-
-```rust
-#[derive(serde::Deserialize)] struct Metric { score: f64 }
-let db = tl_client::connect("https://tl.company.com/demo").token("tl_…").open().await?;
-let rows = db.sql("SELECT * FROM metrics").all::<Metric>().await?;
-```
-
-An operation is an annotated function that a `.tlane` file imports, `from "ops.py" import price` or `from "ops.rs" import price`:
-
-```python
-def price(amount: float) -> float:
-    return amount * 1.2
-```
-
-```rust
-pub fn price(amount: f64) -> f64 {
-    amount * 1.2
-}
-```
-
-## Compile a repository
-
-Use `Frontend::compile` for planning and `Frontend::check` to collect diagnostics and warnings. Bind the SQL validator once per project.
-
-```rust
-let mut frontend = tl_lang::Frontend::new(tl_sql::validate_view);
-let compiled = frontend.compile(&snapshot)?;
-```
-
-Every SQL view goes through the schema-only validator, including direct projections and literals. DataFusion checks the query against those schemas without scanning rows. Editors (`tl lsp`) use `compiled.names` from the same compilation as the planner.
-
-## Inspect library contracts
-
-Open a crate's `src/lib.rs` for its public types, callable signatures, and I/O boundaries. Run `uv run scripts/api.py` to refresh [the API index](docs/api.md).
-
-## Build and verify
+<details>
+<summary>Build from source</summary>
 
 ```sh
 cargo build --locked -p tl
-cargo test --locked -p tl
-cargo test --locked -p tl-lang --lib --test check
-cargo test --locked -p tl-exec --test loop_stop
+uv sync --locked --project sdks/python --extra worker
 ```
 
-Run full workspace verification:
+</details>
+
+## SDKs and editors
+
+Query tables, write external inputs, and trigger runs from your own apps and scripts:
+
+```sh
+uv add tensorlane          # Python (or: pip install tensorlane)
+npm install tensorlane     # JavaScript / TypeScript
+cargo add tl-client        # Rust
+```
+
+```python
+import tensorlane as tl
+
+db = tl.connect(".")
+rows = db.sql('SELECT * FROM "pipeline.tlane:doubled" LIMIT 10').all()
+db.run("pipeline.tlane").wait()
+```
+
+- [Python SDK](sdks/python/README.md) · [JavaScript / TypeScript SDK](sdks/js/README.md) · [Rust SDK](sdks/rust/README.md) · [VS Code, Neovim, and Zed](editors/README.md)
+
+## Documentation
+
+| Guide | What it covers |
+| --- | --- |
+| [Language](docs/language.md) | Tables, types, Python and Rust ops, SQL, batching, loops, actors |
+| [CLI](docs/cli.md) | Running pipelines, `--try`, SQL queries, branches, cloud buckets, `tl ui`, `tl app` |
+| [Architecture](docs/architecture.md) | How planning, distributed execution, and peer-to-peer transfers work |
+| [Storage](docs/storage.md) | Snapshots, caching, object storage layout, sharing, and garbage collection |
+| [SDKs](sdks/README.md) | Python, JavaScript/TypeScript, and Rust clients |
+| [Benchmarks](benches/parity/DESIGN.md) | Measuring `tl run` against hand-written Python scripts over object storage |
+
+## Contributing
 
 ```sh
 cargo build --workspace --locked
 bash scripts/verify.sh
 ```
 
-For focused checks, run `bash scripts/gate.sh tl-core tl-plan`.
-
-The [Python worker](docs/crates/README.md#tl-python) builds separately with maturin (the SDK alone needs neither PyArrow nor `tl-python`). The grammar check requires the development dependencies in `ui/`:
-
-```sh
-uv sync --project sdks/python --locked --extra worker
-bash scripts/gate.sh tl-python
-node ui/tests/grammar.js
-```
-
-## Guides
-
-| Task | Start here |
-| --- | --- |
-| Write a pipeline | [Language guide](docs/language.md) · [Grammar](docs/grammar.ebnf) |
-| Define operation inputs and outputs | [Grouping & batching](docs/language.md#grouping-and-cogrouping) · [Multiple outputs](docs/language.md#multiple-outputs-tuples-and-unions) |
-| Configure a project, R2, or CLI commands | [CLI](docs/cli.md) · [Configuration](docs/cli.md#configuration) · [Persistence](docs/language.md#persistence-temp-auto-store-and-disk) |
-| Understand storage, caching & P2P | [Storage & data plane](docs/storage.md) · [Layout](docs/storage.md#layout) · [Publication](docs/storage.md#publication) · [Recovery](docs/storage.md#recovery-and-migration) |
-| Trace the architecture | [Architecture](docs/architecture.md) · [Crate boundaries](docs/crates/README.md) |
-| Check acceptance criteria & workloads | [Requirements](docs/requirements.md) · [Performance](docs/requirements.md#performance) · [50B-row target](docs/requirements.md#scale-verification) · [Verification & 50 workloads](docs/verification.md) |
+See [crate layout](docs/crates/README.md) and [verification](docs/verification.md) for codebase structure and tests.

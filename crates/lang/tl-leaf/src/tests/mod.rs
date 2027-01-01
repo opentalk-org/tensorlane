@@ -10,6 +10,7 @@ mod imports;
 mod includes;
 mod locks;
 mod operators;
+mod system;
 
 fn vfs(files: &[(&str, &str)]) -> InMemoryVfs {
     let mut repo = InMemoryVfs::default();

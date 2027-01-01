@@ -6,6 +6,7 @@ mod hidden;
 mod host;
 mod hosted;
 mod local;
+mod locks;
 mod project;
 mod remote;
 mod repo;

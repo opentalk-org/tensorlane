@@ -22,6 +22,7 @@ fn the_definition_has_no_conflicts() {
 fn every_documented_command_parses() {
     for line in [
         "tl init dir",
+        "tl init --template minimal",
         "tl check --codegen --update-lock --deny-warnings --allow a,b",
         "tl fmt --check a.tlane",
         "tl lsp",
@@ -74,6 +75,7 @@ fn every_documented_command_parses() {
         "tl secret ls",
         "tl secret rm NAME",
         "tl doctor --store cluster:audio",
+        "tl doctor --write-test --json",
         "tl ui --port 0",
         "tl ui --scan work --port 0",
         "tl ui tabs",
@@ -107,6 +109,7 @@ fn contradictions_are_refused() {
         "tl gc --mode auto --config get",
         "tl gc --mode auto --drop a.tlane:t",
         "tl gc --mode some",
+        "tl init --template other",
         "tl migrate-refs --to sqlite",
         "tl node --scale 2 --drain",
         "tl sql SELECT --format xml",

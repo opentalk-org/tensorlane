@@ -2,14 +2,17 @@
 final record is an error, never a short result."""
 
 from collections import deque
+import errno
 import http.client
 import json
 import os
 import secrets
 import selectors
+import shutil
 import socket
 import ssl
 import subprocess
+import sys
 import threading
 import time
 from urllib.parse import quote, unquote, urlsplit
@@ -133,6 +136,22 @@ def trust(ca):
     return context
 
 
+def _binary():
+    """`TL_BIN`, else the first `tl` beside this Python, on `PATH` or where the installer and Cargo put it.
+
+    `tl` starts in the folder of the project, which must not supply it: nothing here is relative to that folder."""
+    named, home = os.environ.get("TL_BIN"), os.path.expanduser("~")
+    if named and os.path.dirname(named):
+        return os.path.abspath(named)
+    path = list(filter(os.path.isabs, os.environ.get("PATH", os.defpath).split(os.pathsep)))
+    own = [os.path.join(home, ".local/bin"), os.path.join(home, ".cargo/bin")]
+    places = path if named else [os.path.dirname(sys.executable or ""), *path, *own]
+    found = (shutil.which(os.path.join(place, named or "tl")) for place in places if os.path.isabs(place))
+    if program := next(filter(None, found), None):
+        return program
+    raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), named or "tl")
+
+
 def find(address, *, token, project, ca, branch):
     if address.startswith("unix:"):
         if not project:
@@ -144,10 +163,10 @@ def find(address, *, token, project, ca, branch):
             raise TypeError(f"which project? expected {address}/<project>")
         return Place(base, project or unquote(named), token, ca, branch)
     login = ":" in address and "/" not in address.partition(":")[2]
-    command = [os.environ.get("TL_BIN", "tl"), "--json", *(["--store", address] if login else []),
+    command = ["--json", *(["--store", address] if login else []),
                *(["--branch", branch] if branch else []), "api"]
     try:
-        done = subprocess.run(command, cwd=None if login else address, capture_output=True, text=True)
+        done = subprocess.run([_binary(), *command], cwd=None if login else address, capture_output=True, text=True)
     except OSError as error:
         raise TensorlaneError(f"could not run tl for {address}: {error}. Install it, or connect to an https address") from error
     try:

@@ -1,0 +1,179 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The tag names the version of every package
+        shell: python3 {0}
+        run: |
+          import json, os, pathlib, tomllib
+          read = lambda path: tomllib.loads(pathlib.Path(path).read_text())
+          native, sdk = (read(f"{path}/pyproject.toml") for path in ("crates/worker/tl-python", "sdks/python"))
+          pinned = lambda needs: [need for need in needs if need.startswith("tensorlane-native")]
+          versions = {
+              "Cargo.toml": read("Cargo.toml")["workspace"]["package"]["version"],
+              "tl-python/Cargo.toml": read("crates/worker/tl-python/Cargo.toml")["package"]["version"],
+              "tl-python/pyproject.toml": native["project"]["version"],
+              "sdks/python/pyproject.toml": sdk["project"]["version"],
+              "sdks/js/package.json": json.loads(pathlib.Path("sdks/js/package.json").read_text())["version"],
+          }
+          pins = {
+              "tensorlane[worker]": pinned(sdk["project"]["optional-dependencies"]["worker"]),
+              "the dev group of sdks/python": pinned(sdk["dependency-groups"]["dev"]),
+          }
+          tag = os.environ["GITHUB_REF_NAME"].removeprefix("v")
+          wrong = {place: version for place, version in versions.items() if version != tag}
+          wrong |= {place: needs for place, needs in pins.items() if needs != [f"tensorlane-native=={tag}"]}
+          if wrong:
+              raise SystemExit(f"the tag says {tag}, but {wrong}")
+
+  binary:
+    needs: version
+    strategy:
+      matrix:
+        # The oldest runners, because a binary needs at least the glibc it was linked with.
+        include:
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
+          - { target: aarch64-apple-darwin, os: macos-15 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: cargo build --release --locked -p tl
+      # In a directory of its own, so that `deps` holds what Rust operations link and nothing of `tl`.
+      - run: cargo build --release --locked -p rs-worker --target-dir target/sdk
+      - name: Pack
+        run: |
+          name="tensorlane-${{ matrix.target }}"
+          mkdir -p "$name/bin" "$name/lib/tensorlane/deps" dist
+          cp target/release/tl "$name/bin/"
+          cp target/sdk/release/librs_worker.rlib "$name/lib/tensorlane/"
+          find target/sdk/release/deps \( -name '*.rlib' -o -name '*.so' -o -name '*.dylib' \) \
+            -exec cp {} "$name/lib/tensorlane/deps/" \;
+          tar -czf "dist/$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binary-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  wheels:
+    needs: version
+    strategy:
+      matrix:
+        include:
+          - { target: x86_64, os: ubuntu-24.04 }
+          - { target: aarch64, os: ubuntu-24.04-arm }
+          - { target: aarch64-apple-darwin, os: macos-15 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Outside of the manylinux container, maturin needs each Python that it builds for.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: |
+            3.11
+            3.12
+            3.13
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          target: ${{ matrix.target }}
+          manylinux: 2_28
+          args: >-
+            --release --locked --out dist --manifest-path crates/worker/tl-python/Cargo.toml
+            --interpreter python3.11 python3.12 python3.13
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheels-${{ matrix.target }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  sdk:
+    needs: version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv build --wheel --out-dir dist sdks/python
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheels-sdk
+          path: dist/*.whl
+          if-no-files-found: error
+
+  # What was built, on a machine without the checkout.
+  smoke:
+    needs: [binary, wheels, sdk]
+    strategy:
+      matrix:
+        include:
+          - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
+          - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
+          - { target: aarch64-apple-darwin, os: macos-15 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Run tl
+        run: |
+          tar -xzf "dist/tensorlane-${{ matrix.target }}.tar.gz"
+          "tensorlane-${{ matrix.target }}/bin/tl" --help
+          test -s "tensorlane-${{ matrix.target }}/lib/tensorlane/librs_worker.rlib"
+      - name: Import the wheels
+        run: |
+          for python in 3.11 3.12 3.13; do
+            uv venv --python "$python" "venv-$python"
+            uv pip install --python "venv-$python/bin/python" 'pyarrow>=18'
+            # No index, so that these are the wheels of this release.
+            uv pip install --python "venv-$python/bin/python" --no-index --find-links dist 'tensorlane[worker]'
+            "venv-$python/bin/python" -c 'import tensorlane, tensorlane.worker, tensorlane_native'
+          done
+
+  publish:
+    needs: smoke
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd dist
+          sha256sum -- * > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes -- *
+
+  # Set the repository variable PUBLISH_PYPI to true once PyPI trusts this workflow and the environment `pypi`.
+  publish-pypi:
+    if: vars.PUBLISH_PYPI == 'true'
+    needs: publish
+    runs-on: ubuntu-24.04
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: wheels-*
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist

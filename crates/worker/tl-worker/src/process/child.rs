@@ -1,7 +1,6 @@
 //! One worker process in its own process group. However its owner ends, the whole group is killed and the
 //! process is reaped.
-use std::fs::File;
-use std::io::{ErrorKind, Read};
+use std::io::ErrorKind;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream as StdStream;
 use std::path::{Path, PathBuf};
@@ -9,6 +8,8 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::{fs::File, io::Read};
 
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
@@ -23,6 +24,7 @@ use super::blob::{self, Mounts};
 use super::frame::send_fd;
 use super::printer::Printer;
 use super::secret::Redactor;
+#[cfg(target_os = "linux")]
 use crate::capacity::kilobytes;
 use crate::lease::Lease;
 
@@ -30,6 +32,7 @@ use crate::lease::Lease;
 const EXIT: Duration = Duration::from_secs(1);
 const MEMORY_INTERVAL: Duration = Duration::from_millis(200);
 /// Processes that one worker may have.
+#[cfg(target_os = "linux")]
 const MAX_PROCESSES: usize = 4096;
 /// Directories inside each other in the scratch space of a worker.
 const MAX_DEPTH: u32 = 128;
@@ -211,10 +214,12 @@ impl Child {
 async fn was_killed(pid: Pid) -> bool {
     // Keep the exit status, so that the ID stays taken until the group is dead.
     let exited = tokio::task::spawn_blocking(move || {
-        waitid(WaitId::Pid(pid), WaitIdOptions::EXITED | WaitIdOptions::NOWAIT)
+        // On some systems the status itself may not leave this thread.
+        let status = waitid(WaitId::Pid(pid), WaitIdOptions::EXITED | WaitIdOptions::NOWAIT);
+        status.map(|status| status.and_then(|status| status.terminating_signal()))
     });
     match tokio::time::timeout(EXIT, exited).await {
-        Ok(Ok(Ok(Some(status)))) => status.terminating_signal() == Some(Signal::KILL.as_raw()),
+        Ok(Ok(Ok(signal))) => signal == Some(Signal::KILL.as_raw()),
         // Still running, and `stop` ends the wait. Or nobody knows, and then it is no memory error.
         _ => false,
     }
@@ -303,6 +308,7 @@ fn stored(dir: &Path, depth: u32) -> Result<u64> {
 }
 
 /// Memory of a process and all its descendants, and which ones these are.
+#[cfg(target_os = "linux")]
 pub(super) fn family(pid: u32) -> Result<(u64, Set<u32>)> {
     let (mut pending, mut seen, mut bytes) = (vec![pid], Set::new(), 0);
     while let Some(pid) = pending.pop() {
@@ -328,6 +334,13 @@ pub(super) fn family(pid: u32) -> Result<(u64, Set<u32>)> {
         }
     }
     Ok((bytes, seen))
+}
+
+/// Without `/proc` only the process itself is known and its memory counts as none, so nothing enforces a memory
+/// reservation here. Scratch space is still watched, and the whole group is still killed at the end.
+#[cfg(not(target_os = "linux"))]
+pub(super) fn family(pid: u32) -> Result<(u64, Set<u32>)> {
+    Ok((0, Set::from([pid])))
 }
 
 #[cfg(test)]
@@ -360,12 +373,13 @@ mod tests {
         let mut child = shell("read x", u64::MAX);
         let inner = child.scratch().unwrap().join("a");
         std::fs::create_dir(&inner).unwrap();
-        File::create(inner.join("b")).unwrap().set_len(2 << 30).unwrap();
+        std::fs::File::create(inner.join("b")).unwrap().set_len(2 << 30).unwrap();
         let error = (&mut child.outgrown).await;
         assert!(error.to_string().contains("exceeded assigned scratch space"), "{error}");
         child.stop().await;
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn memory_counts_the_whole_tree() {
         let mut child = shell("read x", 0);

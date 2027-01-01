@@ -1,14 +1,23 @@
 //! Executables for Rust operations: the crate of the operation, linked with a generated `main` and the SDK.
+//! What one machine has built, others with the same target get from the store, and need no compiler.
+mod cache;
+
+use std::env::{self, consts};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
-use tl_core::{Digest, Result, Set, digest, invalid, runtime};
+use tl_core::{Digest, Hash, Map, Result, digest, invalid, runtime};
 
+use super::system::SystemEnv;
 use crate::paths::{hit, lock_file, private_dir, sweep};
 use crate::source::Tree;
+
+pub use cache::{operations, precompile, resolve};
 
 /// Unused executables stay this long.
 const KEEP: Duration = Duration::from_secs(60 * 24 * 3600);
@@ -17,6 +26,8 @@ const KEEP: Duration = Duration::from_secs(60 * 24 * 3600);
 const PASSED: [&str; 7] =
     ["PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR"];
 
+const LIBRARY: &str = "librs_worker.rlib";
+
 /// The compiler of this machine and the SDK that belongs to this binary.
 struct Toolchain {
     sysroot: PathBuf,
@@ -24,6 +35,15 @@ struct Toolchain {
     /// Where the dependencies of the SDK are.
     deps: PathBuf,
     identity: String,
+    /// Its tools and libraries come before those of this machine.
+    system: Option<SystemEnv>,
+}
+
+/// What machines have to share to run the same executable. Needs no compiler.
+fn host_target() -> String {
+    let (arch, os) = (consts::ARCH, consts::OS);
+    let libc = if cfg!(target_env = "musl") { "-musl" } else { "-gnu" };
+    format!("{arch}-{os}{}", if os == "linux" { libc } else { "" })
 }
 
 /// Answer of a tool. It runs outside the project, whose configuration must not choose another toolchain.
@@ -36,32 +56,53 @@ fn ask(program: &str, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
+/// Where the SDK should be: what the environment names, or what belongs to the executable `exe`. Cargo puts it beside
+/// that, a release has it in `lib/tensorlane` beside `bin`.
+fn library(named: Option<OsString>, exe: &Path) -> PathBuf {
+    if let Some(named) = named.filter(|named| !named.is_empty()) {
+        return named.into();
+    }
+    let beside = exe.with_file_name(LIBRARY);
+    let released = exe.parent().map(|bin| bin.join("../lib/tensorlane").join(LIBRARY));
+    released.filter(|released| !beside.is_file() && released.is_file()).unwrap_or(beside)
+}
+
+/// Cargo leaves a copy beside the directory of the dependencies, and the original in it.
+fn dependencies(sdk: &Path) -> PathBuf {
+    let own = sdk.parent().filter(|dir| dir.ends_with("deps")).map(Path::to_owned);
+    own.unwrap_or_else(|| sdk.with_file_name("deps"))
+}
+
 impl Toolchain {
-    fn find(package: bool) -> Result<Self> {
-        let sdk = match std::env::var_os("TL_RS_WORKER_RLIB") {
-            Some(path) => PathBuf::from(path),
-            None => std::env::current_exe().map_err(runtime)?.with_file_name("librs_worker.rlib"),
-        };
+    fn find(package: bool, system: Option<&SystemEnv>) -> Result<Self> {
+        let sdk = library(env::var_os("TL_RS_WORKER_RLIB"), &env::current_exe().map_err(runtime)?);
         let sdk = sdk.canonicalize().map_err(|error| {
             invalid(format!(
-                "Rust operations need librs_worker.rlib beside tl or TL_RS_WORKER_RLIB: {}: {error}",
+                "Rust operations need {LIBRARY} beside tl, in ../lib/tensorlane or in TL_RS_WORKER_RLIB: {}: {error}",
                 sdk.display()
             ))
         })?;
-        // Cargo leaves a copy beside the directory of the dependencies, and the original in it.
-        let own = sdk.parent().filter(|dir| dir.ends_with("deps")).map(Path::to_owned);
-        let deps = own.unwrap_or_else(|| sdk.with_file_name("deps"));
+        let deps = dependencies(&sdk);
         let mut library = Digest::new("rust-sdk");
         library.add(&fs::read(&sdk).map_err(runtime)?);
         let cargo = if package { ask("cargo", &["--version"])? } else { String::new() };
-        let identity = [ask("rustc", &["-vV"])?, cargo, library.finish()].join("\n");
-        Ok(Self { sysroot: ask("rustc", &["--print", "sysroot"])?.into(), sdk, deps, identity })
+        let locked = system.map(|system| system.key.clone()).unwrap_or_default();
+        let identity = [ask("rustc", &["-vV"])?, cargo, library.finish(), locked].join("\n");
+        let sysroot = ask("rustc", &["--print", "sysroot"])?.into();
+        Ok(Self { sysroot, sdk, deps, identity, system: system.cloned() })
     }
 
     fn tool(&self, name: &str) -> Command {
         let mut command = Command::new(self.sysroot.join("bin").join(name));
         command.env_clear();
-        command.envs(PASSED.iter().filter_map(|name| Some((name, std::env::var_os(name)?))));
+        command.envs(PASSED.iter().filter_map(|name| Some((name, env::var_os(name)?))));
+        if let Some(system) = &self.system {
+            for (name, own) in [("PATH", system.bin_dir()), ("PKG_CONFIG_PATH", system.pkg_config_dir())] {
+                let here = env::var_os(name).filter(|here| !here.is_empty());
+                let dirs: Vec<_> = [own.into_os_string()].into_iter().chain(here).collect();
+                command.env(name, dirs.join(OsStr::new(":")));
+            }
+        }
         // Cargo reads its configuration from the parents of the working directory.
         command.env("CARGO_TERM_COLOR", "never").current_dir("/").stdin(Stdio::null());
         command
@@ -70,6 +111,10 @@ impl Toolchain {
     fn link(&self, command: &mut Command) {
         command.arg("--extern").arg(format!("rs_worker={}", self.sdk.display()));
         command.arg("-L").arg(format!("dependency={}", self.deps.display()));
+        // A library names what it links with, but not where a build script found that.
+        if let Some(system) = &self.system {
+            command.arg("-L").arg(format!("native={}", system.prefix.join("lib").display()));
+        }
     }
 
     fn rustc(&self) -> Command {
@@ -154,58 +199,71 @@ fn failure(stderr: &[u8]) -> tl_core::Error {
     runtime(format!("the Rust operation does not compile: {detail}"))
 }
 
-/// The executable that runs `symbol` of the Rust file `entry`.
-pub fn binary(tree: &Tree, entry: &str, symbol: &str) -> Result<PathBuf> {
-    let symbols = Set::from([symbol.to_owned()]);
-    let (inputs, wrapper, profile, custom_lock) = tl_leaf::rust_worker(&*tree.view, entry, &symbols)?;
-    let tools = Toolchain::find(profile.is_some())?;
-    let mut key = Digest::new("rust-build-v2");
-    for part in [&tools.identity, entry, &wrapper, profile.as_deref().unwrap_or_default()] {
-        key.add(part.as_bytes());
-    }
-    key.add(custom_lock.as_deref().unwrap_or_default().as_bytes());
-    for (path, hash) in &inputs {
-        key.add(path.as_bytes());
-        key.add(hash.as_bytes());
-    }
-    let cache = crate::paths::cache()?.join("builds/rust");
-    let target = cache.join(key.finish());
-    if hit(&target)? {
-        return Ok(target);
-    }
-    private_dir(&cache)?;
-    let guard = lock_file(&target.with_extension("lock"))?;
-    guard.lock().map_err(runtime)?;
-    if hit(&target)? {
-        return Ok(target);
-    }
-    sweep(&cache, KEEP)?;
-    // Only the declared files, so that a build cannot depend on one that its key does not cover.
-    let staged = tempfile::tempdir_in(&cache).map_err(runtime)?;
-    let (source, out) = (staged.path().join("source"), staged.path().join("out"));
-    fs::create_dir(&out).map_err(runtime)?;
-    for (path, hash) in &inputs {
-        let (bytes, to) = (fs::read(tree.dir.join(path)).map_err(runtime)?, source.join(path));
-        if digest("rust-input", bytes.chunks(64 << 10)) != *hash {
-            return Err(invalid(format!("{path} changed after it was captured")));
-        }
-        fs::create_dir_all(to.parent().unwrap_or(&source)).map_err(runtime)?;
-        fs::write(to, bytes).map_err(runtime)?;
-    }
-    if let Some(lock) = &custom_lock {
-        let lock = source.join(lock);
-        fs::copy(&lock, lock.with_file_name("Cargo.lock")).map_err(runtime)?;
-    }
-    let main = out.join("main.rs");
-    fs::write(&main, wrapper).map_err(runtime)?;
-    let entry = source.join(entry);
-    let library = match &profile {
-        None => tools.file(&entry, &out)?,
-        // Of this build alone: another revision or project could leave something in a shared one.
-        Some(profile) => tools.package(&source, &entry, profile, &staged.path().join("target"))?,
-    };
-    let worker = tools.executable(&main, &library, &out)?;
-    File::open(&worker).and_then(|file| file.sync_all()).map_err(runtime)?;
-    fs::rename(&worker, &target).map_err(runtime)?;
-    Ok(target)
+/// One executable: what it is made from, and what it is called everywhere.
+struct Build {
+    tree: Arc<Tree>,
+    entry: String,
+    symbol: String,
+    /// The files that go into it, with their hashes.
+    inputs: Map<String, Hash>,
+    /// Its generated `main`.
+    wrapper: String,
+    /// The Cargo profile of a package, and its lock file if it has its own.
+    profile: Option<String>,
+    lock: Option<String>,
+    /// Its name in the store. Any machine can tell it, so no compiler is part of it.
+    key: Hash,
 }
+
+impl Build {
+    fn compile(&self, tools: &Toolchain) -> Result<PathBuf> {
+        let cache = cache()?;
+        let target = cache.join(digest("rust-build-v3", [&tools.identity, &self.key]));
+        if hit(&target)? {
+            return Ok(target);
+        }
+        private_dir(&cache)?;
+        let guard = lock_file(&target.with_extension("lock"))?;
+        guard.lock().map_err(runtime)?;
+        if hit(&target)? {
+            return Ok(target);
+        }
+        sweep(&cache, KEEP)?;
+        // Only the declared files, so that a build cannot depend on one that its key does not cover.
+        let staged = tempfile::tempdir_in(&cache).map_err(runtime)?;
+        let (source, out) = (staged.path().join("source"), staged.path().join("out"));
+        fs::create_dir(&out).map_err(runtime)?;
+        for (path, hash) in &self.inputs {
+            let (bytes, to) = (fs::read(self.tree.dir.join(path)).map_err(runtime)?, source.join(path));
+            if digest("rust-input", bytes.chunks(64 << 10)) != *hash {
+                return Err(invalid(format!("{path} changed after it was captured")));
+            }
+            fs::create_dir_all(to.parent().unwrap_or(&source)).map_err(runtime)?;
+            fs::write(to, bytes).map_err(runtime)?;
+        }
+        if let Some(lock) = &self.lock {
+            let lock = source.join(lock);
+            fs::copy(&lock, lock.with_file_name("Cargo.lock")).map_err(runtime)?;
+        }
+        let main = out.join("main.rs");
+        fs::write(&main, &self.wrapper).map_err(runtime)?;
+        let entry = source.join(&self.entry);
+        let library = match &self.profile {
+            None => tools.file(&entry, &out)?,
+            // Of this build alone: another revision or project could leave something in a shared one.
+            Some(profile) => tools.package(&source, &entry, profile, &staged.path().join("target"))?,
+        };
+        let worker = tools.executable(&main, &library, &out)?;
+        File::open(&worker).and_then(|file| file.sync_all()).map_err(runtime)?;
+        fs::rename(&worker, &target).map_err(runtime)?;
+        Ok(target)
+    }
+}
+
+fn cache() -> Result<PathBuf> {
+    Ok(crate::paths::cache()?.join("builds/rust"))
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/rust_builds.rs"]
+mod tests;

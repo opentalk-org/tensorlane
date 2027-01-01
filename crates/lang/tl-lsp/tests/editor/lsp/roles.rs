@@ -82,11 +82,12 @@ fn only_code_views_and_manifests_are_read() {
         let mut fs = repo(main);
         let read = ["lib/a.pyi", "src/lib.rs", "views/page.html", "tl.toml", "tl.lock", "pyproject.toml"];
         let locks = ["uv.lock", "Cargo.toml", "Cargo.lock", "@audio/Cargo.toml", "@audio/@dsp/tl.lock"];
+        let system = ["pixi.toml", "pixi.lock", "@audio/pixi.lock"];
         let refused = [".env", "secrets.toml", "tl.local.toml", "other.lock", "credentials.json", "id_rsa"];
-        let nested = ["private/Cargo.toml", "private/tl.toml", "@audio/private/uv.lock"];
+        let nested = ["private/Cargo.toml", "private/tl.toml", "@audio/private/uv.lock", "private/pixi.toml"];
         let data =
             ["key.pem", "data.csv", "data.jsonl", "README.md", "views/a/b.html", "page.html", "my-tl.toml"];
-        for path in read.iter().chain(&locks).chain(&refused).chain(&nested).chain(&data) {
+        for path in read.iter().chain(&locks).chain(&system).chain(&refused).chain(&nested).chain(&data) {
             fs.add(path, "{\"x\": 1}\n");
         }
         let mut compiler = Frontend::new(fixtures::no_sql);
@@ -99,7 +100,8 @@ fn only_code_views_and_manifests_are_read() {
             if compile {
                 ask("tensorlane/fileRoles", "").unwrap();
             }
-            for path in read.iter().chain(&locks) {
+            for path in read.iter().chain(&locks).chain(&system) {
+                assert!(path.starts_with("views/") || tl_lsp::is_compiled(path), "{path}");
                 assert_eq!(ask("tensorlane/source", path).unwrap(), "{\"x\": 1}\n", "{code} {path}");
             }
             for path in refused.iter().chain(&nested).chain(&data) {

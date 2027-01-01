@@ -226,3 +226,99 @@ fn moved_external_declarations_of_one_type_keep_their_own_rows() {
     let steps = moved(&[&[("a.tlane", &both)], &[("c.tlane", &both)]]);
     assert!(steps[0].values().eq(steps[1].values()));
 }
+
+const PIXI: &str = "version: 6
+environments:
+  default:
+    packages:
+      linux-64:
+      - conda: https://c.org/linux-64/sox-14.4-h2.conda
+packages:
+- conda: https://c.org/linux-64/sox-14.4-h2.conda
+  md5: cccccccccccccccccccccccccccccccc
+";
+
+#[test]
+fn system_packages_are_declared_with_a_lock_and_an_environment() {
+    assert!(parse("").unwrap().system.is_none());
+    let system = parse("[system]").unwrap().system.unwrap();
+    assert_eq!((system.lockfile.as_str(), system.environment), ("pixi.lock", None));
+    let system = parse("[system]\nlockfile='gpu.lock'\nenvironment='gpu'").unwrap().system.unwrap();
+    assert_eq!((system.lockfile.as_str(), system.environment.as_deref()), ("gpu.lock", Some("gpu")));
+    for bad in [
+        "lockfile='../pixi.lock'",
+        "lockfile='/tmp/pixi.lock'",
+        "lockfile='env/pixi.lock'",
+        "environment=''",
+        "environment='../gpu'",
+        "channels=['conda-forge']",
+    ] {
+        assert!(parse(&format!("[system]\n{bad}")).is_err(), "{bad}");
+    }
+    for section in ["python", "rust", "system"] {
+        for name in ["pixi.yaml", "lock", "pixi.lock.yml", "tl.lock"] {
+            let error = parse(&format!("[{section}]\nlockfile='{name}'")).unwrap_err().to_string();
+            assert!(error.contains(&format!("lockfile {name} must be named *.lock")), "{section} {error}");
+        }
+        parse(&format!("[{section}]\nlockfile='custom.lock'")).unwrap();
+    }
+
+    let mut repo = InMemoryVfs::default();
+    repo.add("tl.toml", "[system]\nenvironment='default'");
+    assert!(read(&repo).unwrap_err().to_string().contains("pixi.lock: missing system package lock"));
+    repo.add("pixi.lock", PIXI);
+    // The lock needs its manifest whether or not the settings name it.
+    for settings in ["[system]", ""] {
+        repo.add("tl.toml", settings);
+        assert!(read(&repo).unwrap_err().to_string().contains("pixi.lock: missing pixi.toml"));
+    }
+    repo.add("pixi.toml", "[workspace]");
+    read(&repo).unwrap();
+    repo.add("tl.toml", "[system]\nenvironment='gpu'");
+    assert!(read(&repo).unwrap_err().to_string().contains("missing environment gpu"));
+}
+
+#[test]
+fn locked_checks_pin_the_pixi_manifest_and_its_lock() {
+    let mut repo = InMemoryVfs::default();
+    repo.add("pixi.toml", "[workspace]\nchannels=['conda-forge']\n[dependencies]\nsox='14.*'");
+    repo.add("pixi.lock", PIXI);
+    repo.add("tools/pixi.toml", "[workspace]");
+    repo.add("tools/pixi.lock", PIXI);
+    let inputs = |toml: &str| tl_lang::package_inputs(&repo, &parse(toml).unwrap()).unwrap();
+    let custom = inputs("[system]\nlockfile='system.lock'").outputs;
+    assert_eq!(custom["pixi.toml"], "system.lock");
+    assert_eq!(custom["tools/pixi.toml"], "tools/pixi.lock");
+    let found = inputs("");
+    assert_eq!(found.outputs["pixi.toml"], "pixi.lock");
+
+    let error = |repo: &InMemoryVfs| tl_lang::project_pins(repo, true).unwrap_err().to_string();
+    assert!(error(&repo).contains("pixi.toml: missing package pin"));
+    let mut packages = found.hashes;
+    let pin = |packages: &tl_core::Map<String, tl_core::Hash>| {
+        toml::to_string(&Lock { packages: packages.clone(), ..Lock::default() }).unwrap()
+    };
+    let mut unpinned = repo.clone();
+    unpinned.add("tl.lock", pin(&packages));
+    assert!(error(&unpinned).contains("pixi.lock: missing package pin"));
+    for lock in ["pixi.lock", "tools/pixi.lock"] {
+        packages.insert(lock.into(), tl_lang::package_hash(&repo, lock).unwrap());
+    }
+    repo.add("tl.lock", pin(&packages));
+    tl_lang::project_pins(&repo, true).unwrap();
+
+    let mut commented = repo.clone();
+    commented.add("pixi.lock", format!("# pixi\n{PIXI}"));
+    tl_lang::project_pins(&commented, true).unwrap();
+    let mut missing = repo.clone();
+    missing.0.remove("pixi.lock");
+    assert!(tl_lang::project_pins(&missing, true).is_err());
+    for (file, text) in [
+        ("pixi.lock", PIXI.replace("cccc", "dddd")),
+        ("pixi.toml", "[workspace]\nchannels=['conda-forge']\n[dependencies]\nsox='15.*'".into()),
+    ] {
+        let mut changed = repo.clone();
+        changed.add(file, text);
+        assert!(error(&changed).contains(&format!("{file} changed")), "{file}");
+    }
+}

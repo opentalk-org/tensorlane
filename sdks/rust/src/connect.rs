@@ -5,8 +5,16 @@ use crate::{
     wire::{Place, Wire},
 };
 use reqwest::{Certificate, Client};
+use rustix::fs::{Access, access};
 use serde::Deserialize;
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    env::{home_dir, split_paths, var_os},
+    ffi::OsStr,
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use tl_run::CommitId;
 
 /// How to open a project. `TL_TOKEN`, `TL_PROJECT` and `TL_BRANCH` are defaults.
@@ -67,7 +75,10 @@ impl Connect {
             return place(&address, project, token, ca.as_deref(), branch);
         }
         let login = address.split_once(':').is_some_and(|(_, rest)| !rest.contains('/'));
-        let mut command = tokio::process::Command::new(env("TL_BIN").unwrap_or_else(|| "tl".into()));
+        let failed = |why: String| Error::new(Kind::Execution, format!("could not reach {address}: {why}"));
+        let absent =
+            |error: io::Error| failed(format!("{error}. Install tl, or connect to an https address"));
+        let mut command = tokio::process::Command::new(binary().map_err(absent)?);
         command.arg("--json").kill_on_drop(true);
         if login {
             command.args(["--store", &address]);
@@ -77,10 +88,7 @@ impl Connect {
         if let Some(branch) = &branch {
             command.args(["--branch", branch]);
         }
-        let failed = |why: String| Error::new(Kind::Execution, format!("could not reach {address}: {why}"));
-        let done = command.arg("api").output().await;
-        let done =
-            done.map_err(|error| failed(format!("{error}. Install tl, or connect to an https address")))?;
+        let done = command.arg("api").output().await.map_err(absent)?;
         #[derive(Deserialize)]
         #[serde(untagged)]
         enum Said {
@@ -106,6 +114,28 @@ impl Connect {
             Err(_) => Err(failed(String::from_utf8_lossy(&done.stderr).trim().to_owned())),
         }
     }
+}
+
+/// `TL_BIN`, else the first `tl` on `PATH` or where the installer and Cargo put it.
+fn binary() -> io::Result<PathBuf> {
+    let named = var_os("TL_BIN").filter(|name| !name.is_empty());
+    located(named.as_deref(), &var_os("PATH").unwrap_or_default(), home_dir().as_deref())
+}
+
+/// `tl` starts in the folder of the project, which must not supply it: nothing here is relative to that folder.
+fn located(named: Option<&OsStr>, path: &OsStr, home: Option<&Path>) -> io::Result<PathBuf> {
+    if let Some(named) = named.map(Path::new)
+        && named.parent() != Some(Path::new(""))
+    {
+        return std::path::absolute(named);
+    }
+    let home = home.filter(|_| named.is_none());
+    let own = [".local/bin", ".cargo/bin"].into_iter().filter_map(|dir| Some(home?.join(dir)));
+    let name = named.unwrap_or(OsStr::new("tl"));
+    let places = split_paths(path).chain(own).filter(|dir| dir.is_absolute()).map(|dir| dir.join(name));
+    let runs = |file: &PathBuf| file.is_file() && access(file, Access::EXEC_OK).is_ok();
+    let missing = || io::Error::new(io::ErrorKind::NotFound, format!("there is no {}", name.display()));
+    places.into_iter().find(runs).ok_or_else(missing)
 }
 
 fn place(
@@ -164,4 +194,51 @@ pub(crate) fn client(ca: Option<&[u8]>) -> Result<Client> {
         }
     }
     builder.build().map_err(refused)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        os::unix::fs::{MetadataExt, PermissionsExt},
+    };
+
+    #[test]
+    fn tl_is_found_on_the_path_before_the_home() {
+        let root = std::env::temp_dir().join(format!("tl-client-{}", uuid::Uuid::new_v4()));
+        let (path, home) = (root.join("path"), root.join("home"));
+        let places = [path.clone(), home.join(".local/bin"), home.join(".cargo/bin")];
+        let allow = |dir: &Path, mode| {
+            fs::set_permissions(dir.join("tl"), fs::Permissions::from_mode(mode)).unwrap();
+        };
+        for dir in &places {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("tl"), "").unwrap();
+        }
+        let found = || located(None, path.as_os_str(), Some(&home)).ok();
+        assert_eq!(found(), None, "none may run");
+        for dir in places.iter().rev() {
+            allow(dir, 0o755);
+            assert_eq!(found(), Some(dir.join("tl")));
+        }
+        if root.metadata().unwrap().uid() != 0 {
+            allow(&path, 0o611);
+            assert_eq!(found(), Some(places[1].join("tl")), "others may run the first, this account may not");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_project_never_supplies_tl() {
+        let here = std::env::current_dir().unwrap();
+        let named = |name| located(Some(OsStr::new(name)), OsStr::new(".:bin:"), Some(Path::new("/")));
+        assert_eq!(named("./tl").unwrap(), here.join("tl"));
+        assert_eq!(named("build/tl").unwrap(), here.join("build/tl"));
+        assert_eq!(named("/opt/tl").unwrap(), Path::new("/opt/tl"));
+        assert_eq!(named("tl").unwrap_err().kind(), io::ErrorKind::NotFound);
+        // The tests run in the folder of this file's package.
+        let relative = located(Some(OsStr::new("connect.rs")), OsStr::new("src"), None);
+        assert_eq!(relative.unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
 }

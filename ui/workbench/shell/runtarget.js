@@ -1,7 +1,7 @@
 // What Run runs: the open file, table or Lineage card, unless the user picked something else for it,
 // such as a preset (`[run.*]` in tl.toml).
 import { state, set, on } from '../lib/store.js'
-import { tableName, fileOf } from '../lib/format.js'
+import { tableName, fileOf, someOf } from '../lib/format.js'
 import { model } from '../graph/model.js'
 import { projectName } from '../host.js'
 
@@ -39,6 +39,16 @@ function shown({ files, tables }) {
 export function defaultTarget(data) {
   const all = targets(data), known = target => all.presets.includes(target) || all.files.includes(target) || all.tables.includes(target)
   return [state.picked?.target, shown(all), sessionStorage.getItem(key()), all.presets[0], all.files[0], all.tables[0]].find(target => target && known(target)) ?? null
+}
+
+/** The preset, file or table that `name` names, a table also by its short name. */
+export function targetNamed(name, data) {
+  const word = name.replace(/^\.\//, ''), { presets, files, tables } = targets(data), all = [...presets, ...files, ...tables]
+  if (all.includes(word)) return word
+  const hits = tables.filter(table => tableName(table) === word)
+  if (hits.length === 1) return hits[0]
+  if (hits.length) throw Error(`${name} names several tables: ${hits.join(', ')}`)
+  throw Error(`${name} is nothing the shown version can run${all.length ? `. It has ${someOf(all)}` : ''}`)
 }
 
 /** Run `target` from now on: here until something else is shown, and wherever nothing runnable is. */

@@ -51,6 +51,8 @@ pub struct Project {
     pub catalog: Arc<Catalog>,
     /// What all requests have compiled of its code.
     compiled: Arc<Compiled>,
+    /// Whether code of the project runs here, its build scripts included.
+    compute: bool,
     /// Its part of a cluster.
     pub member: Option<Member>,
 }
@@ -92,12 +94,13 @@ impl Project {
             builder = builder.cluster(mesh.clone(), owner.clone());
         }
         let engine = builder.build()?;
-        Ok(Self { root: root.to_owned(), store, engine, executor, catalog, compiled: Arc::default(), member })
+        let (root, compiled) = (root.to_owned(), Arc::default());
+        Ok(Self { root, store, engine, executor, catalog, compiled, compute, member })
     }
 
     pub fn sources(&self) -> ProjectSources {
         let shared = self.member.is_some().then(|| self.store.clone());
         let (catalog, compiled) = (self.catalog.clone(), self.compiled.clone());
-        ProjectSources::new(self.root.clone(), self.engine.clone(), catalog, compiled, shared)
+        ProjectSources::new(self.root.clone(), self.engine.clone(), catalog, compiled, shared, self.compute)
     }
 }

@@ -1,13 +1,14 @@
 //! One app of a Workbench as processes, and the way to its page.
 use std::collections::VecDeque;
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use rustix::process::{Pid, Signal, kill_process_group};
 use tl_cli::LocalProject;
-use tl_core::{Error, invalid, runtime};
+use tl_core::{Error, Result, invalid, runtime};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, ChildStdin, Command};
@@ -48,6 +49,16 @@ impl From<Error> for Failed {
     }
 }
 
+/// The binary that runs here. On Linux this link leads to it also after somebody replaced its file, when
+/// `current_exe` would name a path that is gone.
+fn this_binary() -> Result<PathBuf> {
+    if cfg!(target_os = "linux") {
+        Ok("/proc/self/exe".into())
+    } else {
+        std::env::current_exe().map_err(runtime)
+    }
+}
+
 /// Run an app until its page accepts connections, or `refused` says why it may no longer.
 pub(super) async fn launch(
     project: &LocalProject,
@@ -55,8 +66,7 @@ pub(super) async fn launch(
     ip: IpAddr,
     refused: impl Future<Output = Error>,
 ) -> std::result::Result<Running, Failed> {
-    // The binary that runs here, also after somebody replaced its file.
-    let mut command = Command::new("/proc/self/exe");
+    let mut command = Command::new(this_binary()?);
     command.args(["--json", "app", "run", "--until-stdin-closes"]).arg(format!("--branch={branch}"));
     command.arg("--store").arg(std::path::absolute(&project.store).map_err(runtime)?).args(["--", name]);
     command.current_dir(&project.root).kill_on_drop(true);

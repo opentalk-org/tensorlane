@@ -123,7 +123,7 @@ export function render(_tab, root) {
     return { filter: filter.value.trim() || null, ticked: all.filter(c => picks.includes(c.commit)).map(named), listed: `${listed.length} runs${status().more ? ', older ones not loaded' : ''}`,
       rows: listed.slice(0, full ? 200 : 10).map(c => ({ commit: c.commit, run: c.run_id, message: c.title, branch: c.branch, status: c.status, rows: c.completed_rows, at: c.created_at, git: c.git_sha })),
       loading: status().busy }
-  } }))
+  }, open: ask => { filter.value = ask.filter; paint() } }))
   sc.listen(filter, 'input', paint)
   sc.add(subscribe(paint))
   sc.add(subscribeBranches(paint))

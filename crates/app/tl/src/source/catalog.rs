@@ -112,6 +112,10 @@ impl Catalog {
         Arc::new(Self { root, store, known: Mutex::default() })
     }
 
+    pub fn store(&self) -> &ProjectStore {
+        &self.store
+    }
+
     /// Remember a version that somebody compiled, so that its runs find their code at once.
     pub fn learn(&self, version: &Version) {
         self.known().add(version);

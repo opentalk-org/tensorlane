@@ -44,10 +44,50 @@ export interface Server {
   screen: {
     tabs(): Promise<{ tab: string; person: string; focused_s: number; [more: string]: any }[]>
     state(options?: { tab?: string; full?: boolean }): Promise<any>
-    show(target: string | { page: string; [option: string]: any }, options?: { tab?: string; [option: string]: any }): Promise<any>
+    /** Open a target, a page or both, as `tl ui show` does. */
+    show(target: string | Show, options?: Show & { tab?: string }): Promise<any>
     /** One request to the window itself. `page` takes HTML. */
     window(route: 'tabs' | 'ask' | 'page', body: object | string): Promise<any>
   }
+}
+
+/** What a tab is asked to show. Names are those of `tl ui show`. */
+export interface Show {
+  target?: string
+  page?: 'graph' | 'app' | 'apps' | 'views' | 'view' | 'sql' | 'changes' | 'plan' | 'history' | 'fleet' | 'storage' | 'projects' | 'errors' | 'logs'
+  project?: string
+  branch?: string
+  /** A run, commit or git ID or the start of one, a branch, a tag, `latest`, `local` or `parent`. */
+  run?: string
+  /** Of a table. `row` is an `_id` or `_pos`, and `trace` shows its lineage. */
+  where?: string
+  sort?: string
+  desc?: boolean
+  row?: string
+  trace?: boolean
+  app?: string
+  /** A page of HTML by the number that the window gave it, and the title of its tab. */
+  html?: number
+  title?: string
+  /** With the page `view`: `views/<name>.html`, also without `views/`. */
+  view?: string
+  /** With the page `sql`: read at the shown commit. */
+  sql?: string
+  /** With the page `changes`: nothing for the shown run or the local changes, one run to compare with its parent, or two.
+      The first of two can also be `none`, before the first run, or `parent` of the second. */
+  changes?: string[]
+  /** With the page `plan`. Default: `run`. */
+  plan_mode?: 'run' | 'try' | 'watch'
+  /** With the page `changes` or `plan`: the full diff of every changed file. */
+  all_files?: boolean
+  layout?: 'list' | 'graph'
+  /** The drawer below the pipeline, also beside a pipeline page or target. */
+  drawer?: 'info' | 'logs' | 'errors' | 'calls'
+  /** In the drawer: one operation, by its name or a table that it writes. */
+  op?: string
+  stream?: 'stdout' | 'stderr' | 'stdout+stderr'
+  /** Words to find in the drawer or the history. */
+  filter?: string
 }
 
 export interface Project {

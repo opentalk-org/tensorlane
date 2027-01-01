@@ -3,13 +3,18 @@ requires = ["maturin>=1.9,<2"]
 build-backend = "maturin"
 
 [project]
-name = "tl-python"
+name = "tensorlane-native"
 version = "0.1.0"
 requires-python = ">=3.11"
 description = "Native Arrow bindings for Tensorlane Python workers"
+readme = "README.md"
 dependencies = ["pyarrow>=18"]
 
+[project.urls]
+Repository = "https://github.com/opentalk-org/tensorlane"
+
 [tool.maturin]
+module-name = "tensorlane_native"
 locked = true
 
 [tool.uv]

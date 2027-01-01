@@ -20,6 +20,8 @@ use crate::seams::SourcePack;
 const UNSIZED: usize = 64 << 20;
 /// Failed runs that a list may have.
 const FAILURES: usize = 4096;
+/// Longest name of a build.
+const BUILD_KEY: usize = 128;
 
 /// A control document, such as sealed secrets.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -33,6 +35,26 @@ pub struct Document {
 pub struct ObjectStream {
     pub size: u64,
     pub data: BoxStream<'static, Result<Bytes>>,
+}
+
+/// The object of a Rust operator that was built for `target`. `key` names everything that went into the build.
+fn build_key(target: &str, key: &str) -> Result<String> {
+    let named = |name: &str, marks: &str| {
+        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || marks.contains(c))
+    };
+    if !named(target, "-_.") || target.len() > BUILD_KEY || target.starts_with('.') || target.contains("..") {
+        return Err(invalid(format!("invalid build target {target:?}")));
+    }
+    if !named(key, "-_") || key.len() > BUILD_KEY {
+        return Err(invalid(format!("invalid build key {key:?}")));
+    }
+    Ok(format!("builds/rust/{target}/{key}"))
+}
+
+/// Whether an object has a name that `build_key` gives.
+pub(super) fn is_build(object: &str) -> bool {
+    let name = object.strip_prefix("builds/rust/").and_then(|name| name.split_once('/'));
+    name.is_some_and(|(target, key)| build_key(target, key).is_ok())
 }
 
 impl ProjectStore {
@@ -115,6 +137,21 @@ impl ProjectStore {
             .ok_or_else(|| Error::VersionGone(format!("the source {sha} was collected")))
     }
 
+    pub async fn has_build(&self, target: &str, key: &str) -> Result<bool> {
+        Ok(self.objects().head(&build_key(target, key)?).await?.is_some())
+    }
+
+    /// The executable of a Rust operator, or `None` if nobody put it there.
+    pub async fn get_build(&self, target: &str, key: &str) -> Result<Option<Bytes>> {
+        Ok(self.objects().get(&build_key(target, key)?).await?.map(|(binary, _)| binary))
+    }
+
+    /// Keep an executable for other machines. The first one stays, and losing against another writer of the same
+    /// build is fine.
+    pub async fn put_build(&self, target: &str, key: &str, binary: Bytes) -> Result<()> {
+        self.objects().put_if_absent(&build_key(target, key)?, binary).await.map(drop)
+    }
+
     /// One object, for a worker without a key of the bucket. Nothing comes for a range behind its end.
     pub async fn read_object(&self, key: &str, range: Option<Range<u64>>) -> Result<Option<ObjectStream>> {
         if range.as_ref().is_some_and(|range| range.start > range.end) {
@@ -160,11 +197,48 @@ mod tests {
     use super::*;
     use crate::stores::{Place, StoreHost};
 
+    async fn store(dir: &std::path::Path) -> ProjectStore {
+        let host = StoreHost { cache: dir.join("cache"), postgres: None };
+        ProjectStore::open(Place::Disk(dir.join("store")), &host).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_first_build_of_a_key_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path()).await;
+        let (target, key) = ("x86_64-unknown-linux-gnu", "0a1b");
+        assert!(!store.has_build(target, key).await.unwrap());
+        assert_eq!(store.get_build(target, key).await.unwrap(), None);
+        let binary = Bytes::from_static(b"\x7fELF\0\xff");
+        store.put_build(target, key, binary.clone()).await.unwrap();
+        assert!(store.has_build(target, key).await.unwrap());
+        store.put_build(target, key, binary.clone()).await.unwrap();
+        store.put_build(target, key, Bytes::from_static(b"other")).await.unwrap();
+        assert_eq!(store.get_build(target, key).await.unwrap(), Some(binary));
+        assert!(!store.has_build("aarch64-apple-darwin", key).await.unwrap(), "each target has its own");
+    }
+
+    #[tokio::test]
+    async fn a_build_cannot_name_another_object() {
+        assert_eq!(build_key("thumbv8m.main-none", "a-B_9").unwrap(), "builds/rust/thumbv8m.main-none/a-B_9");
+        assert!(build_key(&"a".repeat(BUILD_KEY), &"a".repeat(BUILD_KEY)).is_ok());
+        let long = "a".repeat(BUILD_KEY + 1);
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path()).await;
+        let targets = ["", ".", "..", "../x", "a/b", ".hidden", "a..b", "a\\b", "ż", &long]
+            .map(|target| (target, "0a"));
+        let keys = ["", "..", "../x", "a/b", "a.b", "a b", "ż", &long].map(|key| ("linux", key));
+        for (target, key) in targets.into_iter().chain(keys) {
+            assert!(store.has_build(target, key).await.is_err(), "{target:?} {key:?}");
+            assert!(store.get_build(target, key).await.is_err(), "{target:?} {key:?}");
+            assert!(store.put_build(target, key, Bytes::new()).await.is_err(), "{target:?} {key:?}");
+        }
+    }
+
     #[tokio::test]
     async fn a_range_ends_with_its_object() {
         let dir = tempfile::tempdir().unwrap();
-        let host = StoreHost { cache: dir.path().join("cache"), postgres: None };
-        let store = ProjectStore::open(Place::Disk(dir.path().join("store")), &host).await.unwrap();
+        let store = store(dir.path()).await;
         for (key, text) in [("jobs/7/empty", ""), ("jobs/7/five", "hello")] {
             store.objects().put(key, Payload::Bytes(Bytes::from(text))).await.unwrap();
         }

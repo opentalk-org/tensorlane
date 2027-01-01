@@ -7,21 +7,40 @@ use tl_lang::{Frontend, Severity};
 use tl_repo::WorkingTree;
 use tl_source::Vfs;
 
-use crate::{args::Command, output::emit};
+use crate::{
+    args::{Command, Template},
+    output::emit,
+};
 
 mod locks;
 mod lsp;
 
+/// A path as an argument in a shell, where one that starts with `-` would be an option.
+fn quoted(path: &Path) -> String {
+    let path = path.display().to_string();
+    let path = if path.starts_with('-') { format!("./{path}") } else { path };
+    match path.chars().all(|c| c.is_alphanumeric() || "/._-+@%:,=".contains(c)) {
+        true => path,
+        false => format!("'{}'", path.replace('\'', "'\\''")),
+    }
+}
+
 /// A finding makes the exit code 1.
 pub(crate) fn run(command: Command, json: bool, locked: bool) -> Result<u8> {
-    if let Command::Init { directory } = command {
-        let root = tl_repo::init(directory.as_deref().unwrap_or(Path::new(".")))?;
+    if let Command::Init { directory, template } = command {
+        let directory = directory.as_deref().unwrap_or(Path::new("."));
+        let root = tl_repo::init(directory, template == Template::Default)?;
+        let here = env::current_dir().and_then(|dir| dir.canonicalize()).map_err(runtime)?;
         emit(|out| {
             if json {
-                writeln!(out, "{}", json!({"project":root}))
-            } else {
-                writeln!(out, "Initialized Tensorlane project in {}", root.display())
+                return writeln!(out, "{}", json!({"project":root}));
             }
+            writeln!(out, "Initialized Tensorlane project in {}\n", root.display())?;
+            // Files of a run are named from the root, which init may also have found above this directory.
+            if root != here {
+                writeln!(out, "  cd {}", quoted(root.strip_prefix(&here).unwrap_or(&root)))?;
+            }
+            writeln!(out, "  tl run pipeline.tlane\n  tl ui")
         })?;
         return Ok(0);
     }

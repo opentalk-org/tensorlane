@@ -61,6 +61,9 @@ impl Invocation {
                 commands::join(&host, &join_token_file, server.as_deref(), json).await
             }
             Command::Node { scale, drain, .. } => commands::tune(&host, scale, drain, json).await,
+            Command::Doctor { write_test } => {
+                commands::doctor(&host, (store, branch), write_test, json).await
+            }
             Command::Api => commands::api(&selected(store, branch)?, &host).await,
             Command::App(AppCommand::List) => commands::app::list(&selected(store, branch)?, json),
             Command::App(AppCommand::Run { name, host: address, port, until_stdin_closes, gateways }) => {
@@ -95,7 +98,6 @@ impl Invocation {
         let place = place::open(&selected, &host).await?;
         let (place, branch) = (place.as_ref(), selected.branch());
         match command {
-            Command::Doctor => commands::doctor(place, &selected, json).await,
             Command::Plan(args) => commands::plan(place, &selected, args, locked, json).await,
             Command::Run { selection, flags } => {
                 commands::run(place, &selected, selection, flags, locked, json).await

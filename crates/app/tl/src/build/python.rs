@@ -1,5 +1,9 @@
 //! Python environments of projects. One with a `uv.lock` gets the packages that it pins, on top of the
 //! environment that has the SDK. It is built once, and complete as soon as it has its name.
+mod probe;
+mod worker;
+
+use std::ffi::OsStr;
 use std::fs::{self, Permissions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -11,6 +15,7 @@ use std::time::Duration;
 use tl_core::{Map, Result, digest, invalid, runtime};
 
 use crate::paths::{hit, lock_file, private_dir, sweep};
+use worker::base;
 
 const LOCK: &str = "uv.lock";
 const PROJECT: &str = "pyproject.toml";
@@ -41,19 +46,6 @@ struct Interpreter {
 }
 
 static KNOWN: Mutex<Map<PathBuf, Interpreter>> = Mutex::new(Map::new());
-
-/// The interpreter that has the SDK: `TL_WORKER_PYTHON`, or that of the source tree this binary was built in.
-pub fn base() -> Result<PathBuf> {
-    if let Some(python) = std::env::var_os("TL_WORKER_PYTHON") {
-        return Ok(python.into());
-    }
-    let exe = std::env::current_exe().map_err(runtime)?;
-    let built =
-        exe.ancestors().map(|dir| dir.join("sdks/python/.venv/bin/python")).find(|python| python.exists());
-    built.ok_or_else(|| {
-        invalid("Python operations need TL_WORKER_PYTHON, an interpreter with the tensorlane package")
-    })
-}
 
 /// The interpreter for the project whose files are in `dir`.
 pub fn interpreter(dir: &Path) -> Result<PathBuf> {
@@ -139,7 +131,12 @@ fn layer([pure, native]: &[PathBuf; 2]) -> Result<String> {
 }
 
 fn uv() -> Command {
-    let mut command = Command::new("uv");
+    isolated("uv")
+}
+
+/// A uv that sees no more of this environment than it needs.
+fn isolated(uv: impl AsRef<OsStr>) -> Command {
+    let mut command = Command::new(uv);
     command.env_clear();
     command.envs(UV_ENV.iter().filter_map(|name| Some((name, std::env::var_os(name)?))));
     command

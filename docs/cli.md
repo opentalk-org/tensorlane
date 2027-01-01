@@ -47,6 +47,8 @@ tl --json sql 'SELECT value FROM "example.tlane:answer" ORDER BY _pos'
 
 Build with `cargo build --locked -p tl -p rs-worker`. Keep `librs_worker.rlib` and `deps/` beside `tl` or set `TL_RS_WORKER_RLIB` to the matching library. Check the setup with `python3 -IB crates/tl/tests/host/rust.py target/debug/tl`.
 
+Only the machine that compiles needs this setup, `rustc` and, for packages, `cargo`. A local run or a host with `compute = true` precompiles each Rust operation once per target (`<arch>-<os>[-gnu|-musl]`) and caches the immutable executable in the store under `builds/rust/<target>/<key>`. Workers download and run it without `rustc`, `cargo` or `librs_worker.rlib`. When the host cannot build for a worker's target, such as a macOS host with Linux workers, one matching worker with `rustc` compiles it once and publishes it for the rest of the cluster. A server with `compute = false` never runs `rustc`, `cargo` or a project's build scripts.
+
 ## Commands
 
 Run `tl --help` to list commands and `tl <command> --help` for flags. Use `--json` for machine-readable results.
@@ -106,6 +108,21 @@ audio = { path = "../../libs/audio" }
 The path starts at the project root and must name a directory of the same Git repository outside the project, without crossing a symbolic link. Every snapshot carries the mounted files under `@audio/`, so the mount needs no lock entry, and an uncommitted edit under it makes the run dirty. A mounted directory cannot declare dependencies of its own; declare them in the project that mounts it. A project captures only its own directory and its mounts, so `tl check` rejects a `Cargo.toml` or `pyproject.toml` that inherits from a workspace above the project root.
 
 For local development, set `audio_prep = { path = "../audio_prep" }` under `[deps.override]` in `tl.local.toml`. Remove overrides before locked checks, hosted submission or push.
+
+### System packages
+
+Pin libraries and tools outside Python and Rust, such as FFmpeg, with [pixi](https://pixi.sh): keep `pixi.toml` and the `pixi.lock` made from it in the project root. A `[system]` section is optional and these are its defaults:
+
+```toml
+[system]
+lockfile = "pixi.lock"
+environment = "default"
+```
+
+- `tl check --update-lock` runs `pixi lock` and pins `pixi.toml` and `pixi.lock` in `tl.lock`. Other checks read both files offline without pixi.
+- The locked conda and PyPI packages and the environment name enter every operation's `op_hash`. Comments and formatting in the lock do not.
+- Workers install the environment once with `pixi install --locked` into `~/.cache/tensorlane/sys/<digest>/`. They put its `<prefix>/bin` first in the worker `PATH` and set `PKG_CONFIG_PATH=<prefix>/lib/pkgconfig` for Rust builds. Set `TL_PIXI` to use a pixi outside `PATH` for installation.
+- `tl doctor` reports whether pixi is available and warns if it is missing while the project has a `pixi.toml` or `pixi.lock`.
 
 ### Destination checks
 
@@ -187,7 +204,7 @@ Actor methods return futures in submission order. Awaiting a reply with a timeou
 
 Local `tl` commands run `tl-engine` directly in-process over lock-free `ObjectRefs` (zero directory locks or socket files inside `.tensorlane/`). If `tl ui` or `tl app` is running for that store, `tl` attaches to `~/.cache/tensorlane/owners/<store_id>.sock` to share live run events; otherwise it executes standalone (or spawns a detached child for `--detach`). For local disk stores, treat `.tensorlane/` as primary data; for R2/S3/GCS stores using `ObjectRefs`, the bucket itself is self-restorable.
 
-`tl store rm` deletes the project's local Tensorlane data: `store.toml`, refs, runs, commits, manifests, packs, blobs, logs and value indexes. Git, sources and secrets stay. It first shows the bytes, runs, branches and commits, then asks for the project's folder name or takes `--yes <name>`. It refuses while runs are active (naming them) or while another project in the same parent directory pins this one, unless `--force`. The next command creates a new store. Use `tl store migrate-refs --to postgres|object` to switch a store between `ObjectRefs` and `PostgresRefs` without rewriting payloads.
+`tl store rm` deletes the project's local Tensorlane data: `store.toml`, refs, runs, commits, manifests, packs, blobs, builds, logs and value indexes. Git, sources and secrets stay. It first shows the bytes, runs, branches and commits, then asks for the project's folder name or takes `--yes <name>`. It refuses while runs are active (naming them) or while another project in the same parent directory pins this one, unless `--force`. The next command creates a new store. Use `tl store migrate-refs --to postgres|object` to switch a store between `ObjectRefs` and `PostgresRefs` without rewriting payloads.
 
 ### Private development server
 

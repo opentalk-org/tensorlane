@@ -17,6 +17,7 @@ pub struct Manifest {
     pub app: Map<String, AppConfig>,
     pub python: Option<Python>,
     pub rust: Option<Rust>,
+    pub system: Option<System>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -110,6 +111,18 @@ pub struct Rust {
 }
 fn cargo_lock() -> String {
     "Cargo.lock".into()
+}
+
+/// System packages that pixi pins for every operation.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct System {
+    #[serde(default = "pixi_lock")]
+    pub lockfile: String,
+    pub environment: Option<String>,
+}
+fn pixi_lock() -> String {
+    "pixi.lock".into()
 }
 
 pub use tl_source::{Lock, Pin, Root};

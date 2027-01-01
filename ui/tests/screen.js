@@ -11,6 +11,7 @@ import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { locateChromium, until } from './workbench.js'
 import { server } from '../../sdks/js/index.js'
+import { shows } from './fixtures/show.js'
 
 const binary = resolve(process.env.TL_BIN || 'target/debug/tl')
 const root = mkdtempSync(join(tmpdir(), 'tl-screen-')), orchard = join(root, 'orchard'), meadow = join(root, 'plots/meadow')
@@ -308,6 +309,22 @@ try {
   const changes = await show('--changes', first.commit, 'latest', 'pipeline.tlane')
   assert.deepEqual(changes.files, ['pipeline.tlane +1 -1'])
   assert.equal((await show('--changes', first.commit, 'latest', 'nums')).selected.table, 'pipeline.tlane:nums')
+  // An active run started outside the tab can be opened by full ID or prefix, even while pinned to an earlier commit.
+  const gate = join(root, 'gate')
+  writeFileSync(join(orchard, 'ops/wait.py'), `import os, time\ndef wait(x: int) -> int:\n    while not os.path.exists(${JSON.stringify(gate)}): time.sleep(0.05)\n    return x\n`)
+  writeFileSync(join(orchard, 'wait.tlane'), 'from "ops/wait.py" import wait\nlet seed = [1]\nlet held = wait(seed.value)\n')
+  tl(orchard, 'check', '--update-lock')
+  const going = await server(origin).project('orchard').run('wait.tlane:held')
+  try {
+    await show('nums', '--run', first.commit)
+    const liveView = await show('--run', going.id)
+    assert.deepEqual([liveView.page, liveView.run.showing, liveView.run.active], ['changes', 'the active run', going.id])
+    await show('nums', '--run', first.commit)
+    const byPrefix = await show('--run', going.id.slice(0, 8), '--graph')
+    assert.deepEqual([byPrefix.page, byPrefix.run.showing, byPrefix.run.active], ['graph', 'the active run', going.id])
+    await refused(['show', '--changes', going.id, 'latest', ...onTwo], /still running/)
+  } finally { writeFileSync(gate, 'go'); await going.wait() }
+  await shows({ page: two, tab: onTwo[1], origin, orchard, tl, start: (...args) => spawn(binary, args, { cwd: orchard, env, stdio: 'ignore' }) })
   for (const page of ['storage', 'fleet', 'projects']) assert.equal((await show('--' + page)).page, page)
 
   // Another project, by name or from the working directory; a run made since is included.

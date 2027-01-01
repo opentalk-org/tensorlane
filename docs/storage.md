@@ -49,6 +49,7 @@ Identical in `.tensorlane/` locally and under `r2://bucket/<project>/` (in multi
 ├── manifests/<uuid>.mpk                          # CoW B+Tree index pages (1–4 MiB; direct untrusted reads use `shared/<share_id>/`)
 ├── packs/<scope>/<pack_id:032x>.pk               # Column chunks, medium blobs, value-reuse L0, _sys chunks (32–64 MiB)
 ├── blobs/<scope>/<blake3>-<gen>.blob             # Standalone >4 MiB blobs (unique gen: u48)
+├── builds/rust/<target>/<key>                    # Cached precompiled Rust operator executables
 └── shared/<share_id>/                            # Self-contained read-only prefix store for `tl share`
     ├── store.toml
     ├── refs/heads/share
@@ -108,6 +109,7 @@ Tables scale from 10 rows to 50B+ rows with O(1) memory per scan using shallow c
   3. Cross-node transfers and `Reduce`/`Cogroup` hash-shuffles stream Peer -> Peer over `PeerLink` (multiplexed TCP+mTLS on LAN, QUIC+mTLS on WAN; independent consumer cursors over bounded NVMe spool for multi-consumer fan-out).
 - **Read lookup order:** Local NVMe slab -> live P2P peer -> `ObjectRouter` (R2/disk).
 - **Zero-lease prefetching:** Workers prefetch 4–8 units ahead, enforce local CPU/GPU/RAM admission across concurrent per-run owners, and abort on 5s P2P owner heartbeat loss.
+- **Rust operator builds:** `builds/rust/<target>/<key>` is an immutable, disposable cache addressed by the content of the build inputs. A `compute = true` host or the first matching builder node fills it with `put_if_absent`, so workers execute Rust ops without a local Rust toolchain. A missing entry is rebuilt.
 
 ## Sharing, Multi-Bucket and Reclamation
 

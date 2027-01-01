@@ -15,6 +15,9 @@ import { LOCAL, db, sourceSnapshot } from '../../host.js'
 import { toast } from '../../shell/toast.js'
 import { describes, plainRow } from '../../lib/screen.js'
 
+/** One step of a row's lineage, for `tl ui state`. */
+const describeStep = (t, limit) => ({ table: t.table, columns: t.columns, kind: t.kind, _pos: t.position, _id: t.row_id, values: plainRow(t.values ?? {}, Object.keys(t.values ?? {}), limit) })
+
 export function render(_tab, root) {
   const sc = scope()
   // The grid's toolbar starts with the mode switch and table picker, and ends with Follow live.
@@ -120,6 +123,7 @@ export function render(_tab, root) {
   }
   // The open row: the selection's in Table mode, `result` (from the SQL results) in SQL mode.
   let result = null, opened = null, before = null   // before: what had the focus when the dialog opened
+  let lineage = null   // of the open row, once it is asked for: `{ loading }`, `{ steps }` or `{ error }`
   const close = () => { result = null; state.sql ? renderPeek() : set({ sel: { ...state.sel, open: false } }) }
   function renderPeek() {
     const sel = state.sel
@@ -130,7 +134,9 @@ export function render(_tab, root) {
         step: dir => dispatchEvent(new CustomEvent('grid-step', { detail: { table: shown, dir } })) } : null
     const opening = opened && backdrop.hidden, inside = peek.contains(document.activeElement)
     backdrop.hidden = !opened
-    if (opened) mount(peek, record(opened, close))
+    lineage = null
+    const mine = opened
+    if (opened) mount(peek, record(opened, close, { autoTrace: Boolean(!state.sql && sel.trace), onTrace: found => { if (opened === mine) lineage = found } }))
     // The dialog's keys work wherever the focus was, e.g. in a filter.
     if (opening) { before = document.activeElement; peek.focus() }
     else if (!opened && inside) before?.focus({ preventScroll: true })
@@ -145,8 +151,11 @@ export function render(_tab, root) {
     else opened.step(dir)
   }
   sc.add(describes('data', {
-    describe: full => ({ ...(state.sql ? sqls.get(state.sql)?.describe(full) : screen?.describe(full)), following: followLive && !state.sql,
-      open_row: opened && plainRow(opened.row, Object.keys(opened.row), full ? 20000 : 300) }),
+    describe: full => {
+      const part = state.sql ? sqls.get(state.sql)?.describe(full) : screen?.describe(full), limit = full ? 20000 : 300
+      return { ...part, following: followLive && !state.sql, open_row: opened && plainRow(opened.row, Object.keys(opened.row), limit),
+        ...(lineage ? { lineage: lineage.error ? { error: lineage.error } : lineage.steps?.map(t => describeStep(t, limit)) } : {}), loading: Boolean(part?.loading || lineage?.loading) }
+    },
     open: ask => screen?.apply(ask),
   }))
   sc.listen(window, 'keydown', keys, true)
@@ -154,7 +163,7 @@ export function render(_tab, root) {
   // Whoever picks a run wants its rows, not those that came after it.
   sc.on(['commit'], () => { if (state.commit && state.commit !== LOCAL) followLive = false })
   sc.on(['data', 'branch', 'commit'], () => { syncLive(); renderLead() })
-  sc.on(['sql'], () => { if (state.sql) requestAnimationFrame(() => sqls.get(state.sql)?.focus()) })
+  sc.on(['sql'], () => { result = null; if (state.sql) requestAnimationFrame(() => sqls.get(state.sql)?.focus()) })
   sc.on(['sel', 'tab', 'sql'], renderPeek)
   sc.add(() => { stopLive(); dispose?.(); for (const q of sqls.values()) q.dispose(); backdrop.remove() })
   renderMode()

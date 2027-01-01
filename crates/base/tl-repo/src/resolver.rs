@@ -1,8 +1,29 @@
 use super::{Resolver, WorkingTree};
-use std::{fs, process::Stdio};
+use std::{
+    env, fs,
+    path::Path,
+    process::{Command, Stdio},
+};
 
 use tl_core::{Result, invalid, repo_path, runtime};
 use tl_source::Vfs;
+
+/// Safe environment allowlist for `pixi lock` (never leaks secrets or cloud credentials).
+const PIXI_ENV: [&str; 7] =
+    ["PATH", "HOME", "PIXI_CACHE_DIR", "RATTLER_CACHE_DIR", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR"];
+
+fn pixi_command() -> Result<Command> {
+    let raw = env::var_os("TL_PIXI").filter(|value| !value.is_empty()).unwrap_or_else(|| "pixi".into());
+    let path = Path::new(&raw);
+    let resolved = (path.components().count() > 1 && path.is_relative())
+        .then(|| std::path::absolute(path))
+        .transpose()
+        .map_err(runtime)?;
+    let mut command = Command::new(resolved.as_deref().unwrap_or(path));
+    command.env_clear();
+    command.envs(PIXI_ENV.iter().filter_map(|name| Some((name, env::var_os(name)?))));
+    Ok(command)
+}
 
 impl Resolver {
     pub(super) fn copy_sources(tree: &WorkingTree) -> Result<Self> {
@@ -10,7 +31,7 @@ impl Resolver {
         for path in tree.paths() {
             if path.starts_with('@')
                 || !matches!(path.rsplit('.').next(), Some("rs" | "toml" | "py" | "whl" | "lock"))
-                || path.split('/').any(|p| p == ".cargo")
+                || path.split('/').any(|p| matches!(p, ".cargo" | ".pixi"))
             {
                 continue;
             }
@@ -32,7 +53,7 @@ impl Resolver {
         Ok(Self(dir))
     }
 
-    pub(super) fn resolve(&self, manifest: &str) -> Result<String> {
+    pub(super) fn resolve(&self, manifest: &str, configured_output: Option<&str>) -> Result<String> {
         let manifest = repo_path(manifest)?;
         if !self.0.path().join(manifest).is_file() {
             return Err(invalid(format!("missing staged resolver input {manifest}")));
@@ -41,14 +62,26 @@ impl Resolver {
         let (tool, args, output) = match name {
             "pyproject.toml" => ("uv", vec!["lock"], "uv.lock".to_string()),
             "Cargo.toml" => ("cargo", vec!["generate-lockfile"], "Cargo.lock".to_string()),
+            "pixi.toml" => ("pixi", vec!["lock", "--manifest-path", name], "pixi.lock".to_string()),
             _ if name.ends_with(".py") => ("uv", vec!["lock", "--script", name], format!("{name}.lock")),
             _ => return Err(invalid("unknown lockfile resolver")),
         };
         let dir = self.0.path().join(prefix);
+        let default_rel = format!("{prefix}{output}");
+        if let Some(custom) = configured_output.filter(|custom| *custom != default_rel) {
+            let custom_path = self.0.path().join(repo_path(custom)?);
+            let canonical = dir.join(&output);
+            if custom_path.is_file() {
+                fs::copy(&custom_path, &canonical).map_err(runtime)?;
+            } else if canonical.is_file() {
+                fs::remove_file(&canonical).map_err(runtime)?;
+            }
+        }
         if name == "Cargo.toml" {
             self.isolate_workspace(manifest)?;
         }
-        let run = crate::tool_command(tool)
+        let mut command = if name == "pixi.toml" { pixi_command()? } else { crate::tool_command(tool) };
+        let run = command
             .current_dir(&dir)
             .args(args)
             .stdin(Stdio::null())

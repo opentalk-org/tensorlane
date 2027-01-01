@@ -1,4 +1,5 @@
 //! Files of this user outside any project: caches that may be deleted at any time, and private keys.
+use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -14,17 +15,57 @@ use tokio::net::UnixListener;
 const MAX_PRIVATE: u64 = 1 << 20;
 
 fn home() -> Result<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from).ok_or_else(|| invalid("HOME is not set"))
+    let home = std::env::var_os("HOME").and_then(absolute);
+    home.ok_or_else(|| invalid("HOME is not set to an absolute path"))
 }
 
-/// `~/.cache/tensorlane`.
+fn absolute(path: OsString) -> Option<PathBuf> {
+    Some(PathBuf::from(path)).filter(|path| path.is_absolute())
+}
+
+/// What an XDG variable names, or its usual place below the home. The specification ignores a relative one.
+fn base(named: Option<OsString>, usual: &str) -> Result<PathBuf> {
+    match named.and_then(absolute) {
+        Some(named) => Ok(named),
+        None => Ok(home()?.join(usual)),
+    }
+}
+
+/// `$XDG_CACHE_HOME/tensorlane`, usually `~/.cache/tensorlane`.
 pub fn cache() -> Result<PathBuf> {
-    Ok(home()?.join(".cache/tensorlane"))
+    Ok(base(std::env::var_os("XDG_CACHE_HOME"), ".cache")?.join("tensorlane"))
 }
 
-/// `~/.config/tensorlane`.
+fn config_home() -> Result<PathBuf> {
+    base(std::env::var_os("XDG_CONFIG_HOME"), ".config")
+}
+
+/// `$XDG_CONFIG_HOME/tensorlane`, usually `~/.config/tensorlane`.
 pub fn config() -> Result<PathBuf> {
-    Ok(home()?.join(".config/tensorlane"))
+    let own = config_home()?.join("tensorlane");
+    Ok(match home() {
+        Ok(home) => with_keys(own, home.join(".config/tensorlane")),
+        Err(_) => own,
+    })
+}
+
+/// Versions that ignored `XDG_CONFIG_HOME` kept the keys of stores in `before`. New ones would open no secret that
+/// was sealed with those, so that place counts for as long as it alone has keys.
+fn with_keys(own: PathBuf, before: PathBuf) -> PathBuf {
+    if !own.join("keys").exists() && before.join("keys").exists() { before } else { own }
+}
+
+/// The `config.toml` of this user, if there is one. `tl-cli` reads its `store` and `branch` from the same file.
+pub fn user_settings() -> Result<Option<PathBuf>> {
+    let home = home().ok().map(|home| home.join(".config"));
+    Ok(settings_in(&config_home()?, home.as_deref()))
+}
+
+/// Older versions read it from `tl`, and always below the home.
+fn settings_in(config: &Path, usual: Option<&Path>) -> Option<PathBuf> {
+    let places = [Some(config.join("tensorlane")), Some(config.join("tl")), usual.map(|dir| dir.join("tl"))];
+    let mut files = places.into_iter().flatten().map(|dir| dir.join("config.toml"));
+    files.find(|file| file.symlink_metadata().is_ok())
 }
 
 /// An error with the file that it is about.
@@ -36,15 +77,28 @@ fn ours(meta: &fs::Metadata) -> bool {
     meta.uid() == rustix::process::geteuid().as_raw() && meta.mode() & 0o077 == 0
 }
 
-/// Create a directory that only this user may enter. Fails if there is another one, or a link to one.
-pub fn private_dir(dir: &Path) -> Result<()> {
-    DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(at(dir))?;
-    let meta = fs::symlink_metadata(dir).map_err(at(dir))?;
+/// Whether there is a directory that only this user may enter. Fails if there is another one, or a link to one.
+pub fn has_private_dir(dir: &Path) -> Result<bool> {
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(at(dir)(error)),
+    };
     if meta.is_dir() && ours(&meta) {
-        return Ok(());
+        return Ok(true);
     }
     let place = dir.display();
     Err(invalid(format!("this has to be a directory of this user alone, with mode 0700: {place}")))
+}
+
+/// Create a directory that only this user may enter. Fails if there is another one, or a link to one.
+pub fn private_dir(dir: &Path) -> Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(at(dir))?;
+    if has_private_dir(dir)? {
+        Ok(())
+    } else {
+        Err(runtime(format!("a directory disappeared: {}", dir.display())))
+    }
 }
 
 /// What only an account of its own may open. A link, or a pipe that would block, is no such file.
@@ -223,6 +277,35 @@ mod tests {
 
     fn mode(path: &Path, mode: u32) {
         fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn xdg_directories_come_before_those_of_the_home() {
+        assert_eq!(base(Some("/xdg".into()), ".config").unwrap(), Path::new("/xdg"));
+        for ignored in [None, Some(OsString::new()), Some("relative".into())] {
+            assert_eq!(base(ignored, ".config").unwrap(), home().unwrap().join(".config"));
+        }
+    }
+
+    #[test]
+    fn settings_and_keys_of_older_versions_still_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let [xdg, usual] = ["xdg", "home"].map(|name| dir.path().join(name));
+        let found = || settings_in(&xdg, Some(&usual));
+        assert_eq!(found(), None);
+        // From the oldest place to the one that comes first.
+        for folder in [usual.join("tl"), xdg.join("tl"), xdg.join("tensorlane")] {
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("config.toml"), "").unwrap();
+            assert_eq!(found(), Some(folder.join("config.toml")));
+        }
+
+        let [own, before] = [&xdg, &usual].map(|dir| dir.join("tensorlane"));
+        assert_eq!(with_keys(own.clone(), before.clone()), own);
+        fs::create_dir_all(before.join("keys")).unwrap();
+        assert_eq!(with_keys(own.clone(), before.clone()), before, "its secrets need these keys");
+        fs::create_dir_all(own.join("keys")).unwrap();
+        assert_eq!(with_keys(own.clone(), before), own);
     }
 
     #[test]

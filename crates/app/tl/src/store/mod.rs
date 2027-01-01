@@ -1,17 +1,22 @@
 //! Which store belongs to a project of this machine, and what else it may read.
 mod bucket;
+mod local_bucket;
 pub mod removal;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use tl_cli::LocalProject;
-use tl_core::{Error, Result, invalid};
+use tl_core::{Error, Result, invalid, runtime};
 use tl_engine::{InputPlace, Place, ProjectStore, RemoteOpener, RemoteStore, StoreHost};
 
 pub use bucket::{BucketConfig, bucket_at};
+use local_bucket::{Settings, chosen, declared};
 
-use crate::paths::{cache, private_dir};
+use crate::paths::{cache, private_dir, user_settings};
+
+/// Settings of a checkout that Git does not track.
+const LOCAL: &str = "tl.local.toml";
 
 /// What this machine has for all stores.
 pub fn host() -> Result<StoreHost> {
@@ -23,9 +28,35 @@ pub fn host() -> Result<StoreHost> {
     Ok(StoreHost { cache, postgres })
 }
 
-/// The store of a checkout: its directory, or the bucket that the environment names.
+/// The project that the store directory `dir` lies in. It need not exist yet, and a link counts where it is.
+fn project_around(dir: &Path) -> Result<PathBuf> {
+    let dir = std::path::absolute(dir).map_err(runtime)?;
+    let above = dir.ancestors().skip(1).find(|dir| dir.is_dir()).unwrap_or(&dir);
+    let above = above.canonicalize().map_err(runtime)?;
+    Ok(tl_repo::project_root(&above).unwrap_or(above))
+}
+
+/// The store of a checkout: its directory, or the bucket that the environment, the project around the directory or
+/// this user names. Everybody who asks for the same directory gets the same store.
 pub fn local(dir: &Path, project: &str) -> Result<Place> {
-    Place::of(dir, bucket::bucket_of_env()?, project)
+    let settings = Settings { project: project_around(dir)?.join(LOCAL), user: user_settings()? };
+    Place::of(dir, chosen(&settings)?, project)
+}
+
+/// Fails if the project has a `[bucket]` that its store would silently not use.
+fn check_bucket(root: &Path, dir: &Path) -> Result<()> {
+    let around = project_around(dir)?;
+    if root.canonicalize().map_err(runtime)? == around {
+        return Ok(());
+    }
+    if declared(&root.join(LOCAL))? && !declared(&around.join(LOCAL))? {
+        return Err(invalid(format!(
+            "[bucket] in {LOCAL} is for a store inside the project, move the store there or name the bucket in \
+             TL_BUCKET: {}",
+            dir.display()
+        )));
+    }
+    Ok(())
 }
 
 pub async fn open(place: Place) -> Result<ProjectStore> {
@@ -33,6 +64,7 @@ pub async fn open(place: Place) -> Result<ProjectStore> {
 }
 
 pub async fn of(project: &LocalProject) -> Result<ProjectStore> {
+    check_bucket(&project.root, &project.store)?;
     open(local(&project.store, &project.name)?).await
 }
 
@@ -64,7 +96,8 @@ pub enum Remotes {
 
 /// An address, and the same with its scheme in lower case, in which all logins are saved.
 fn address(url: &str) -> Result<(url::Url, String)> {
-    let wrong = || invalid(format!("invalid address {url}"));
+    // It may have a password in it, so the error does not repeat it.
+    let wrong = || invalid("invalid address of a store");
     let parsed = url::Url::parse(url).map_err(|_| wrong())?;
     let (_, rest) = url.trim().split_once(':').ok_or_else(wrong)?;
     let text = format!("{}:{rest}", parsed.scheme());
@@ -110,6 +143,40 @@ mod tests {
             let refused = Remotes::Hosted.open(url).await.err();
             assert!(matches!(refused, Some(Error::PermissionDenied(_))), "{url}: {refused:?}");
         }
+    }
+
+    #[test]
+    fn a_store_uses_the_bucket_of_the_project_around_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().canonicalize().unwrap();
+        let (one, two) = (top.join("one"), top.join("two"));
+        for root in [&one, &two] {
+            std::fs::create_dir_all(root.join(".git")).unwrap();
+            std::fs::write(root.join(".git/HEAD"), "").unwrap();
+            std::fs::write(root.join("tl.toml"), "").unwrap();
+        }
+        crate::paths::write_private(
+            &one.join("private/keys"),
+            b"access_key_id = \"a\"\nsecret_access_key = \"b\"",
+        )
+        .unwrap();
+        let bucket = "[bucket]\nprovider = \"gcs\"\nbucket = \"b\"\ncredentials = \"private/keys\"\n";
+        std::fs::write(one.join(LOCAL), bucket).unwrap();
+
+        for store in [".tensorlane", "deep/state", "../one/state"] {
+            let place = local(&one.join(store), "one").unwrap();
+            assert_eq!(place.bucket().as_deref(), Some("gs://b/one"), "{store}");
+            check_bucket(&one, &one.join(store)).unwrap();
+        }
+        // A link is part of the project that has it, wherever it leads.
+        std::os::unix::fs::symlink(&two, one.join("link")).unwrap();
+        assert!(local(&one.join("link"), "one").unwrap().bucket().is_some());
+
+        // This needs no credentials, so their absence does not hide what is wrong.
+        std::fs::remove_dir_all(one.join("private")).unwrap();
+        let outside = check_bucket(&one, &two.join(".tensorlane")).unwrap_err().to_string();
+        assert!(outside.contains("TL_BUCKET"), "{outside}");
+        check_bucket(&two, &one.join(".tensorlane")).unwrap();
     }
 
     #[test]

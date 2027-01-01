@@ -15,7 +15,9 @@ use rustix::net::{
     SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
 };
 use tl_core::{Result, invalid, runtime};
-use tl_mesh::{Bounded, SealedMemfd};
+use tl_mesh::Bounded;
+#[cfg(target_os = "linux")]
+use tl_mesh::SealedMemfd;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest};
 use tokio::net::UnixStream;
 
@@ -32,10 +34,48 @@ const EOS: &[u8] = &[255, 255, 255, 255, 0, 0, 0, 0];
 /// How batches reach the worker. It answers in the same way.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FrameMode {
-    #[default]
+    /// In sealed shared memory, which only Linux has.
+    #[cfg_attr(target_os = "linux", default)]
     Memfd,
     /// On the socket, where the worker cannot map shared memory.
+    #[cfg_attr(not(target_os = "linux"), default)]
     Inline,
+}
+
+/// Stands in for shared memory where there is none. It has no values, so no frame is ever `Shared` there.
+#[cfg(not(target_os = "linux"))]
+pub(crate) enum SealedMemfd {}
+
+#[cfg(not(target_os = "linux"))]
+impl SealedMemfd {
+    fn write(_: u64, _: impl FnOnce(&mut dyn Write) -> Result<()>) -> Result<Self> {
+        Err(unsupported())
+    }
+
+    fn from_fd(_: OwnedFd) -> Result<Self> {
+        Err(unsupported())
+    }
+
+    pub(crate) fn map(&self) -> Result<Bytes> {
+        match *self {}
+    }
+
+    fn len(&self) -> u64 {
+        match *self {}
+    }
+
+    fn is_empty(&self) -> bool {
+        match *self {}
+    }
+
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        match *self {}
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn unsupported() -> tl_core::Error {
+    invalid("frames in sealed shared memory need Linux, use FrameMode::Inline")
 }
 
 pub(crate) enum Frame {
@@ -113,6 +153,17 @@ fn decode(data: Bytes) -> Result<RecordBatch> {
     batch.ok_or_else(|| runtime("empty Arrow frame from the worker"))
 }
 
+/// A write to a closed socket is an error and no signal. Elsewhere tokio sets that on the socket itself.
+#[cfg(target_os = "linux")]
+const SEND: SendFlags = SendFlags::NOSIGNAL;
+#[cfg(not(target_os = "linux"))]
+const SEND: SendFlags = SendFlags::empty();
+/// Received descriptors stay out of other processes. Elsewhere `receive_tag` sees to that itself.
+#[cfg(target_os = "linux")]
+const RECEIVE: RecvFlags = RecvFlags::CMSG_CLOEXEC;
+#[cfg(not(target_os = "linux"))]
+const RECEIVE: RecvFlags = RecvFlags::empty();
+
 /// Send one tag byte together with a descriptor.
 pub(super) async fn send_fd(socket: &UnixStream, tag: u8, fd: BorrowedFd<'_>) -> Result<()> {
     let send = || {
@@ -122,7 +173,7 @@ pub(super) async fn send_fd(socket: &UnixStream, tag: u8, fd: BorrowedFd<'_>) ->
         if !control.push(SendAncillaryMessage::ScmRights(&fds)) {
             return Err(io::Error::other("no room for a descriptor"));
         }
-        Ok(sendmsg(socket, &[IoSlice::new(&[tag])], &mut control, SendFlags::NOSIGNAL)?)
+        Ok(sendmsg(socket, &[IoSlice::new(&[tag])], &mut control, SEND)?)
     };
     let sent = socket.async_io(Interest::WRITABLE, send).await.map_err(runtime)?;
     if sent == 1 { Ok(()) } else { Err(runtime("the worker did not take a descriptor")) }
@@ -134,14 +185,17 @@ async fn receive_tag(socket: &UnixStream) -> Result<Option<(u8, Option<OwnedFd>)
         let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
         let mut control = RecvAncillaryBuffer::new(&mut space);
         let mut tag = [0];
-        let flags = RecvFlags::CMSG_CLOEXEC;
-        let message = recvmsg(socket, &mut [IoSliceMut::new(&mut tag)], &mut control, flags)?;
+        let message = recvmsg(socket, &mut [IoSliceMut::new(&mut tag)], &mut control, RECEIVE)?;
         // Take ownership first, so that rejected descriptors are closed.
         let mut fds = Vec::new();
         for item in control.drain() {
             if let RecvAncillaryMessage::ScmRights(received) = item {
                 fds.extend(received);
             }
+        }
+        #[cfg(not(target_os = "linux"))]
+        for fd in &fds {
+            rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC)?;
         }
         if message.flags.contains(ReturnFlags::CTRUNC) || fds.len() > 1 {
             return Err(io::Error::other("the worker sent too many descriptors"));
@@ -208,11 +262,12 @@ pub(super) async fn expect_end(socket: &mut UnixStream) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs::File;
-    use std::io::Seek;
     use std::sync::Arc;
+    #[cfg(target_os = "linux")]
+    use std::{fs::File, io::Seek};
 
     use arrow_array::{ArrayRef, Int64Array};
+    #[cfg(target_os = "linux")]
     use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
 
     use super::*;
@@ -222,9 +277,16 @@ mod tests {
         RecordBatch::try_from_iter([("value", column)]).unwrap()
     }
 
+    #[test]
+    fn the_default_mode_works_on_this_system() {
+        assert_eq!(FrameMode::default() == FrameMode::Memfd, cfg!(target_os = "linux"));
+        assert!(Frame::encode(&batch(1), FrameMode::default()).is_ok());
+        assert_eq!(Frame::encode(&batch(1), FrameMode::Memfd).is_ok(), cfg!(target_os = "linux"));
+    }
+
     #[tokio::test]
     async fn both_modes_carry_one_batch() {
-        for mode in [FrameMode::Memfd, FrameMode::Inline] {
+        for mode in [FrameMode::default(), FrameMode::Inline] {
             let (mut host, mut worker) = UnixStream::pair().unwrap();
             Frame::encode(&batch(5), mode).unwrap().send(&mut host).await.unwrap();
             drop(host);
@@ -235,6 +297,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn descriptors_need_every_seal() {
         let every = SealFlags::WRITE | SealFlags::GROW | SealFlags::SHRINK | SealFlags::SEAL;

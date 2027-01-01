@@ -31,7 +31,7 @@ const FIRST: [&str; 23] = [
     "text",
     "rows",
 ];
-/// Bookkeeping a reader does not need.
+/// Bookkeeping of the tab a reader does not need. Its parts may use these names for content.
 const HIDDEN: [&str; 7] = ["focused_s", "focused", "visible", "silent", "closed", "missing", "what"];
 
 pub(super) fn line(text: &str) -> Result<u8> {
@@ -83,7 +83,7 @@ pub(super) fn describe(answer: &Value) -> String {
 
 fn fields(out: &mut String, value: &Value, depth: usize) {
     let Some(map) = value.as_object() else { return };
-    let mut keys: Vec<_> = map.keys().filter(|k| !HIDDEN.contains(&k.as_str())).collect();
+    let mut keys: Vec<_> = map.keys().filter(|k| depth > 0 || !HIDDEN.contains(&k.as_str())).collect();
     keys.sort_by_key(|key| FIRST.iter().position(|f| f == key).unwrap_or(FIRST.len()));
     let pad = "  ".repeat(depth);
     for key in keys {
@@ -107,10 +107,12 @@ fn fields(out: &mut String, value: &Value, depth: usize) {
                     let _ = writeln!(out, "{pad}  {}", scalar(item).replace('\n', &format!("\n{pad}    ")));
                 }
             }
-            Value::Object(inner) if inner.is_empty() => {}
             nested @ Value::Object(_) => {
-                let _ = writeln!(out, "{pad}{key}:");
-                fields(out, nested, depth + 1);
+                let mut inner = String::new();
+                fields(&mut inner, nested, depth + 1);
+                if !inner.is_empty() {
+                    let _ = write!(out, "{pad}{key}:\n{inner}");
+                }
             }
             other => {
                 let _ = writeln!(out, "{pad}{key}: {}", scalar(other));

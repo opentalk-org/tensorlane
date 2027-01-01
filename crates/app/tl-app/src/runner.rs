@@ -2,8 +2,10 @@
 //! and its own token, never a secret or a login of whoever starts it.
 use rustix::process::{Pid, Signal, getpgrp, getpid, kill_current_process_group, kill_process_group};
 use std::{
+    ffi::OsStr,
     net::IpAddr,
-    path::PathBuf,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
     time::Duration,
 };
@@ -33,6 +35,20 @@ pub(crate) fn leads_group() -> bool {
     getpgrp() == getpid()
 }
 
+const VENV: &str = ".venv";
+
+/// The Python for an app of the project in `root`: that of the project, of the active environment or beside `tl`, and
+/// else the one on the path.
+fn python(root: &Path, active: Option<&OsStr>, tl: Option<&Path>) -> PathBuf {
+    let active = active.filter(|dir| !dir.is_empty()).map(|dir| Path::new(dir).join("bin/python"));
+    let beside = ["python3", "python"].map(|name| tl.map(|tl| tl.with_file_name(name)));
+    let known = [Some(root.join(VENV).join("bin/python")), active].into_iter().chain(beside).flatten();
+    let runs = |path: &PathBuf| {
+        path.metadata().is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    };
+    known.into_iter().find(runs).unwrap_or_else(|| "python3".into())
+}
+
 impl AppProcess {
     pub fn spawn(spec: &AppRunSpec) -> Result<Self> {
         // Without a token the address admits this account, which may do everything.
@@ -45,10 +61,15 @@ impl AppProcess {
                 "the store's path is too long for an app to connect to; use a shorter --store",
             ));
         }
+        // The environment of the project, if the app runs in it.
+        let mut own_env = None;
         let mut cmd = if spec.entry.extension().is_some_and(|kind| kind == "py") {
-            let mut python = Command::new("python3");
-            python.arg(&spec.entry);
-            python
+            let (active, tl) = (std::env::var_os("VIRTUAL_ENV"), std::env::current_exe().ok());
+            let python = python(&spec.work_dir, active.as_deref(), tl.as_deref());
+            let mut command = Command::new(&python);
+            command.arg(&spec.entry);
+            own_env = Some(spec.work_dir.join(VENV)).filter(|env| python.starts_with(env));
+            command
         } else {
             Command::new(&spec.entry)
         };
@@ -62,6 +83,10 @@ impl AppProcess {
             if let Some(value) = std::env::var_os(safe) {
                 cmd.env(safe, value);
             }
+        }
+        // What the app starts has to find the same packages.
+        if let Some(env) = own_env {
+            cmd.env("VIRTUAL_ENV", env);
         }
         let (host, port) = (spec.host.to_string(), spec.port.to_string());
         cmd.envs([("HOST", &host), ("TL_APP_HOST", &host), ("PORT", &port), ("TL_APP_PORT", &port)]);
@@ -135,6 +160,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_app_runs_in_the_environment_of_its_project() {
+        let folder = std::env::temp_dir().join(format!("tl-app-python-{}", std::process::id()));
+        let (root, active, tl) = (folder.join("project"), folder.join("active"), folder.join("bin/tl"));
+        let found = || python(&root, Some(active.as_os_str()), Some(&tl));
+        assert_eq!(found(), Path::new("python3"));
+        // From the last one to the first.
+        for path in [
+            folder.join("bin/python"),
+            folder.join("bin/python3"),
+            active.join("bin/python"),
+            root.join(".venv/bin/python"),
+        ] {
+            let before = found();
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(found(), before, "{} is no program", path.display());
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(found(), path);
+        }
+        fs::remove_dir_all(folder).unwrap();
+    }
+
     #[tokio::test]
     async fn an_app_sees_its_own_token_and_no_other_secret() {
         let folder = std::env::temp_dir().join(format!("tl-app-{}", std::process::id()));
@@ -155,6 +204,19 @@ mod tests {
         }
         // The account's own logins and secrets are found through its home.
         assert!(std::env::var_os("HOME").is_some() && !seen.contains("'HOME'"), "{seen}");
+
+        // The environment of the project replaces the active one, if there is any.
+        let venv = folder.join(".venv");
+        assert!(!seen.contains(&format!("'VIRTUAL_ENV': '{}'", venv.display())), "{seen}");
+        let mut make = std::process::Command::new("python3");
+        assert!(make.args(["-m", "venv", "--without-pip"]).arg(&venv).status().unwrap().success());
+        let app = spec(
+            &folder,
+            "import os, sys; open('env', 'w').write(sys.prefix + ' ' + os.environ['VIRTUAL_ENV'])",
+        );
+        assert!(AppProcess::spawn(&app).unwrap().wait().await.unwrap().success());
+        let venv = venv.display();
+        assert_eq!(fs::read_to_string(folder.join("env")).unwrap(), format!("{venv} {venv}"));
 
         // An app that is asked to stop leaves at once instead of being killed later.
         let app = spec(&folder, "import time; time.sleep(60)");

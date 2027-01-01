@@ -2,6 +2,7 @@
 //! Import reachability and symbol hashes still belong to each inspection.
 use super::{
     Error, Hash, Map, Result, Set, Vfs, invalid,
+    pixilock::PixiLock,
     pylock::{self, PyLock},
     python, validate_manifest,
 };
@@ -34,6 +35,7 @@ struct File {
     manifest: Parsed<()>,
     pyproject: OnceCell<Hash>,
     pylock: Parsed<PyLock>,
+    pixilock: Parsed<PixiLock>,
 }
 
 pub struct Sources<'a> {
@@ -195,6 +197,9 @@ impl<'a> Sources<'a> {
     pub(super) fn pylock(&self, path: &str) -> Result<&PyLock> {
         let value = self.manifest(path)?;
         parsed(&self.file(path)?.pylock, || PyLock::new(path, value))
+    }
+    pub(super) fn pixilock(&self, path: &str) -> Result<&PixiLock> {
+        parsed(&self.file(path)?.pixilock, || PixiLock::new(path, self.text(path)?))
     }
 }
 

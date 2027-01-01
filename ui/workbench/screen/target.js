@@ -17,11 +17,11 @@ function tableOf(name, tables, same) {
 
 /**
  * @param {string} text
- * @param {{ tables: any[], nodes: any[], files: string[], cards: any[] }} names
+ * @param {{ tables: any[], nodes: any[], files: string[], cards: any[], where?: string }} names `where` they are, in words
  * @returns {{ kind: 'table', table: string, column?: string, node?: string } | { kind: 'code', path: string, from: number | null, to: number | null }
  *   | { kind: 'operation', node: string, name: string }}
  */
-export function target(text, { tables, nodes, files, cards }) {
+export function target(text, { tables, nodes, files, cards, where = 'the shown run' }) {
   const word = text.replace(/^\.\//, '')
   const lines = /^(.+?):(\d+)(?:-(\d+))?$/.exec(word), path = lines ? lines[1] : word
   if (lines || files.includes(path) || /\.\w+$/.test(path) && path.includes('/') && !path.includes(':')) {
@@ -38,5 +38,5 @@ export function target(text, { tables, nodes, files, cards }) {
   if (ops.length > 1 && new Set(ops.flatMap(n => n.tables ?? [])).size > 1)
     throw Error(`${text} runs in several places. Name one of its tables: ${ops.flatMap(n => n.tables ?? []).join(', ')}`)
   if (ops.length) return { kind: 'operation', node: ops[0].id, name: ops[0].name }
-  throw Error(`no table, operation or file ${text} in the shown run${near(word, [...tables.map(t => t.name), ...nodes.map(n => n.name), ...files])}`)
+  throw Error(`no table, operation or file ${text} in ${where}${near(word, [...tables.map(t => t.name), ...nodes.map(n => n.name), ...files])}`)
 }

@@ -1,5 +1,5 @@
 //! Credentials of buckets. Each service has its own, and they stay in this process.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use tl_core::{Result, invalid};
@@ -8,9 +8,9 @@ use tl_engine::{Bucket, BucketKeys, BucketService};
 use crate::paths::read_private;
 
 /// Looks up a variable of the environment.
-type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
+pub(super) type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
 /// Names of an access key, its secret and its session token.
-type Names = [&'static str; 3];
+pub(super) type Names = [&'static str; 3];
 
 const R2: &[Names] = &[["TL_R2_ACCESS_KEY_ID", "TL_R2_SECRET_ACCESS_KEY", "TL_R2_SESSION_TOKEN"]];
 const S3: &[Names] = &[
@@ -24,6 +24,7 @@ const GCS: &[Names] = &[
         "GOOGLE_STORAGE_HMAC_SECRET_ACCESS_KEY",
         "GOOGLE_STORAGE_HMAC_SESSION_TOKEN",
     ],
+    ["TL_GCS_ACCESS_KEY_ID", "TL_GCS_SECRET_ACCESS_KEY", "TL_GCS_SESSION_TOKEN"],
 ];
 
 /// `[bucket.<name>]` of a server configuration.
@@ -48,12 +49,12 @@ struct KeyFile {
     session_token: Option<String>,
 }
 
-fn env(name: &str) -> Option<String> {
+pub(super) fn process(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|value| !value.is_empty())
 }
 
 /// The first of these keys that is there. Parts of two of them never mix.
-fn keys(env: Env<'_>, known: &[Names], place: &str) -> Result<BucketKeys> {
+pub(super) fn keys(env: Env<'_>, known: &[Names], place: &str) -> Result<BucketKeys> {
     let missing = |name: &str| invalid(format!("{name} is not set, but {place} needs it"));
     let [id, secret, session] =
         known.iter().find(|[id, secret, _]| env(id).or_else(|| env(secret)).is_some()).unwrap_or(&known[0]);
@@ -64,25 +65,80 @@ fn keys(env: Env<'_>, known: &[Names], place: &str) -> Result<BucketKeys> {
     })
 }
 
-fn r2_endpoint(env: Env<'_>) -> Result<String> {
-    let account =
-        || env("TL_R2_ACCOUNT_ID").map(|account| format!("https://{account}.r2.cloudflarestorage.com"));
-    env("TL_R2_ENDPOINT")
-        .or_else(account)
-        .ok_or_else(|| invalid("a bucket of R2 needs TL_R2_ENDPOINT or TL_R2_ACCOUNT_ID"))
+/// The keys in a private file.
+pub(super) fn key_file(path: &Path) -> Result<BucketKeys> {
+    let place = path.display();
+    let text =
+        read_private(path)?.ok_or_else(|| invalid(format!("there are no bucket credentials at {place}")))?;
+    let text = std::str::from_utf8(&text).map_err(|_| invalid("bucket credentials are not UTF-8"))?;
+    // The error of the parser would quote the file.
+    let KeyFile { access_key_id: id, secret_access_key: secret, session_token: session } =
+        toml::from_str(text).map_err(|_| invalid(format!("invalid bucket credentials in {place}")))?;
+    Ok(BucketKeys { id, secret, session })
 }
 
-/// The address and region of a service, as far as they are known, and its keys come from `known`.
-fn place(
+pub(super) fn service(provider: &str) -> Result<BucketService> {
+    match provider {
+        "r2" => Ok(BucketService::R2),
+        "s3" => Ok(BucketService::S3),
+        "gcs" => Ok(BucketService::Gcs),
+        other => Err(invalid(format!("unknown bucket provider {other}, use r2, s3 or gcs"))),
+    }
+}
+
+/// The variables with the keys of a service.
+pub(super) fn names(service: BucketService) -> &'static [Names] {
+    match service {
+        BucketService::R2 => R2,
+        BucketService::S3 => S3,
+        BucketService::Gcs => GCS,
+    }
+}
+
+/// A name that becomes a part of an address, and so must not change the rest of it. The error does not repeat it.
+pub(super) fn identifier(what: &str, text: &str) -> Result<()> {
+    let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"._-".contains(&byte);
+    if text.is_empty() || !text.bytes().all(plain) {
+        return Err(invalid(format!("{what} has to be letters, digits, dots, hyphens and underscores")));
+    }
+    Ok(())
+}
+
+pub(super) fn r2_account(account: &str) -> Result<String> {
+    identifier("the account of a bucket of R2", account)?;
+    Ok(format!("https://{account}.r2.cloudflarestorage.com"))
+}
+
+/// The address and the region that the environment has for a service.
+pub(super) fn ambient(env: Env<'_>, service: BucketService) -> Result<(Option<String>, Option<String>)> {
+    Ok(match service {
+        BucketService::R2 => {
+            let account = || env("TL_R2_ACCOUNT_ID").map(|account| r2_account(&account)).transpose();
+            (env("TL_R2_ENDPOINT").map_or_else(account, |endpoint| Ok(Some(endpoint)))?, None)
+        }
+        BucketService::S3 => (
+            env("AWS_ENDPOINT_URL").or_else(|| env("TL_S3_ENDPOINT")),
+            env("AWS_REGION").or_else(|| env("TL_S3_REGION")),
+        ),
+        BucketService::Gcs => (None, None),
+    })
+}
+
+/// The address and region of a service, as far as they are known.
+pub(super) fn place(
     service: BucketService,
-    env: Env<'_>,
     endpoint: Option<String>,
     region: Option<String>,
 ) -> Result<(String, String)> {
+    if let Some(region) = &region {
+        identifier("the region of a bucket", region)?;
+    }
     let region_or_auto = || region.clone().unwrap_or_else(|| "auto".into());
     Ok(match (service, endpoint, &region) {
         (BucketService::R2, Some(endpoint), _) => (endpoint, region_or_auto()),
-        (BucketService::R2, None, _) => (r2_endpoint(env)?, region_or_auto()),
+        (BucketService::R2, None, _) => {
+            return Err(invalid("a bucket of R2 needs TL_R2_ENDPOINT or TL_R2_ACCOUNT_ID"));
+        }
         (BucketService::Gcs, endpoint, _) => {
             (endpoint.unwrap_or_else(|| "https://storage.googleapis.com".into()), region_or_auto())
         }
@@ -92,32 +148,27 @@ fn place(
         (BucketService::S3, None, Some(region)) => {
             (format!("https://s3.{region}.amazonaws.com"), region.clone())
         }
-        (BucketService::S3, None, None) => return Err(invalid("a bucket of S3 needs its region")),
+        (BucketService::S3, None, None) => {
+            return Err(invalid("a bucket of S3 needs its region, for example in AWS_REGION"));
+        }
     })
 }
 
 fn of_env(env: Env<'_>, service: BucketService, name: &str, prefix: &str) -> Result<Bucket> {
-    let (known, endpoint, region) = match service {
-        BucketService::R2 => (R2, None, None),
-        BucketService::Gcs => (GCS, None, None),
-        BucketService::S3 => (
-            S3,
-            env("AWS_ENDPOINT_URL").or_else(|| env("TL_S3_ENDPOINT")),
-            env("AWS_REGION").or_else(|| env("TL_S3_REGION")),
-        ),
-    };
+    identifier("the name of a bucket", name)?;
     // Messages lose everything after the slashes of an address.
     let at = format!("bucket {name}");
-    let (endpoint, region) = place(service, env, endpoint, region).map_err(|error| {
-        invalid(format!("{at}: {error}{}", if known == S3 { " in AWS_REGION" } else { "" }))
-    })?;
-    let (name, prefix) = (name.to_owned(), prefix.to_owned());
-    Ok(Bucket { service, endpoint, region, name, prefix, keys: keys(env, known, &at)? })
+    let (endpoint, region) = ambient(env, service)?;
+    let (endpoint, region) =
+        place(service, endpoint, region).map_err(|error| invalid(format!("{at}: {error}")))?;
+    let keys = keys(env, names(service), &at)?;
+    Ok(Bucket { service, endpoint, region, name: name.to_owned(), prefix: prefix.to_owned(), keys })
 }
 
+/// The address may have a password in it by mistake, so no error repeats it.
 fn at_url(env: Env<'_>, url: &str) -> Result<Bucket> {
-    let parsed = url::Url::parse(url).map_err(|_| invalid(format!("invalid address {url}")))?;
-    let name = parsed.host_str().ok_or_else(|| invalid(format!("no bucket in {url}")))?;
+    let wrong = || invalid("the address of a bucket has to be r2, s3 or gs, its name and perhaps a prefix");
+    let parsed = url::Url::parse(url).map_err(|_| wrong())?;
     let service = match parsed.scheme() {
         "r2" => BucketService::R2,
         "s3" => BucketService::S3,
@@ -126,37 +177,43 @@ fn at_url(env: Env<'_>, url: &str) -> Result<Bucket> {
             return Err(invalid(format!("{other} is no scheme of a store, use file, r2, s3 or gs")));
         }
     };
+    let more = !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some();
+    let name = parsed.host_str().filter(|name| !name.is_empty() && !more).ok_or_else(wrong)?;
     of_env(env, service, name, parsed.path().trim_matches('/'))
 }
 
 /// A store or input that a URL names, with the credentials of the environment.
 pub fn bucket_at(url: &str) -> Result<Bucket> {
-    at_url(&env, url)
+    at_url(&process, url)
 }
 
-/// The bucket that `TL_R2_BUCKET` names, if it does.
-pub fn bucket_of_env() -> Result<Option<Bucket>> {
-    env("TL_R2_BUCKET").map(|name| of_env(&env, BucketService::R2, &name, "")).transpose()
+/// The bucket that a variable names: `TL_R2_BUCKET`, `TL_S3_BUCKET` or `TL_GCS_BUCKET` by its name, `TL_BUCKET` by its
+/// URL.
+pub(super) fn of_variables(env: Env<'_>) -> Result<Option<Bucket>> {
+    if let Some(name) = env("TL_R2_BUCKET") {
+        return of_env(env, BucketService::R2, &name, "").map(Some);
+    }
+    if let Some(url) = env("TL_BUCKET") {
+        return at_url(env, &url).map(Some).map_err(|error| invalid(format!("TL_BUCKET: {error}")));
+    }
+    let mut named = [("TL_S3_BUCKET", BucketService::S3), ("TL_GCS_BUCKET", BucketService::Gcs)].into_iter();
+    named.find_map(|(variable, service)| Some(of_env(env, service, &env(variable)?, ""))).transpose()
 }
 
 impl BucketConfig {
     pub fn open(&self) -> Result<Bucket> {
-        let service = match self.provider.as_str() {
-            "r2" => BucketService::R2,
-            "s3" => BucketService::S3,
-            "gcs" => BucketService::Gcs,
-            other => return Err(invalid(format!("unknown bucket provider {other}, use r2, s3 or gcs"))),
+        let service = service(&self.provider)?;
+        let endpoint = match &self.endpoint {
+            None if service == BucketService::R2 => ambient(&process, service)?.0,
+            own => own.clone(),
         };
-        let (endpoint, region) = place(service, &env, self.endpoint.clone(), self.region.clone())?;
-        let path = self.credentials.display();
-        let text = read_private(&self.credentials)?
-            .ok_or_else(|| invalid(format!("there are no bucket credentials at {path}")))?;
-        let text = std::str::from_utf8(&text).map_err(|_| invalid("bucket credentials are not UTF-8"))?;
-        // The error of the parser would quote the file.
-        let KeyFile { access_key_id: id, secret_access_key: secret, session_token: session } =
-            toml::from_str(text).map_err(|_| invalid(format!("invalid bucket credentials in {path}")))?;
+        let (endpoint, region) = place(service, endpoint, self.region.clone())?;
         let (name, prefix) = (self.name.clone(), self.prefix.clone().unwrap_or_default());
-        Ok(Bucket { service, endpoint, region, name, prefix, keys: BucketKeys { id, secret, session } })
+        Ok(Bucket { service, endpoint, region, name, prefix, keys: key_file(&self.credentials)? })
     }
 }
 
@@ -173,8 +230,7 @@ mod tests {
             asked.borrow_mut().push(name.to_owned());
             set.iter().find(|(known, _)| *known == name).map(|(_, value)| (*value).to_owned())
         };
-        let bucket = at_url(&env, url);
-        (bucket, asked.into_inner())
+        (at_url(&env, url), asked.into_inner())
     }
 
     const ALL: [(&str, &str); 13] = [
@@ -237,5 +293,29 @@ mod tests {
             ("http://127.0.0.1:9000", Some("aws-session"))
         );
         assert!(open("ftp://b", &ALL).0.is_err());
+    }
+
+    #[test]
+    fn an_address_has_a_name_and_a_prefix_and_nothing_else() {
+        for url in [
+            "s3:///prefix",
+            "s3://",
+            "s3://me:hidden@b/p",
+            "s3://hidden@b",
+            "s3://b:9000/p",
+            "s3://b/p?key=hidden",
+            "s3://b/p#hidden",
+            "s3://b hidden/p",
+            "hidden",
+        ] {
+            let error = open(url, &ALL).0.unwrap_err().to_string();
+            assert!(!error.contains("hidden") && !error.contains("redacted"), "{url}: {error}");
+        }
+        for (name, value) in [("AWS_REGION", "eu/../x"), ("AWS_REGION", "e u")] {
+            let set = [&ALL[3..5], &[(name, value)]].concat();
+            assert!(open("s3://b", &set).0.is_err(), "{value}");
+        }
+        let account = [&ALL[..2], &[("TL_R2_ACCOUNT_ID", "a.example/")]].concat();
+        assert!(open("r2://b", &account).0.is_err());
     }
 }

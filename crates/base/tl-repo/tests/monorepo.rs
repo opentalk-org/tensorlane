@@ -229,7 +229,7 @@ fn init_creates_a_project_where_it_is_asked_and_never_nests() {
     commit(&root);
     fs::create_dir_all(root.join("apps/one/deep")).unwrap();
     let one = root.join("apps/one");
-    assert_eq!(tl_repo::init(&one).unwrap(), one);
+    assert_eq!(tl_repo::init(&one, false).unwrap(), one);
     for file in ["tl.toml", "pipeline.tlane", ".gitignore"] {
         assert!(one.join(file).is_file(), "{file}");
     }
@@ -237,12 +237,45 @@ fn init_creates_a_project_where_it_is_asked_and_never_nests() {
     assert_eq!(snapshot(&one).2, [".gitignore", "pipeline.tlane", "tl.toml"]);
     // Inside a project, init finishes that project.
     fs::remove_file(one.join("pipeline.tlane")).unwrap();
-    assert_eq!(tl_repo::init(&one.join("deep")).unwrap(), one);
+    assert_eq!(tl_repo::init(&one.join("deep"), false).unwrap(), one);
     assert!(one.join("pipeline.tlane").is_file() && !one.join("deep/tl.toml").exists());
     // Above a project, init would swallow it.
-    let error = tl_repo::init(&root.join("apps")).unwrap_err().to_string();
+    let error = tl_repo::init(&root.join("apps"), false).unwrap_err().to_string();
     assert!(error.contains("apps/tl.toml") && error.contains("apps/one/tl.toml"), "{error}");
     assert!(!root.join("apps/tl.toml").exists());
-    let error = tl_repo::init(&root).unwrap_err().to_string();
+    let error = tl_repo::init(&root, false).unwrap_err().to_string();
     assert!(error.contains("apps/one/tl.toml"), "{error}");
+}
+
+#[test]
+fn init_adds_a_function_only_where_its_pipeline_calls_it() {
+    let dir = checkout();
+    let root = dir.path().canonicalize().unwrap();
+    let read = |name: &str| fs::read_to_string(root.join(name)).ok();
+    let clear = |names: &[&str]| names.iter().for_each(|name| fs::remove_file(root.join(name)).unwrap());
+    tl_repo::init(&root, true).unwrap();
+    let (ops, pipeline) = (read("ops.py").unwrap(), read("pipeline.tlane").unwrap());
+    assert!(ops.contains("def double(x: int) -> int:"));
+    assert!(pipeline.contains("from \"ops.py\" import double") && pipeline.contains("let samples = "));
+    let ignored = read(".gitignore").unwrap();
+    for rule in [".tensorlane/", "tl.local.toml", ".venv/", "__pycache__/"] {
+        assert!(ignored.lines().any(|line| line == rule), "{rule}");
+    }
+    // An interrupted one is finished, whichever file is missing.
+    for missing in ["ops.py", "pipeline.tlane", "tl.toml"] {
+        clear(&[missing]);
+        tl_repo::init(&root, true).unwrap();
+        assert_eq!((read("ops.py"), read("pipeline.tlane")), (Some(ops.clone()), Some(pipeline.clone())));
+        assert!(root.join("tl.toml").is_file());
+    }
+    // Functions of the user stay, and the new pipeline does not call what they lack.
+    clear(&["pipeline.tlane"]);
+    write(&root, "ops.py", "def own() -> int: return 1\n");
+    tl_repo::init(&root, true).unwrap();
+    assert_eq!(read("ops.py").unwrap(), "def own() -> int: return 1\n");
+    assert_eq!(read("pipeline.tlane").unwrap(), "let samples = [1, 2, 3]\n");
+    // A pipeline of the user gets no function that it does not call.
+    clear(&["ops.py"]);
+    tl_repo::init(&root, true).unwrap();
+    assert!(read("ops.py").is_none());
 }

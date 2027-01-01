@@ -7,7 +7,7 @@ import { state } from '../../lib/store.js'
 import { scope, isAbort } from '../../lib/life.js'
 import { db, load } from '../../host.js'
 import { ago, bytes, count, tableName, when } from '../../lib/format.js'
-import { grid, tablesView } from './tables.js'
+import { grid, openGroups, tablesView, unfold } from './tables.js'
 import { confirmCleanup } from './free.js'
 import { editRule, priced, ruleText, tally, usd, until } from './rule.js'
 import { codeOnlyBanner } from './evicted.js'
@@ -21,26 +21,42 @@ export function render(_tab, root) {
   const bar = h('div.viewbar')
   mount(root, bar, body)
   let painted = null, last = null, shown = null // the branch on screen, and its commit
+  let reading = true
+
+  function draw() {
+    const ctx = { answer: last, open, reload: () => { load(); paint() } }
+    mount(bar, actions(ctx))
+    // The row in focus is made anew.
+    const at = document.activeElement, rowKey = at instanceof HTMLElement && body.contains(at) ? at.dataset.row : undefined
+    mount(body, rule(ctx), codeOnlyBanner(), tablesView(ctx), history(last.collections))
+    if (rowKey != null) rowOf(rowKey)?.focus({ preventScroll: true })
+  }
+  const rowOf = key => [...body.querySelectorAll('tr')].find(tr => tr.dataset.row === key)
+  /** Open the row of a table, or of the unused data, and bring it into view. */
+  function show(name) {
+    const key = unfold(name, last, open)
+    draw()
+    const row = rowOf(key)
+    row?.focus({ preventScroll: true })
+    row?.scrollIntoView({ block: 'center' })
+  }
 
   const paint = sc.latest(async ({ signal, active }) => {
     if (!state.data || state.view !== 'storage') return
     if (painted !== state.branch) mount(body, loading())
     painted = state.branch
     shown = state.data.head
+    reading = true
     try {
       const answer = await db().storage.usage()
       if (!active()) return
-      const ctx = { answer, open, reload: () => { load(); paint() } }
-      mount(bar, actions(ctx))
-      // The row in focus is made anew.
-      const at = document.activeElement, rowKey = at instanceof HTMLElement && body.contains(at) ? at.dataset.row : undefined
-      mount(body, rule(ctx), codeOnlyBanner(), tablesView(ctx), history(answer.collections))
-      if (rowKey != null) [...body.querySelectorAll('tr')].find(tr => tr.dataset.row === rowKey)?.focus({ preventScroll: true })
       last = answer
+      draw()
     } catch (e) { if (!isAbort(e) && active()) mount(body, failure(e, paint)) }
+    if (active()) reading = false
   })
   sc.add(describes('storage', { describe: () => ({ rule: last && (ruleText(last.policy) ?? 'none'), stored_bytes: last?.stored, can_free_bytes: last?.free?.bytes,
-    open_tables: [...open], past_cleanups: last?.collections.length }) }))
+    open_tables: [...open], open_groups: openGroups(), past_cleanups: last?.collections.length, loading: reading }), open: show }))
   // Coming back or a new commit reads again; other updates leave an open
   // confirmation alone.
   sc.on(['view'], paint)

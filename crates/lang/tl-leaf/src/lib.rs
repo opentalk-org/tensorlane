@@ -14,6 +14,8 @@ pub(crate) use paths::validate_manifest;
 mod sources;
 pub use sources::Sources;
 pub use sources::{PythonSyntax, SourceCache};
+mod pixilock;
+pub use pixilock::system_lock;
 mod pylock;
 mod python;
 mod warnings;
@@ -73,6 +75,7 @@ pub fn inspect_in(vfs: &Sources<'_>, file: &str, symbol: &str) -> Result<Signatu
     } else {
         return Err(invalid(format!("unsupported op source {file}")));
     };
+    repo.system_packages(mount)?;
     repo.verify_records(&mut sig)?;
     sig.source.doc = docstring(vfs, &path, symbol);
     sig.source.reaches = repo.hashes.keys().cloned().collect();
@@ -134,7 +137,17 @@ pub fn validate_in(vfs: &Sources<'_>, mut report: impl FnMut(&str, usize, Error)
             }
         } else if file.ends_with(".rs") {
             rust::validate(&mut repo, file)
-        } else if matches!(basename(file), "uv.lock" | "pyproject.toml" | "Cargo.toml" | "Cargo.lock") {
+        } else if basename(file) == "tl.toml" && parent(file) == root(file) {
+            system_lock(vfs, root(file)).map(|_| ())
+        } else if basename(file) == "pixi.lock" {
+            let covered = parent(file) == root(file)
+                && vfs.contains(&format!("{}tl.toml", root(file)))
+                && system_lock(vfs, root(file)).is_ok_and(|s| s.is_some_and(|(lock, _)| lock == *file));
+            if covered { Ok(()) } else { pixilock::validate_pixi_lock(vfs, file, pixilock::DEFAULT) }
+        } else if matches!(
+            basename(file),
+            "uv.lock" | "pyproject.toml" | "pixi.toml" | "Cargo.toml" | "Cargo.lock"
+        ) {
             vfs.manifest(file).map(|_| ())
         } else {
             continue;
@@ -252,6 +265,20 @@ impl<'v> Repo<'v> {
         };
         let name = repo_path(explicit.unwrap_or(default))?;
         Ok(format!("{prefix}{name}"))
+    }
+
+    /// Every operation of a repository runs with its system packages, whatever its language.
+    fn system_packages(&mut self, mount: &str) -> Result<()> {
+        let project = format!("{mount}pixi.toml");
+        if self.vfs.contains(&project) {
+            self.vfs.manifest(&project)?;
+        }
+        if let Some((lock, environment)) = system_lock(self.vfs, mount)? {
+            // Another environment of the same lock installs other packages.
+            let pinned = &self.vfs.pixilock(&lock)?.hash;
+            self.hashes.insert(lock, digest("system-packages", [pinned.as_str(), environment]));
+        }
+        Ok(())
     }
 
     fn pinned(&self, file: &str, name: &str) -> bool {

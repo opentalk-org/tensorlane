@@ -1,13 +1,14 @@
 // Install this extension together with the `tl` it needs: the two change
 // together, and an older `tl` cannot serve the embedded Workbench.
-// Usage: npm run install:local -- /path/to/tl [/path/to/code]
+// `tl` carries the Workbench, so the copy made here serves `tl ui` without the checkout.
+// Usage: npm run install:local -- [/path/to/tl [/path/to/code]]; without a path it takes the release build.
 const { execFileSync } = require('node:child_process')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 
-const [tl, code = 'code'] = process.argv.slice(2)
-if (!tl) throw Error('Usage: npm run install:local -- /path/to/tl [/path/to/code]')
+const [tl = path.join(__dirname, '../../target/release/tl'), code = 'code'] = process.argv.slice(2)
+if (!fs.existsSync(tl)) throw Error(tl + ' does not exist. Run `cargo build --release --locked -p tl`, or: npm run install:local -- /path/to/tl [/path/to/code]')
 if (!/^\s+ui\s/m.test(execFileSync(tl, ['--help'], { encoding: 'utf8' }))) throw Error(tl + ' has no `tl ui`; build a current one')
 const { version } = require('./package.json')
 const run = (file, args) => execFileSync(file, args, { cwd: __dirname, stdio: 'inherit' })

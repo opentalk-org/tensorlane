@@ -216,6 +216,10 @@ impl Resolver {
         Self::copy_sources(tree)
     }
     pub fn lock(&self, manifest: &str) -> Result<String> {
-        self.resolve(manifest)
+        self.resolve(manifest, None)
+    }
+    /// Resolve `manifest`, seeding the tool's default lock name from `output` when a custom lockfile is configured.
+    pub fn lock_as(&self, manifest: &str, output: Option<&str>) -> Result<String> {
+        self.resolve(manifest, output)
     }
 }

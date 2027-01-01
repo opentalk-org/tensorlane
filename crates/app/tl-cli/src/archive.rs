@@ -83,7 +83,7 @@ impl RunArchive for CheckoutArchive {
 #[test]
 fn a_run_is_archived_with_the_source_that_was_captured_for_it() {
     let dir = tempfile::tempdir().unwrap();
-    let root = tl_repo::init(dir.path()).unwrap();
+    let root = tl_repo::init(dir.path(), false).unwrap();
     std::fs::write(root.join("a.tlane"), "let a = [1]\n").unwrap();
     let capture = |run: &str| {
         let frozen = Frozen::checkout(&root, false).unwrap();

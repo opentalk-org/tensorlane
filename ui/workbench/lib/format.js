@@ -56,6 +56,8 @@ export function clock(time) {
   return seconds == null ? '' : new Date(seconds * 1000).toLocaleTimeString([], { hour12: false })
 }
 
+/** The first names of a list, and how many more there are. */
+export const someOf = (names, limit = 12) => names.slice(0, limit).join(', ') + (names.length > limit ? ` and ${names.length - limit} more` : '')
 /** `data.tlane:audio_clips` → `audio_clips`; nested names keep their dots. */
 export const tableName = key => String(key ?? '').split(':').at(-1)
 export const fileOf = key => String(key ?? '').includes(':') ? key.split(':')[0] : ''

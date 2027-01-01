@@ -7,7 +7,7 @@ import { state, layout } from '../lib/store.js'
 import { entityMenu, showInLineage } from '../lib/entity.js'
 import { scope, isAbort } from '../lib/life.js'
 import { settled, sql } from '../host.js'
-import { count, short, ago, clock, tableName } from '../lib/format.js'
+import { count, short, ago, clock, someOf, tableName } from '../lib/format.js'
 import { active as running, ended, idOf } from '../shell/runs.js'
 import { liveInfo, openLive, runInfo } from './info.js'
 import { subscribe } from './runs/commits.js'
@@ -26,12 +26,14 @@ export function drawer() {
     return { id, k, button: h('button.dtab', { onClick: () => layout({ drawer: id }) }, label, k) }
   })
   const body = h('div.drawer-body')
-  const opPick = h('select.field.small', { 'aria-label': 'Operation', onChange: () => paint() })
+  const opPick = h('select.field.small', { 'aria-label': 'Operation', onChange: () => { picked = opPick.value; paint() } })
   const streamPick = h('select.field.small', { 'aria-label': 'Stream', onChange: () => paint() },
     ['stdout+stderr', 'stdout', 'stderr'].map(v => h('option', { value: v }, v)))
   const find = h('input.field.small', { placeholder: 'Filter…', spellcheck: 'false', onInput: () => paint() })
   const head = h('div.drawer-head', h('div.drawer-tabs', tabs.map(t => t.button)), h('span.grow'), opPick, streamPick, find,
     h('button.btn.ghost.icon', { title: 'Close', onClick: () => layout({ bottomOpen: false }) }, icon('x')))
+  let picked = ''   // the operation that the lists are of
+  let called = new Map()   // the operations in the lists, by name
   let loaded = null, data = {}, waiting = false, listed = [], drawn = null   // listed: the rows on screen; drawn: what the body shows, null while that is no list
 
   const names = () => new Map((state.data?.nodes || []).map(n => [n.id, n.name]))
@@ -95,8 +97,9 @@ export function drawer() {
     const recorded = placed(data.errors), same = (e, f) => (e.op || null) === (f.op || null) && (e._id ?? null) === (f._id ?? null) && e.message === f.message
     const failures = !follows() || !settled() ? [] : placed(failureRows(state.run)).map(({ call, ...f }) => f).filter(f => !recorded.some(e => same(e, f)))
     const lists = { logs: placed(data.logs), calls: live ? liveOps(state.run) : placed(data.calls), errors: [...failures, ...recorded] }
-    const called = new Map([...lists.logs, ...lists.errors, ...lists.calls].filter(r => r.op).map(r => [r.op, titleOf(r, n)]))
-    const picked = opPick.value
+    called = new Map([...lists.logs, ...lists.errors, ...lists.calls].filter(r => r.op).map(r => [r.op, titleOf(r, n)]))
+    // One of this run stays picked also when nothing is listed of it.
+    if (picked && !called.has(picked)) { if (n.has(picked)) called.set(picked, n.get(picked)); else if (!waiting) picked = '' }
     place(opPick, [h('option', { value: '' }, 'All ops'), ...[...called].map(([op, title]) => h('option', { value: op, selected: op === picked }, title))])
     for (const { id, k, button } of tabs) {
       const n = id === 'calls' ? lists.calls.reduce((sum, r) => sum + num(r.calls), 0) : lists[id]?.length ?? 0
@@ -115,7 +118,7 @@ export function drawer() {
     // What failed is known before the records are read.
     if (waiting && !(tab === 'errors' && lists.errors.length)) { drawn = null; return place(body, [loading()]) }
     if (!live && !waiting && !loaded) return
-    const q = find.value.trim().toLowerCase(), op = opPick.value
+    const q = find.value.trim().toLowerCase(), op = picked
     const keep = r => (!op || r.op === op) && (!q || [titleOf(r, n), ...Object.values(r)].some(v => String(v ?? '').toLowerCase().includes(q)))
     listed = lists[tab].filter(r => keep(r) && (tab !== 'logs' || streamPick.value === 'stdout+stderr' || r.stream === streamPick.value))
     // The same rows stay as they are, with what is unfolded in them.
@@ -125,11 +128,33 @@ export function drawer() {
     mount(body, live && tab === 'calls' ? liveCalls(listed, n) : { logs, errors: errorList, calls }[tab](listed, n, data.job))
   }
 
+  /** The ID of the operation that `name` names: by its name, its ID or a table that it writes. */
+  function operationOf(name) {
+    const nodes = state.data?.nodes ?? [], tables = (state.data?.tables ?? []).map(t => t.name)
+    const label = tables.includes(name) ? [name] : tables.filter(t => tableName(t) === name)
+    const byName = [...new Set([...nodes.filter(x => x.name === name).map(x => x.id), ...[...called].filter(([, title]) => title === name).map(([id]) => id)])]
+    const hits = called.has(name) || nodes.some(x => x.id === name) ? [name] : byName.length ? byName : [...new Set(label.map(nodeIds(state.data?.tables)))]
+    if (hits.length === 1) return hits[0]
+    if (hits.length) throw Error(`${name} runs in several places. Name one of its tables: ${nodes.filter(x => hits.includes(x.id)).flatMap(x => x.tables ?? []).join(', ')}`)
+    const known = [...new Set([...nodes.map(x => x.name), ...called.values()])]
+    throw Error(`no operation ${name} in this run${known.length ? `, it has ${someOf(known)}` : ''}`)
+  }
+  /** Narrow the open list as `tl ui show` asks, and to nothing else. @param {{ op?: string, stream?: string, filter?: string }} ask */
+  function open({ op, stream, filter }) {
+    const tab = state.layout.drawer
+    if (tab === 'info' && (op || filter)) throw Error('Info lists nothing to filter')
+    if (stream && tab !== 'logs') throw Error('only logs have a stream')
+    if (stream && ![...streamPick.options].some(o => o.value === stream)) throw Error(`no stream ${stream}, expected stdout, stderr or stdout+stderr`)
+    picked = op ? operationOf(op) : ''
+    streamPick.value = stream ?? 'stdout+stderr'
+    find.value = filter ?? ''
+    paint()
+  }
   sc.add(describes('drawer', { describe: full => {
     const n = names(), rows = listed.slice(0, full ? 200 : 5).map(({ label, ...r }) => ({ ...r, ...(r.op ? { op: titleOf({ op: r.op, label }, n) } : {}) }))
-    return { tab: state.layout.drawer, filter: find.value.trim() || null, operation: opPick.value ? n.get(opPick.value) || opPick.value : null, listed: listed.length,
+    return { tab: state.layout.drawer, filter: find.value.trim() || null, operation: picked ? n.get(picked) || called.get(picked) || picked : null, ...(state.layout.drawer === 'logs' ? { stream: streamPick.value } : {}), listed: listed.length,
       rows: rows.map(r => plainRow(r, Object.keys(r).filter(k => r[k] != null), full ? 4000 : 300)), loading: waiting }
-  } }))
+  }, open }))
   sc.on(['data', 'layout', 'run', 'commit', 'branch'], update)
   sc.on(['local'], paint)
   sc.add(subscribe(paint))

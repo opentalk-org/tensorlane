@@ -1,11 +1,31 @@
 // What only Node can do: sockets of this machine, private trust roots, and
 // asking `tl` where a folder or a saved login answers.
 import { execFile } from 'node:child_process'
+import { accessSync, constants, statSync } from 'node:fs'
 import http from 'node:http'
 import https from 'node:https'
+import { homedir } from 'node:os'
+import { basename, delimiter, isAbsolute, join, resolve } from 'node:path'
 import { Readable } from 'node:stream'
 import { promisify } from 'node:util'
 import { TensorlaneError } from './errors.js'
+
+const runs = file => {
+  try { accessSync(file, constants.X_OK); return statSync(file).isFile() } catch { return false }
+}
+/** The home of this account. One without an entry in the user database has none. */
+const home = () => { try { return homedir() } catch { return null } }
+/** `TL_BIN`, else the first `tl` on `PATH` or where the installer and Cargo put it. It starts in the folder of the
+ * project, which must not supply it: nothing here is relative to that folder. */
+export const binary = () => {
+  const named = process.env.TL_BIN
+  if (named && basename(named) !== named) return resolve(named)
+  const path = (process.env.PATH ?? '').split(delimiter), root = named ? null : home()
+  const places = root ? [...path, join(root, '.local/bin'), join(root, '.cargo/bin')] : path
+  const found = places.filter(isAbsolute).map(folder => join(folder, named || 'tl')).find(runs)
+  if (!found) throw Object.assign(Error(`there is no ${named || 'tl'}`), { code: 'ENOENT' })
+  return found
+}
 
 export async function find(address, { token, project, ca, branch }) {
   if (address.startsWith('unix:')) return local(address.slice(5), project, token)
@@ -18,7 +38,7 @@ export async function find(address, { token, project, ca, branch }) {
   const login = /^[\w-]+:[^/]+$/.test(address), args = ['--json', ...login ? ['--store', address] : [], ...branch ? ['--branch', branch] : [], 'api']
   let found
   try {
-    found = JSON.parse((await promisify(execFile)(process.env.TL_BIN ?? 'tl', args, { cwd: login ? undefined : address })).stdout)
+    found = JSON.parse((await promisify(execFile)(binary(), args, { cwd: login ? undefined : address })).stdout)
   } catch (error) {
     let said
     try { said = JSON.parse(error.stdout).error } catch { said = error.code === 'ENOENT' ? 'install tl, or connect to an https address' : error.stderr || error.message }

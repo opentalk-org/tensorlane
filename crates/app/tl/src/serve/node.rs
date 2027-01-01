@@ -112,9 +112,24 @@ async fn open(welcome: &Welcome) -> Result<(PathBuf, ProjectStore)> {
     Ok((source, store))
 }
 
+#[cfg(target_os = "linux")]
+fn hostname() -> std::io::Result<String> {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+}
+
+/// Every Unix has this program.
+#[cfg(not(target_os = "linux"))]
+fn hostname() -> std::io::Result<String> {
+    let said = std::process::Command::new("uname").arg("-n").output()?;
+    if !said.status.success() {
+        return Err(std::io::Error::other(format!("uname -n failed: {}", said.status)));
+    }
+    Ok(String::from_utf8_lossy(&said.stdout).into_owned())
+}
+
 /// Labels of the worker with the name of this machine, or of the only one that is declared.
 fn labels(welcome: &Welcome) -> Vec<String> {
-    let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+    let host = hostname().unwrap_or_default();
     let only = welcome.labels.values().next().filter(|_| welcome.labels.len() == 1);
     welcome.labels.get(host.trim()).or(only).cloned().unwrap_or_default()
 }

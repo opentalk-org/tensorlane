@@ -6,7 +6,7 @@ import { state, go } from '../../lib/store.js'
 import { db } from '../../host.js'
 import { entityMenu, showInLineage } from '../../lib/entity.js'
 import { mayRun, startRun } from '../../launch.js'
-import { ago, bytes, count, short, tableName, when } from '../../lib/format.js'
+import { ago, bytes, count, short, someOf, tableName, when } from '../../lib/format.js'
 import { toast } from '../../shell/toast.js'
 import { changeBranch, confirmInline, rowAction } from '../runs/branches.js'
 import { openRun } from '../runs/commits.js'
@@ -22,6 +22,7 @@ export const grid = (head, rows) => h('table.sto-grid',
   h('thead', h('tr', head.map((text, i) => h('th', { class: i > 0 && i < 5 ? 'num' : i === 7 ? 'acts' : '' }, text)))),
   h('tbody', rows))
 
+const UNUSED = '__unused__'
 const openRest = new Set()   // groups of what belongs to no table whose parts are shown
 
 /** A row that a click, Enter or Space opens and closes. */
@@ -81,7 +82,7 @@ function restGroups(other) {
   const named = (parts, label, size) => parts ?? [{ label, bytes: size }]
   /** @type {Group[]} */
   const groups = [
-    { key: '__unused__', glyph: 'trash', name: 'Unused data', title: 'Unreferenced files older than the grace period that cleanup can delete now', kept: 'nothing', parts: [
+    { key: UNUSED, glyph: 'trash', name: 'Unused data', title: 'Unreferenced files older than the grace period that cleanup can delete now', kept: 'nothing', parts: [
       { label: 'Unreferenced files', count: other.unused_objects || undefined, bytes: other.unused_bytes, free: other.unused_bytes, title: 'Files no branch, tag, pin, run, or history refers to' }] },
     ...(other.loops ?? []).map(l => ({ key: 'loop:' + l.key, glyph: 'loop', name: l.label, title: 'Results left by the iterations of this loop', parts: l.items })),
     { key: '__intermediates__', glyph: 'layers', name: 'Intermediate results', title: 'Unnamed results not tied to a single table',
@@ -96,6 +97,25 @@ function restGroups(other) {
     ] },
   ]
   return groups.map(g => ({ ...g, parts: g.parts.filter(p => p.bytes > 0) })).filter(g => g.parts.length)
+}
+
+/** The groups whose parts are shown, by their keys' words. */
+export const openGroups = () => [...openRest].map(key => key.replaceAll('__', ''))
+
+/** Open what `name` names, a table or `unused`; answers the key of its row. */
+export function unfold(name, { tables, other }, open) {
+  if (name.toLowerCase() === 'unused') {
+    if (!restGroups(other).some(g => g.key === UNUSED)) throw Error('there is no unused data')
+    openRest.add(UNUSED)
+    return UNUSED
+  }
+  const named = tables.filter(t => t.name), exact = named.filter(t => t.name === name)
+  const hits = exact.length ? exact : named.filter(t => label(t) === name), found = [...new Set(hits.map(t => t.name))]
+  if (found.length > 1) throw Error(`${name} names several tables: ${found.join(', ')}`)
+  if (!hits.length) throw Error(`no stored table ${name}${named.length ? `, there are ${someOf([...new Set(named.map(t => t.name))])}` : ''}`)
+  // One that was made in another way before has a row for each.
+  for (const t of hits) open.add(t.key)
+  return (hits.find(t => t.in_code) ?? hits[0]).key
 }
 
 /** A row of what belongs to no table: a name, its sizes and what keeps it. */

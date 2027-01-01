@@ -1,5 +1,4 @@
 //! The server: its projects, and what it remembers for a moment.
-use std::path::Path;
 use std::sync::Arc;
 
 use tl_api::{Access, Visitors};
@@ -96,23 +95,5 @@ impl Server {
 
     pub fn registry(&self) -> &Registry {
         &self.registry
-    }
-}
-
-impl Assets {
-    /// The Workbench of a checkout: its build if there is one, or else its source.
-    pub fn of(ui: &Path) -> Self {
-        let built = ui.join("dist");
-        if built.is_dir() {
-            return Self { root: built, sdk: None, grammar: None, lists: false, apps: false };
-        }
-        let beside = |path| ui.parent().map(|repository| repository.join(path));
-        Self {
-            root: ui.to_owned(),
-            sdk: beside("sdks/js"),
-            grammar: beside("editors/tree-sitter-tlane/queries"),
-            lists: false,
-            apps: false,
-        }
     }
 }

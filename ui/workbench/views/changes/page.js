@@ -8,7 +8,7 @@
 // page: its pair is the head and the local edits, its data half is the plan, and
 // the bar runs it.
 import { h, icon, mount, place, loading, empty, failure } from '../../lib/h.js'
-import { state, set, go } from '../../lib/store.js'
+import { state, set, go, replacing } from '../../lib/store.js'
 import { scope, isAbort } from '../../lib/life.js'
 import { LOCAL, renew, revisionOf, settled } from '../../host.js'
 import { live, runStatus } from '../../modes.js'
@@ -31,7 +31,7 @@ import { canRun } from '../../shell/runactions.js'
 import { active as running } from '../../shell/runs.js'
 import { defaultTarget } from '../../shell/runtarget.js'
 import { describes } from '../../lib/screen.js'
-import { describeChanges, itemOf } from './screen.js'
+import { describeChanges, itemFor } from './screen.js'
 
 const LIST = 'tensorlane.changes.list', PLAN_GRAPH = 'tensorlane.plan.graph'
 const ALL = '/'   // the open "file" of the full diff, in the URL too; no file has this path
@@ -206,9 +206,12 @@ export function render(_arg, root) {
       ops: operations({ before, after, list: v.list, run, ran, plan }), tables: tables({ before, after, list: v.list, local, plan }) }
   }
 
+  const showAs = list => {
+    if (planned()) localStorage.setItem(PLAN_GRAPH, (planAsList = list) ? 'off' : 'on')
+    else localStorage.setItem(LIST, (asList = list) ? 'on' : 'off')
+  }
   const asGraph = p => h('button.btn.ghost.icon', { title: listed() ? 'Show as graph' : 'Show as list', 'aria-label': listed() ? 'Show as graph' : 'Show as list', onClick: () => {
-    if (planned()) localStorage.setItem(PLAN_GRAPH, (planAsList = !planAsList) ? 'off' : 'on')
-    else localStorage.setItem(LIST, (asList = !asList) ? 'on' : 'off')
+    showAs(!listed())
     paintBar(planned() ? plannedPair(state.data) : p, view)
     pickItem(sel?.kind === 'file' || sel?.kind === 'all' ? null : sel)
   } }, icon(listed() ? 'graph' : 'list'))
@@ -375,7 +378,14 @@ export function render(_arg, root) {
     resize.addEventListener('pointerup', () => resize.removeEventListener('pointermove', move), { once: true })
   })
 
-  sc.add(describes('compare', { describe: full => describeChanges(view, sel, listed(), full, stale || Boolean(pending) || (view ? !settled() : waiting)), open: at => pickItem(itemOf(at, view)) }))
+  /** What `tl ui show` asks for, in the page's history entry. */
+  function open(ask) {
+    if (!view) return   // there is nothing to compare, and the page says so
+    const item = itemFor(ask, view)
+    if (ask.layout) { showAs(ask.layout === 'list'); paintBar(view, view) }
+    replacing(() => pickItem(item))
+  }
+  sc.add(describes('compare', { describe: full => describeChanges(view, sel, listed(), full, stale || Boolean(pending) || (view ? !settled() : waiting)), open }))
   sc.on(['changes'], () => { if (planned() !== view?.target) controls.forget() })
   sc.on(['branch', 'commit'], () => { unread = null; controls.forget() })
   sc.on(['local'], () => { unread = null })   // just read

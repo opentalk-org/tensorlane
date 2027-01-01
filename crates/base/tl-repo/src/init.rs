@@ -16,8 +16,34 @@ use tl_core::{Map, Result, invalid, runtime};
 use tl_source::Vfs;
 
 const IGNORE: [&str; 5] = [".tensorlane/", "tl.local.toml", ".venv/", "/target/", "__pycache__/"];
-const STARTER: [(&str, &str); 2] =
-    [("tl.toml", "[project]\nbranch = \"main\"\n"), ("pipeline.tlane", "let samples = [1, 2, 3]\n")];
+const SETTINGS: (&str, &str) = ("tl.toml", "[project]\nbranch = \"main\"\n");
+const MINIMAL: (&str, &str) = ("pipeline.tlane", "let samples = [1, 2, 3]\n");
+const OPS: (&str, &str) = ("ops.py", "def double(x: int) -> int:\n    return x * 2\n");
+const PIPELINE: (&str, &str) = (
+    "pipeline.tlane",
+    "from \"ops.py\" import double\nlet samples = [1, 2, 3]\nlet doubled = double(samples.value)\n",
+);
+
+/// Whether `file` is missing or has exactly its starter text.
+fn is_starter(fixed: &Path, (name, text): (&str, &str)) -> Result<bool> {
+    let path = fixed.join(name);
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() && meta.len() == text.len() as u64 => {
+            Ok(fs::read(path).map_err(runtime)? == text.as_bytes())
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(true),
+        _ => Ok(false),
+    }
+}
+
+/// The starter pipeline and the function it calls only work together, so one that the user wrote, whichever of
+/// the two it is, leaves the other out.
+fn starter(fixed: &Path, with_ops: bool) -> Result<Vec<(&'static str, &'static str)>> {
+    Ok(match with_ops && is_starter(fixed, OPS)? && is_starter(fixed, PIPELINE)? {
+        true => vec![SETTINGS, OPS, PIPELINE],
+        false => vec![SETTINGS, MINIMAL],
+    })
+}
 
 /// Inside a checkout, the project a directory belongs to: the one around
 /// it, or the directory itself when no `tl.toml` lies at or above it.
@@ -86,7 +112,8 @@ fn nested(fixed: &Path, root: &Path, top: &Path) -> Result<()> {
     )))
 }
 
-pub fn init(directory: &Path) -> Result<PathBuf> {
+/// Create or finish the project at `directory`, `with_ops` with a Python function that its pipeline calls.
+pub fn init(directory: &Path, with_ops: bool) -> Result<PathBuf> {
     let root = destination(directory)?;
     let handle = File::open(&root).map_err(runtime)?;
     handle.lock().map_err(runtime)?;
@@ -106,7 +133,8 @@ pub fn init(directory: &Path) -> Result<PathBuf> {
     // virtual environment with symlinks before the first initialization.
     let mut files = Map::new();
     let mut changes = Map::new();
-    for (name, value) in STARTER.into_iter().chain([(".gitignore", "")]) {
+    let starter = starter(&fixed, with_ops)?;
+    for (name, value) in starter.iter().copied().chain([(".gitignore", "")]) {
         match fixed.join(name).symlink_metadata() {
             Ok(m) if m.is_file() => {
                 files.insert(name.into(), Entry::Local { stamp: Stamp::from(&m), untracked: false });
@@ -121,7 +149,7 @@ pub fn init(directory: &Path) -> Result<PathBuf> {
         nested(&fixed, &root, &top)?;
     }
     let tree = WorkingTree::from_files(root.clone(), files);
-    let names = STARTER.map(|(name, _)| name).into_iter().chain([".gitignore"]);
+    let names = starter.iter().map(|(name, _)| *name).chain([".gitignore"]);
     if !changes.is_empty() {
         let mut tracked = command(&fixed);
         tracked.arg("ls-files");

@@ -1,5 +1,9 @@
 //! Manifest parsing, pinned package versions and workspace membership.
-use crate::{Hash, Result, Sources, digest, invalid, repo_path};
+use crate::{
+    Hash, Result, Sources, basename, digest, invalid,
+    pixilock::{is_pixi_lock, pixi_lock_canonical},
+    repo_path,
+};
 pub fn decode_toml<T: serde::de::DeserializeOwned>(src: &str, file: &str) -> Result<T> {
     toml::from_str(src).map_err(|e| {
         let offset = e.span().map_or(0, |span| span.start.min(src.len()));
@@ -44,6 +48,8 @@ pub fn package_hash_in(vfs: &Sources<'_>, name: &str) -> Result<Hash> {
     repo_path(name)?;
     let text = if name.ends_with(".py") {
         crate::script(name, vfs.text(name)?)?
+    } else if basename(name) == "pixi.lock" || name.ends_with(".lock") && is_pixi_lock(vfs.text(name)?) {
+        pixi_lock_canonical(vfs, name)?
     } else {
         vfs.manifest(name)?.to_string()
     };

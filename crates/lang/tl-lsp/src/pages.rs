@@ -16,7 +16,8 @@ pub const TEXT_LIMIT: u64 = 8 << 20;
 pub const ANSWER_LIMIT: u64 = 16 << 20;
 const SOURCES: [&str; 4] = [".py", ".pyi", ".rs", ".tlane"];
 /// By their whole names, since any other TOML file may hold secrets.
-const MANIFESTS: [&str; 6] = ["tl.toml", "tl.lock", "pyproject.toml", "uv.lock", "Cargo.toml", "Cargo.lock"];
+const MANIFESTS: [&str; 8] =
+    ["tl.toml", "tl.lock", "pyproject.toml", "uv.lock", "Cargo.toml", "Cargo.lock", "pixi.toml", "pixi.lock"];
 
 /// Whether a file is code, by its name.
 pub fn is_source(path: &str) -> bool {

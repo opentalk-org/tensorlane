@@ -225,6 +225,7 @@
  *   column?: string,
  *   row?: Record<string, any>,
  *   open?: boolean,
+ *   trace?: boolean,
  * }} Selection
  */
 

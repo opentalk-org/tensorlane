@@ -240,6 +240,13 @@ try {
   assert.equal(await page.locator('.sto > .sto-grid tbody tr').nth(2).locator('td').nth(3).getAttribute('title'), '2,325 files, 3 compacted packs')
   await shot('unused')
   await row('Unused data').click()
+  // `tl ui show --storage unused` opens the same row.
+  assert.deepEqual(await page.evaluate(async () => {
+    const storage = (await import('/workbench/lib/screen.js')).partOf('storage')
+    storage.open('Unused')
+    return storage.describe(false).open_groups
+  }), ['unused'])
+  await row('Unused data').click()
   // What stands in the way is said without a rule too.
   for (const [change, note] of [[{ free: null }, 'A run is active'], [{ can_delete: false }, 'No permission to free space']]) {
     more = change
