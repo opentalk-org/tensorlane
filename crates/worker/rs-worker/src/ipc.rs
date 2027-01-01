@@ -98,14 +98,18 @@ pub fn turn(socket: &UnixStream) -> Result<Option<UnixStream>> {
     use rustix::net::{SocketType, sockopt};
     match message(socket)? {
         None => Ok(None),
-        Some((b'T', Some(fd)))
-            if matches!(sockopt::socket_type(&fd), Ok(SocketType::STREAM))
-                && !matches!(sockopt::socket_acceptconn(&fd), Ok(true)) =>
-        {
+        Some((b'T', Some(fd))) if matches!(sockopt::socket_type(&fd), Ok(SocketType::STREAM)) => {
+            #[cfg(not(target_vendor = "apple"))]
+            if matches!(sockopt::socket_acceptconn(&fd), Ok(true)) {
+                return Err(Error::other("expected one worker socket"));
+            }
             let stream = UnixStream::from(fd);
-            // `local_addr` validates `AF_UNIX` via `getsockname` on unnamed macOS socketpairs without
-            // racing against peer `shutdown(SHUT_WR)` or returning `None` like `rustix::getpeername`.
-            stream.local_addr().map(|_| Some(stream)).map_err(|_| Error::other("expected one worker socket"))
+            // Accept connected `AF_UNIX` streams and unnamed `socketpair` endpoints even after peer `SHUT_WR`.
+            if stream.peer_addr().is_ok() || stream.local_addr().is_ok_and(|addr| addr.is_unnamed()) {
+                Ok(Some(stream))
+            } else {
+                Err(Error::other("expected one worker socket"))
+            }
         }
         _ => Err(Error::other("expected one worker socket")),
     }
