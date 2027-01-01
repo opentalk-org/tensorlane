@@ -194,7 +194,7 @@ impl<'a> Session<'a> {
             }
         }
         let aborts = self.journal.is_some() && self.op.resumes(None);
-        let mut socket = match socket {
+        let (mut socket, held) = match socket {
             Some(socket) => socket,
             None => {
                 let state = self.state.take();
@@ -230,7 +230,7 @@ impl<'a> Session<'a> {
         };
         tokio::select! {
             biased;
-            end = turn.run(&mut socket, sink) => end,
+            end = turn.run(&mut socket, &child.socket, held, sink) => end,
             error = &mut child.outgrown => Err(Broken::Worker(error)),
         }
     }

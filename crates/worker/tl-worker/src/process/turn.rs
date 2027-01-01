@@ -1,10 +1,11 @@
 //! One call over its own socket: the input, then output frames and requests, then one terminal record.
+use std::os::unix::net::UnixStream as StdStream;
 use std::sync::Arc;
 
 use tl_core::{Error, Map, Result, runtime};
 use tl_exec::{CheckedOutput, Cursors, Output};
 use tl_graph::OpNode;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWriteExt, Interest};
 use tokio::net::UnixStream;
 
 use super::blob::{self, Reach};
@@ -68,15 +69,15 @@ pub(super) async fn begin(
     start: Option<Start>,
     input: &Frame,
     clock: &Clock,
-) -> std::result::Result<UnixStream, Broken> {
+) -> std::result::Result<(UnixStream, StdStream), Broken> {
     let Child { socket: control, outgrown, .. } = child;
     let send = async {
         if let Some(start) = &start {
             open(control, &start.control, start.state.as_deref()).await?;
         }
-        let mut socket = Child::turn(control).await?;
+        let (mut socket, held) = Child::turn(control).await?;
         input.send(&mut socket).await?;
-        Ok(socket)
+        Ok((socket, held))
     };
     tokio::select! {
         biased;
@@ -107,6 +108,8 @@ impl Turn<'_> {
     pub async fn run(
         mut self,
         socket: &mut UnixStream,
+        control: &UnixStream,
+        held: StdStream,
         sink: &mut CheckedOutput<'_, impl Output>,
     ) -> std::result::Result<End, Broken> {
         let pulls = self.replay.has_cursors();
@@ -115,6 +118,10 @@ impl Turn<'_> {
         if !open {
             close(self.clock, socket).await?;
         }
+        // Keep the passed worker endpoint open until the worker writes its first byte or closes `control`:
+        // macOS XNU's `unp_gc` can shut down an in-flight socketpair fd if no process still holds it.
+        self.clock.worker(wait_adopted(socket, control)).await?;
+        drop(held);
         let (mut turns, mut consumed) = (None, false);
         loop {
             let end = match self.clock.worker(receive(socket)).await? {
@@ -228,6 +235,30 @@ impl Turn<'_> {
         self.clock.worker(frame.send(socket)).await?;
         self.replay.sent(&slot, (rows, more));
         Ok(())
+    }
+}
+
+/// Wait until the worker writes its first byte on `socket` (without consuming it) or closes `control`.
+async fn wait_adopted(socket: &UnixStream, control: &UnixStream) -> Result<()> {
+    let worker_spoke = socket.async_io(Interest::READABLE, || {
+        let mut buf = [0_u8; 1];
+        rustix::net::recv(socket, &mut buf, rustix::net::RecvFlags::PEEK)
+            .map(|_| ())
+            .map_err(std::io::Error::from)
+    });
+    let control_closed = async {
+        loop {
+            control.readable().await?;
+            match control.try_read(&mut [0]) {
+                Ok(_) => return Ok::<(), std::io::Error>(()),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(_) => return Ok(()),
+            }
+        }
+    };
+    tokio::select! {
+        spoke = worker_spoke => spoke.map_err(runtime),
+        closed = control_closed => closed.map_err(runtime),
     }
 }
 

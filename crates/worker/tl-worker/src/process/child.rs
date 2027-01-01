@@ -157,10 +157,12 @@ impl Child {
     }
 
     /// Open the socket of one call through the `socket` of a session.
-    pub async fn turn(control: &UnixStream) -> Result<UnixStream> {
+    /// Returns the passed worker endpoint too so the caller can keep it open until adopted, avoiding
+    /// macOS XNU's `unp_gc` discarding in-flight socketpair descriptors with no user-space reference.
+    pub async fn turn(control: &UnixStream) -> Result<(UnixStream, StdStream)> {
         let (host, worker) = pair()?;
         send_fd(control, b'T', worker.as_fd()).await?;
-        Ok(host)
+        Ok((host, worker))
     }
 
     /// Whether the kernel killed the process, as it does when memory runs out. Only meaningful before `stop`.

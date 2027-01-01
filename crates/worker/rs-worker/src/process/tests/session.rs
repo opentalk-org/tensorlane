@@ -1,7 +1,7 @@
 //! Exercise the real sealed-file and direct byte protocols with socketpairs.
 use super::*;
 use arrow_array::{ArrayRef, Int64Array};
-use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
+use rustix::net::{RecvFlags, SendAncillaryBuffer, SendAncillaryMessage, SendFlags, recv, sendmsg};
 use std::io::{IoSlice, Read, Write};
 use std::mem::MaybeUninit;
 use std::net::Shutdown;
@@ -48,10 +48,12 @@ fn request(control: &mut UnixStream) -> Result<()> {
     control.write_all(body.as_bytes())
 }
 
-fn endpoint(control: &UnixStream) -> Result<UnixStream> {
+/// Return the passed child endpoint too so the test keeps a live reference until the worker adopts it,
+/// avoiding macOS XNU's `unp_gc` discarding in-flight socketpair descriptors.
+fn endpoint(control: &UnixStream) -> Result<(UnixStream, UnixStream)> {
     let (parent, child) = sockets()?;
     transfer(control, b'T', &[child.as_fd()])?;
-    Ok(parent)
+    Ok((parent, child))
 }
 
 fn batch(values: &[i64]) -> RecordBatch {
@@ -69,10 +71,21 @@ fn increment(symbol: &str, call: &mut Call<'_>) -> Result<()> {
     )
 }
 
-fn exchange(turn: &mut UnixStream, rows: &[i64], session: bool, sealed: bool) -> Result<()> {
+fn exchange(
+    turn: &mut UnixStream,
+    held: Option<UnixStream>,
+    rows: &[i64],
+    session: bool,
+    sealed: bool,
+) -> Result<()> {
     ipc::send(turn, sealed, &batch(rows))?;
     if session {
         turn.shutdown(Shutdown::Write)?;
+    }
+    if held.is_some() {
+        let mut peek = [0_u8; 1];
+        recv(&*turn, &mut peek, RecvFlags::PEEK)?;
+        drop(held);
     }
     if !rows.is_empty() {
         let (out, actual) = ipc::batch(turn)?;
@@ -98,14 +111,15 @@ fn repeated(session: bool) -> Result<()> {
         request(&mut control)?;
     }
     for (i, rows) in [&[2, 1][..], &[], &[40], &[0, -2, 0]].into_iter().enumerate() {
-        let mut turn = if session {
-            endpoint(&control)?
+        let (mut turn, held) = if session {
+            let (parent, child) = endpoint(&control)?;
+            (parent, Some(child))
         } else {
             request(&mut control)?;
-            control.try_clone()?
+            (control.try_clone()?, None)
         };
         let sealed = SEALED && (session || i % 2 == 0);
-        exchange(&mut turn, rows, session, sealed)?;
+        exchange(&mut turn, held, rows, session, sealed)?;
     }
     control.shutdown(Shutdown::Write)?;
     ipc::eof(&mut control)?;
@@ -153,7 +167,8 @@ fn trailing_input_or_late_panic_ends_the_session() -> Result<()> {
             })
         });
         request(&mut control)?;
-        exchange(&mut endpoint(&control)?, &[3], true, SEALED)?;
+        let (mut first, held) = endpoint(&control)?;
+        exchange(&mut first, Some(held), &[3], true, SEALED)?;
         // Queue the malformed request before transferring the descriptor.
         // Its rejection must not depend on a race with the user call.
         let (mut turn, peer) = sockets()?;
@@ -163,9 +178,9 @@ fn trailing_input_or_late_panic_ends_the_session() -> Result<()> {
         }
         turn.shutdown(Shutdown::Write)?;
         transfer(&control, b'T', &[peer.as_fd()])?;
-        drop(peer);
         let mut header = [0; 5];
         turn.read_exact(&mut header)?;
+        drop(peer);
         assert_eq!(header[0], b'E');
         let mut error = vec![0; u32::from_be_bytes(header[1..].try_into().unwrap()) as usize];
         turn.read_exact(&mut error)?;
@@ -188,11 +203,12 @@ fn retained_input_prevents_reuse() -> Result<()> {
         })
     });
     request(&mut control)?;
-    let mut turn = endpoint(&control)?;
+    let (mut turn, held) = endpoint(&control)?;
     ipc::send(&mut turn, SEALED, &batch(&[4]))?;
     turn.shutdown(Shutdown::Write)?;
     let mut tag = [0];
     turn.read_exact(&mut tag)?;
+    drop(held);
     assert_eq!(tag, [b'E']);
     let mut error = vec![];
     turn.read_to_end(&mut error)?;
@@ -230,7 +246,7 @@ fn leased_blob_range_pass_through_and_upload() -> Result<()> {
     }).to_string();
     control.write_all(&(op.len() as u32).to_be_bytes())?;
     control.write_all(op.as_bytes())?;
-    let mut turn = endpoint(&control)?;
+    let (mut turn, held) = endpoint(&control)?;
     let mut descriptor = [42; 52];
     descriptor[44..].copy_from_slice(&(1u64 << 34).to_le_bytes());
     let mut values = FixedSizeBinaryBuilder::new(52);
@@ -240,6 +256,7 @@ fn leased_blob_range_pass_through_and_upload() -> Result<()> {
     ipc::send(&mut turn, SEALED, &batch)?;
     let mut range = [0; 69];
     turn.read_exact(&mut range)?;
+    drop(held);
     assert_eq!(range[0], b'R');
     assert_eq!(range[1..53], descriptor);
     assert_eq!(range[53..61], ((1u64 << 34) - 3).to_be_bytes());
