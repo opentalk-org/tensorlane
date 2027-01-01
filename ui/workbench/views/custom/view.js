@@ -46,7 +46,7 @@ export function render(_tab, root) {
       const views = next.at ? await db(next.branch).apps.views({ at: next.at, signal }) : []
       if (!active()) return
       if (!views.length) return mount(list, empty('No views here', 'A view is an HTML page over this project’s tables. Add one as views/<name>.html in the project folder to list it.'
-        + (!next.local && state.local ? ' This run has none; choose Local changes in the run switcher to see files added since.' : '')))
+        + (!next.local && state.local ? ' This run has none. Choose Local changes in the run switcher to see files added since.' : '')))
       const open = viewOpener()   // inside VS Code the link has no address to follow or copy
       mount(list, views.map(path => {
         const name = path.slice('views/'.length)

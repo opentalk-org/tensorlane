@@ -21,11 +21,11 @@ export function runItems(target, label = targetName(target)) {
   const here = act => () => { if (canRun() && state.branch === data.branch) act() }
   const blocked = tryBlocker(target, data)
   return [
-    { label: `Plan & Run ${label}`, title: 'See what it computes and why, then run it', run: here(() => openRunPlan(target)) },
+    { label: `Plan & Run ${label}`, icon: 'diff', title: 'See what it computes and why, then run it', run: here(() => openRunPlan(target)) },
     ...atHead(data) ? [
-      { label: `Run ${label} now`, title: `Run ${target} on ${data.branch} without looking at its plan`, run: here(() => runHead(target)) },
-      ...isTable(target) ? [{ label: 'Try 50 rows', title: blocked ?? `Recompute the first rows into try/${data.branch}`, disabled: Boolean(blocked), run: here(() => openRunPlan(target, { mode: 'try' })) }] : [],
-      { label: 'Watch', title: watched() ? `Already watching ${watched().target}` : `Run on ${data.branch} whenever its inputs or code change`, disabled: Boolean(watched()), run: here(() => openRunPlan(target, { mode: 'watch' })) }] : []]
+      { label: `Run ${label} now`, icon: 'play', title: `Run ${target} on ${data.branch} without looking at its plan`, run: here(() => runHead(target)) },
+      ...isTable(target) ? [{ label: 'Try 50 rows', icon: 'flask', title: blocked ?? `Recompute the first rows into try/${data.branch}`, disabled: Boolean(blocked), run: here(() => openRunPlan(target, { mode: 'try' })) }] : [],
+      { label: 'Watch', icon: 'refresh', title: watched() ? `Already watching ${watched().target}` : `Run on ${data.branch} whenever its inputs or code change`, disabled: Boolean(watched()), run: here(() => openRunPlan(target, { mode: 'watch' })) }] : []]
 }
 
 /** Each table's kind, for the icons of many targets: the model is laid out once. */
@@ -76,21 +76,18 @@ export function openRunPop({ anchor = capsule(), target = defaultTarget(state.da
 export const MODES = [['run', 'Run', 'Run once'], ['try', 'Try', 'Recompute the first rows into a branch of their own'], ['watch', 'Watch', 'Run whenever inputs or code change']]
 
 /**
- * The rows, by section: what each one runs, what it is called and what is said beside it.
- * @returns {{ kinds: Map<string, string>, groups: Array<{ title: string, options: Array<{ target: string, name: string, meta: string }> }> }}
+ * The rows, by section: what each one runs, what it is called and what is said beside it, for a stored table also its `size`.
+ * @returns {{ kinds: Map<string, string>, groups: Array<{ title: string, options: Array<{ target: string, name: string, meta: string, size?: string | null }> }> }}
  */
 export function sections(data) {
   const { presets, files, tables } = targets(data), inside = new Map()
   for (const name of tables) inside.set(name.split(':')[0], (inside.get(name.split(':')[0]) ?? 0) + 1)
   const { cards } = model(data), stored = new Map(cards.filter(c => c.type === 'table').map(c => [c.key, c.rows]))
-  const about = name => {
-    const rows = stored.get(name)
-    return name.split(':')[0] + (rows == null ? '' : ` · ${compact(rows)}`)
-  }
+  const sized = rows => rows == null ? null : `${compact(rows)} ${rows === 1 ? 'row' : 'rows'}`
   return { kinds: kindsOf(data, cards), groups: [
     { title: 'Presets', options: presets.map(target => ({ target, name: target, meta: 'tl.toml' })) },
     { title: 'Files', options: files.map(target => ({ target, name: target, meta: `${inside.get(target) ?? 0} ${inside.get(target) === 1 ? 'table' : 'tables'}` })) },
-    { title: 'Tables', options: tables.map(target => ({ target, name: targetName(target), meta: about(target) })) }] }
+    { title: 'Tables', options: tables.map(target => ({ target, name: targetName(target), meta: target.split(':')[0], size: sized(stored.get(target)) })) }] }
 }
 
 function content(data, current, mode) {
@@ -109,7 +106,7 @@ function content(data, current, mode) {
     openRunPlan(target, { mode: how })
   }
 
-  const plan = h('button.run-plan', { title: 'What running it would compute, and why', onClick: () => start(lit, 'run') }, icon('diff'), 'Plan')
+  const plan = h('button.run-plan', { title: 'See what would recompute and why', onClick: () => start(lit, 'run') }, icon('diff'), 'Plan')
   /** Move the highlight. */
   function light(target) {
     lit = target
@@ -132,12 +129,12 @@ function content(data, current, mode) {
     const free = shown.filter(row => !blocked(row.target))
     light(free.some(row => row.target === wish) ? wish : free[0]?.target ?? null)?.scrollIntoView({ block: 'nearest' })
   }
-  function row({ target, name, meta }) {
+  function row({ target, name, meta, size = null }) {
     const why = blocked(target)
     const el = h('div.run-opt', { id: `run-opt-${shown.length}`, role: 'option', 'aria-disabled': why ? 'true' : null, 'data-target': target,
       title: why && mode === 'watch' ? `Already watching ${watched().target}` : target,
       onClick: () => { if (!why) start(target) }, onPointermove: () => { if (!why && lit !== target) light(wish = target) } },
-    targetIcon(target, data, kinds), h('span.run-opt-name', name), target === current && icon('check', 'run-tick'), h('span.run-opt-meta', why && mode === 'try' ? why : meta), icon('play', 'run-glyph'))
+    targetIcon(target, data, kinds), h('span.run-opt-name', name), target === current && icon('check', 'run-tick'), h('span.run-opt-meta', why && mode === 'try' ? why : meta), size && h('span.run-opt-size', size), icon('play', 'run-glyph'))
     shown.push({ target, el })
     return el
   }

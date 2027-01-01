@@ -5,7 +5,8 @@ import { h, icon, mount, empty, loading } from '../../lib/h.js'
 import { state, set, go } from '../../lib/store.js'
 import { scope } from '../../lib/life.js'
 import { count, tableName } from '../../lib/format.js'
-import { model } from '../../graph/model.js'
+import { fileIcon } from '../../lib/fileicons.js'
+import { facets, openPlace, storedCards, storedUnder } from '../../lib/entity.js'
 import { render as grid } from '../../grid/view.js'
 import { record } from './record.js'
 import { sqlView } from '../sql/view.js'
@@ -55,24 +56,19 @@ export function render(_tab, root) {
     follow().catch(err => { if (!stop.signal.aborted) toast(`Live follow disconnected: ${err.message}`, 'error') })
   }
   async function copySchemaJson() {
-    let payload
-    try {
-      payload = await db().schema({ at: state.data?.commit ?? undefined })
-    } catch {
-      payload = {
-        branch: state.branch,
-        commit: state.data?.commit ?? null,
-        branches: (state.data?.branches || []).map(b => typeof b === 'string' ? b : b.name),
-        tables: (state.data?.tables || []).map(t => ({ target: t.name, external: Boolean(t.external), columns: t.columns || [] })),
-        actors: (state.data?.nodes || []).filter(n => n.kind === 'actor').map(n => ({ target: n.name, methods: n.methods || [] })),
-      }
-    }
-    await navigator.clipboard?.writeText(JSON.stringify(payload, null, 2))
+    const payload = await db().schema({ at: state.data?.commit ?? undefined })
+    if (!navigator.clipboard) throw Error('The browser lets only a secure page copy')
+    await navigator.clipboard.writeText(JSON.stringify(payload, null, 2))
     toast('Copied schema JSON to clipboard')
   }
 
-  const tables = () => state.data ? model(state.data).cards.filter(c => c.type === 'table') : []
-  const chosen = list => state.table && list.some(c => c.key === state.table) ? state.table : list[0]?.key
+  const tables = () => storedCards(state.data)
+  /** The table that is asked for, else the first: by the name asked for where that is stored, also as an alias, else by the one it is stored by.
+   *  One without rows shows no other in its place. */
+  const chosen = list => {
+    if (!state.table) return list[0]?.key
+    return [state.table, facets({ table: state.table }).rows?.key].find(name => name && storedUnder(list, name))
+  }
   /** Show the mode in the URL; each keeps its state while the other is shown. */
   function renderMode() {
     const active = state.sql
@@ -90,9 +86,16 @@ export function render(_tab, root) {
     if (!id) return go.sql(sql, true, table)
     set({ sql: id, ...(textOf(id) === made && sql !== made ? { seed: { sql, run: true, id, table, at: Date.now() } } : {}) })
   }
+  /** The other views of the shown table. */
+  function others(table) {
+    const { tlane, impl, lineage } = facets({ table }), name = at => at.file.split('/').pop()
+    return lineage && [h('button.btn.outline', { title: `Show ${lineage.label} in Lineage`, onClick: () => go.lineage(lineage.sel) }, icon('graph'), 'Lineage'),
+      tlane && h('button.btn.outline', { title: `Open its definition\n${tlane.label}`, onClick: () => openPlace(tlane) }, fileIcon(tlane.file), name(tlane)),
+      impl && h('button.btn.outline', { title: `Open its implementation\n${impl.label}`, onClick: () => openPlace(impl) }, icon('code'), `${name(impl)}:${impl.line + 1}`)]
+  }
   function renderLead() {
-    const list = tables(), current = chosen(list), card = list.find(c => c.key === current)
-    mount(lead, h('button.btn.outline', { title: 'Query this table with SQL', disabled: !card, 'aria-pressed': 'false', onClick: () => querySql(card.key) }, icon('terminal'), 'SQL'))
+    const current = chosen(tables())
+    mount(lead, h('button.btn.outline', { title: 'Query this table with SQL', disabled: !current, 'aria-pressed': 'false', onClick: () => querySql(current) }, icon('terminal'), 'SQL'), others(current ?? state.table))
     mount(live, h('button.btn.outline', {
       'aria-pressed': String(followLive),
       title: 'Add newly committed rows to this table as they arrive',
@@ -112,7 +115,8 @@ export function render(_tab, root) {
     syncLive()
     renderLead()
     dispose = current ? grid({ ref: current, lead, live, exports, onFilter: text => { filter = text }, onScreen: s => { screen = s } }, gridHost)
-      : (mount(gridHost, h('div.tbar.data-bar', lead), state.data ? empty('No stored tables') : loading()), null)
+      : (mount(gridHost, h('div.tbar.data-bar', lead), !state.data ? loading()
+        : state.table && tables().length ? empty(`${tableName(state.table)} has no stored rows in this run`) : empty('No stored tables')), null)
   }
   // The open row: the selection's in Table mode, `result` (from the SQL results) in SQL mode.
   let result = null, opened = null, before = null   // before: what had the focus when the dialog opened
@@ -122,7 +126,7 @@ export function render(_tab, root) {
     if (state.tab !== 'data' || !state.sql) result = null
     opened = state.tab !== 'data' ? null : state.sql ? result
       : sel.open && sel.row && sel.table === shown ? { row: sel.row, column: sel.column, table: shown,
-        title: 'Row ' + count(sel.row._pos), sub: tableName(shown), columns: model(state.data).cards.find(c => c.key === shown)?.columns || [],
+        title: 'Row ' + count(sel.row._pos), sub: tableName(shown), columns: storedUnder(tables(), shown)?.columns || [],
         step: dir => dispatchEvent(new CustomEvent('grid-step', { detail: { table: shown, dir } })) } : null
     const opening = opened && backdrop.hidden, inside = peek.contains(document.activeElement)
     backdrop.hidden = !opened

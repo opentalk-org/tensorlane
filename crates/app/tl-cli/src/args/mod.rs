@@ -7,6 +7,7 @@ use std::{
 };
 
 use clap::{Parser, Subcommand};
+use tl_api::CollectionMode;
 
 use crate::{
     auth::{Auth, Token},
@@ -20,11 +21,11 @@ mod hidden;
 #[cfg(test)]
 mod tests;
 
-use flags::duration;
 pub(crate) use flags::{
     AppCommand, EditKind, FetchArgs, GatewayArgs, MigrateArgs, RunFlags, SchemaArgs, SelectionArgs,
     ShareArgs, VisitorArgs, WatchArgs, WatchFormat,
 };
+use flags::{collection_mode, duration};
 pub(crate) use hidden::Hidden;
 
 #[derive(Parser)]
@@ -148,6 +149,11 @@ pub(crate) enum Command {
         /// Give up this table or column, although a branch has it.
         #[arg(long)]
         drop: Option<String>,
+        /// Only what nothing uses (manual), also history that the policy gives up (auto), also mostly unused packs
+        /// (compact), or all of that (full).
+        #[arg(long, default_value = "manual", value_parser = collection_mode, conflicts_with_all=["config", "drop"],
+            value_name = "manual|auto|compact|full")]
+        mode: CollectionMode,
         /// Read the policy, or set it from one JSON document.
         #[arg(long, num_args=1..=2, conflicts_with_all=["drop", "dry_run"], value_name="get|set JSON")]
         config: Vec<String>,

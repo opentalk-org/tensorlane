@@ -6,6 +6,7 @@ use std::{
 };
 
 use clap::{Args, Subcommand, ValueEnum};
+use tl_api::CollectionMode;
 
 #[derive(Args)]
 pub struct SelectionArgs {
@@ -159,6 +160,17 @@ pub struct VisitorArgs {
 impl From<VisitorArgs> for tl_api::Visitors {
     fn from(args: VisitorArgs) -> Self {
         Self { open: Some(args.open), hosts: args.allow_host.into_iter().collect() }
+    }
+}
+
+/// How much a collection does, by the name of its mode.
+pub(super) fn collection_mode(raw: &str) -> Result<CollectionMode, &'static str> {
+    match raw {
+        "manual" => Ok(CollectionMode::Manual),
+        "auto" => Ok(CollectionMode::Auto),
+        "compact" => Ok(CollectionMode::Compact),
+        "full" => Ok(CollectionMode::Full),
+        _ => Err("expected manual, auto, compact or full"),
     }
 }
 

@@ -1,5 +1,10 @@
 use serde::{Deserialize, Serialize};
+use tl_core::{Result, invalid};
+use tl_run::Eviction;
+
 mod removal;
+#[cfg(test)]
+mod tests;
 pub use removal::{Consumer, Removal, RemovalPreview};
 
 #[derive(Serialize, Deserialize)]
@@ -33,6 +38,19 @@ pub struct Gc {
     pub mode: CollectionMode,
 }
 
+impl Gc {
+    /// Fail if parts of it contradict each other.
+    pub fn check(&self) -> Result<()> {
+        if self.policy.is_some() && !self.dry_run {
+            return Err(invalid("only a dry run takes another policy"));
+        }
+        if self.drop.is_some() && self.mode != CollectionMode::Manual {
+            return Err(invalid("mode cannot be used with drop"));
+        }
+        Ok(())
+    }
+}
+
 /// How much a collection does.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -47,19 +65,23 @@ pub enum CollectionMode {
 impl Change {
     /// What a policy makes of a result that the code no longer has.
     pub fn candidate(found: tl_run::GcCandidate, policy: &tl_run::GcPolicy, now_ms: u64) -> Self {
-        let replaced_at = found.replaced_ms / 1000;
+        let (now, replaced_at) = (now_ms / 1000, found.replaced_ms / 1000);
         let eligible_at = replaced_at.saturating_add(policy.history_s());
-        let expires = match policy.eviction {
-            tl_run::Eviction::Ttl { seconds } if !found.protected => {
-                Some(eligible_at.max(replaced_at.saturating_add(seconds)))
+        let kept = "the code no longer has it, but its history is still kept";
+        let (selected, reason) = match policy.eviction {
+            _ if found.protected => {
+                (false, "the code no longer has it, kept by a protected branch, pin, or tag")
             }
-            _ => None,
-        };
-        let selected = expires.is_some_and(|at| at < now_ms / 1000);
-        let reason = match expires {
-            _ if selected => "the code no longer has it, and its time is over",
-            Some(_) => "the code no longer has it, but its history is still kept",
-            None => "the code no longer has it, but this history never expires",
+            Eviction::Manual => (false, "the code no longer has it, no automatic eviction rule is set"),
+            Eviction::Ttl { seconds } => match eligible_at.max(replaced_at.saturating_add(seconds)) < now {
+                true => (true, "the code no longer has it, and its time is over"),
+                false => (false, kept),
+            },
+            // Only a collection knows the costs of each version.
+            Eviction::BreakEven { .. } | Eviction::Budget { .. } if eligible_at < now => {
+                (false, "the code no longer has it, evaluated by rebuild cost during cleanup")
+            }
+            Eviction::BreakEven { .. } | Eviction::Budget { .. } => (false, kept),
         };
         Self::Candidate {
             execution: found.execution,
@@ -115,6 +137,16 @@ pub enum Change {
         selected_bytes: u64,
         /// The state of the catalog this read.
         stamp: u64,
+        #[serde(default)]
+        mode: CollectionMode,
+        /// Versions that the policy gives up, and the data that only they have.
+        #[serde(default)]
+        evicted_commits: u64,
+        #[serde(default)]
+        evicted_bytes: u64,
+        /// Packs that were mostly unused and are written again without that.
+        #[serde(default)]
+        compacted_packs: u64,
     },
     Pin {
         kind: String,

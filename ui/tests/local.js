@@ -160,7 +160,7 @@ try {
 
   // Earlier-commit run without a destination branch is rejected
   const stale = await startRun(page, { commit: first.commit, target: 'pipeline.tlane:nums' })
-  assert.match(stale, /An earlier version runs into another branch/)
+  assert.match(stale, /An earlier version needs a new branch to run into/)
 
   // Optional worker audio & media playback checks
   if (process.argv.includes('--worker')) {

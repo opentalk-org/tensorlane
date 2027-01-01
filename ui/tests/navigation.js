@@ -296,7 +296,7 @@ try {
   await holds([nums, more, src, sql], more)
   assert.equal(await focused(), more)
   await tabs.keyboard.press('Shift+F10')
-  await tabs.keyboard.press('Space')
+  for (const key of ['ArrowDown', 'ArrowDown', 'Space']) await tabs.keyboard.press(key)   // past its definition and Lineage
   await holds([nums, src, sql], nums)
   assert.equal(await focused(), nums)
   await tabs.evaluate(async () => { const { state, go } = await import('/workbench/lib/store.js'); go.lineage(); go.data(state.table) })
@@ -375,6 +375,9 @@ try {
   const cards = page.locator('.graph .card'), count = selector => page.locator('.graph ' + selector).count()
   await cards.first().waitFor()
   assert((await cards.count()) < 60 && !await count('.col'), 'headers near the view only')
+  // The pipeline starts below what is shown first, and hovering a card does not scroll to it.
+  await page.mouse.move(700, 400); await page.mouse.wheel(0, 500)
+  await page.waitForFunction(() => document.querySelectorAll('.graph .card')[2].getBoundingClientRect().bottom < innerHeight - 100)
   await page.evaluate(() => { window.kept = [...document.querySelectorAll('.graph .card, .wires > *')] })
   await cards.nth(2).hover()
   await page.locator('.wire.hot').first().waitFor({ state: 'attached' })
@@ -386,7 +389,7 @@ try {
   for (let i = 0; i < 12; i++) await page.mouse.wheel(900, 39)
   await page.waitForFunction(() => !document.querySelector('.graph .card[data-card$=":t0"]') && document.querySelector('.graph .card.selected'))
   await page.keyboard.press('Shift+F10')
-  await page.locator('.menu').getByText('Open rows').waitFor()
+  await page.locator('.menu').getByText('Open Rows').waitFor()
 
   assert.deepEqual(errors, [])
   console.log('Workbench Back, Forward, search return, reload and tab menu passed')

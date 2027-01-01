@@ -1,16 +1,17 @@
 // Graph tab: layout, pan/zoom, selection, lineage focus, search and keyboard
 // navigation; scene.js has the drawing. Selection is the shared store selection.
-import { LABEL } from '../modes.js'
-import { h, icon, mount, loading, empty, failure } from '../lib/h.js'
+import { h, mount, loading, empty, failure } from '../lib/h.js'
 import { state, select, go, layout } from '../lib/store.js'
 import { scope } from '../lib/life.js'
 import { model as build, lineage } from './model.js'
 import { expand } from './loops.js'
 import { place, G } from './layout.js'
-import { scene, meets, FAR } from './scene.js'
+import { scene, meets, portAt, FAR } from './scene.js'
 import { minimap } from './minimap.js'
+import { describeGraph, dragging, toolbar } from './chrome.js'
+import { fnMatches, folding, seeded, topsOf } from './collapse.js'
 import { fnHover } from './hover.js'
-import { cardMenu } from './cardmenu.js'
+import { cardMenu, openCard } from './cardmenu.js'
 import { canRun } from '../shell/runactions.js'
 import { openRunPlan } from '../views/changes/plan.js'
 import { targets } from '../shell/runtarget.js'
@@ -23,82 +24,88 @@ import { describes } from '../lib/screen.js'
 export function render(tab, root, source = null) {
   const program = () => source ? source.data() : state.data
   const chosen = () => source ? source.selected() : state.sel
-  const choose = source ? source.pick : select
+  const choose = sel => { picked = null; (source ? source.pick : select)(sel) }
   const sc = scope()
-  const drawn = scene({ options: cardOptions, states: !source, focusLost: () => viewport.focus({ preventScroll: true }) })
+  const drawn = scene({ options: cardOptions, states: !source, focusLost: () => viewport.focus({ preventScroll: true }), toggle: key => toggle(key) })
   const world = h('div.world', drawn.el)
   const viewport = h('div.viewport', { tabindex: 0, 'aria-label': 'Pipeline graph' }, world)
-  const searchBox = h('input.field.search', { placeholder: 'Find table, column or op', spellcheck: 'false' })
-  const zoomLabel = h('button.btn.zoom', { title: 'Reset zoom (0)', onClick: () => zoomTo(1) }, '100%')
-  const mapBtn = h('button.btn.icon', { title: 'Overview map', onClick: () => layout({ minimap: !state.layout.minimap }) }, icon('details'))
-  const toolbar = h('div.gtools.float',
-    h('div.searchwrap', icon('search'), searchBox, h('kbd', '/')),
-    h('span.vsep'),
-    h('button.btn.icon', { title: 'Zoom out (-)', onClick: () => zoomTo(view.k / 1.2) }, icon('minus')), zoomLabel,
-    h('button.btn.icon', { title: 'Zoom in (+)', onClick: () => zoomTo(view.k * 1.2) }, icon('plus')),
-    h('button.btn.icon', { title: 'Fit to screen (F)', onClick: () => fit() }, icon('fit')),
-    h('button.btn.icon', { title: 'Re-run layout', onClick: () => relayout(true) }, icon('refresh')), mapBtn)
+  const tools = toolbar({ reset: () => zoomTo(1), out: () => zoomTo(view.k / 1.2), in: () => zoomTo(view.k * 1.2), fit: () => fit(), layout: () => relayout(true),
+    boxes: () => { picked = null; fold.toggleAll() }, map: () => layout({ minimap: !state.layout.minimap }) }), searchBox = tools.search
   const mini = minimap(p => center(p, false))
-  const stage = h('div.graph', viewport, toolbar, mini.el)
+  const stage = h('div.graph', viewport, tools.el, mini.el)
   mount(root, loading('Laying out pipeline…'))
 
   const view = { k: 1, x: 0, y: 0 }
   let fitted = false   // laid out while hidden, it fits once shown
-  let m = null, size = { width: 0, height: 0 }, hover = null, query = '', laidOut = false
+  let m = null, size = { width: 0, height: 0 }, hover = null, port = null, query = '', laidOut = false
   let boxes = [], reads = lineage([])
+  let picked = null   // the collapsed box that is selected; the shared selection has no name for one
+  const fold = folding({ drawn, relayout: () => relayout(false), chosen: () => chosenCard(), area: () => { measure(); return viewRect() }, center: (to, hidden) => center(to, hidden) })
+  /** Collapse or expand a box. One that was selected as a card is no longer. */
+  const toggle = key => { picked = null; fold.toggle(key) }
   // Each card's top in the last layout: the next one starts from it, so a small change moves little.
   let seed = new Map(), corner = ''   // corner: where the overview map sits; '' is bottom right
   let width = 0, height = 0   // of the viewport; reading them there makes the browser lay the page out
   let frame = 0, fitting = 0, recolor = 0   // what the next frame draws, fits and paints in another theme
-  let press = null, moving = null   // the pointer's press until it ends, and the card that the next frame moves
+  let moving = null   // the card that the next frame moves
 
   // ---- model and layout -------------------------------------------------
   const relayout = sc.latest(async ({ active }, reset) => {
     const data = program()
-    if (!data) return
+    if (!data) return fold.drop()
     try {
       // The shown cards keep their places until the new ones have theirs: a
       // selection or hover may draw while the layout still runs.
-      const next = build(expand(data))
-      if (!next.cards.length) { forget(true); m = null; return mount(root, empty('No pipeline')) }
+      const whole = build(expand(data)), next = fold.model(whole)
+      if (!next.cards.length) { forget(true); m = null; fold.drop(); return mount(root, empty('No pipeline')) }
       // Re-run layout (`reset`) starts afresh; a data change starts from the last layout.
-      const placed = await place(next.cards, next.wires, reset ? new Map() : seed)
+      const placed = await place(next.cards, next.wires, reset ? new Map() : seeded(seed, next.cards))
       if (!active()) return
       forget(reset)
+      if (reset) fold.drop()   // the whole pipeline comes into view
       m = next
+      fold.loaded(whole, m)
       size = placed
       boxes = placed.boxes
-      seed = new Map([...placed.pos].map(([card, p]) => [card, p.y]))
+      seed = topsOf(m.cards, placed.pos, seed)
       reads = lineage(m.wires)
       if (!stage.isConnected) mount(root, stage)
       runs = runnable()
       drawn.load(m, placed)
+      tools.showBoxes(fold.some, fold.any)
       paint()
       stale = true
       // Fitted first, the cards of the final view are the only ones made.
       if (reset || !laidOut || fitting) {
         cancelAnimationFrame(fitting)
-        fitting = requestAnimationFrame(() => { fitting = 0; fit(true); reveal() })
-      } else apply()
+        fitting = requestAnimationFrame(() => { fitting = 0; fit(true); reveal(); fold.arrive() })
+      } else { apply(); fold.arrive() }
       laidOut = true
     } catch (e) {
-      if (active()) mount(root, failure(e, () => relayout(true)))
+      if (!active()) return
+      fold.drop()
+      mount(root, failure(e, () => relayout(true)))
     }
   })
 
   /** Leave what belongs to the cards of the last layout. A pan goes on unless the view is `reset` too. */
   function forget(reset) {
-    hover = moving = null
+    hover = port = moving = null
     marks.clear()
-    if (press?.from && (press.card || reset)) release()
+    drag.forget(reset)
   }
 
   // ---- drawing ----------------------------------------------------------
-  function selectedCard() {
-    const { table, node } = chosen()
-    return m?.cards.find(c => (table && c.key === table) || (!table && node && (c.op?.id === node || c.key === node)))
+  /** The selection's card, which may be in a collapsed box. */
+  function chosenCard() {
+    const { table, node: id } = chosen(), node = expand(program())?.folded?.get(id) ?? id   // a spread's call is in the card of them all
+    return fold.cards.find(c => (table && c.key === table) || (!table && node && (c.op?.id === node || c.key === node)))
+      ?? (!table && node ? fold.cards.find(c => c.columns.some(x => x.producer === node)) : undefined)   // it makes a column of a table
   }
-  function matches(card) {
+  /** The drawn card that is selected, or that has the selection in it. */
+  const selectedCard = () => { const card = chosenCard(); return (card ? fold.item(card.id) : drawn.card(picked))?.card }
+  const matches = card => card.type === 'fn' ? fnMatches(card, named) : named(card)
+  function named(card) {
     const q = query.toLowerCase()
     return [card.title, ...card.aliases || [], card.op?.name, ...card.columns.map(c => c.name)].some(x => x?.toLowerCase().includes(q))
   }
@@ -111,7 +118,9 @@ export function render(tab, root, source = null) {
   function cardOptions(card) {
     const mark = source ? source.mark(card) : undefined
     if (source) marks.set(card.id, JSON.stringify(mark))
-    return { program: program(), mark, same: Boolean(source?.dims) && !mark, run: runs.has(card.key) ? () => openRunPlan(card.key) : null }
+    // Changes stays on its own page: nothing in its graph links out of it.
+    return { program: program(), mark, same: Boolean(source?.dims) && !mark, links: !source, run: runs.has(card.key) ? () => openRunPlan(card.key) : null,
+      rows: !source && card.table?.rows != null ? () => go.data(card.key) : null, expand: () => toggle(card.key) }
   }
   /** Show what is selected, in focus and found. */
   function paint() {
@@ -124,7 +133,7 @@ export function render(tab, root, source = null) {
     }
     const sel = selectedCard()
     const focusId = hover || (!source && sel?.id)   // Changes keeps every mark lit beside open details
-    drawn.mark({ focus: focusId ? reads.of(focusId) : null, selected: sel?.id, column: chosen().column, matches: query ? matches : null })
+    drawn.mark({ focus: focusId ? () => reads.of(focusId) : null, selected: sel?.id, column: chosen().column, matches: query ? matches : null, port })
   }
   let stale = false   // the overview map shows cards as they were; it is drawn again once it is in view
   const drawMap = () => { stale = true; paintMap() }
@@ -145,7 +154,7 @@ export function render(tab, root, source = null) {
       // Zoomed out, card names keep their size on screen (theme/graph.css .far).
       if (view.k < FAR) world.style.setProperty('--unzoom', String(1 / view.k))
       viewport.classList.toggle('far', view.k < FAR)
-      zoomLabel.textContent = Math.round(view.k * 100) + '%'
+      tools.zoom.textContent = Math.round(view.k * 100) + '%'
     }
     if (!m || !width) return
     drawn.cull(viewRect(), view.k)
@@ -173,7 +182,7 @@ export function render(tab, root, source = null) {
     const sel = selectedCard()
     mini.draw(drawn.cards.map(({ card, x, y, w, h }) => ({ x, y, w, h, status: card.status, sel: card === sel })), size, r)
   }
-  const pressMap = () => mapBtn.setAttribute('aria-pressed', String(state.layout.minimap))
+  const pressMap = () => tools.map.setAttribute('aria-pressed', String(state.layout.minimap))
   const viewRect = () => ({ x: -view.x / view.k, y: -view.y / view.k, w: width / view.k, h: height / view.k })
   /** Read the viewport's size. A step that a person or `tl ui` asks for starts with this, a frame of a movement does not. */
   const measure = () => { width = viewport.clientWidth; height = viewport.clientHeight }
@@ -227,76 +236,60 @@ export function render(tab, root, source = null) {
   }, { passive: false })
 
   // Drag background to pan; drag a card header to move it; click selects.
-  viewport.addEventListener('pointerdown', e => {
-    // Links inside a card (an op name) and a dependency box's Open take their own click; no drag capture.
-    if (e.button !== 0 || e.target.closest('.gtools, .fn.link, .card-run, .dep-jump')) return
-    // The capture below makes the viewport the target of what follows, so what was pressed is read here.
-    press = { card: e.target.closest('.card')?.dataset.card, column: e.target.closest('.col')?.dataset.column, x: e.clientX, y: e.clientY, from: null }
-    viewport.setPointerCapture(e.pointerId)
+  const drag = dragging(viewport, {
+    at: card => card ? drawn.card(card) : view,
+    move(card, { x, y }, dx, dy) {
+      if (card) moving = { id: card, x: x + dx / view.k, y: y + dy / view.k }
+      else { view.x = x + dx; view.y = y + dy }
+      soon()
+    },
+    drop: apply,
+    up: was => { if (was.card) viewport.focus({ preventScroll: true }) },   // the keys walk the graph from here
+    click(was, e) {
+      if (!was.card) return choose({})
+      const card = m?.cards.find(c => c.id === was.card)
+      if (!card) return   // gone with a new layout
+      // With Cmd/Ctrl a click is never the second one of a double click.
+      if (!source && (e.ctrlKey || e.metaKey)) {
+        lastClick = { id: null, at: 0 }
+        pick(card)
+        return openCard(card)
+      }
+      // A second click on the same card opens it. Pointer capture retargets
+      // native dblclick to the viewport.
+      const again = lastClick.id === card.id && e.timeStamp - lastClick.at < 400
+      lastClick = again ? { id: null, at: 0 } : { id: card.id, at: e.timeStamp }
+      again ? open(card) : pick(card, was.column)
+    },
   })
-  viewport.addEventListener('pointermove', e => {
-    if (!press) return
-    const { card } = press, dx = e.clientX - press.x, dy = e.clientY - press.y
-    if (!press.from) {
-      const at = card ? drawn.card(card) : view
-      if (!at || Math.hypot(dx, dy) < 4) return
-      press.from = { x: at.x, y: at.y }
-      viewport.classList.add('dragging')
-    }
-    const { x, y } = press.from
-    if (card) moving = { id: card, x: x + dx / view.k, y: y + dy / view.k }
-    else { view.x = x + dx; view.y = y + dy }
-    soon()
-  })
-  /** End the press; answers what it was. */
-  function release() {
-    const was = press
-    press = null
-    viewport.classList.remove('dragging')
-    return was
+  function pick(card, column) {
+    if (card.type !== 'fn') return choose(card.type === 'table' ? { table: card.key, node: card.row.node, ...column ? { column } : {} } : { node: card.op.id })
+    choose({})
+    picked = card.id
+    paint()
+    drawMap()
   }
-  viewport.addEventListener('pointercancel', () => { if (release()?.from) apply() })
-  viewport.addEventListener('pointerup', e => {
-    const was = release()
-    if (!was) return
-    if (was.card) viewport.focus({ preventScroll: true })   // the keys walk the graph from here
-    if (was.from) return apply()
-    if (!was.card) return choose({})
-    const card = m?.cards.find(c => c.id === was.card)
-    if (!card) return   // gone with a new layout
-    // A second click on the same card opens it. Pointer capture retargets
-    // native dblclick to the viewport.
-    const again = lastClick.id === card.id && e.timeStamp - lastClick.at < 400
-    lastClick = again ? { id: null, at: 0 } : { id: card.id, at: e.timeStamp }
-    if (again) return openCard(card)
-    choose(card.type === 'table' ? { table: card.key, node: card.row.node, column: was.column } : { node: card.op.id })
-  })
-  /** Select a table's card and open its menu. Changes only shows changes, so it has none. */
+  /** What a double click or Enter does with a card: a collapsed box expands, others open their code. */
+  const open = card => card.type === 'fn' ? toggle(card.key) : source ? null : openCard(card)
+  /** Select a card and open its menu. Changes only shows changes, so it has none. */
   function menuAt(x, y, card) {
-    choose({ table: card.key, node: card.row.node })
-    cardMenu(x, y, card, viewport)
+    drag.release()   // on a Mac, Ctrl+click opens the menu and is no click on the card
+    pick(card)
+    cardMenu(x, y, card, viewport, () => toggle(card.key))
   }
   viewport.addEventListener('contextmenu', e => {
     const id = e.target.closest('.card')?.dataset.card, card = !source && m?.cards.find(c => c.id === id)
-    if (!card || card.type !== 'table') return
+    if (!card) return
     e.preventDefault()
     e.stopPropagation()
     menuAt(e.clientX, e.clientY, card)
   })
   let lastClick = { id: null, at: 0 }
-  function openCard(card) {
-    if (source) return
-    const op = card.op || card.row
-    if (op?.path) go.source(op.path, op.line)
-    // A loop body's binding (loops.js) that is not returned has no stored table.
-    else if (card.table?.loop && !card.table.exports?.length) go.source(card.file, card.table.range?.start.line ?? 0)
-    else if (card.type === 'table') go.data(card.key)
-  }
   viewport.addEventListener('pointerover', e => {
-    const id = e.target.closest('.card')?.dataset.card ?? null
-    if (id !== hover && !viewport.classList.contains('dragging')) { hover = id; paint() }
+    const id = e.target.closest('.card')?.dataset.card ?? null, at = portAt(e.target)
+    if ((id !== hover || at?.socket !== port?.socket) && !viewport.classList.contains('dragging')) { hover = id; port = at; paint() }
   })
-  viewport.addEventListener('pointerleave', () => { if (hover) { hover = null; paint() } })
+  viewport.addEventListener('pointerleave', () => { if (hover) { hover = port = null; paint() } })
   const unhover = fnHover(viewport, id => expand(program())?.nodes.find(n => n.id === id), () => program()?.files || [])
 
   // ---- keyboard and search ---------------------------------------------
@@ -306,14 +299,18 @@ export function render(tab, root, source = null) {
       const hit = m?.cards.find(card => !query || matches(card))
       if (hit) {
         if (view.k < FAR) zoomTo(.75)
-        choose(hit.type === 'table' ? { table: hit.key, node: hit.row.node } : { node: hit.op.id })
-        center(drawn.card(hit.id), false)
+        // What is found in a collapsed box is shown out of it, also a table that the box lists.
+        const inside = query && hit.members?.find(named)
+        pick(inside || hit)
+        if (!inside) center(drawn.card(hit.id), false)
+        else fold.expandTo(inside.id)   // already on its way where the selection leads to it
       }
     }
     if (e.key === 'Escape') { searchBox.value = query = ''; paint(); viewport.focus() }
   })
   root.addEventListener('keydown', e => {
     if (e.target === searchBox || e.metaKey || e.ctrlKey || e.altKey) return
+    if (e.key === 'Enter' && e.target.closest('button, input, a, [contenteditable]')) return   // it is that one's
     const sel = selectedCard()
     if (e.key === '/') { e.preventDefault(); searchBox.focus() }
     else if (e.key === 'f') fit()
@@ -321,8 +318,8 @@ export function render(tab, root, source = null) {
     else if (e.key === '-') zoomTo(view.k / 1.2)
     else if (e.key === '0') zoomTo(1)
     else if (e.key === 'Escape') choose({})
-    else if (e.key === 'Enter' && sel) openCard(sel)
-    else if (!source && sel?.type === 'table' && (e.key === 'ContextMenu' || e.key === 'F10' && e.shiftKey)) {
+    else if (e.key === 'Enter' && sel) open(sel)
+    else if (!source && sel && (e.key === 'ContextMenu' || e.key === 'F10' && e.shiftKey)) {
       e.preventDefault()
       const el = drawn.card(sel.id)?.el
       if (!el) return
@@ -332,7 +329,7 @@ export function render(tab, root, source = null) {
     else if (sel && e.key.startsWith('Arrow')) {
       e.preventDefault()
       const next = neighbor(sel, e.key)
-      if (next) { choose(next.type === 'table' ? { table: next.key, node: next.row.node } : { node: next.op.id }); center(drawn.card(next.id)) }
+      if (next) { pick(next); center(drawn.card(next.id)) }
     }
   })
   /** Arrow keys walk wires left/right and cards above/below. */
@@ -346,14 +343,15 @@ export function render(tab, root, source = null) {
   }
 
   if (source) source.redraw = (show = true) => {
+    if (show) picked = null   // progress alone keeps what is selected
     drawn.redraw(card => JSON.stringify(source.mark(card)) !== marks.get(card.id))
     paint()
     drawMap()
-    if (show) reveal()
+    if (show && !fold.select()) reveal()
   }
   else {
     sc.on(['data'], () => { relayout(false) })
-    sc.on(['sel'], () => { paint(); drawMap(); reveal() })
+    sc.on(['sel'], () => { picked = null; paint(); drawMap(); if (!fold.select()) reveal() })
   }
   pressMap()
   sc.on(['layout'], () => { pressMap(); paintMap() })
@@ -367,17 +365,11 @@ export function render(tab, root, source = null) {
   })
   resize.observe(viewport)
   /** The cards on screen, for `tl ui state`. */
-  function describeView(full) {
-    if (!m) return { loading: !root.querySelector('.state strong') }
+  function describeView(all) {
+    if (!m || fold.moving) return { loading: !root.querySelector('.state strong') }
     measure()
-    const r = viewRect(), sel = selectedCard(), label = c => c.type === 'table' ? c.key : c.title
-    const feeds = (from, to) => [...new Set(m.wires.filter(w => w[to].card === sel.id).map(w => label(m.cards.find(c => c.id === w[from].card))))]
-    const facts = c => ({ card: label(c), kind: c.kind ?? c.type, operation: c.op?.name, status: c.status, rows: c.rows, columns: c.columns.map(x => x.name) })
-    const seen = drawn.cards.filter(c => meets(c, r)).map(c => c.card)
-    return { search: query || null, zoom: Math.round(view.k * 100) + '%', in_view: `${seen.length} of ${m.cards.length} cards`,
-      selected: sel && { ...facts(sel), column: chosen().column, reads: feeds('from', 'to'), feeds: feeds('to', 'from') },
-      status: Object.fromEntries([...Map.groupBy(m.cards, c => LABEL[c.status] ?? c.status ?? 'none')].map(([status, cards]) => [status, cards.length])),
-      ...(full ? { cards: seen.map(facts) } : seen.length <= 12 ? { cards: seen.map(label) } : {}) }
+    const r = viewRect()
+    return describeGraph(m, { seen: drawn.cards.filter(c => meets(c, r)).map(c => c.card), selected: selectedCard(), column: chosen().column, search: query, zoom: view.k, full: all })
   }
   /** Center the selected card, close enough to read. */
   function focus(name) {

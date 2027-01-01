@@ -15,7 +15,7 @@ const views = new WeakMap()     // element → {size, track, base, played, time,
 
 /** `0:00.58` under a minute, `1:05` under an hour, `1:02:05` beyond. */
 export function clock(t, scale = t) {
-  if (!Number.isFinite(t)) return '–:––'
+  if (!Number.isFinite(t)) return '--:--'
   if (scale < 60) return '0:' + t.toFixed(2).padStart(5, '0')
   const s = Math.floor(t % 60), m = Math.floor(t / 60) % 60, hr = Math.floor(t / 3600)
   return (hr ? hr + ':' + String(m).padStart(2, '0') : m) + ':' + String(s).padStart(2, '0')

@@ -236,14 +236,16 @@ table.plain td.msg { max-width: 520px; white-space: normal; }
 /* End-of-line badges (views/code/view.js), as the editor extension's decorations:
    italic, faint, coloured by the mode's mark. Hover opens the table card. */
 .eol { margin-left: 2ch; font-style: italic; font-size: .92em; white-space: nowrap; user-select: none; }
-.eol-item { color: var(--fg-3); cursor: default; }
+.eol-item { color: var(--fg-3); cursor: default; } .eol-item.link { cursor: pointer; }
+.call-sites { margin-left: 2ch; padding: 0 6px; border: 0; border-radius: 4px; background: var(--bg-2); color: var(--fg-2); font: var(--fs-xs) var(--mono); line-height: 16px; align-self: center; white-space: nowrap; cursor: pointer; user-select: none; }
+.call-sites:hover { background: var(--bg-3); color: var(--accent); }
 .eol-item + .eol-item { margin-left: 1.6em; }
 .eol-name { color: var(--fg-2); margin-right: .5em; font-style: normal; }
 .eol-item.stored, .eol-item.reuse, .eol-item.done { color: color-mix(in srgb, var(--ok) 80%, var(--fg-3)); }
 .eol-item.recompute, .eol-item.partial { color: var(--stale); }
 .eol-item.new, .eol-item.running { color: var(--new); }
 .eol-item.failed { color: var(--fail); }
-.eol-item:hover { text-decoration: underline dotted; }
+.eol-item.link:hover { text-decoration: underline dotted; }
 
 /* Table hover card (views/code/card.js). */
 .hc { display: flex; flex-direction: column; gap: 8px; min-width: 360px; }
@@ -274,7 +276,6 @@ table.plain td.msg { max-width: 520px; white-space: normal; }
 .hc-sample table { border-collapse: collapse; font-size: var(--fs-xs); }
 .hc-sample th { text-align: left; color: var(--fg-3); font: 500 var(--fs-xs) var(--mono); padding: 2px 12px 4px 0; }
 .hc-sample td { padding: 3px 12px 3px 0; max-width: 220px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; vertical-align: middle; }
-.hc-more { color: var(--fg-3); font-size: var(--fs-xs); margin-top: 4px; }
 .hc-actions { display: flex; align-items: center; gap: 14px; border-bottom: 1px solid var(--line); padding-bottom: 8px; font-size: var(--fs-sm); }
 .hc-actions .lens-link.on { color: var(--accent); }
 .hc-actions .lens-link { display: inline-flex; align-items: center; gap: 5px; }

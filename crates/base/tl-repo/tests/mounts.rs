@@ -226,3 +226,33 @@ fn a_host_receives_the_project_and_its_mounts_and_nothing_else() -> tl_core::Res
     service.require_fast_forward(first.as_str(), second.as_str())?;
     Ok(())
 }
+
+#[test]
+fn a_manifest_that_is_too_large_is_not_read() {
+    for name in ["services/a/tl.toml", "libs/audio/tl.toml"] {
+        let dir = monorepo(AUDIO);
+        let a = dir.path().join("services/a");
+        let repo = GitRepository::open(&a).unwrap();
+        write(dir.path(), name, "#".repeat((8 << 20) + 1));
+        for refused in [repo.fingerprint(&a.join(".tensorlane")).map(drop), snapshot(&a).map(drop)] {
+            assert!(refused.unwrap_err().to_string().contains("tl.toml is larger than 8 MiB"), "{name}");
+        }
+    }
+}
+
+#[test]
+fn a_committed_manifest_that_is_too_large_is_refused() {
+    let dir = monorepo(AUDIO);
+    let a = dir.path().join("services/a");
+    let small = std::fs::read_to_string(a.join("tl.toml")).unwrap();
+    let padded = |size: usize| format!("{small}{}", "#".repeat(size - small.len()));
+    write(dir.path(), "services/a/tl.toml", padded(8 << 20));
+    commit(dir.path());
+    assert!(matches!(snapshot(&a).unwrap(), Preview::Commit(_)), "the largest that is read");
+    write(dir.path(), "services/a/tl.toml", padded((8 << 20) + 1));
+    commit(dir.path());
+    // What is on disk by now is small again.
+    write(dir.path(), "services/a/tl.toml", small);
+    let refused = snapshot(&a).unwrap_err();
+    assert!(refused.to_string().contains("the committed tl.toml is larger than 8 MiB"), "{refused}");
+}

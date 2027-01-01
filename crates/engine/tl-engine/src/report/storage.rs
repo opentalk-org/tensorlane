@@ -1,21 +1,23 @@
 //! What the tables of a store take, version by version, and what keeps each of those.
 use serde::Serialize;
 use tl_api::Permission;
-use tl_core::{Hash, Result};
-use tl_run::{Caller, CommitId, GcPolicy, RunId};
-use tl_tables::{Parts, Tables};
+use tl_core::{Error, Hash, Result};
+use tl_run::{Caller, CommitId, Eviction, GcPolicy, RunId};
+use tl_tables::Parts;
 use tl_types::{AutoDropRecord, GcMode, TargetKey};
 
 use super::collections::Collection;
 use super::inventory::Inventory;
-use super::other::{StorageCachedOp, StorageIntermediate, StorageOther};
+use super::other::{StorageCachedOp, StorageIntermediate, StorageOther, Unused};
 use super::versions::{Found, Listed, home};
 use crate::access;
 use crate::engine::LocalEngine;
-use crate::plan::key;
+use crate::plan::{Recorded, key};
 use crate::refs::rules;
 
 const TITLE: usize = 160;
+/// How often the store is measured if a collection deletes something meanwhile.
+const ATTEMPTS: usize = 2;
 
 /// Why collection leaves a version alone: a `branch`, `tag` or `pin` names it, or a `run` works with it or can be
 /// retried from it. Without any, it is only in the `history` of a branch, which a policy can end.
@@ -33,6 +35,8 @@ pub struct StoredVersion {
     pub run_id: RunId,
     pub title: String,
     pub made_ms: u64,
+    /// When the last version that had these rows was replaced by one without them. `None` while something keeps them.
+    pub replaced_ms: Option<u64>,
     pub rows: u64,
     /// What no older version and no table before this one has.
     pub own_bytes: u64,
@@ -80,9 +84,17 @@ pub struct StorageBreakdown {
     pub other_bytes: u64,
     /// What that is.
     pub other: StorageOther,
-    /// What a manual collection would delete now.
+    /// The collection that the policy asks for, and what it would delete now.
+    pub gc_mode: GcMode,
     pub reclaimable_bytes: u64,
     pub reclaimable_objects: u64,
+    /// Failed runs that it would forget.
+    pub expired_failures: u64,
+    /// Versions that it would give up, and all that only they have. That is in `reclaimable_bytes`.
+    pub evicted_commits: u64,
+    pub evicted_bytes: u64,
+    /// When that was, by the clock of the store.
+    pub server_time_ms: u64,
     pub failed_runs: usize,
     /// Those that some version of the source names, the largest first, each with all that it has.
     pub tables: Vec<StoredTable>,
@@ -112,11 +124,32 @@ struct Table {
 }
 
 impl LocalEngine {
-    /// What the tables of the store take. The names are those of `branch`, and before that those of older versions. This
-    /// is about the whole store, so nobody gets it whose view of the store has limits.
+    /// The same with what a collection without a policy would delete.
     pub async fn storage_breakdown(&self, caller: &Caller, branch: &str) -> Result<StorageBreakdown> {
+        self.storage_breakdown_with_policy(caller, branch, &GcPolicy::default()).await
+    }
+
+    /// What the tables of the store take, and what a collection by this policy would delete. The names are those of
+    /// `branch`, and before that those of older versions. This is about the whole store, so nobody gets it whose view of
+    /// the store has limits.
+    pub async fn storage_breakdown_with_policy(
+        &self,
+        caller: &Caller,
+        branch: &str,
+        policy: &GcPolicy,
+    ) -> Result<StorageBreakdown> {
         let access = access::enter(&self.config().store_id, caller, Permission::Storage)?;
         access.reads_all()?.branch(branch)?;
+        for _ in 0..ATTEMPTS {
+            if let Some(found) = self.try_breakdown(branch, policy).await? {
+                return Ok(found);
+            }
+        }
+        Err(Error::PlanStale)
+    }
+
+    /// `None` if something was deleted meanwhile, so that the tables take more than the whole store.
+    async fn try_breakdown(&self, branch: &str, policy: &GcPolicy) -> Result<Option<StorageBreakdown>> {
         let head = self.head(branch).await?;
         let protected = rules(&head.state)?.protected;
         let Inventory { tables: found, mut kept, unnamed, records, ops, versions, failed_runs, truncated } =
@@ -151,19 +184,30 @@ impl LocalEngine {
         let cached = cached.into_iter().map(|(op_hash, bytes)| StorageCachedOp { op_hash, bytes }).collect();
         let records = all.absorb(&records);
         let stored = self.stored_objects().await?;
-        let other_bytes = stored.total.saturating_sub(taken);
-        let dry = self.stores().tables().gc(GcMode::Manual, true, &GcPolicy::default()).await?;
-        Ok(StorageBreakdown {
+        let Some(other_bytes) = stored.total.checked_sub(taken) else { return Ok(None) };
+        let gc_mode = if policy.eviction == Eviction::Manual { GcMode::Manual } else { GcMode::Auto };
+        let dry = self.stores().tables().collect(gc_mode, true, policy, Some(&Recorded(self))).await?;
+        // The versions that go are in the tables, or in another part of the rest.
+        let unused = Unused {
+            bytes: dry.deleted_bytes.saturating_sub(dry.evicted_bytes),
+            objects: if dry.evicted_commits == 0 { dry.deleted_objects } else { 0 },
+        };
+        Ok(Some(StorageBreakdown {
             stored_bytes: stored.total,
             other_bytes,
-            other: StorageOther::new(other_bytes, unnamed, cached, records, &stored),
+            other: StorageOther::new(other_bytes, unnamed, cached, records, &stored, &unused),
+            gc_mode,
             reclaimable_bytes: dry.deleted_bytes,
             reclaimable_objects: dry.deleted_objects,
+            expired_failures: dry.expired_failures,
+            evicted_commits: dry.evicted_commits,
+            evicted_bytes: dry.evicted_bytes,
+            server_time_ms: dry.server_time_ms,
             failed_runs,
             tables,
             collections: self.collections().await?,
             truncated,
-        })
+        }))
     }
 
     /// Read what each version of a table has, each part once.
@@ -216,6 +260,7 @@ impl LocalEngine {
                 run_id: place.commit.git.run_id.clone(),
                 title: title(&place.commit.git.run_message),
                 made_ms: place.commit.created_ms,
+                replaced_ms: found.replaced_ms,
                 rows: found.root.rows,
                 own_bytes,
                 free_bytes,

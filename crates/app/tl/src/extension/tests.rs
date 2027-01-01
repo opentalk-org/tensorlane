@@ -15,6 +15,9 @@ use crate::project::Setup;
 use crate::source::Siblings;
 use crate::store::Remotes;
 
+mod plans;
+mod storage;
+
 const CODE: &str = "external numbers: { x: int }\n";
 
 fn git(root: &Path, args: &[&str]) -> String {
@@ -123,6 +126,9 @@ async fn a_large_manifest_or_lock_is_refused_before_it_is_read() {
         let ask = asked(Revision::Checkout, "tensorlane/files", "");
         let refused = said(&host(&project, false), ask).await.unwrap_err();
         assert!(refused.to_string().contains(&format!("{name} is larger than 8 MiB")), "{refused}");
+        let ask = Operation::PlanFiles { branch: "main".into(), commit: None, source_only: true };
+        let refused = said(&host(&project, false), ask).await.unwrap_err();
+        assert!(refused.to_string().contains(&format!("{name} is larger than 8 MiB")), "{refused}");
         std::fs::remove_file(path).unwrap();
     }
 }
@@ -131,7 +137,7 @@ async fn a_large_manifest_or_lock_is_refused_before_it_is_read() {
 async fn a_hosted_plan_names_code_that_everybody_can_read() {
     let dir = tempfile::tempdir().unwrap();
     let project = checkout(dir.path()).await;
-    let plan = Operation::PlanFiles { branch: "main".into(), commit: None };
+    let plan = Operation::PlanFiles { branch: "main".into(), commit: None, source_only: false };
     let Ok(Some(replies)) = host(&project, true).answer(&limited(&project, "main"), plan).await else {
         panic!("no plan")
     };
@@ -150,8 +156,8 @@ async fn a_token_for_one_branch_gets_no_code_or_metrics_of_others() {
     let hidden = [
         asked(Revision::Checkout, "tensorlane/files", ""),
         asked(Revision::Commit(commit.clone()), "tensorlane/files", ""),
-        Operation::PlanFiles { branch: "main".into(), commit: None },
-        Operation::PlanFiles { branch: "exp/a".into(), commit: Some(commit) },
+        Operation::PlanFiles { branch: "main".into(), commit: None, source_only: false },
+        Operation::PlanFiles { branch: "exp/a".into(), commit: Some(commit), source_only: false },
     ];
     for operation in hidden {
         let refused = host.answer(&caller, operation).await.err();

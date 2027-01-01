@@ -78,11 +78,11 @@ let worker = null
 function playback() {
   return worker ??= (async () => {
     const sw = navigator.serviceWorker
-    if (!sw) throw Error('Streaming needs service workers; open the Workbench over https or 127.0.0.1')
+    if (!sw) throw Error('Streaming needs service workers. Open the Workbench over https or 127.0.0.1')
     await sw.register('/playback.js')
     await sw.ready
     if (!sw.controller) await new Promise(r => { sw.addEventListener('controllerchange', r, { once: true }); setTimeout(r, 2000) })
-    if (!sw.controller) throw Error('The playback worker did not take control of this page; reload it')
+    if (!sw.controller) throw Error('The playback worker did not take control of this page. Reload it')
     return sw
   })().catch(e => { worker = null; throw e })
 }

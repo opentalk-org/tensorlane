@@ -6,11 +6,15 @@
 import { h, icon, mount } from '../../lib/h.js'
 import { tableSymbol } from '../../lib/symbols.js'
 import { state, select, go } from '../../lib/store.js'
+import { facets, openPlace } from '../../lib/entity.js'
 import { tableRows } from '../../host.js'
+import { tableName } from '../../lib/format.js'
 import { cell } from '../../grid/cells.js'
 import { LABEL, describeCard, causes } from '../../modes.js'
 import { runActions } from './actions.js'
 import { opLabel } from '../../graph/model.js'
+import { expand } from '../../graph/loops.js'
+import { targets } from '../../shell/runtarget.js'
 
 const SAMPLE = 3
 
@@ -26,8 +30,7 @@ async function sample(table, signal) {
   const columns = page.schema.filter(c => !c.name.startsWith('_')).slice(0, 6)
   return h('div.hc-sample',
     h('table', h('thead', h('tr', columns.map(c => h('th', c.name)))),
-      h('tbody', page.rows.slice(0, SAMPLE).map(r => h('tr', columns.map(c => h('td', cell(r[c.name], c.type))))))),
-    columns.length < page.schema.filter(c => !c.name.startsWith('_')).length && h('div.hc-more', 'Open rows for every column'))
+      h('tbody', page.rows.slice(0, SAMPLE).map(r => h('tr', columns.map(c => h('td', cell(r[c.name], c.type))))))))
 }
 
 /**
@@ -37,14 +40,16 @@ async function sample(table, signal) {
  */
 export function tableCard(card, { column, shape, close, signal }) {
   const data = state.data
-  const nodes = new Map(data.nodes.map(n => [n.id, n]))
-  const table = data.tables.find(t => t.name === card.key)
+  const nodes = new Map(expand(data).nodes.map(n => [n.id, n])), { table } = card
   const status = card.status
   const op = card.rowNode
-  const line = table?.range ? `${table.file}:${table.range.start.line + 1}` : table?.file
+  const { tlane, impl, rows: opens } = facets({ card, column }, data)
+  const openAt = at => () => { close(); openPlace(at) }
   // The table is readable when its rows are stored, even if a column would be recomputed.
-  const stored = table?.rows != null
-  const rows = card.rows ?? table?.rows
+  const stored = !opens.disabled && table.rows != null
+  const rows = card.rows ?? table.rows
+  // Another name that the table is stored by: what a loop returns is unpacked into that.
+  const alias = table.exports?.length ? tableName(opens.key) : card.title
   const pick = () => select({ table: card.key, node: card.row.node })
 
   const columns = card.columns.map(c => {
@@ -65,26 +70,28 @@ export function tableCard(card, { column, shape, close, signal }) {
       h('span', reasons.join(', ')),
       h('span.faint', depth === 0 ? 'this table' : `${depth} ${depth === 1 ? 'step' : 'steps'} upstream`))))
   const el = h('div.hc',
-    h('div.hc-head', tableSymbol(card.kind), h('strong', card.title), column && h('span.hc-field', '.' + column),
+    h('div.hc-head', tableSymbol(card.kind), h('strong', card.title), alias !== card.title && h('span.faint', alias), column && h('span.hc-field', '.' + column),
       h('span.grow'), h('span.hc-ref', ref(data))),
     h('div.hc-actions',
-      stored && h('button.lens-link', { onClick: () => { close(); go.data(card.key) } }, icon('table'), 'Rows'),
-      stored && h('button.lens-link', { onClick: () => { close(); go.sql(`SELECT * FROM "${card.key}" LIMIT 100`) } }, icon('sql'), 'Query'),
+      stored && h('button.lens-link', { onClick: () => { close(); go.data(opens.key) } }, icon('table'), 'Rows'),
+      stored && h('button.lens-link', { onClick: () => { close(); go.sql(`SELECT * FROM "${opens.key}" LIMIT 100`) } }, icon('sql'), 'Query'),
       h('button.lens-link', { onClick: () => { close(); pick(); go.lineage() } }, icon('graph'), 'Lineage'),
+      impl && h('button.lens-link', { title: impl.label, onClick: openAt(impl) }, icon('code'), 'Impl'),
       why.length > 0 && h('button.lens-link', { onClick: e => { explain.hidden = !explain.hidden; e.currentTarget.classList.toggle('on') } }, icon('info'), 'Explain'),
       h('span.grow'),
-      card.kind !== 'input' && runActions(card, op)),
+      // A loop runs whole, so its actions are the loop's.
+      card.kind !== 'input' && targets(data).tables.includes(opens.key) && runActions(card, (table.loops ?? op?.loops)?.[0].node ?? op)),
     h('div.hc-state.' + (status || 'idle'),
-      h('i.dot.' + (status || 'idle')), h('span', describeCard(card, data.nodes))),
+      h('i.dot.' + (status || 'idle')), h('span', describeCard(card, nodes))),
     explain,
     h('div.hc-facts',
       rows != null && h('span', `${Intl.NumberFormat().format(rows)} ${rows === 1 ? 'row' : 'rows'}`),
       h('span', `${card.columns.length} columns`),
       shape && h('span', shape),
       op?.name && card.kind !== 'input' && h('span', 'op ', opLink(op, h('code', op.name), close)),
-      line && h('span.faint', line)),
+      tlane && h('button.hc-link.faint', { title: `Open ${tlane.label}`, onClick: openAt(tlane) }, tlane.label)),
     h('div.hc-cols', columns))
-  if (stored) sample(card.key, signal).then(rows => {
+  if (stored) sample(opens.key, signal).then(rows => {
     if (!signal.aborted) el.querySelector('.hc-cols').after(rows)
   }, () => {})
   return el

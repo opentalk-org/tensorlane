@@ -92,6 +92,7 @@
  * @typedef {{
  *   id: string,
  *   name: string,
+ *   binding?: string,
  *   kind: string,
  *   runtime?: string,
  *   shape?: string,
@@ -112,6 +113,9 @@
  *   plan?: { state: string, reasons: string[], pending?: number } | null,
  *   live?: { calls: number, rows: number, active?: boolean } | null,
  *   evicted?: { at?: number, column?: string } | null,
+ *   spread?: { calls: string[], views?: string[], inputs?: Array<{ id: string, slot?: string, column?: string, port?: string, ordinal?: number }> },
+ *   spreadCount?: number,
+ *   spreadCalls?: string[],
  * }} GraphNode
  */
 
@@ -133,7 +137,11 @@
  *   dep?: Record<string, any>,
  *   evicted?: { at?: number, column?: string } | null,
  *   binding?: string,
- *   loop?: boolean,
+ *   declaredIn?: string,
+ *   outer?: { file?: string, range?: { start: { line: number, character: number } } },
+ *   expansion?: Array<{ function: string, call: any, body: any }>,
+ *   loop?: string,
+ *   loops?: Array<{ key: string, kind: string, label: string, node: any }>,
  *   exports?: string[],
  * }} TableInfo
  */

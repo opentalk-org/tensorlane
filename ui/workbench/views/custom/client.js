@@ -48,7 +48,7 @@ const tl = (() => {
   const problem = text => { if (problems.length < 20 && !problems.includes(text)) problems.push(text) }
   addEventListener('error', event => problem(event.message || 'an element failed to load'))
   addEventListener('unhandledrejection', event => problem(String(event.reason?.message ?? event.reason)))
-  addEventListener('securitypolicyviolation', event => problem(`blocked ${event.effectiveDirective}: ${event.blockedURI}; a page must be self-contained`))
+  addEventListener('securitypolicyviolation', event => problem(`blocked ${event.effectiveDirective}: ${event.blockedURI}, a page must be self-contained`))
   addEventListener('message', event => {
     if (event.source !== window.parent || event.data?.__tl !== true) return
     if (event.data.type === 'describe') describe(event.data)

@@ -25,7 +25,7 @@ async function launch(start, done, stale = () => {}) {
     toast(done)
     return started
   } catch (error) {
-    toast(error instanceof PlanStale ? 'The plan changed since it was shown. Look at it again, then run' : error.message, 'error')
+    toast(error instanceof PlanStale ? 'The plan has changed. Review it, then run again' : error.message, 'error')
     if (error instanceof PlanStale) stale()
     return null
   } finally { starting = false }
@@ -49,7 +49,7 @@ export const tryRows = (target, rows) => launch(() => startRun({ target, commit:
 export const watch = (target, debounce_ms = 500) => launch(() => startContinuousRun({ target, debounce_ms }), `Watching ${targetName(target)} on ${state.branch}`)
 export async function stopContinuous() {
   if (!mayRun()) return
-  try { toast(await stopContinuousRun() ? 'Stopped watching' : 'It was already ending') } catch (error) { toast(error.message, 'error') }
+  try { toast(await stopContinuousRun() ? 'Stopped watching' : 'Watching had already stopped') } catch (error) { toast(error.message, 'error') }
 }
 
 /** Why a try cannot run, or null: it needs a table and the branch's stored results. */

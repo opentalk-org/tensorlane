@@ -7,6 +7,8 @@ mod bindings;
 pub use bindings::OpSource;
 mod iteration;
 pub use iteration::{Iteration, LoopStage, UNTIL_COLUMN, iteration, last_calls, until_hash};
+mod names;
+pub use names::{ExpansionFrame, SourceMap, SourceSpan, SpreadSource, SqlScalar};
 mod schema;
 pub use schema::{
     ROW_COLUMNS, SYSTEM_COLUMNS, TENSOR_ELEMENTS, TensorLayout, can_widen, check_stored, schema_hash,
@@ -95,55 +97,6 @@ impl PortRef {
     }
 }
 
-/// Deliberately non-serializable. Display names never become catalog keys.
-#[derive(Clone, Debug, Default)]
-pub struct SourceMap {
-    /// Only a declaration can authorize edits. Aliases never enter this set.
-    pub editable: Set<String>,
-    /// Declarations without a `tl.lock` root ID. They compile for checks and
-    /// the editor under a provisional identity that a run refuses to store.
-    pub unlocked: Set<String>,
-    pub actors: Map<String, ActorId>,
-    /// An unselected historical occurrence cannot label a resolved result
-    /// merely because the same two names are aliases in today's source.
-    pub unresolved: Set<String>,
-    /// Local binding names for resolving historical references in archived source.
-    pub historical: Map<NodeId, Set<String>>,
-    pub tables: Map<String, PortRef>,
-    pub ops: Map<String, Set<NodeId>>,
-    /// The nodes that each file creates, not those it only names.
-    pub sources: Map<String, Set<NodeId>>,
-    /// A row-local call over a spread runs once per writer. Its binding names
-    /// the spread of the results: this maps that node to the calls in writer
-    /// order, so a cache program on the binding reaches the calls.
-    pub spreads: Map<NodeId, Vec<NodeId>>,
-    /// Implementation details follow the executable hash across KEEP remaps.
-    pub implementations: Map<Hash, OpSource>,
-    pub definitions: Map<String, (String, usize)>,
-    /// Fn calls that produced a node, outermost first. Presentation only:
-    /// spans never enter an op hash, call key or other fingerprint. A node
-    /// shared by several identical calls keeps the first chain recorded.
-    pub expansions: Map<NodeId, Vec<ExpansionFrame>>,
-    /// The chain of each module-level output bound from a fn call.
-    pub table_expansions: Map<String, Vec<ExpansionFrame>>,
-}
-
-/// A byte range in one source file.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SourceSpan {
-    pub file: String,
-    pub start: usize,
-    pub end: usize,
-}
-
-/// One fn call: the call statement in its caller and the statement in the
-/// fn body that produced the value at this level.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExpansionFrame {
-    pub function: String,
-    pub call: SourceSpan,
-    pub body: SourceSpan,
-}
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DesiredGraph {

@@ -6,6 +6,7 @@ use tl_tables::{CommitRef, RunCost, RunHooks, TableStore, Tables};
 use tl_types::{Commit, GcMode, GcReport};
 
 use crate::gc::{HOUR, set, table};
+use crate::gc_expired::filed;
 use crate::support::*;
 
 /// Runs took the seconds that their ID says, if it says any.
@@ -127,11 +128,17 @@ async fn an_object_counts_as_freed_with_the_last_history_that_has_it() {
     }
     objects.wait(2 * HOUR);
     let even = policy(Eviction::BreakEven { min_days: 1.0 });
+    let files = [filed(objects, &old[0]).await, filed(objects, &old[1]).await];
+    assert_eq!(files[0], files[1]);
     let first = collect(store, GcMode::Auto, false, &even).await;
-    assert_eq!((first.evicted_commits, first.evicted_bytes), (1, 0), "the other branch still has the rows");
+    assert_eq!(
+        (first.evicted_commits, first.evicted_bytes),
+        (1, files[0]),
+        "the other branch still has the rows"
+    );
     assert_eq!(objects.keys("packs/").await.len(), 3);
     let second = collect(store, GcMode::Auto, false, &even).await;
-    assert_eq!((second.evicted_commits, second.evicted_bytes), (1, size));
+    assert_eq!((second.evicted_commits, second.evicted_bytes), (1, size + files[1]));
     assert_eq!(objects.keys("packs/").await.len(), 2);
     assert_eq!(left(store, &old).await, [false; 2]);
 }

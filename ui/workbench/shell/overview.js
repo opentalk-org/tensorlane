@@ -22,7 +22,7 @@ const STATE = {
   empty: 'No local store yet: run a tl command in this project first',
   hosted: 'Uses a hosted store: open that server’s Workbench',
   removing: 'Its data is being removed',
-  removed: 'Its data was removed; restart the server for a new store',
+  removed: 'Its data was removed. Restart the server for a new store',
 }
 
 const loadChecks = () => { try { return JSON.parse(localStorage.getItem(CHECKS)) || {} } catch { return {} } }
@@ -178,7 +178,7 @@ export function overview(token, mode) {
     h('td', !blocked && h('button.btn.ghost.icon.small', { title: 'More actions', 'aria-label': `More actions for ${p.name}`, 'aria-haspopup': 'menu',
       onClick: e => { e.stopPropagation(); menu(e.currentTarget, [
         { label: v ? 'Check plan again' : 'Check plan', title: 'Plan the checkout now (opens this project’s owner)', run: () => check(p) }, '-',
-        { label: 'Remove data…', danger: true, title: 'Delete this project’s Tensorlane data; Git and sources stay', run: () => removeData(token, p.name, refresh, mode.hosted) }]) } }, icon('more'))))
+        { label: 'Remove data…', danger: true, title: 'Delete this project’s Tensorlane data. Git and sources stay', run: () => removeData(token, p.name, refresh, mode.hosted) }]) } }, icon('more'))))
   }
 
   refresh()

@@ -107,11 +107,26 @@ pub(crate) fn change(change: &Change) -> String {
             let done = if *dry_run { "Would withdraw" } else { "Withdrew" };
             format!("{done} {table}, {reclaimable_bytes} bytes")
         }
-        Change::Collection { dry_run: true, selected, reclaimable_bytes, .. } => {
-            format!("Would delete {selected} objects, {reclaimable_bytes} bytes")
-        }
-        Change::Collection { selected, deleted_bytes, .. } => {
-            format!("Deleted {selected} objects, {deleted_bytes} bytes")
+        Change::Collection {
+            dry_run,
+            selected,
+            selected_bytes,
+            evicted_commits,
+            expired_failures,
+            compacted_packs,
+            ..
+        } => {
+            let done = if *dry_run { "Would delete" } else { "Deleted" };
+            let mut text = format!("{done} {selected} objects, {selected_bytes} bytes");
+            let parts = [
+                (evicted_commits, "old versions"),
+                (expired_failures, "failed runs"),
+                (compacted_packs, "packs compacted"),
+            ];
+            for (count, what) in parts.into_iter().filter(|(count, _)| **count > 0) {
+                text += &format!(", {count} {what}");
+            }
+            text
         }
         other @ (Change::Policy(_) | Change::Candidate { .. } | Change::Metrics { .. }) => {
             serde_json::to_string(other).unwrap_or_else(|error| error.to_string())

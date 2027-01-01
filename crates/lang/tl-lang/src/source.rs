@@ -133,6 +133,7 @@ impl Compiler<'_> {
         let (file, name) = split(k);
         let mut origins = crate::Set::new();
         let mut column_origins = Map::new();
+        let mut scalars = Vec::new();
         let node = match e {
             List(_) | Expr::Record(_) | Expr::Literal(_) | Expr::Binary(..) => {
                 let items = match e {
@@ -198,6 +199,7 @@ impl Compiler<'_> {
                     {
                         // Folding a scalar would otherwise bypass the SQL table check.
                         let full = self.idx.resolve(file, &n);
+                        let declared = self.expansions.declares(&full);
                         let scalar = self.table(&full)?;
                         if check_temp && scalar.ephemeral {
                             return Err(invalid(format!("temp binding {n} in SQL")));
@@ -205,6 +207,8 @@ impl Compiler<'_> {
                         let ty = &scalar.schema.first().ok_or_else(|| invalid("scalar without a type"))?.ty;
                         constants.insert(i, query::constant(&v, ty)?);
                         scalar.collect_origins(&mut origins, ["value"]);
+                        let value = scalar.columns.get("value").cloned().unwrap_or_else(|| scalar.row.at(0));
+                        scalars.extend(declared.then_some(value));
                         self.persist.checks.push(crate::tune::DurableUse::SqlScalar {
                             site: site.clone(),
                             table: full,
@@ -293,6 +297,7 @@ impl Compiler<'_> {
             _ => return Err(invalid(format!("expected table for {name}"))),
         };
         let (mut output, _) = self.emit_source(k, node, b.persist, true)?;
+        self.record_scalars(file, &output.row.node, scalars);
         output.origins = origins;
         output.column_origins = column_origins;
         Ok(output)

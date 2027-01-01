@@ -4,13 +4,14 @@ import { send } from '../session.js'
 import { NotFound, PermissionDenied, Project, Server, Wire } from './sdk/index.js'
 import { state, set, on, replacing } from './lib/store.js'
 import { program } from './program.js'
-import { applyPlan, applyLive, live } from './modes.js'
+import { applyPlan, asLive, later, live, markBodies } from './modes.js'
+import { outdateTurn, stopTurns, takeTurn } from './turns.js'
 import { inspection } from '../ide/data.js'
 import { METADATA_BYTES, bounded, inspect, inspectWhole, query, queryWhole } from './inspect.js'
 import { applyEvicted } from './views/storage/evicted.js'
 export { live, runStatus } from './modes.js'
 
-let serial = 0, poller, runBranch = null, authToken = null, address = null
+let serial = 0, runBranch = null, authToken = null, address = null
 /** @typedef {InstanceType<typeof Project>} Opened */
 let wire, reads, metadata, granted = null
 /** @type {Map<string | null | undefined, Opened>} */
@@ -30,6 +31,10 @@ export const otherProject = (name, branch, token = authToken) => new Project(wir
 
 /** `project` is the project's name in the API. */
 export function connect(token, project = null) {
+  // Nothing that is still under way or to be asked is of this project.
+  serial++
+  clearTimeout(follower)
+  stopTurns()
   address = project
   authToken = token
   opened.clear()
@@ -78,15 +83,17 @@ const metadataNow = (branch, statement) => queryWhole(new Project(metadata, bran
 export const LOCAL = 'local'
 /** The files on disk now, as the SDK names them. They need not compile. */
 export const CHECKOUT = /** @type {const} */ ({ checkout: true })
-/** The checkout as the owner last froze it, for one branch and until its fingerprint moves (`noteLocal`).
-    @type {{ branch: string, fingerprint: string, source: any } | null} */
+/** The checkout as the owner last froze it, or does now, for one branch and until its fingerprint moves (`noteLocal`).
+    @type {{ branch: string, fingerprint: string | null, source: any } | null} */
 let localSource = null
 async function frozen() {
   const { branch } = state
-  if (localSource?.branch === branch) return localSource.source
-  const { source, fingerprint } = await db(branch).planFiles()
-  if (state.branch === branch) localSource = { branch, fingerprint, source }
-  return source
+  if (localSource?.branch !== branch) {
+    const mine = localSource = { branch, fingerprint: null, source: null }
+    mine.source = db(branch).planFiles({ sourceOnly: true }).then(({ source, fingerprint }) => { mine.fingerprint = fingerprint; return source },
+      error => { if (localSource === mine) localSource = null; throw error })
+  }
+  return localSource.source
 }
 /** A revision as the SDK names a version: null is before the first run. */
 export const versionOf = async rev => rev === LOCAL ? frozen() : rev ?? null
@@ -174,16 +181,21 @@ async function version(branch, picked) {
  * it fails, the plan stays and carries the error.
  */
 export async function load({ quiet = false } = {}) {
-  const id = ++serial
+  const id = ++serial, before = state.run
   clearTimeout(follower)
+  if (runBranch && runBranch !== state.branch) stopTurns()   // also when this load fails
   if (!quiet) set({ conn: { ...state.conn, status: state.data ? 'refreshing' : 'connecting', error: null } })
   try {
     const local = state.commit === LOCAL
     const { evicted, ...meta } = await version(state.branch, local ? null : state.commit)
-    // A run just started here may not be in the owner's answer yet; other
-    // branches' runs say nothing about this one.
-    const known = runBranch === meta.branch ? state.run : null
-    const run = meta.head !== meta.commit || (live(known) && known.progress.run !== meta.run?.progress?.run) ? known : meta.run
+    // The owner's answer may not have a run just started here, or less of it than `watch` heard since. Other branches' runs say nothing here.
+    const newest = () => {
+      const known = runBranch === meta.branch ? state.run : null
+      if (meta.head !== meta.commit) return known
+      if (live(known) && known.progress.run !== meta.run?.progress?.run) return known
+      return known === before || !live(known) ? meta.run : later(meta.run, known)
+    }
+    let run = newest()
     const again = !local && Boolean(state.commit) && state.again
     const mode = local || again ? 'plan' : !state.commit && live(run) ? 'live' : 'history'
     let data
@@ -194,6 +206,7 @@ export async function load({ quiet = false } = {}) {
       applyEvicted(data)
       if (data.head === data.commit && run?.failures)
         for (const n of data.nodes) if (Object.hasOwn(run.failures, n.id)) n.status = 'failed'
+      markBodies(data)
     } else {
       // Without a commit the owner plans the checkout, which an active run froze too.
       // Edits made since an active run started may not compile; the run is then
@@ -207,12 +220,14 @@ export async function load({ quiet = false } = {}) {
       data = { ...meta, ...loaded, evicted: await evicted, mode, checkout: local, source: planned.source, plans: planned.plans, hosted: planned.hosted, replanError: planned.replanError,
         fingerprint: planned.fingerprint, nodes: loaded.nodes.map(n => ({ ...n })) }
       applyPlan(data, planned.plans)
-      if (mode === 'live') applyLive(data, { ops: run.live?.ops, failures: run.failures })
     }
     if (id !== serial) return
+    run = newest()   // one may have begun or gone on meanwhile
+    if (!state.commit && live(run)) data = asLive(data, run)
     if (data.source && !again) localSource = { branch: data.branch, fingerprint: data.fingerprint, source: data.source }
     runBranch = data.branch
     data.project = address
+    if (run !== state.run) outdateTurn()
     set({ data, branch: data.branch, conn: { status: 'ready', error: null }, run })
     watch()
     // The plan carries its fingerprint: the first check can wait.
@@ -228,15 +243,12 @@ export async function load({ quiet = false } = {}) {
   }
 }
 
-// The checkout is followed whatever is shown, while Auto-refresh is on and the
-// tab is visible. The owner answers with a fingerprint of file stats over
-// the checkout a plan freezes (no file is read), the branch head, and whether
-// the checkout's source differs from the head's (frozen and compared only
-// when the fingerprint or the head moved). That difference is the Local changes revision; the shown
-// plan of the checkout is redone only when the fingerprint differs from the
-// one it carries. A hosted owner has no checkout: it answers `fixed` and is
-// never polled again. The interval doubles while nothing changes and resets
-// on a change or a return.
+// The checkout is followed whatever is shown, while Auto-refresh is on and the tab is visible. The owner answers with a
+// fingerprint of file stats over the checkout a plan freezes (no file is read), the branch head, and whether the
+// checkout's source differs from the head's (frozen and compared only when the fingerprint or the head moved). That
+// difference is the Local changes revision; the shown plan of the checkout is redone only when the fingerprint differs
+// from the one it carries. A hosted owner has no checkout: it answers `fixed` and is never polled again. The interval
+// doubles while nothing changes and resets on a change or a return.
 const FOLLOW_MS = [1000, 8000]
 let follower, followDelay = FOLLOW_MS[0], fixed = false
 /** Whether the project is on a server, which has no checkout. */
@@ -336,37 +348,32 @@ export async function showCheckoutPlan() {
   return true
 }
 
-/** Follow a live run on the head; reload the commit when it finishes. */
-function watch() {
-  clearTimeout(poller)
+/** Follow a live run on the head; reload the commit when it finishes. `now` asks at once. */
+function watch(now = false) {
   const run = state.run
-  if (!live(run)) return
+  if (!live(run)) return stopTurns()
   // A try or a run of an earlier version writes to a branch of its own.
-  const branch = run.branch ?? state.branch
-  poller = setTimeout(async () => {
+  const { run: id } = run.progress, branch = run.branch ?? state.branch
+  takeTurn(id, async ends => {
+    // Whether nothing newer was told meanwhile, and the page still shows that run.
+    const counts = () => ends() && runBranch === state.branch && live(state.run) && state.run.progress.run === id
     try {
-      const { info: next } = await db(branch).runs.get(run.progress.run)
-      if (state.run !== run) return   // the page has just left that branch or shows another run
+      const { info: next } = await db(branch).runs.get(id)
+      if (!counts()) return
       set({ run: next })
-      if (!live(next)) {
-        // The finished run now reads as what it stored; a picked commit stays, and learns the new head.
-        return load()
-      }
+      // The finished run now reads as what it stored; a picked commit stays, and learns the new head.
+      if (!live(next)) return load()
       // The marks follow the live map of this same answer.
-      if (state.data?.mode === 'live') {
-        const data = { ...state.data, nodes: state.data.nodes.map(n => ({ ...n })) }
-        applyLive(data, { ops: next.live?.ops, failures: next.failures })
-        set({ data })
-      }
+      if (state.data?.mode === 'live') set({ data: asLive(state.data, next) })
       watch()
     } catch (error) {
-      if (state.run !== run) return
+      if (!counts()) return
       if (!(error instanceof NotFound || error instanceof PermissionDenied)) return watch()
       // It will never answer: show what the branch says.
       runBranch = null
       load()
     }
-  }, document.hidden ? 6000 : 1500)
+  }, now)
 }
 
 /** The run that was last followed from here, and the branch whose page did. @type {{ id: string, branch: string } | null} */
@@ -377,7 +384,15 @@ export const ownRun = (run = state.run) => Boolean(run) && ([state.branch, `try/
 /** Follow a run of the shown branch that was just started, on whatever page is open. */
 export function followRun(run) {
   followed = { id: run.progress.run, branch: state.branch }
-  set({ run })
   runBranch = state.branch
-  show(null)
+  const { data: d, commit, local, conn } = state
+  // The loaded head is what runs: planning the whole project again would tell nothing new.
+  const ready = live(run) && !commit && !local && d?.head && !d.checkout && !d.replanError && settled() && conn.status !== 'error'
+  // Pages forget the last run when the version changes, so that comes before they hear of this one.
+  if (!ready) show(null)
+  // They tell how a run ended that they saw going on, also one that was over at once.
+  if (!live(run)) set({ run: { ...run, progress: { ...run.progress, state: 'Running' } } })
+  set({ run })
+  watch(true)   // its progress never waits for a load
+  if (ready) set({ data: asLive(d, run) })
 }

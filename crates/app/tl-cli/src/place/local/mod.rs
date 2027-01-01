@@ -14,7 +14,6 @@ use tl_client::{Migrated, Shared, Transfer, Transferred};
 use tl_core::{Error, Result, invalid};
 use tl_engine::{PinKind, PinRef, RefsBackend, ShareRequest, TableDiff, TransferOutcome, TransferRequest};
 use tl_run::{Caller, CommitId, GcPolicy};
-use tl_types::GcMode;
 use tokio::time::timeout_at;
 
 use super::{Again, Inspected, Order, Peer, Place, Share, Wanted, sources};
@@ -25,6 +24,7 @@ use crate::{
     source::{self, Frozen, blocking},
 };
 
+mod collect;
 mod feed;
 mod follow;
 mod inspect;
@@ -313,42 +313,7 @@ impl Place for Local {
     }
 
     async fn gc(&self, gc: Gc) -> Result<Vec<Change>> {
-        let (engine, policy) = (self.engine(), &self.opened.retention);
-        let stamp = engine.gc_stamp(&self.caller).await?;
-        if let Some(table) = gc.drop {
-            let left = engine.withdraw(&self.caller, &gc.branch, &table, gc.dry_run, policy).await?.candidate;
-            return Ok(vec![Change::Collection {
-                dry_run: gc.dry_run,
-                target: Some(table),
-                protected: left.protected,
-                retired_bytes: if gc.dry_run { 0 } else { left.bytes },
-                expired_failures: 0,
-                reclaimable_bytes: left.bytes,
-                deleted_bytes: 0,
-                selected: 1,
-                selected_bytes: left.bytes,
-                stamp,
-            }]);
-        }
-        let done = engine.gc(&self.caller, GcMode::Manual, gc.dry_run, policy).await?;
-        let bytes = |when: bool| if when { done.deleted_bytes } else { 0 };
-        let mut changes = vec![Change::Collection {
-            dry_run: gc.dry_run,
-            target: None,
-            protected: false,
-            retired_bytes: 0,
-            expired_failures: 0,
-            reclaimable_bytes: bytes(gc.dry_run),
-            deleted_bytes: bytes(!gc.dry_run),
-            selected: done.deleted_objects,
-            selected_bytes: done.deleted_bytes,
-            stamp,
-        }];
-        if gc.dry_run && !gc.brief {
-            let left = engine.leftovers(&self.caller, &gc.branch, policy).await?.into_iter();
-            changes.extend(left.map(|left| Change::candidate(left, policy, done.server_time_ms)));
-        }
-        Ok(changes)
+        Self::gc(self, gc).await
     }
 
     async fn policy(&self) -> Result<Vec<Change>> {

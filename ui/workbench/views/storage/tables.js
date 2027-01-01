@@ -1,9 +1,10 @@
-// Every stored table, largest first, under one total. A row opens to its
-// versions in the same columns: a version's size is what no older one
+// Every stored table and all that belongs to none, largest first, under one
+// total. A row opens to its parts: a table to its versions in the same columns: a version's size is what no older one
 // has, and unnamed results that only it uses follow, so sizes add up. What another table has too counts only once.
 import { h, icon, mount } from '../../lib/h.js'
 import { state, go } from '../../lib/store.js'
 import { db } from '../../host.js'
+import { entityMenu, showInLineage } from '../../lib/entity.js'
 import { mayRun, startRun } from '../../launch.js'
 import { ago, bytes, count, short, tableName, when } from '../../lib/format.js'
 import { toast } from '../../shell/toast.js'
@@ -28,8 +29,8 @@ const opens = (key, isOpen, toggle) => ({ class: isOpen ? 'open' : '', dataset: 
   // Its buttons have keys of their own.
   onKeydown: e => { if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); toggle() } } })
 
-const num = (value, cls = '') => h('td.num', { class: cls }, value)
-const freeable = n => num(n ? bytes(n) : '—', n ? 'sto-free' : 'faint')
+const num = (value, cls = '', title = null) => h('td.num', { class: cls, title }, value)
+const freeable = n => num(n ? bytes(n) : '-', n ? 'sto-free' : 'faint')
 const time = at => h('td', { title: when(at) }, ago(at))
 const acts = (...buttons) => h('td.acts', { onClick: e => e.stopPropagation() }, buttons)
 
@@ -41,77 +42,90 @@ export function tablesView(ctx) {
   if (!tables.length && !ctx.answer.other) return grid(['Data', 'Size', 'Can be freed', '', '', '', '', ''],
     h('tr.sto-row.whole', h('td.sto-first', 'All versions'), num(bytes(stored)), freeable(free?.bytes), num(''), num(''), h('td'), h('td'), h('td')))
   // An older server says only how much belongs to no table.
-  const rest = !ctx.answer.other && ctx.answer.other_bytes > 0 && h('tr',
+  const rest = () => h('tr',
     h('td.sto-first.faint', { title: 'Commits, indexes, actor state, internal loop or cache intermediates, truncated history, and unused pack space' }, 'Everything else'),
     num(bytes(ctx.answer.other_bytes)), freeable(0), num(''), num(''), h('td'), h('td'), h('td'))
-  const total = h('tr.sto-total', h('td', 'Total'), num(bytes(stored)), freeable(free?.bytes),
+  const whole = h('tr.sto-total', h('td', 'Total'), num(bytes(stored)), freeable(free?.bytes),
     num(count(tables.reduce((n, t) => n + t.versions.length, 0))), num(''), h('td'), h('td'), h('td'))
   const paint = () => {
-    // The row in focus is made anew.
-    const at = document.activeElement, key = at instanceof HTMLElement && box.contains(at) ? at.dataset.row : undefined
-    mount(box, grid(['Table', 'Size', 'Can be freed', 'Versions', 'Rows', 'Kept by', 'Last run', 'Actions'],
-      [total, tables.map(t => {
+    const items = [
+      ...tables.map(t => ({ name: label(t), bytes: t.bytes, shared: t.shared_bytes ?? 0, rows: () => {
         const isOpen = ctx.open.has(t.key)
         return [row(ctx, t, isOpen, () => { isOpen ? ctx.open.delete(t.key) : ctx.open.add(t.key); paint() }), isOpen && versions(ctx, t)]
-      }), rest, ctx.answer.other && restGroups(ctx.answer.other).map(group => restRows(group, paint))]))
+      } })),
+      ...restGroups(ctx.answer.other).map(g => ({ name: g.name, bytes: total(g.parts, 'bytes'), shared: 0, rows: () => restRows(g, paint) })),
+      ...!ctx.answer.other && ctx.answer.other_bytes > 0 ? [{ name: 'Everything else', bytes: ctx.answer.other_bytes, shared: 0, rows: rest }] : [],
+    ].sort((a, b) => b.bytes - a.bytes || b.shared - a.shared || a.name.localeCompare(b.name))
+    // The row in focus is made anew.
+    const at = document.activeElement, key = at instanceof HTMLElement && box.contains(at) ? at.dataset.row : undefined
+    mount(box, grid(['Name', 'Size', 'Can be freed', 'Versions', 'Rows', 'Kept by', 'Last run', 'Actions'],
+      [whole, items.map(item => item.rows())]))
     if (key != null) [...box.querySelectorAll('tr')].find(tr => tr.dataset.row === key)?.focus({ preventScroll: true })
   }
   paint()
   return box
 }
 
-/** @typedef {{ label: string, bytes: number, count?: number, title?: string }} Part */
+/** `free` is what a cleanup can delete of it.
+ *  @typedef {{ label: string, bytes: number, free?: number, count?: number, title?: string }} Part */
 
-/** What belongs to no table, by key, icon and name, each with its parts.
- *  @typedef {{ key: string, glyph: string, name: string, title?: string, parts: Part[] }} Group
+/** The sum of one size over the parts of a group. */
+const total = (parts, size) => parts.reduce((n, p) => n + (p[size] ?? 0), 0)
+
+/** What belongs to no table, by key, icon and name, each with what keeps it and the parts that take space.
+ *  @typedef {{ key: string, glyph: string, name: string, title?: string, kept?: string, parts: Part[] }} Group
  *  @returns {Group[]} */
 function restGroups(other) {
+  if (!other) return []
   // Servers from before parts had names say only what all of them take.
   const named = (parts, label, size) => parts ?? [{ label, bytes: size }]
-  return [
-    ...(other.loops ?? []).map(l => ({ key: 'loop:' + l.key, glyph: 'loop', name: l.label, title: 'What the iterations of this loop left', parts: l.items })),
-    { key: '__intermediates__', glyph: 'layers', name: 'Intermediate results', title: 'Results that the code gives no name, and that no single table uses',
-      parts: named(other.intermediates, 'All results without a name', other.intermediates_bytes) },
-    { key: '__cache__', glyph: 'layers', name: 'Unit cache', title: 'What lets a run reuse earlier results, besides the tables above',
+  /** @type {Group[]} */
+  const groups = [
+    { key: '__unused__', glyph: 'trash', name: 'Unused data', title: 'Unreferenced files older than the grace period that cleanup can delete now', kept: 'nothing', parts: [
+      { label: 'Unreferenced files', count: other.unused_objects || undefined, bytes: other.unused_bytes, free: other.unused_bytes, title: 'Files no branch, tag, pin, run, or history refers to' }] },
+    ...(other.loops ?? []).map(l => ({ key: 'loop:' + l.key, glyph: 'loop', name: l.label, title: 'Results left by the iterations of this loop', parts: l.items })),
+    { key: '__intermediates__', glyph: 'layers', name: 'Intermediate results', title: 'Unnamed results not tied to a single table',
+      parts: named(other.intermediates, 'All unnamed results', other.intermediates_bytes) },
+    { key: '__cache__', glyph: 'layers', name: 'Unit cache', title: 'Data that lets runs reuse earlier results', kept: 'cache',
       parts: named(other.unit_cache_ops, 'All operations', other.unit_cache_bytes) },
     { key: '__meta__', glyph: 'file', name: 'Metadata & overhead', parts: [
       { label: 'Commits & manifests', bytes: other.metadata_bytes, title: 'Commits, table indexes, branches, tags and pins' },
-      { label: 'Run history & telemetry', bytes: other.telemetry_bytes, title: 'What runs recorded: proofs of their results, calls, errors and logs' },
+      { label: 'Run history & telemetry', bytes: other.telemetry_bytes, title: 'Run records: receipts, calls, errors and logs' },
       { label: 'Git source', bytes: other.git_bytes, title: 'The source of each run' },
-      { label: 'Unused & pack overhead', bytes: other.overhead_bytes, title: 'Unused data, pack framing, versions not listed here, shares and actor state' },
+      { label: 'Pack & other overhead', bytes: other.overhead_bytes, title: 'Pack framing, recent files still in the grace period, shares, and actor state' },
     ] },
   ]
+  return groups.map(g => ({ ...g, parts: g.parts.filter(p => p.bytes > 0) })).filter(g => g.parts.length)
 }
 
-/** A row with a name and a size alone. */
-const line = (cls, first, size, props = {}) => h('tr.' + cls, props, first,
-  num(bytes(size)), freeable(0), num(''), num(''), h('td'), h('td'), h('td'))
+/** A row of what belongs to no table: a name, its sizes and what keeps it. */
+const line = (cls, first, size, free, kept = '', props = {}) => h('tr.' + cls, props, first,
+  num(bytes(size)), freeable(free), num(''), num(''), h('td', kept && h('span.faint', kept)), h('td'), h('td'))
 
 /** One part of a group, and how many results it stands for. */
 const part = p => line('sto-version', h('td.sto-first', { title: p.title ?? p.label },
-  h('span.faint', p.label, p.count > 1 && ` (${count(p.count)}×)`)), p.bytes)
+  h('span.faint', p.label, p.count > 1 && ` (${count(p.count)}×)`)), p.bytes, p.free ?? 0)
 
 /** @param {Group} group */
-function restRows({ key, glyph, name, title, parts }, paint) {
-  const sized = parts.filter(p => p.bytes > 0)
-  if (!sized.length) return null
+function restRows({ key, glyph, name, title, kept, parts }, paint) {
   const isOpen = openRest.has(key)
   const toggle = () => { isOpen ? openRest.delete(key) : openRest.add(key); paint() }
   return [
     line('sto-row', h('td.sto-first', { title: title ?? name }, icon(isOpen ? 'down' : 'chevron'), icon(glyph), h('span.faint', name)),
-      sized.reduce((n, p) => n + p.bytes, 0), opens(key, isOpen, toggle)),
-    isOpen && sized.map(part),
+      total(parts, 'bytes'), total(parts, 'free'), kept, opens(key, isOpen, toggle)),
+    isOpen && parts.map(part),
   ]
 }
 
 function row(ctx, t, isOpen, toggle) {
-  return h('tr.sto-row', opens(t.key, isOpen, toggle),
+  return h('tr.sto-row', { ...opens(t.key, isOpen, toggle), onContextmenu: t.in_code && t.name ? entityMenu(() => ({ table: t.name }), { returnFocusTo: el => el }) : null },
     h('td.sto-first', { title: t.name ?? '' }, icon(isOpen ? 'down' : 'chevron'), icon(t.source ? 'input' : 'table'),
       h('span', { class: t.in_code ? '' : 'faint' }, label(t), !t.in_code && ' (not in current code)')),
-    t.evicted && !t.bytes ? num('deleted', 'faint') : num(bytes(t.bytes)),
+    t.evicted && !t.bytes ? num('deleted', 'faint')
+      : num(bytes(t.bytes), '', t.shared_bytes > 0 ? `${bytes(t.bytes)} unique, ${bytes(t.shared_bytes)} shared with other tables` : null),
     freeable(t.free_bytes),
     num(count(t.versions.length)),
-    num(t.evicted ? '—' : count(t.versions[0].rows), t.evicted ? 'faint' : ''),
+    num(t.evicted ? '-' : count(t.versions[0].rows), t.evicted ? 'faint' : ''),
     h('td', keepers(t)),
     time(t.versions[0].seen_at),
     act(ctx, t))
@@ -120,6 +134,7 @@ function row(ctx, t, isOpen, toggle) {
 function act(ctx, t) {
   if (t.evicted) return acts(t.in_code && mayRun() && rowAction('refresh', `Rebuild ${label(t)}`, 'Run it again', () => rebuild(t)))
   return acts(t.in_code && t.name && rowAction('table', `Open ${label(t)}`, 'Show its rows', () => go.data(t.name)),
+    t.in_code && t.name && rowAction('graph', `Show ${label(t)} in Lineage`, 'What it is made from', () => showInLineage({ table: t.name })),
     t.droppable && state.data.can_collect && ctx.answer.can_delete
       && rowAction('trash', `Delete ${label(t)}`, `The version on ${state.branch}`, () => confirmDelete(ctx, t), 'danger'))
 }
@@ -153,7 +168,7 @@ function versions(ctx, t) {
     time(v.seen_at), acts(v.keep.map(k => release(ctx, k)))
   )),
   t.intermediates?.map(p => part({ ...p, count: undefined,
-    label: `${p.label} (${p.count > 1 ? `${count(p.count)}×, ` : ''}intermediate)`, title: 'A result without a name that only this table uses' })),
+    label: `${p.label} (${p.count > 1 ? `${count(p.count)}×, ` : ''}intermediate)`, title: 'Unnamed result used only by this table' })),
   t.shared_bytes > 0 && h('tr.sto-version', h('td.sto-first', h('span.faint', { title: 'Counted under another table in this list' }, 'Also in other tables')), num(bytes(t.shared_bytes), 'faint'), freeable(0),
     num(''), num(''), h('td'), h('td'), h('td'))]
 }

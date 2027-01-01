@@ -8,11 +8,16 @@ import { dialog } from '../../shell/dialog.js'
 import { toast } from '../../shell/toast.js'
 
 const DAY = 86400, GIB = 2 ** 30
-export const usd = n => n == null ? '—' : n === 0 ? '$0' : n < 0.01 ? '< $0.01' : '$' + n.toFixed(2)
-export const priced = policy => policy.gc_pricing != null
-const plural = (n, unit) => `${+n.toFixed(1)} ${unit}${n === 1 ? '' : 's'}`
+export const usd = n => n == null ? '-' : n === 0 ? '$0' : n < 0.01 ? '< $0.01' : '$' + n.toFixed(2)
+export const priced = policy => policy.gc_pricing?.storage_usd_per_gb_day != null
+const plural = (n, unit) => `${+n.toFixed(1)} ${unit}${+n.toFixed(1) === 1 ? '' : 's'}`
+/** "3 files, 1 version" of [count, word], without what there is none of. */
+export const tally = (...list) => list.filter(([n]) => n > 0).map(([n, what]) => `${count(n)} ${what}${n === 1 ? '' : 's'}`).join(', ')
 /** A span of seconds: "7 days", "5 hours", "12 minutes". */
 export const until = s => s >= DAY ? plural(s / DAY, 'day') : s >= 3600 ? plural(Math.round(s / 3600), 'hour') : plural(Math.max(1, Math.round(s / 60)), 'minute')
+
+/** How much a cleanup under this policy does: without a rule only unused files and failed runs go. */
+export const modeOf = policy => policy.mode === 'manual' ? 'manual' : 'auto'
 
 /** The rule in words, or null without one. */
 export function ruleText(p) {
@@ -29,7 +34,8 @@ const field = (label, unit, key, scale = 1, optional = '') => ({ label, unit, op
   write: (p, v) => { if (v == null) delete p[key]; else p[key] = scale === 1 ? v : Math.round(v * scale) } })
 const price = (label, unit, key, optional = '') => ({ label, unit, optional,
   read: p => p.gc_pricing?.[key] ?? '',
-  write: (p, v) => { p.gc_pricing = { ...p.gc_pricing }; if (v == null) delete p.gc_pricing[key]; else p.gc_pricing[key] = v } })
+  write: (p, v) => { p.gc_pricing = { ...p.gc_pricing }; if (v == null) delete p.gc_pricing[key]; else p.gc_pricing[key] = v
+    if (!Object.keys(p.gc_pricing).length) delete p.gc_pricing } })
 const SHOWN = {
   ttl: [field('Older than', 'days', 'ttl', DAY)],
   budget: [field('Keep under', 'GiB', 'max_storage', GIB)],
@@ -47,22 +53,23 @@ const ADVANCED = [
 export function editRule(ctx) {
   const { answer } = ctx
   const draft = structuredClone(answer.policy)
-  if (draft.mode === 'manual' && draft.keep_failed == null) { Object.assign(draft, { mode: 'ttl', ...START.ttl }, answer.can_delete ? { auto: true } : {}) }
+  if (draft.mode === 'manual' && draft.keep_failed == null) { Object.assign(draft, { mode: 'ttl', ...START.ttl }, answer.auto ? { auto: true } : {}) }
   const form = h('div.sto-form'), result = h('div.sto-result'), save = h('button.btn.primary', icon('check'), 'Save rule')
   let timer, turn = 0
 
   // One dry run after typing stops: it walks the whole history.
   const changed = () => {
     clearTimeout(timer)
+    // An answer on its way is about an earlier draft.
+    const mine = ++turn
     mount(result, h('span.faint', 'Checking'))
     save.disabled = true
     timer = setTimeout(async () => {
-      const mine = ++turn
       try {
-        const r = await db().storage.collect({ dryRun: true, policy: draft })
+        const r = await db().storage.collect({ dryRun: true, policy: draft, mode: modeOf(draft) })
         if (mine !== turn) return
-        mount(result, 'Would free ', h('b', bytes(r.selected_bytes)), h('span.faint', `${count(r.selected)} ${r.selected === 1 ? 'version' : 'versions'}`
-          + (r.expired_failures ? `, ${count(r.expired_failures)} failed runs` : '')))
+        const parts = tally([r.evicted_commits, 'version'], [r.selected, 'file'], [r.expired_failures, 'failed run'])
+        mount(result, 'Would free ', h('b', bytes(r.reclaimable_bytes ?? r.selected_bytes)), parts && h('span.faint', parts))
         save.disabled = false
       } catch (e) { if (mine === turn) mount(result, h('span.bad', e.message)) }
     }, 400)
@@ -87,13 +94,15 @@ export function editRule(ctx) {
       h('label.sto-field', h('span', 'Also keep branches'), h('input.field', { value: (draft.protect_branches ?? []).join(', '), placeholder: 'none',
         onInput: e => { draft.protect_branches = e.currentTarget.value.split(',').map(s => s.trim()).filter(Boolean); changed() } }), h('span')),
       input(field('Remove failed runs after', 'days', 'keep_failed', DAY, 'never')),
-      answer.can_delete && h('label.sto-field', h('span', 'Run'), h('select.field', { onChange: e => { draft.auto = e.currentTarget.value === 'daily' } },
+      // Only where the server can run it by itself.
+      answer.can_delete && answer.auto != null && h('label.sto-field', h('span', 'Run'), h('select.field', { onChange: e => { draft.auto = e.currentTarget.value === 'daily' } },
         h('option', { value: 'daily', selected: !!draft.auto }, 'Every day'), h('option', { value: 'hand', selected: !draft.auto }, 'Only when started here')), h('span')),
       h('details', h('summary', 'Advanced'), ADVANCED.map(input)))
     changed()
   }
   const d = dialog('Cleanup rule', h('div.sto-confirm', form,
     h('div.sto-actions', result, h('span.grow'), save)))
+  d.el.addEventListener('close', () => { clearTimeout(timer); turn++ })
   save.onclick = async () => {
     save.disabled = true
     try { await db().storage.setPolicy(draft); d.close(); toast('Rule saved'); ctx.reload() }

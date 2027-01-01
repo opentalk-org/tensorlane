@@ -1,5 +1,5 @@
 //! Old history that costs more to keep than to compute again. Without a measured cost a revision stays.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use tl_core::{Map, Result};
 use tl_run::{CommitId, CostPricing, CostSample, Eviction};
@@ -7,7 +7,7 @@ use tl_types::Commit;
 
 use super::Run;
 use super::pages::Pages;
-use crate::walk::Reach;
+use crate::walk::{Reach, commit_key};
 
 /// How many histories need an object, and its size.
 type Held = HashMap<String, (usize, u64)>;
@@ -61,12 +61,7 @@ impl Run<'_> {
         // A later chain ends where it meets an earlier one, so it has the newer owners of what they share.
         for chain in chains.iter_mut().rev() {
             // Each history is walked for itself, because an object stays for as long as any of them needs it.
-            (ahead.pages, ahead.objects) = Default::default();
-            for reach in [&self.marks.pinned, &self.marks.tips] {
-                for (file, pages) in &reach.pages {
-                    ahead.pages.entry(*file).or_default().extend(pages);
-                }
-            }
+            (ahead.pages, ahead.objects) = (self.marks.pages(), HashSet::new());
             for candidate in chain.iter_mut().filter(|candidate| !candidate.compacted) {
                 self.price(candidate, &mut ahead).await?;
                 for object in &candidate.objects {
@@ -86,9 +81,8 @@ impl Run<'_> {
             let Some((index, _)) = next else { break };
             droppable[index] -= 1;
             if let Some(gone) = chains[index].pop() {
-                let freed = freed(&gone, &mut held);
-                stored = stored.saturating_sub(freed);
-                dropped.push((gone, freed));
+                stored = stored.saturating_sub(freed(&gone, &mut held));
+                dropped.push(gone);
             }
         }
         for candidate in chains.into_iter().flatten() {
@@ -99,10 +93,11 @@ impl Run<'_> {
                 self.pin(&candidate.id, &commit).await?;
             }
         }
-        for (gone, freed) in &dropped {
-            if !gone.compacted && !self.marks.walked.contains(&gone.id) {
-                self.report.evicted_commits += 1;
-                self.report.evicted_bytes += freed;
+        for gone in dropped {
+            self.marks.evicted_objects.insert(commit_key(&gone.id));
+            self.marks.evicted_objects.extend(gone.objects);
+            if !gone.compacted {
+                self.marks.evicted.insert(gone.id);
             }
         }
         Ok(())

@@ -292,7 +292,7 @@ try {
   assert.equal((await answer(['state', '--full', ...onTwo])).rows[0]._pos, 0)
   assert.equal((await show('nums', '--row', row.open_row._id)).open_row._pos, 2)
   await refused(['show', 'num', ...onTwo], /no table, operation or file num.*pipeline\.tlane:nums/)
-  await refused(['show', 'nums', '--sort', 'nope', ...onTwo], /no column nope; it has .*value/)
+  await refused(['show', 'nums', '--sort', 'nope', ...onTwo], /no column nope, it has .*value/)
   await refused(['show', 'ops/notes.py:900', ...onTwo], /has 200 lines/)
 
   // Graph, SQL, the drawer, runs and comparisons.

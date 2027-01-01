@@ -252,6 +252,9 @@ pub enum Operation {
         branch: String,
         #[serde(default)]
         commit: Option<CommitId>,
+        /// Only name that code, which need not compile, and plan nothing.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        source_only: bool,
     },
     /// Files, diagnostics, formatting and every `tl lsp` request at a version.
     Editor {

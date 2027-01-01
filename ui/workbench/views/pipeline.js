@@ -1,13 +1,14 @@
 // Explorer: every source file of the revision (.tlane, Python, Rust) expands
 // to its tables, operations, functions and types. A click opens the code at
-// that line and selects the entry in every view; double click opens a table's
-// rows. Which files matter comes from the compiler (`tensorlane/fileRoles`,
+// that line and selects the entry in every view, Cmd/Ctrl+click a table's rows;
+// the menu has every view of an entry (lib/entity.js). Which files matter comes from the compiler (`tensorlane/fileRoles`,
 // shared with Changes): manifests and locks open read-only, data files open
 // in the Data viewer, generated files are dimmed, and everything else waits
 // behind "Show all files". In Local changes, changed files carry their status
 // letter and always show.
 import { tableSymbol, symbol } from '../lib/symbols.js'
-import { describe, describeCard } from '../modes.js'
+import { describe, describeCard, worst } from '../modes.js'
+import { expand } from '../graph/loops.js'
 import { h, icon, mount, loading, failure } from '../lib/h.js'
 import { fileIcon, folderIcon } from '../lib/fileicons.js'
 import { state, on, select, go } from '../lib/store.js'
@@ -19,9 +20,8 @@ import { openRunPlan } from './changes/plan.js'
 import { editorButton } from '../lib/platform.js'
 import { symbols } from './outline.js'
 import { complete, ensureFiles } from '../program.js'
-import { contextMenu } from '../shell/menu.js'
+import { entityMenu, facets, showInLineage } from '../lib/entity.js'
 import { canRun } from '../shell/runactions.js'
-import { runItems } from '../shell/runpop.js'
 import { targets } from '../shell/runtarget.js'
 
 // Folders and files of the shown project that the user opened (true) or closed (false), whatever their default is by now.
@@ -35,14 +35,15 @@ const MANY = 40
 /** Tables first (in source order), then functions, types and actors. */
 const ordered = items => [...items.filter(it => it.card || it.kind === 'op'), ...items.filter(it => !it.card && it.kind !== 'op')]
 
-/** What an operation writes: `table` for a row producer, `table.column` for a column. */
-function produces(data, n) {
-  const out = []
+/** What operations write: `table` for a row producer, `table.column` for a column. A loop's binding that is not returned has only its name there. */
+function produces(data, nodes) {
+  const out = new Set(), ids = new Set(nodes.map(n => n.id))
   for (const t of data.tables) {
-    if (t.row.node === n.id) out.push(tableName(t.name))
-    else for (const [field, r] of Object.entries(t.producers || {})) if (r.node === n.id) out.push(`${tableName(t.name)}.${field}`)
+    const name = t.exports?.length ? tableName(t.name) : t.binding ?? tableName(t.name)
+    if (ids.has(t.row.node)) out.add(name)
+    else for (const [field, r] of Object.entries(t.producers || {})) if (ids.has(r.node)) out.add(`${name}.${field}`)
   }
-  return out
+  return [...out]
 }
 
 /** Files grouped into a folder tree by their path segments. */
@@ -62,14 +63,13 @@ function folders(groups) {
 
 /** Runs `target` with one click, from its row. */
 const runButton = target => h('button.tree-run', { title: `Plan and run ${target}`, 'aria-label': `Plan and run ${target}`,
-  onClick: e => { e.stopPropagation(); openRunPlan(target) }, onDblclick: e => e.stopPropagation() }, icon('play'))
-/** A row's menu: ways to run it, then `opens`. */
-const rowMenu = (target, opens) => e => {
-  e.preventDefault()
-  e.stopPropagation()   // else the press that opened the menu closes it
-  const runs = runItems(target)
-  contextMenu(e.clientX, e.clientY, [...runs, ...runs.length ? ['-'] : [], ...opens])
-}
+  onClick: e => { e.stopPropagation(); openRunPlan(target) } }, icon('play'))
+/** A button of a row that shows under the pointer. */
+const rowButton = (glyph, title, act, cls = '') => h('button.btn.ghost.icon.open-rows', { class: cls, title, onClick: e => { e.stopPropagation(); act() } }, icon(glyph))
+const lineageButton = entity => rowButton('graph', 'Show in Lineage', () => showInLineage(entity))
+const rowMenu = entity => entityMenu(() => entity, { runs: true })
+/** Files whose code has views of its own. */
+const isCode = path => /\.(tlane|py|rs)$/.test(path)
 
 export function pipeline() {
   const filter = h('input.search', { placeholder: 'Filter files, tables, columns…', spellcheck: 'false', 'aria-label': 'Filter pipeline' })
@@ -156,7 +156,7 @@ export function pipeline() {
           'aria-selected': String(state.tab === 'src:' + path), class: !st && (role === 'generated' || role === 'other') ? 'quiet' : '',
           title: path,
           style: `--depth: ${depth}`, onClick: () => data ? openData(f) : go.source(path),
-          onContextmenu: path.endsWith('.tlane') ? rowMenu(path, [{ label: 'Open code', run: () => go.source(path) }]) : null },
+          onContextmenu: isCode(path) ? rowMenu({ file: path }) : null },
         opens ? h('span.twisty', { title: open ? 'Collapse' : 'Show tables and ops', onClick: e => { e.stopPropagation(); toggle(path, open) } }, icon('chevron', 'chev'))
           : h('span.twisty'),
         fileIcon(path),
@@ -167,7 +167,7 @@ export function pipeline() {
         st && h('span.chg-st.' + st, { title: 'See the diff' + (change.affects === false ? '\nThis file cannot change results' : ''),
           onClick: e => { e.stopPropagation(); localChanges(path) } }, st), editorButton(path)),
         open && h('div.items', { style: `--depth: ${depth + 1}` },
-          items.map(it => it.card ? item(it.card, path, it.line) : it.kind === 'op' ? opItem(it, path) : symbolItem(it, path)))]
+          items.map(it => it.card ? item(it.card, path, it.line, it.name) : it.kind === 'op' ? opItem(it, path) : symbolItem(it, path)))]
     }
     return [
       ...dir.files.filter(f => f.path.endsWith('.tlane')).map(file),
@@ -182,37 +182,48 @@ export function pipeline() {
       ...dir.files.filter(f => !f.path.endsWith('.tlane')).map(file)]
   }
 
-  // A click opens the code at the entry's line and selects it everywhere;
-  // a double click on a table opens its rows.
-  function item(c, path, line) {
-    const sel = state.sel
+  // A click opens the code at the entry's line and selects it everywhere; with Cmd/Ctrl it opens a table's rows.
+  function item(c, path, line, name) {
+    const sel = state.sel, isTable = c.type === 'table', entity = { card: c }
     const selected = c.type === 'table' ? sel.table === c.key : sel.node === c.op?.id && !sel.table
+    const { rows: kept, tlane } = isTable ? facets(entity) : {}, opens = kept && !kept.disabled
     // Stored rows of the table at the head, also when the plan would recompute a column.
-    const rows = c.type === 'table' ? c.rows ?? state.data.tables.find(t => t.name === c.key)?.rows : null
+    const rows = opens ? c.rows ?? c.table.rows : null
+    // The code of what a loop returns is its binding in the loop's body, as every menu has it.
+    const at = c.kind === 'loop' ? tlane ?? { file: path, line } : { file: path, line }
     // An operation card (a loop or a multi-output op) names what it writes.
-    const out = c.type === 'table' ? [] : produces(state.data, c.op)
+    const out = isTable ? [] : produces(state.data, [c.op])
     return h('div.item', {
       role: 'treeitem', 'aria-selected': String(c.type === 'table' && state.tab === 'data' && !state.sql ? state.table === c.key : selected),
-      onClick: () => { select(c.type === 'table' ? { table: c.key, node: c.row.node } : { node: c.op.id }); go.source(path, line) },
-      onDblclick: () => c.type === 'table' && go.data(c.key),
-      onContextmenu: c.type !== 'table' ? null : rowMenu(c.key, [{ label: 'Open rows', disabled: rows == null, run: () => go.data(c.key) }, { label: 'Open code', run: () => go.source(path, line) }]),
+      onClick: e => {
+        select(isTable ? { table: c.key, node: c.row.node } : { node: c.op.id })
+        if (opens && (e.metaKey || e.ctrlKey)) go.data(kept.key)
+        else go.source(at.file, at.line)
+      },
+      onContextmenu: rowMenu(entity),
     }, c.type === 'table' ? tableSymbol(c.kind) : symbol(c.kind, c.op),
-    h('span.name', c.title, out.length > 0 && h('span.produces', ' → ' + out[0] + (out.length > 1 ? ` +${out.length - 1}` : ''))),
+    h('span.name', name, out.length > 0 && h('span.produces', ' → ' + out[0] + (out.length > 1 ? ` +${out.length - 1}` : ''))),
     rows != null && h('span.meta', { title: `${rows} ${rows === 1 ? 'row' : 'rows'}` }, compact(rows)),
-    c.type === 'table' && runs.has(c.key) && runButton(c.key), c.type === 'table' && rows != null && state.tab === 'data' && state.sql && h('button.btn.ghost.icon.open-rows.insert', { title: 'Insert into the query', onClick: e => { e.stopPropagation(); dispatchEvent(new CustomEvent('sql-insert', { detail: c.key })) }, onDblclick: e => e.stopPropagation() }, icon('plus')), c.type === 'table' && rows != null && h('button.btn.ghost.icon.open-rows', { title: 'Open rows', onClick: e => { e.stopPropagation(); go.data(c.key) }, onDblclick: e => e.stopPropagation() }, icon('table')), h('i.dot.' + (c.status || 'idle'), { title: c.type === 'table' ? describeCard(c, state.data.nodes) : describe(c.op || c, c.rows) }), editorButton(path, line))
+    isTable && runs.has(c.key) && name === c.title && runButton(c.key),
+    rows != null && state.tab === 'data' && state.sql && rowButton('plus', 'Insert into the query', () => dispatchEvent(new CustomEvent('sql-insert', { detail: c.key })), 'insert'),
+    opens && rowButton('table', 'Open rows', () => go.data(kept.key)), lineageButton(entity),
+    h('i.dot.' + (c.status || 'idle'), { title: c.type === 'table' ? describeCard(c, expand(state.data).nodes) : describe(c.op || c, c.rows) }), editorButton(at.file, at.line))
   }
-  function opItem({ name, line, node: n }, path) {
-    const selected = n && state.sel.node === n.id && !state.sel.table
-    const out = n ? produces(state.data, n) : []
-    return h('div.item', { role: 'treeitem', 'aria-selected': String(Boolean(selected)),
+  function opItem({ name, line, nodes }, path) {
+    const [n] = nodes, selected = nodes.some(x => state.sel.node === x.id) && !state.sel.table
+    // Of several calls the mark is the one that says most.
+    const status = worst(nodes.map(x => x.status)), marked = nodes.find(x => x.status === status) ?? n
+    const out = produces(expand(state.data), nodes), entity = { file: path, line }
+    return h('div.item', { role: 'treeitem', 'aria-selected': String(selected), onContextmenu: rowMenu(entity),
       title: out.length ? `${name} → ${out.join(', ')}` : name,
       onClick: () => { if (n) select({ node: n.id }); go.source(path, line) } },
     symbol('op', n), h('span.name', name, out.length > 0 && h('span.produces', ' → ' + out[0] + (out.length > 1 ? ` +${out.length - 1}` : ''))),
-    n && h('i.dot.' + (n.status || 'idle'), { title: describe(n, n.rows) }), editorButton(path, line))
+    facets(entity).lineage && lineageButton(entity), n && h('i.dot.' + (status || 'idle'), { title: describe(marked, marked.rows) }), editorButton(path, line))
   }
   function symbolItem(it, path) {
-    return h('div.item', { role: 'treeitem', onClick: () => go.source(path, it.line) },
-      symbol(it.kind), h('span.name', it.name), editorButton(path, it.line))
+    const entity = { file: path, line: it.line, name: it.name }
+    return h('div.item', { role: 'treeitem', onClick: () => go.source(path, it.line), onContextmenu: rowMenu(entity) },
+      symbol(it.kind), h('span.name', it.name), facets(entity).lineage && lineageButton(entity), editorButton(path, it.line))
   }
 
   const extra = h('span.tree-extra')   // the button that lists every file

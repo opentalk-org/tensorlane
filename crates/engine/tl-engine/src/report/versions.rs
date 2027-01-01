@@ -1,4 +1,7 @@
 //! Which commits have which versions of the tables that the source names. Nothing here reads the store.
+#[cfg(test)]
+mod tests;
+
 use std::cmp::{Ordering, Reverse};
 use std::collections::btree_map::Entry;
 use std::sync::Arc;
@@ -25,6 +28,10 @@ pub(super) struct Found {
     pub version: Hash,
     /// The oldest commit that has it. While commits are still read, all that are the oldest by the clock.
     pub oldest: Vec<Place>,
+    /// The numbers of all commits that have it, as `Walk` counts them.
+    holders: Vec<usize>,
+    /// When the last of them was replaced by a commit without it. `None` while something keeps it.
+    pub replaced_ms: Option<u64>,
     /// How many commits before the oldest one are of the same millisecond.
     step: usize,
     pub root: TableRoot,
@@ -62,8 +69,22 @@ impl Found {
         if (other.named_ms, &other.columns) > (self.named_ms, &self.columns) {
             (self.named_ms, self.columns) = (other.named_ms, other.columns);
         }
+        self.holders.append(&mut other.holders);
         self.keepers.append(&mut other.keepers);
         self.current |= other.current;
+    }
+
+    /// Note when it was replaced. A version can come back, and other branches can have it for longer, so the last time
+    /// counts.
+    fn retire(&mut self, children: &[Vec<Child>]) {
+        if self.current || !self.keepers.is_empty() {
+            return;
+        }
+        self.holders.sort_unstable();
+        let lacks =
+            |child: &&Child| child.0.is_none_or(|number| self.holders.binary_search(&number).is_err());
+        let next = self.holders.iter().flat_map(|number| &children[*number]);
+        self.replaced_ms = next.filter(lacks).map(|(_, made_ms)| *made_ms).max();
     }
 
     /// Leave only the first commit. The clock cannot tell a commit from its parent if they are of the same millisecond.
@@ -116,6 +137,9 @@ pub(super) fn data(commit: &Commit, version: Hash) -> Data {
 /// When each commit was made, and its parent.
 pub(super) type Parents = Map<CommitId, (u64, Option<CommitId>)>;
 
+/// The number of a commit whose tables count, and when it was made.
+type Child = (Option<usize>, u64);
+
 /// What the commits of all histories have.
 #[derive(Default)]
 pub(super) struct Walk {
@@ -123,6 +147,8 @@ pub(super) struct Walk {
     /// When each result had each name for the last time.
     named: Map<(TargetKey, String), u64>,
     pub parents: Parents,
+    /// The commits whose tables count, in the order in which they came.
+    numbers: Map<CommitId, usize>,
     /// Versions so far.
     pub count: usize,
 }
@@ -164,6 +190,8 @@ impl Walk {
         head: bool,
     ) -> Result<Set<TargetKey>> {
         let mut listed = Set::new();
+        let next = self.numbers.len();
+        let number = *self.numbers.entry(id.clone()).or_insert(next);
         for (target, Named { names, added }) in named(commit) {
             let seen = if head { u64::MAX } else { commit.created_ms };
             for name in names {
@@ -193,6 +221,8 @@ impl Walk {
             let found = Found {
                 version: version.clone(),
                 oldest: vec![place],
+                holders: vec![number],
+                replaced_ms: None,
                 step: 0,
                 root: root.clone(),
                 added: added.into_values().cloned().collect(),
@@ -217,7 +247,13 @@ impl Walk {
     /// Bring together what belongs to one table: results that shared a name at any time, except that the names of the
     /// head, and then the newer ones, say which table that is.
     pub fn finish(self) -> Vec<Listed> {
-        let Self { versions, named, parents, .. } = self;
+        let Self { versions, named, parents, numbers, .. } = self;
+        let mut children = vec![Vec::<Child>::new(); numbers.len()];
+        for (id, (made_ms, parent)) in &parents {
+            if let Some(parent) = parent.as_ref().and_then(|parent| numbers.get(parent)) {
+                children[*parent].push((numbers.get(id).copied(), *made_ms));
+            }
+        }
         let mut newest = Map::<(Reverse<u64>, TargetKey), Vec<String>>::new();
         for ((target, name), seen) in named {
             newest.entry((Reverse(seen), target)).or_default().push(name);
@@ -253,7 +289,10 @@ impl Walk {
         }
         for (table, versions) in tables.iter_mut().zip(merged) {
             table.versions = versions.into_values().collect();
-            table.versions.iter_mut().for_each(|found| found.settle(&parents));
+            for found in &mut table.versions {
+                found.settle(&parents);
+                found.retire(&children);
+            }
             let age = |found: &Found| (found.made_ms(), found.step);
             table.versions.sort_by(|a, b| (age(a), &a.version).cmp(&(age(b), &b.version)));
             if let Some(newest) = table.versions.last().and_then(Found::made).filter(|_| !table.in_code) {

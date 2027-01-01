@@ -32,7 +32,7 @@ export async function startApp(name) {
   try {
     const port = await db().apps.start(name)
     keep(key, await reaches(port) ? { status: 'running', port } : { status: 'failed', port,
-      error: `The app runs, but this browser cannot open ${addressOf(port)}. Another machine reaches it only if that port is open too; an HTTPS page cannot show it.` })
+      error: `The app runs, but this browser cannot open ${addressOf(port)}. Another machine reaches it only if that port is open too. An HTTPS page cannot show it.` })
   } catch (error) {
     keep(key, { status: 'failed', port: null, error: error.message, output: error.output })
   }

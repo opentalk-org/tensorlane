@@ -44,7 +44,7 @@ try {
   await page.locator('.hist-body tr[data-commit]:not(:has(.ref-pill))').first().click()
   await olderRun(page)
   const stale = await startRun(page, { target: 'flow.tlane:input' })
-  assert.match(String(stale), /An earlier version runs into another branch/)
+  assert.match(String(stale), /An earlier version needs a new branch to run into/)
   await latestRun(page)
 
   // Branch switch, and a clip that plays from its row

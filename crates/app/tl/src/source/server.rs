@@ -1,12 +1,12 @@
 //! The code of a project for `tl-server`: a checkout as it is now, or a bare repository that somebody pushes to.
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use tempfile::TempDir;
 use tl_api::{SchemaApp, Source};
-use tl_core::{Error, Hash, Map, Result, Set, invalid, runtime};
+use tl_core::{Error, Map, Result, Set, invalid, runtime};
 use tl_engine::{Engine, LocalEngine, ProjectStore};
 use tl_graph::Compilation;
 use tl_leaf::ActorMethod;
@@ -15,8 +15,9 @@ use tl_run::{Caller, GitRevision, GitRun, Preview, StoreId};
 use tl_server::{Dependency, Frozen, Held, Method, Preset, Sources};
 use tokio::sync::OnceCell;
 
+use super::compiled::Key;
 use super::shared::publish;
-use super::{Catalog, Siblings, Version, blocking, mount, overrides, repository};
+use super::{Catalog, Compiled, Siblings, Version, blocking, mount, overrides, repository};
 
 /// Sources that a bare repository keeps for requests which name them later.
 pub const STAGED: usize = 256;
@@ -30,8 +31,8 @@ pub struct ProjectSources {
     shared: Option<ProjectStore>,
     /// Projects that this one may depend on.
     siblings: Arc<Siblings>,
-    /// The checkout of the last request, which most requests ask for again.
-    last: Arc<Mutex<Option<(Hash, Frozen)>>>,
+    /// What other requests for this project have compiled.
+    compiled: Arc<Compiled>,
 }
 
 impl ProjectSources {
@@ -39,10 +40,11 @@ impl ProjectSources {
         root: PathBuf,
         engine: LocalEngine,
         catalog: Arc<Catalog>,
+        compiled: Arc<Compiled>,
         shared: Option<ProjectStore>,
     ) -> Self {
         let store = engine.config().store_id.clone();
-        Self { root, store, engine, catalog, shared, siblings: Arc::default(), last: Arc::default() }
+        Self { root, store, engine, catalog, shared, siblings: Arc::default(), compiled }
     }
 
     /// The same code beside other projects.
@@ -303,27 +305,31 @@ impl Sources for ProjectSources {
             Source::Tree(_) => return Err(uncommitted()),
         };
         let (root, branch, replaced) = (self.root.clone(), branch.to_owned(), overrides.clone());
-        let (catalog, last, shared) = (self.catalog.clone(), self.last.clone(), self.shared.clone());
+        let (catalog, compiled, shared) = (self.catalog.clone(), self.compiled.clone(), self.shared.clone());
         blocking(move || {
             let repo = repository(&root)?;
-            if let Some(sha) = &sha {
-                return compile(&root, commit(&repo, sha, &replaced, None)?, &catalog, shared);
+            let sha = match sha {
+                None if repo.bare() => Some(pushed(&root, &branch)?.as_str().to_owned()),
+                sha => sha,
+            };
+            // Reading the fingerprint before the code makes a change in between show.
+            let key = match &sha {
+                // Whether a checkout may still replace a dependency is only found out by reading it.
+                _ if !replaced.is_empty() => None,
+                Some(sha) => Some(Key::Commit(sha.clone())),
+                None => repo.fingerprint(&root)?.map(Key::Checkout),
+            };
+            let read = || {
+                let read = match &sha {
+                    Some(sha) => commit(&repo, sha, &replaced, None)?,
+                    None => checkout(&repo, &replaced, None)?,
+                };
+                compile(&root, read, &catalog, shared)
+            };
+            match key {
+                Some(key) => compiled.get(key, read),
+                None => read(),
             }
-            if repo.bare() {
-                let read = commit(&repo, pushed(&root, &branch)?.as_str(), &replaced, None)?;
-                return compile(&root, read, &catalog, shared);
-            }
-            // Equal fingerprints mean equal code. Reading it before the code makes a change in between show.
-            let print = repo.fingerprint(&root)?.filter(|_| replaced.is_empty());
-            let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
-            if let (Some(print), Some((known, frozen))) = (&print, &*last)
-                && print == known
-            {
-                return Ok(frozen.clone());
-            }
-            let frozen = compile(&root, checkout(&repo, &replaced, None)?, &catalog, shared)?;
-            *last = print.map(|print| (print, frozen.clone()));
-            Ok(frozen)
         })
         .await
     }

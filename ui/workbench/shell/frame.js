@@ -1,7 +1,7 @@
 // Application frame. Every region has one scope:
 //   top bar      project, branch and run, the pages, and the bar's own tools
 //   sidebar      files of the shown run; the drawer shows that run only
-import { runFailures, failedAssignments } from '../modes.js'
+import { failureRows } from '../modes.js'
 import { projectCrumb } from './projects.js'
 import { backCrumb } from '../views/deps/imports.js'
 import { h, icon, mount } from '../lib/h.js'
@@ -64,14 +64,14 @@ function topbar(header) {
       'aria-current': state.view === id ? 'page' : null, title: name + (key ? ` (${key})` : ''),
       // Changes opens on the shown run, not on the pair compared last.
       onClick: () => set({ view: id, ...(id === 'compare' ? { changes: null } : {}) }) }, icon(ic), h('span', name))))
-    const errors = state.commit ? 0 : runFailures(state.run).length + failedAssignments(state.run).reduce((n, f) => n + f.rows.length, 0)
+    const errors = state.commit ? 0 : failureRows(state.run).length
     const panelOpen = state.view === 'run' && state.layout.bottomOpen
     const panel = drawer => set({ view: 'run', layout: { ...state.layout, bottomOpen: drawer ? true : !panelOpen, ...(drawer ? { drawer } : {}) } })
     const tool = (id, ic, title, run, on = null) => h('button.btn.ghost.icon', { 'data-tool': id, title, 'aria-label': title, 'aria-pressed': on == null ? null : String(on), onClick: run }, icon(ic))
     mount(right,
       // Only what needs attention: a lost connection, and errors of the run.
       state.conn.status === 'error' && h('span.top-bad', { title: 'Disconnected' }, icon('alert'), h('span', 'Disconnected')),
-      errors > 0 && h('button.btn.ghost.top-bad', { title: 'Show the errors', onClick: () => panel('errors') }, icon('alert'), h('span', `${count(errors)} ${errors === 1 ? 'error' : 'errors'}`)),
+      errors > 0 && h('button.btn.ghost.top-bad', { title: 'View errors', onClick: () => panel('errors') }, icon('alert'), h('span', `${count(errors)} ${errors === 1 ? 'error' : 'errors'}`)),
       h('button.btn.cmd', { 'data-action': 'palette', title: `Search runs, tables and ops (${shortcut('⌘K')})`, 'aria-label': 'Search runs, tables and ops' },
         icon('search'), h('span.grow', 'Search'), h('kbd', shortcut('⌘K'))),
       tool('reload', 'refresh', 'Reload', () => load()),

@@ -28,11 +28,11 @@ export async function removeData(token, name, after, hosted) {
   const d = dialog('Remove data: ' + name,
     h('p', `This deletes all Tensorlane data of ${name}: ${bytes(p.bytes)} in ${count(p.files)} files, `,
       `${count(p.runs)} runs, ${count(p.branches)} branches and ${count(p.commits)} commits, with every payload, log and value index. `,
-      hosted ? 'Sessions and grants end at once; payloads are deleted in the background, with a final pass 16 minutes later.'
+      hosted ? 'Sessions and grants end immediately. Payloads are deleted in the background, with a final pass 16 minutes later.'
         : 'Git, sources and secrets stay. The next tl command creates a new store.'),
     p.bucket && !hosted && h('p.faint', `Its payloads in ${p.bucket} go too: run tl store rm in the project folder for them.`),
-    p.active_count > 0 && h('p.stale', `${count(p.active_count)} runs are active: ${p.active_runs.join(', ')}. Removal refuses until they finish.`),
-    p.live && h('p.faint', 'Its owner is asked to stop first; it refuses while it is busy.'),
+    p.active_count > 0 && h('p.stale', `${count(p.active_count)} runs are active: ${p.active_runs.join(', ')}. Data can be removed once they finish.`),
+    p.live && h('p.faint', 'The process using this data will be asked to stop first. Removal fails while it is busy.'),
     hosted && h('label', force, ' Remove even if a backup export relies on its payloads (the backups themselves stay)'),
     used && h('label', force, ` Used by ${p.consumers.map(c => `${c.project} (@${c.alias}, ${c.kind})`).join(', ')}. Remove anyway`),
     h('label', 'Type ', h('strong', name), ' to confirm ', typed),

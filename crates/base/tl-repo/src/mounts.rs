@@ -4,13 +4,17 @@
 //! entry pins them and an edit there changes the snapshot like any other.
 use crate::{
     GitRepository, WorkingTree,
-    git::{command, git, input, project_tree, resolve, revision, utf8},
+    git::{command, git, input, project_tree, resolve, revision, small_blob, utf8},
     project::top_level,
     tree::visible,
 };
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use tl_core::{Map, Result, invalid, runtime};
 use tl_run::GitRevision;
+
+/// Manifests are read whole, before anything else is known of a project.
+const MANIFEST_LIMIT: u64 = 8 << 20;
 
 /// Each alias a manifest mounts from its own repository, with the path as
 /// written. Dependencies fetched from another repository carry `git`.
@@ -27,6 +31,21 @@ fn declared(manifest: &str) -> Result<Map<String, String>> {
         mounts.insert(alias.clone(), path.to_owned());
     }
     Ok(mounts)
+}
+
+/// The manifest on disk in `dir`, if there is one that is small enough to read.
+fn manifest(dir: &Path) -> Result<Option<String>> {
+    let file = match std::fs::File::open(dir.join("tl.toml")) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(runtime(e)),
+    };
+    let mut text = Vec::new();
+    file.take(MANIFEST_LIMIT + 1).read_to_end(&mut text).map_err(runtime)?;
+    if text.len() as u64 > MANIFEST_LIMIT {
+        return Err(invalid("tl.toml is larger than 8 MiB"));
+    }
+    String::from_utf8(text).map(Some).map_err(runtime)
 }
 
 /// Where `path`, written relative to the project at `prefix`, lies below
@@ -62,11 +81,7 @@ pub(super) fn target(prefix: &str, alias: &str, path: &str) -> Result<String> {
 /// the top level, directory). A symbolic link on the way could lead out of
 /// the repository, so the directory must be exactly where its path says.
 pub(super) fn on_disk(root: &Path, prefix: &str) -> Result<Vec<(String, String, PathBuf)>> {
-    let manifest = match std::fs::read_to_string(root.join("tl.toml")) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(runtime(e)),
-    };
+    let Some(manifest) = manifest(root)? else { return Ok(Vec::new()) };
     let mounts = declared(&manifest)?;
     if mounts.is_empty() {
         return Ok(Vec::new());
@@ -81,7 +96,7 @@ pub(super) fn on_disk(root: &Path, prefix: &str) -> Result<Vec<(String, String, 
                 "deps.{alias}: {path} is not a directory of this repository, or crosses a symbolic link"
             )));
         }
-        if let Ok(inner) = std::fs::read_to_string(dir.join("tl.toml")) {
+        if let Some(inner) = self::manifest(&dir)? {
             let table: toml::Table =
                 toml::from_str(&inner).map_err(|_| invalid(format!("deps.{alias}: invalid tl.toml")))?;
             if table.get("deps").and_then(toml::Value::as_table).is_some_and(|deps| !deps.is_empty()) {
@@ -116,7 +131,8 @@ impl GitRepository {
         let root = &self.root;
         let Some(tree) = project_tree(root, head, &self.prefix)? else { return Ok(None) };
         let Some(blob) = resolve(root, &format!("{}:tl.toml", tree.as_str()))? else { return Ok(Some(tree)) };
-        let manifest = git(root, &["cat-file", "blob", blob.as_str()])?;
+        let manifest = small_blob(root, &blob, MANIFEST_LIMIT)?
+            .ok_or_else(|| invalid("the committed tl.toml is larger than 8 MiB"))?;
         // An invalid committed manifest never equals a snapshot that parsed.
         let mounts = declared(utf8(&manifest)?).unwrap_or_default();
         if mounts.is_empty() {

@@ -3,13 +3,15 @@
 // changed, with what computes it. Details show one of them with
 // links to the code behind it.
 import { h, icon } from '../../lib/h.js'
-import { count, compact, bytes } from '../../lib/format.js'
+import { count, compact, bytes, short } from '../../lib/format.js'
 import { fileIcon } from '../../lib/fileicons.js'
+import { facets } from '../../lib/entity.js'
+import { go } from '../../lib/store.js'
 import { symbol, tableSymbol } from '../../lib/symbols.js'
 import { kindOf } from '../../graph/model.js'
-import { moved, isCached, isComputed, isListed, begins, downstream, inOrder, routes } from './impact.js'
+import { moved, isListed, isReused, isWorked, urgent, begins, downstream, inOrder, routes } from './impact.js'
 
-const seconds = s => s == null ? '—' : s < 1 ? `${Math.round(s * 1000)} ms` : `${s.toFixed(1)} s`
+const seconds = s => s == null ? '-' : s < 1 ? `${Math.round(s * 1000)} ms` : `${s.toFixed(1)} s`
 function delta(a, b) {
   if (a == null || b == null || a === b) return null
   return h('span.' + (b > a ? 'd-add' : 'd-del'), (b > a ? '+' : '−') + count(Math.abs(b - a)))
@@ -27,7 +29,7 @@ const fnName = op => op.node.kind === 'Compute' ? op.name : isConstant(op) ? 'Co
 const refName = op => op.node.kind === 'Loop' ? 'Loop' : isConstant(op) ? 'Constant' : op.name
 const kindIcon = op => symbol(kindOf(op.node), op.node)
 const tableIcon = (t, ops) => tableSymbol(kindOf(ops.find(op => op.id === t.table.row.node)?.node))
-const stateOf = item => item.status === 'same' ? 'changed' : item.status
+const stateOf = item => item.live?.status ?? (item.status === 'same' ? 'changed' : item.status)
 
 /** A heading's count by status: "(17 recompute, 1 failed)". */
 function tally(items, ...more) {
@@ -47,15 +49,18 @@ const DOT = { running: 'running', failed: 'failed', done: 'done', waiting: 'wait
 /** What an active run is doing with `op`, as a dot. */
 const liveDot = op => op.live && DOT[op.live.status] && h('i.dot.' + DOT[op.live.status], { title: op.live.status })
 
+/** The heading of what a plan computes, or of what its run is doing. */
+const worksOn = ops => ops.some(op => op.active && op.live) ? 'Live operations' : 'Will compute'
+
 /** Left list: operations that moved, then tables that changed, each heading counted by status. A Run Plan has all it computes, and no heading without an entry. */
 export function dataList({ ops, tables, target }, { selected, pick }) {
   const group = (title, kind, items, idOf, nameOf, glyph, more) => (items.length > 0 || !target) && [h('div.chg-sec', title, tally(items)),
       items.length ? items.map(item => h('div.group.chg-item', { role: 'treeitem', title: `${nameOf(item)}: ${stateOf(item)}`,
         'aria-selected': String(selected?.kind === kind && selected.id === idOf(item)), onClick: () => pick({ kind, id: idOf(item) }) },
       glyph(item), h('span.name', nameOf(item)), h('span.grow'), more?.(item))) : h('div.chg-none', 'None changed')]
-  const flow = target ? downstream(ops.filter(isComputed), ops) : inOrder(ops.filter(moved), ops)
-  const shown = target ? flow : flow.filter(isListed)
-  return [(shown.length > 0 || !flow.length) && group(target ? 'Will compute' : 'Operations', 'op', shown, op => op.id, op => op.name, kindIcon, liveDot),
+  const flow = target ? downstream(ops.filter(isWorked), ops) : inOrder(ops.filter(moved), ops)
+  const shown = target ? urgent(flow) : flow.filter(isListed)
+  return [(shown.length > 0 || !flow.length) && group(target ? worksOn(ops) : 'Operations', 'op', shown, op => op.id, op => op.name, kindIcon, liveDot),
     group(target ? 'Affected tables' : 'Tables', 'table', reached(flow, tables), t => t.name, t => t.title, t => tableIcon(t, ops), t => delta(...t.rows))]
 }
 
@@ -93,7 +98,7 @@ function columnName(t, name) {
   const s = isNew(t) ? 'same' : t.columns.find(c => c.name === name)?.status
   return h('span.chg-col', { class: s && s !== 'same' ? s : '', title: s && s !== 'same' ? s : name }, name)
 }
-const SHOWN = 3
+const SHOWN = 3, FAULTS = 20   // columns of a table on one line, and failures of an operation
 /** Parts with commas between; a comma stays on the line of what it follows. */
 const listed = parts => parts.flatMap((x, i) => i < parts.length - 1 ? [h('span.chg-nb', x, h('span.faint', ',')), ' '] : [x])
 const inline = (name, title, open) => h('button.chg-link', { title, onClick: e => { e.stopPropagation(); open() } }, name)
@@ -131,7 +136,7 @@ function grid(kind, items, idOf, columns, ctx) {
   const cells = items.map(item => columns.map(([, cell]) => cell(item)))
   const kept = columns.map(([label, , cls], i) => ({ label, cls, i })).filter(c => cells.some(row => row[c.i] != null && row[c.i] !== false && row[c.i] !== ''))
   return h('table.chg-table', h('thead', h('tr', kept.map(c => h('th.' + c.cls, c.label)))),
-    h('tbody', items.map((item, n) => h('tr', { 'aria-selected': String(ctx.selected?.kind === kind && ctx.selected.id === idOf(item)), onClick: () => ctx.pick({ kind, id: idOf(item) }) },
+    h('tbody', items.map((item, n) => h('tr', { dataset: { [kind]: idOf(item) }, 'aria-selected': String(ctx.selected?.kind === kind && ctx.selected.id === idOf(item)), onClick: () => ctx.pick({ kind, id: idOf(item) }) },
       kept.map(c => h('td.' + c.cls, cells[n][c.i]))))))
 }
 
@@ -183,24 +188,25 @@ export function overview(ctx) {
 }
 
 /** The state of a planned operation: the active run's word, else the plan's. */
-const planStatus = op => op.live ? h('span.plan-state.' + (op.live.status ?? 'none'), liveDot(op), op.live.status === 'reuse' ? 'reused' : op.live.status) : op.status
+const planStatus = op => op.live ? h('span.plan-state.' + (op.live.status ?? 'none'), liveMark(op), op.live.status === 'reuse' ? 'reused' : op.live.status) : op.status
+const liveMark = ({ live: { status } }) => status === 'running' ? h('i.dot.running') : status === 'failed' ? icon('x') : status === 'done' ? icon('check') : status === 'waiting' && h('span', '…')
 /** A first run has no stored result to compare with, so the planner may give no reason. */
 const whyRuns = (op, ctx) => because(op, ctx) ?? (op.status === 'first run' && 'no stored result yet')
 
 /** What running the target computes, the tables it reaches, and what it reuses. `ctx.cachedOpen` shows the reused operations too. */
 export function planOverview(ctx) {
-  const ops = downstream(ctx.ops.filter(isComputed), ctx.ops), cached = downstream(ctx.ops.filter(isCached), ctx.ops), tables = reached(ops, ctx.tables)
+  const flow = downstream(ctx.ops.filter(isWorked), ctx.ops), ops = urgent(flow), cached = downstream(ctx.ops.filter(isReused), ctx.ops), tables = reached(flow, ctx.tables)
   const operation = ['Operation', op => named(kindIcon(op), op.status, fnName(op)), 'c-name'], what = ['Computes', op => lines(computes(op, ctx), ctx), 'c-what']
   return h('div.chg-list',
-    ops.length > 0 ? h('section', h('h3', 'Will compute', tally(ops)), grid('op', ops, op => op.id, [
+    ops.length > 0 ? h('section', h('h3', worksOn(ops), tally(ops)), grid('op', ops, op => op.id, [
       operation, ['Status', planStatus, 'c-status'], what, ['Why', op => whyRuns(op, ctx), 'c-rest'],
       ['Volume', op => op.volume && op.live?.rows == null && h('span.plan-volume', op.volume), 'c-volume'], ['Calls', op => op.live?.calls != null && count(op.live.calls), 'num'], ['Rows', op => op.live?.rows != null && count(op.live.rows), 'num']], ctx))
       : h('div.plan-same', icon('check'), h('strong', ctx.summary.stages.length ? `${count(ctx.summary.stages.length)} stages to compute inside operations that are otherwise cached`
-        : cached.length ? `All ${count(cached.length)} operations cached — nothing will recompute` : 'Nothing to compute')),
+        : cached.length ? `${cached.length === 1 ? '1 operation is' : `All ${count(cached.length)} operations are`} cached - nothing will recompute` : 'Nothing to compute')),
     tables.length > 0 && h('section', h('h3', 'Tables', tally(tables)), grid('table', tables, t => t.name, [
       ['Table', t => named(tableIcon(t, ctx.ops), stateOf(t), t.title), 'c-name'], ['Columns recomputed', t => recomputed(t, ctx), 'c-what'], ['Computed by', t => computedBy(t, ctx), 'c-rest'],
       ['Rows now', t => t.rows[0] == null ? null : count(t.rows[0]), 'num']], ctx)),
-    cached.length > 0 && h('section.plan-cached', h('h3', h('button.plan-fold', { 'aria-expanded': String(ctx.cachedOpen), onClick: ctx.toggleCached }, icon(ctx.cachedOpen ? 'down' : 'chevron', 'small'), 'Cached', h('span.chg-count', `(${count(cached.length)} reused)`))),
+    cached.length > 0 && h('section.plan-cached', h('h3', h('button.plan-fold', { 'aria-expanded': String(ctx.cachedOpen), onClick: ctx.toggleCached }, icon(ctx.cachedOpen ? 'down' : 'chevron', 'small'), 'Cached', h('span.chg-count', `(${count(cached.length)})`))),
       ctx.cachedOpen && grid('op', cached, op => op.id, [operation, what, ['Reads', op => reads(op, ctx), 'c-rest']], ctx)))
 }
 
@@ -237,17 +243,34 @@ function route(op, ctx, end) {
 const origin = (op, ctx) => begins(op) && op.reasons.length > 0 && part('Why', h('p.chg-route', op.reasons.join(', ')),
   op.edited && !edits(op, ctx).length && h('p.chg-route.faint', 'No changed file contains its code.'))
 
+/** What failed in one operation of the run, as far as its owner has told. */
+function failuresOf(op) {
+  const rows = (op.failures ?? []).flatMap(f => f.rows.map(([id, message]) => ({ ...f, id, message })))
+  return rows.length > 0 && h('div.plan-faults', rows.slice(0, FAULTS).map(f => h('p', h('span.d-del', f.message),
+    h('span.faint', [f.id && `row ${short(f.id)}`, f.worker, f.attempts != null && `${f.attempts} ${f.attempts === 1 ? 'try' : 'tries'}`].filter(Boolean).join(', ')))),
+  rows.length > FAULTS && h('p.faint', `and ${count(rows.length - FAULTS)} more`))
+}
+
+/** The buttons of a detail, if it has any. */
+const actions = (...buttons) => buttons.some(Boolean) && h('div.chg-actions', buttons)
+/** Leaves Changes for Lineage, which shows the opened version: what that one does not have has no button. */
+function lineageButton(entity) {
+  const at = facets(entity).lineage
+  return at && h('button.btn.outline.small', { onClick: () => go.lineage(at.sel) }, icon('graph'), 'Show in Lineage')
+}
+
 export function opDetail(op, ctx) {
   const r = op.run, writes = writesOf(op, ctx), kept = moved(op) ? inputsOf(op, ctx, from => !moved(from)) : []
   const sources = op.fresh ? inputsOf(op, ctx, () => true) : kept, readers = writes.flatMap(t => readersOf(t, ctx).filter(x => x !== op && inputsOf(x, ctx, from => from === op).some(([item]) => item === t)).map(x => [x, t]))
   return h('div.chg-detail',
     h('div.chg-dhead', kindIcon(op), h('strong', fnName(op))), h('p.chg-out', op.node.kind === 'Compute' ? op.node.invocation : op.name),
-    !moved(op) && h('p.chg-out', !ctx.summary ? 'Not affected' : op.inPlan ? 'Cached: its stored result is reused' : 'Not part of this plan'), !op.fresh && origin(op, ctx), !begins(op) && moved(op) && route(op, ctx, () => h('span.chg-ref', kindIcon(op), refName(op))),
+    !moved(op) && (!op.live || op.live.status === 'reuse') && h('p.chg-out', !ctx.summary ? 'Not affected' : op.inPlan ? 'Cached, so its stored result is reused' : 'Not part of this plan'), !op.fresh && origin(op, ctx), !begins(op) && moved(op) && route(op, ctx, () => h('span.chg-ref', kindIcon(op), refName(op))),
     sources.length > 0 && part(op.fresh ? 'Reads' : 'Unchanged inputs', pairs(sources.map(([item, columns]) => item.table ? [tableRef(item, ctx), columns.length < item.table.schema.length && listed(columns.map(c => columnName(item, c)))] : [opRef(item, ctx), null]))),
     readers.length > 0 && part('Read by', pairs(readers.map(([x, t]) => [opRef(x, ctx), tableRef(t, ctx)]))),
-    code([op], ctx),
+    code([op], ctx), actions(lineageButton({ node: op.id })),
     op.volume && part('Volume', h('p.chg-route.plan-volume', op.volume)),
-    op.live && part('This run', facts([['Status', planStatus(op)], op.live.calls != null && ['Calls', count(op.live.calls)], op.live.rows != null && ['Rows', count(op.live.rows)]])),
+    op.live && part(op.active ? 'Live run' : 'Last run', facts([['Status', planStatus(op)], op.live.calls != null && ['Calls', count(op.live.calls)], op.live.rows != null && ['Rows', count(op.live.rows)]]),
+      failuresOf(op)),
     r && part('This run', facts([['Rows in', count(r.rows_in)], ['Rows out', count(r.rows_out)], r.rows_cached > 0 && ['Reused', count(r.rows_cached)],
       ['Calls', count(r.calls)], (r.failed || r.errors) && ['Failed', h('span.d-del', count(r.failed || r.errors))]])))
 }
@@ -267,7 +290,7 @@ export function tableDetail(t, ctx) {
       t.rows[0] != null && ['Rows before', count(t.rows[0])], t.rows[1] != null && ['Rows after', [count(t.rows[1]), ' ', delta(...t.rows)]],
       blocks > 0 && ['Blocks', `${count(t.blocks.changed)} changed, ${count(t.blocks.added)} added, ${count(t.blocks.removed)} removed`],
       t.bytes.some(v => v != null) && ['Stored', t.bytes.map(b => b == null ? 'none' : bytes(b)).join(' → ')]]),
-    (t.rows[0] != null || t.rows[1] != null) && h('div.chg-actions', t.rows[0] != null && ctx.a != null && rowsAt(ctx.a, ctx.local ? 'Open rows' : 'Rows before'), t.rows[1] != null && !ctx.local && rowsAt(ctx.b, 'Rows after')),
+    actions(t.rows[0] != null && ctx.a != null && rowsAt(ctx.a, ctx.local ? 'Open rows' : 'Rows before'), t.rows[1] != null && !ctx.local && rowsAt(ctx.b, 'Rows after'), lineageButton({ table: t.name })),
     readers.length > 0 && part('Read by', refs(readers, ctx)),
     code(ops, ctx))
 }

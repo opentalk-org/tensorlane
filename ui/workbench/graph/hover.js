@@ -7,7 +7,7 @@ import { ROOT } from '../program.js'
 import { markdown } from '../views/code/markdown.js'
 import { fence } from '../lib/fence.js'
 import { state } from '../lib/store.js'
-import { expand } from './loops.js'
+import { callsOf, expand } from './loops.js'
 
 // The pointer must rest this long: a card should not follow a passing pointer.
 const DELAY = 600
@@ -17,13 +17,16 @@ function callSite(n, files) {
   if (n.kind === 'Sql' || n.kind === 'Input') return null   // SQL shows its query (sqlText)
   // Inside a `fn`, the node is located at the outer call; the innermost
   // expansion's `body` is the call in the function's body.
-  const inner = n.expansion?.at(-1)?.body
+  const inner = callsOf(n).at(-1)?.body
   const path = inner?.file ?? n.path, range = inner?.range ?? n.range
   const line = range?.start.line ?? n.line
   if (!path || line == null) return null
   const text = files.find(f => f.path === path)?.text?.split('\n')[line] ?? ''
-  const from = text.indexOf(n.name + '(', range?.start.character ?? 0)
-  const character = from >= 0 ? from : text.indexOf(n.name + '(')
+  const find = name => { const at = text.indexOf(name + '(', range?.start.character ?? 0); return at >= 0 ? at : text.indexOf(name + '(') }
+  // A method is called on the actor's own name: `a.step(` is `MyActor.step`.
+  const method = n.name.includes('.') ? '.' + n.name.split('.').at(-1) : null
+  const whole = find(n.name), called = whole < 0 && method ? find(method) : -1
+  const character = called >= 0 ? called + 1 : whole
   return character >= 0 ? { path, position: { line, character } } : null
 }
 
@@ -32,10 +35,13 @@ function callSite(n, files) {
  * tables they read, as written in the source (`${table}`).
  */
 function sqlText(n) {
-  const tables = expand(state.data)?.tables || []
-  const names = new Map(n.inputs.filter(e => /^\$in\d+$/.test(e.slot)).map(e => {
+  // What a loop's body reads of the previous iteration is listed apart (loops.js).
+  const { tables = [], previous = [] } = expand(state.data) ?? {}
+  // A loop's body names a returned binding as it does; outside it is the table it is returned as.
+  const nameOf = t => n.loops?.some(l => l.node.id === t.loop) ? t.binding ?? t.local : t.name.split(':').at(-1)
+  const names = new Map([...n.inputs, ...previous.filter(e => e.reader === n.id)].filter(e => /^\$in\d+$/.test(e.slot)).map(e => {
     const t = tables.find(t => t.row.node === e.id && (t.row.port || '') === (e.port || ''))
-    return [e.slot, t ? '${' + (t.local ?? t.name.split(':').at(-1)) + '}' : e.slot]
+    return [e.slot, t ? '${' + nameOf(t) + '}' : e.slot]
   }))
   // The compiler quotes each input (`"$in0"`); the name replaces the quotes too.
   return n.query.trim().replace(/"?(\$in\d+)(?!\d)"?/g, (all, slot) => names.get(slot) ?? all)

@@ -158,7 +158,7 @@ fn needs(operation: &Operation) -> Needs<'_> {
         Op::PlanInputs(request) => plan(every(Read), request),
         Op::Plan(request) => plan(any(Read), request),
         // It names every file and hands over the checkout's code.
-        Op::PlanFiles { branch, commit } => every(Read).on(branch).commit(commit.is_some()).code(true),
+        Op::PlanFiles { branch, commit, .. } => every(Read).on(branch).commit(commit.is_some()).code(true),
         Op::Editor { branch, at, .. } => revision(every(Read).on(branch), at),
         Op::Changes(request) => {
             revision(revision(every(Read).on(&request.branch), &request.from), &request.to)

@@ -45,10 +45,11 @@ export function sockets(card, expanded) {
   return out
 }
 
-/** Producers with an input socket on their line: the op line's, then each section's. */
+/** Producers with an input socket on their line: the op line's, then each section's. What makes the rows has a
+ * section only where it is not the card's own operation: an input, or what an `extend` inherits. Its inputs are not here. */
 export const fnLines = (card, expanded) => [
   ...card.opLine && card.op ? [card.op.id] : [],
-  ...lines(card, expanded).filter(l => l.section).map(l => l.section)]
+  ...lines(card, expanded).filter(l => l.section && l.section !== card.row?.node).map(l => l.section)]
 
 export function cardHeight(card, expanded) {
   const body = lines(card, expanded)
@@ -82,7 +83,8 @@ export function elk(graph) {
   return new Promise((resolve, reject) => { pending.set(id, { resolve, reject }); worker.postMessage({ id, graph }) })
 }
 
-export const wireKey = w => w.from.card + '|' + (w.from.column ?? '') + '|' + w.to.card + '|' + (w.to.column ?? '')
+/** A previous-iteration wire can have the ends of another one: both of its cards may be a collapsed `fn` (collapse.js). */
+export const wireKey = w => w.from.card + '|' + (w.from.column ?? '') + '|' + w.to.card + '|' + (w.to.column ?? '') + (w.kind === 'prev' ? '|prev' : '')
 /** Column wires from one card into one line of another bundle into a trunk. */
 export const trunkKey = w => w.from.card + '|' + w.to.card + '|' + w.to.column
 
@@ -124,7 +126,7 @@ export function layoutInput(cards, links, seed = new Map()) {
   // Source order: files as the model lists them, then lines.
   const fileRank = new Map()
   for (const c of cards) if (!fileRank.has(c.file)) fileRank.set(c.file, fileRank.size)
-  const line = c => c.op?.line ?? c.rowNode?.line ?? c.table?.range?.start.line ?? 0
+  const line = c => c.members ? line(c.members[0]) : c.op?.line ?? c.rowNode?.line ?? c.table?.range?.start.line ?? 0
   const wires = [], prev = []
   for (const w of links) {
     const a = cards[index.get(w.from.card)], b = cards[index.get(w.to.card)]

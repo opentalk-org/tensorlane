@@ -81,6 +81,9 @@ kbd { padding: 1px 5px; border-radius: 4px; border: 1px solid var(--line-strong)
   border-radius: 5px; background: none; text-align: left; cursor: pointer; color: var(--fg-1); }
 /* The highlighted item is the focused one; the pointer moves the focus (shell/menu.js). */
 .menu button:focus { background: var(--bg-3); color: var(--fg-0); outline: none; }
+/* Icons share one column, also beside items without one. */
+.menu-icon { display: inline-flex; flex: none; width: 15px; color: var(--fg-2); } .menu-icon svg { width: 15px; height: 15px; }
+.menu button .grow { white-space: nowrap; } .menu button .faint { margin-left: 16px; max-width: 40ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-xs); }
 .menu button.danger { color: var(--fail); }
 .menu button:disabled { color: var(--fg-3); opacity: .55; cursor: default; }
 .menu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 0; }

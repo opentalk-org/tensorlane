@@ -62,6 +62,22 @@ pub fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
+/// A blob of up to `limit` bytes. No more than that is read of a larger one, which is None.
+pub fn small_blob(root: &Path, id: &GitRevision, limit: u64) -> Result<Option<Vec<u8>>> {
+    let mut cmd = command(root);
+    cmd.args(["cat-file", "blob", id.as_str()]).stdin(Stdio::null()).stdout(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|_| invalid("cannot start Git"))?;
+    let mut bytes = Vec::new();
+    // Dropping the pipe ends a Git that has more to say.
+    let read = child.stdout.take().unwrap().take(limit + 1).read_to_end(&mut bytes);
+    let status = child.wait().map_err(runtime)?;
+    read.map_err(runtime)?;
+    if bytes.len() as u64 > limit {
+        return Ok(None);
+    }
+    if status.success() { Ok(Some(bytes)) } else { Err(invalid("git cat-file failed")) }
+}
+
 /// Drain stdout while writing. Both pipes can fill on large path lists.
 pub fn input(cmd: &mut Command, bytes: &[u8]) -> Result<Output> {
     let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().map_err(runtime)?;

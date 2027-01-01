@@ -26,7 +26,7 @@ export function diffEditor({ a, b, file, line: reveal }) {
     file.added != null && h('span.chg-nums', h('span.d-add', '+' + count(file.added)), h('span.d-del', '−' + count(file.removed))),
     h('span.grow'), place, previous, following, modeToggle(draw))
   function header() {
-    place.textContent = blocks.length ? `${at < 0 ? '–' : at + 1} of ${blocks.length}` : ''
+    place.textContent = blocks.length ? `${at < 0 ? '-' : at + 1} of ${blocks.length}` : ''
     previous.disabled = following.disabled = !blocks.length
   }
 

@@ -2,8 +2,10 @@
 //! the spread of those results. Each per-writer node has the lineage the
 //! same call has on that writer alone, so adding, removing or reordering a
 //! writer, or editing one writer's rows, leaves the other writers' work valid.
-use crate::{Compiler, ComputeShape, InputRef, Map, NodeId, OpKind, OpNode, PortRef, Set, lineage, new_node};
-use tl_graph::{Field, InputOrder, InvocationScope, TypeSpec};
+use crate::{
+    Compiler, ComputeShape, InputRef, Map, NodeId, OpKind, OpNode, PortRef, Set, lineage, new_node, split,
+};
+use tl_graph::{Field, InputOrder, InvocationScope, SpreadSource, TypeSpec};
 
 /// The slot of writer `i` that supplies `input` in the union `spread`.
 fn writer<'a>(spread: &'a OpNode, i: usize, input: &InputRef) -> Option<&'a InputRef> {
@@ -129,6 +131,44 @@ impl Compiler<'_> {
             calls.push(OpNode { id, inputs, ..node.clone() });
         }
         Some(PerWriter { calls, views })
+    }
+
+    /// Record what the call at site `k` with this result was written as. The
+    /// identity of a loop is known only after its body.
+    pub(super) fn record_spread(
+        &mut self,
+        k: &str,
+        result: &NodeId,
+        inputs: Map<String, InputRef>,
+        views: &[(OpNode, NodeId)],
+    ) {
+        let mut source = SpreadSource { owner: None, inputs, views: Vec::new() };
+        for (view, _) in views {
+            if !source.views.contains(&view.id) {
+                source.views.push(view.id.clone());
+            }
+        }
+        let scope = split(k).0;
+        if self.expansions.enclosing_loop(scope).is_some() {
+            let body = self.expansions.owner(scope).to_owned();
+            self.loop_spreads.entry(body).or_default().push((result.clone(), source));
+        } else {
+            self.add_spread_source(result.clone(), source);
+        }
+    }
+
+    /// Give the calls recorded in the body `scope` their loop.
+    pub(crate) fn own_spreads(&mut self, scope: &str, root: &NodeId) {
+        for (result, source) in self.loop_spreads.remove(scope).unwrap_or_default() {
+            self.add_spread_source(result, SpreadSource { owner: Some(root.clone()), ..source });
+        }
+    }
+
+    fn add_spread_source(&mut self, result: NodeId, source: SpreadSource) {
+        let sources = self.map.spread_sources.entry(result).or_default();
+        if !sources.contains(&source) {
+            sources.push(source);
+        }
     }
 
     fn column_type(&self, input: &InputRef) -> Option<&TypeSpec> {

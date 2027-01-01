@@ -173,13 +173,13 @@ def negate(x: int) -> int:
   await confirmed.waitFor()
   ttl = 86400
   await confirmed.click()
-  await page.getByText(/The cleanup rule changed/).waitFor()
+  await page.getByText(/The cleanup rule has changed/).waitFor()
   await page.evaluate(() => /** @type {HTMLDialogElement} */ (document.querySelector('dialog.modal[open]')).close())
   assert.equal(asked.filter(([dry]) => !dry).length, 2)
   // Without a stamp nothing holds the cleanup to what was shown.
   stamp = null
   await cleanUp()
-  await page.getByText(/nothing can be freed safely/).waitFor()
+  await page.getByText(/space cannot be freed safely/).waitFor()
   assert.equal(await page.locator('dialog.modal[open]').count(), 0)
   assert.equal(asked.filter(([dry]) => !dry).length, 2)
 

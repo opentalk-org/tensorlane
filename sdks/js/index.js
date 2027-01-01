@@ -42,7 +42,7 @@ export function connect(address, options) {
 const READS = {
   schema: ['Schema', 'Schema', (db, { at } = {}) => db.place(at)],
   planFingerprint: ['PlanFingerprint', 'PlanFingerprint', db => ({ branch: db.at })],
-  planFiles: ['PlanFiles', 'PlanFiles', (db, { commit = null } = {}) => ({ branch: db.at, commit })],
+  planFiles: ['PlanFiles', 'PlanFiles', (db, { commit = null, sourceOnly = false } = {}) => ({ branch: db.at, commit, ...sourceOnly && { source_only: true } })],
   health: ['Health', 'Health', () => ({ watch: false })],
   resources: ['Resources', 'Resources'],
   permissions: ['Permissions', 'Permissions'],
@@ -117,9 +117,9 @@ export class Project {
     this.storage = {
       usage: () => this.one('Storage', 'Storage', { Usage: { branch: this.at } }),
       evicted: async ({ at } = {}) => this.one('Storage', 'Storage', { Evicted: { commit: (await this.pinned(at)).commit } }),
-      collect: async ({ dryRun = false, drop = null, policy = null, stamp = null, candidates = false } = {}) => {
+      collect: async ({ dryRun = false, drop = null, policy = null, stamp = null, mode = 'manual', candidates = false } = {}) => {
         const changes = await this.one('Maintenance', ['Change'],
-          { Gc: { dry_run: dryRun, drop, policy: policy && JSON.stringify(policy), stamp, brief: !candidates, branch: this.at } }, { read: dryRun })
+          { Gc: { dry_run: dryRun, drop, policy: policy && JSON.stringify(policy), stamp, mode, brief: !candidates, branch: this.at } }, { read: dryRun })
         const { Collection: found } = changes.find(change => change.Collection)
         return candidates ? { ...found, candidates: changes.flatMap(change => change.Candidate ?? []) } : found
       },
@@ -196,7 +196,7 @@ export class Project {
     return { ...recorded(commit), selection: { target: target(what), from_ref: from, cache },
       branch, local_branch: null, user_branch: null, locked }
   }
-  async plan(what, options) { return this.one('Plan', 'Plan', await this.request(what, options)) }
+  async plan(what, { signal, ...options } = {}) { return this.one('Plan', 'Plan', await this.request(what, options), { signal }) }
   /** A handle on the started run. With `continuous` it runs again as inputs change. */
   async run(what, { message = '', plan = null, continuous = false, debounceMs = 200, idleTtlS = null, tryRows = null, ...options } = {}) {
     const run = { plan: await this.request(what, options), expected_plan_hash: plan?.plan_hash ?? plan, message, detach: true,

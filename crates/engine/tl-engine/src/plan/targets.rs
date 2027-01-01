@@ -144,6 +144,33 @@ fn column_names(names: &SourceMap, target: &TargetKey) -> impl Iterator<Item = S
     })
 }
 
+/// `name` of everything in a source, for whoever asks about most of it.
+pub(super) struct Names(Map<TargetKey, String>);
+
+impl Names {
+    pub fn new(names: &SourceMap) -> Self {
+        let (mut tables, mut columns) = (Map::new(), Map::new());
+        let shortest = |known: &mut Map<TargetKey, String>, target: TargetKey, name: String| {
+            let known = known.entry(target).or_insert_with(|| name.clone());
+            if name.len() < known.len() {
+                *known = name;
+            }
+        };
+        for (path, table) in &names.tables {
+            shortest(&mut tables, table.row.target().into(), path.clone());
+            for (column, input) in &table.columns {
+                shortest(&mut columns, input.target().into(), format!("{path}.{column}"));
+            }
+        }
+        columns.extend(tables);
+        Self(columns)
+    }
+
+    pub fn get(&self, target: &TargetKey) -> Option<&String> {
+        self.0.get(target)
+    }
+}
+
 /// How messages and system tables call an operation.
 pub(crate) fn label(names: &SourceMap, id: &NodeId, ports: impl Iterator<Item = String>) -> String {
     let mut keys = ports.map(|port| super::head::key(id, &port));
@@ -166,23 +193,35 @@ impl LocalEngine {
     ) -> Result<Compilation> {
         let mut versions = Map::<NodeId, (TargetPort, CommitId)>::new();
         for (reference, inputs) in request.selected_versions()?.references {
-            // From here on the source names commits, which belong to no branch.
-            let Resolved { id: commit_id, commit, .. } = self.resolve_for(access, &reference).await?;
-            for (id, source) in inputs {
-                let port = archived(&commit, &names, &id, &source);
-                // Whether the table exists is already an answer.
-                access.reads_version(port.iter().flat_map(|port| table_names(&commit, port)))?;
-                let port = port.ok_or_else(|| {
-                    Error::VersionGone(format!("this table does not exist at @{reference}"))
-                })?;
-                versions.insert(id, (port, commit_id.clone()));
-            }
+            versions.extend(self.referenced(access, &names, &reference, &inputs).await?);
         }
         request.bind_versions(names, versions)
     }
 
-    /// Do the same for the source of an earlier run. What a branch or tag was then is not on record, so only
-    /// commit IDs still say what that run read. Names of everything behind other references stay open.
+    /// The tables that a reference names now, for each place in the source that reads them.
+    pub(super) async fn referenced(
+        &self,
+        access: &Access<'_>,
+        names: &SourceMap,
+        reference: &str,
+        inputs: &[(NodeId, TargetPort)],
+    ) -> Result<Map<NodeId, (TargetPort, CommitId)>> {
+        // From here on the source names commits, which belong to no branch.
+        let Resolved { id: commit_id, commit, .. } = self.resolve_for(access, reference).await?;
+        let mut versions = Map::new();
+        for (id, source) in inputs {
+            let port = archived(&commit, names, id, source);
+            // Whether the table exists is already an answer.
+            access.reads_version(port.iter().flat_map(|port| table_names(&commit, port)))?;
+            let port =
+                port.ok_or_else(|| Error::VersionGone(format!("this table does not exist at @{reference}")))?;
+            versions.insert(id.clone(), (port, commit_id.clone()));
+        }
+        Ok(versions)
+    }
+
+    /// Do the same as `bind_references` for the source of an earlier run. What a branch or tag was then is not on
+    /// record, so only commit IDs still say what that run read. Names of everything behind other references stay open.
     pub(crate) async fn restore_references(&self, compilation: Compilation) -> Result<Compilation> {
         let mut pins = Map::new();
         for (site, id) in compilation.names.historical.keys().enumerate() {

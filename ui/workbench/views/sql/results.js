@@ -124,7 +124,7 @@ export function results(onOpen) {
     describe(full) {
       if (!shown || ctrl) return { loading: ctrl != null }
       const { rows, cell } = view.view(), limit = full ? 2000 : 200
-      return { result: info.textContent + (shown.truncated ? ' (a preview; the query has more)' : ''), columns: shown.schema.map(c => `${c.name} ${c.type}`),
+      return { result: info.textContent + (shown.truncated ? ' (a preview, the query has more)' : ''), columns: shown.schema.map(c => `${c.name} ${c.type}`),
         result_of: shown.sql, cell: cell && { column: cell.column, value: plain(cell.row[cell.column], limit) },
         ...(full ? { rows: rows.map(r => plainRow(r, shown.columns, limit)) } : {}) }
     },

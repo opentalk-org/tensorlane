@@ -2,7 +2,7 @@
 // run switcher. Pages of 16 per branch; older pages continue from the oldest
 // parent. Listeners re-render when the set of commits changes.
 import { state, set, on } from '../../lib/store.js'
-import { db, load, live, LOCAL, revisionOf } from '../../host.js'
+import { db, load, live, LOCAL, ownRun, revisionOf } from '../../host.js'
 import { model } from '../../graph/model.js'
 import { short } from '../../lib/format.js'
 import { lanes, newestFirst } from './lanes.js'
@@ -60,7 +60,9 @@ export function rows() {
   const d = state.data
   const local = state.local && d
     ? [{ commit: LOCAL, local: true, branch: d.branch, parent: state.local.head, status: 'local', run_message: 'Local changes' }] : []
-  const run = live(state.run) && d ? [{ commit: ACTIVE, active: true, branch: d.branch, parent: d.head, status: 'running',
+  // It goes on from the head of its own branch; one that has none yet began at the shown one.
+  const branch = state.run?.branch ?? d?.branch, own = (d?.branches || []).find(b => typeof b !== 'string' && b.name === branch)
+  const run = live(state.run) && d ? [{ commit: ACTIVE, active: true, branch, parent: typeof own === 'object' && own?.commit || d.head, status: 'running',
     run_id: state.run.progress.run, run_message: state.run.run_message || 'Run ' + short(state.run.progress.run) }] : []
   const all = [...local, ...run, ...newestFirst([...commits.values()])]
   const graph = lanes(all.map(c => ({ id: c.commit, parents: c.parent && commits.has(c.parent) ? [c.parent] : [] })))
@@ -96,13 +98,16 @@ on(['run'], () => {
 /**
  * Show a row in the workspace, with its branch. The active run, and the head
  * while nothing runs, follow the branch; any other commit is pinned. `again`
- * plans a commit's code instead of showing what it stored.
+ * plans a commit's code instead of showing what it stored. `pin` keeps to
+ * exactly that commit, also when the head moves on.
  */
-export function openRun(c, again = false) {
+export function openRun(c, again = false, pin = false) {
+  // A try, or a run into a branch of its own, is followed from the page that started it.
+  if (c.active && ownRun()) c = { ...c, branch: state.branch }
   const hit = (state.data?.branches || []).find(b => typeof b !== 'string' && b.name === c.branch)
   const head = typeof hit === 'object' ? hit?.commit : undefined
   const running = c.branch === state.branch && live(state.run)
-  const follows = c.active || (c.commit === head && !again && !running)
+  const follows = !pin && (c.active || c.commit === head && !again && !running)
   const commit = follows ? null : c.commit // Local changes: LOCAL
   // A commit change reloads by itself; anything else must ask.
   const reload = commit === state.commit && (c.branch !== state.branch || again !== state.again || c.active)

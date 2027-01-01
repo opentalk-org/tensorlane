@@ -14,7 +14,7 @@ export function depExtras(box) {
     // The map describes the checkout's lock; an older commit may pin another revision.
     const same = !box.sha || box.sha === edge.sha
     if (edge.kind === 'dev') badge.append(h('span.pill.dev', { title: 'tl.local.toml overrides this pin with a local checkout' }, 'dev'))
-    else if (same && edge.newer > 0) badge.append(h('span.pill.behind', { title: `The lock pins ${short(edge.sha)}; the upstream checkout has moved on` },
+    else if (same && edge.newer > 0) badge.append(h('span.pill.behind', { title: `The lock pins ${short(edge.sha)}, but the upstream checkout has moved on` },
       `${edge.newer} newer commit${edge.newer === 1 ? '' : 's'} upstream`))
     if (!edge.to) return
     badge.append(h('button.btn.ghost.small.dep-jump', {

@@ -1,6 +1,7 @@
 //! What collections did, as the store remembers it.
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
+use tl_api::CollectionMode;
 use tl_core::Result;
 use tl_refs::RefKeys;
 use tl_tables::{decode_cbor, encode_cbor};
@@ -21,9 +22,23 @@ pub struct Collection {
     pub deleted_objects: u64,
     pub deleted_bytes: u64,
     pub compacted_packs: u64,
+    // Records of older engines lack these.
+    #[serde(default)]
     pub expired_failures: u64,
+    #[serde(default)]
     pub evicted_commits: u64,
+    #[serde(default)]
     pub evicted_bytes: u64,
+}
+
+/// What a request for a collection asks for.
+pub fn gc_mode(mode: CollectionMode) -> GcMode {
+    match mode {
+        CollectionMode::Manual => GcMode::Manual,
+        CollectionMode::Auto => GcMode::Auto,
+        CollectionMode::Compact => GcMode::Compact,
+        CollectionMode::Full => GcMode::Full,
+    }
 }
 
 impl LocalEngine {
@@ -54,4 +69,30 @@ impl LocalEngine {
         };
         update_ref(&**self.stores().refs(), &RefKeys::control("collections"), add).await.map(drop)
     }
+}
+
+#[test]
+fn records_of_older_engines_are_still_read() {
+    #[derive(Serialize)]
+    struct Older {
+        at_ms: u64,
+        mode: GcMode,
+        deleted_objects: u64,
+        deleted_bytes: u64,
+        compacted_packs: u64,
+    }
+    let older =
+        Older { at_ms: 1, mode: GcMode::Full, deleted_objects: 2, deleted_bytes: 3, compacted_packs: 4 };
+    let found: Vec<Collection> = decode_cbor(&encode_cbor(&[older]).unwrap()).unwrap();
+    let same = Collection {
+        at_ms: 1,
+        mode: GcMode::Full,
+        deleted_objects: 2,
+        deleted_bytes: 3,
+        compacted_packs: 4,
+        expired_failures: 0,
+        evicted_commits: 0,
+        evicted_bytes: 0,
+    };
+    assert_eq!(found, [same]);
 }

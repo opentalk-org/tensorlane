@@ -23,12 +23,12 @@ export function nameOf(rev) {
     detail: [c.title, c.branch, when(c.created_at), short(c.git_sha || c.commit)].filter(Boolean).join('\n') }
 }
 
-/** B's parent: null for a first commit, undefined when B is unknown. */
-export async function parentOf(rev) {
+/** The parent of B, a version of `branch`: null for a first commit, undefined when B is unknown. */
+export async function parentOf(rev, branch = state.branch) {
   if (rev === LOCAL) return state.local?.head ?? state.data?.head ?? null
   const known = rows().find(c => c.commit === rev)
   if (known) return known.parent ?? null
-  const [entry] = await db().log({ at: rev, limit: 1 })
+  const [entry] = await db(branch).log({ at: rev, limit: 1 })
   if (entry?.commit !== rev) throw Error(`Unknown commit ${short(rev)}`)
   return entry.parent ?? null
 }
@@ -45,12 +45,17 @@ function once(key, load) {
 }
 const keyOf = rev => rev === LOCAL ? 'local:' + (state.local?.fingerprint ?? '') : String(rev)
 
-/** The owner answers PlanStale while a publication holds the catalog: ask again. */
-export async function patiently(ask) {
+/** The owner answers PlanStale while a publication holds the catalog: ask again, until `signal` says that nobody waits.
+    @template T @param {() => Promise<T>} ask @param {AbortSignal} [signal] @returns {Promise<T>} */
+export async function patiently(ask, signal) {
   for (let attempt = 0; ; attempt++) {
+    signal?.throwIfAborted()
     try { return await ask() } catch (e) {
       if (!(e instanceof PlanStale) || attempt >= 4) throw e
-      await new Promise(r => setTimeout(r, 250 * (attempt + 1)))
+      await new Promise((resume, stop) => {
+        const pause = setTimeout(resume, 250 * (attempt + 1))
+        signal?.addEventListener('abort', () => { clearTimeout(pause); stop(signal.reason) }, { once: true })
+      })
     }
   }
 }

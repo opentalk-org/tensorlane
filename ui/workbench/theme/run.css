@@ -66,6 +66,7 @@ svg.i.run-down { width: 10px; height: 10px; color: var(--fg-3); stroke-width: 2.
 .run-opt.on { background: var(--bg-3); }
 .run-opt-name { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-0); }
 .run-opt-meta { flex: 1 1 0; min-width: 72px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; color: var(--fg-3); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
+.run-opt-size, .plan-size { flex: none; padding: 0 5px; border-radius: 4px; background: var(--bg-3); color: var(--fg-2); font-size: var(--fs-xs); line-height: 16px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .run-opt > svg.run-tick { width: 13px; height: 13px; margin-left: -2px; color: var(--accent); }
 .run-opt > svg.run-glyph { width: 11px; height: 11px; color: var(--accent); opacity: 0; }
 .run-opt.on > svg.run-glyph { opacity: 1; }
@@ -97,20 +98,21 @@ svg.i.run-down { width: 10px; height: 10px; color: var(--fg-3); stroke-width: 2.
 .run-start.stop:hover { background: var(--fail-soft); }
 
 /* Run marks: nothing at rest, there under the pointer or the keyboard. */
-.tree-run, .card-run { display: grid; place-items: center; flex: none; padding: 0; border: 0; background: none; color: var(--fg-2); cursor: pointer; opacity: 0; }
+.tree-run, .card-run, .card-rows { display: grid; place-items: center; flex: none; padding: 0; border: 0; background: none; color: var(--fg-2); cursor: pointer; opacity: 0; }
 .tree-run { width: 20px; height: 20px; margin: 0 -4px 0 auto; border-radius: 4px; }
 .tree-run svg.i { width: 11px !important; height: 11px !important; }
 .tree .group .meta + .tree-run, .tree .group .tree-run + :is(.chg-st, .in-editor) { margin-left: 0; }
 /* A table's row count sits at the edge until its buttons are needed. */
 .tree .item .tree-run { width: 0; margin: 0 -7px 0 0; overflow: hidden; }
 .tree .item:is(:hover, :focus-within) .tree-run { width: 20px; margin: 0 -2px; }
-.tree :is(.group, .item):is(:hover, :focus-within) .tree-run, .tree-run:focus-visible, .card:is(:hover, :focus-within) .card-run { opacity: 1; }
-:is(.tree-run, .card-run):hover { color: var(--accent); }
-/* On a card it takes the place of the kind's glyph. */
-.card-run { position: absolute; left: 8px; top: 6px; width: 22px; height: 22px; border-radius: 5px; }
+.tree :is(.group, .item):is(:hover, :focus-within) .tree-run, .tree-run:focus-visible, .card:is(:hover, :focus-within) :is(.card-run, .card-rows) { opacity: 1; }
+:is(.tree-run, .card-run, .card-rows):hover { color: var(--accent); }
+/* On a card they take the place of the kind's glyph; the name makes room for a second one. */
+:is(.card-run, .card-rows) { position: absolute; left: 8px; top: 6px; width: 22px; height: 22px; border-radius: 5px; }
+.card-rows svg.i { width: 13px; height: 13px; } .card-run + .card-rows { left: 30px; } .card:is(:hover, :focus-within) .card-run + .card-rows + .name { margin-left: 18px; }
 .card-run svg.i { width: 11px; height: 11px; }
-.card-run:hover { background: color-mix(in srgb, var(--accent) 16%, transparent); }
-.card:is(:hover, :focus-within) .hd:has(.card-run) > .glyph { opacity: 0; }
+:is(.card-run, .card-rows):hover { background: color-mix(in srgb, var(--accent) 16%, transparent); }
+.card:is(:hover, :focus-within) .hd:has(.card-run, .card-rows) > .glyph { opacity: 0; }
 /* Zoomed out it is drawn at its size on screen, in the corner across from the state. */
 .viewport.far .card:is(:hover, :focus-within) .hd > .card-run { display: grid; left: auto; right: 6px; top: 6px; width: min(calc(18px * var(--unzoom)), 48px); height: min(calc(18px * var(--unzoom)), 48px);
   background: var(--bg-3); color: var(--accent); }

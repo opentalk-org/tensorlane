@@ -10,6 +10,7 @@ use tl_graph::TypeSpec;
 mod expand;
 mod feedback;
 mod frames;
+mod provenance;
 mod unpack;
 pub use frames::{Expansion, Expansions, Opened};
 
@@ -260,6 +261,8 @@ impl Compiler<'_> {
         let mut root = self.emit(k, node, persist)?;
         // A later call can depend on the loop boundary, never on a removed inner node.
         self.actors.exit_loop(&self.graph.nodes[&root.row.node]);
+        self.own_spreads(&scope, &root.row.node);
+        self.own_scalars(&scope, &root.row.node);
         root.origins = origins;
         let loop_site = self.sites.len();
         self.sites.push(Site {

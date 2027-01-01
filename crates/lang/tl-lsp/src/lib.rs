@@ -13,6 +13,7 @@ mod expansion;
 mod graph;
 mod guidance;
 mod index;
+mod locals;
 mod navigation;
 mod pages;
 mod projection;

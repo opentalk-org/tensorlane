@@ -5,7 +5,7 @@
 const near = (word, list) => {
   const q = word.toLowerCase().split(/[:.]/).filter(Boolean).at(-1)
   const hits = [...new Set(list)].filter(name => name.toLowerCase().includes(q)).slice(0, 6)
-  return hits.length ? `; similar names: ${hits.join(', ')}` : ''
+  return hits.length ? `. Similar names: ${hits.join(', ')}` : ''
 }
 /** `name`, or `name.column`, as one of `tables`. */
 function tableOf(name, tables, same) {
@@ -36,7 +36,7 @@ export function target(text, { tables, nodes, files, cards }) {
   if (found.length) return { kind: 'table', table: found[0].table.name, column: found[0].column, node: found[0].table.row?.node }
   const ops = nodes.filter(n => n.name === word)
   if (ops.length > 1 && new Set(ops.flatMap(n => n.tables ?? [])).size > 1)
-    throw Error(`${text} runs in several places; name one of its tables: ${ops.flatMap(n => n.tables ?? []).join(', ')}`)
+    throw Error(`${text} runs in several places. Name one of its tables: ${ops.flatMap(n => n.tables ?? []).join(', ')}`)
   if (ops.length) return { kind: 'operation', node: ops[0].id, name: ops[0].name }
   throw Error(`no table, operation or file ${text} in the shown run${near(word, [...tables.map(t => t.name), ...nodes.map(n => n.name), ...files])}`)
 }

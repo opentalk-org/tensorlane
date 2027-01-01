@@ -30,9 +30,10 @@ fn historical_alias_uses_the_archived_keep_map() -> Result<()> {
 }
 
 // Regression: an archived graph's KEEP rekey must carry each node's fn
-// expansion chain to the node's new id, or the Workbench loses it in History.
+// expansion chain and statement to the node's new id, or the Workbench loses
+// them in History.
 #[test]
-fn rekeyed_history_keeps_fn_expansion_chains() -> Result<()> {
+fn rekeyed_history_keeps_fn_expansion_chains_and_statements() -> Result<()> {
     use tl_graph::{ExpansionFrame, SourceSpan};
     let mut base = Base { nodes: snapshot::nodes(false), ..Default::default() };
     let mut graph = snapshot::graph();
@@ -45,7 +46,10 @@ fn rekeyed_history_keeps_fn_expansion_chains() -> Result<()> {
     let frames = vec![ExpansionFrame { function: "stage".into(), call: span(40), body: span(10) }];
     let mut names = SourceMap::default();
     names.expansions.insert(current.clone(), frames.clone());
+    names.spans.insert(current.clone(), span(40));
+    names.spans.insert(tl_graph::LineageId("left the graph".into()), span(70));
     resolve_historical(&(&base).into(), &graph, &mut names)?;
-    assert_eq!(names.expansions, [(target, frames)].into_iter().collect());
+    assert_eq!(names.expansions, [(target.clone(), frames)].into_iter().collect());
+    assert_eq!(names.spans, [(target, span(40))].into_iter().collect());
     Ok(())
 }

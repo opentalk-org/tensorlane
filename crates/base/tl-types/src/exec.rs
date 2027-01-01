@@ -389,7 +389,8 @@ pub struct GcReport {
     /// Failed runs whose time is over.
     #[serde(default)]
     pub expired_failures: u64,
-    /// Versions that the prices of the policy select, and the bytes that only they hold.
+    /// Deleted versions that were history until the policy gave them up, and all that only they had. A
+    /// collection that gives up very many at once can say less.
     #[serde(default)]
     pub evicted_commits: u64,
     #[serde(default)]

@@ -121,6 +121,8 @@ test('a dry run keeps its candidates beside what it found', async () => {
   assert.deepEqual(await storage.collect({ dryRun: true }), { stamp: 5, reclaimable_bytes: 7 })
   assert.deepEqual(await storage.candidates(), [{ port: 'x', selected: true }])
   assert.deepEqual(seen.map(({ body }) => body.Gc.brief), [false, true, false])
+  await storage.collect({ dryRun: true, mode: 'full' })
+  assert.deepEqual(seen.map(({ body }) => body.Gc.mode), ['manual', 'manual', 'manual', 'full'])
 })
 
 test('shares carry every field and a key', async () => {

@@ -2,6 +2,7 @@
 // Tensorlane client shares: the editor (`tl lsp`, here over the commit's
 // archived source) and SQL over system tables (`tl sql`). Nothing here parses
 // or compiles. The page opens with the project's graph, and reads a file when a view shows it.
+import { markBodies } from './modes.js'
 
 // Document URIs are relative to this root, as in an editor workspace.
 export const ROOT = 'file:///workspace/'
@@ -70,7 +71,7 @@ export async function program(ask, sql) {
   // Loop-body operations have no .tlane location of their own; the request
   // only needs some document of the program.
   const unplaced = nodes.flatMap(within).filter(n => n.kind === 'Compute' && n.source === undefined)
-  const found = await batched(ask, unplaced.map(n => ({ path: n.path || tlane[0].path, method: 'tensorlane/operation', params: { node: n.id } })), REQUESTS)
+  const found = await batched(ask, unplaced.map(n => ({ path: n.path || (tlane[0]?.path ?? ''), method: 'tensorlane/operation', params: { node: n.id } })), REQUESTS)
   unplaced.forEach((n, i) => { n.source = found[i].result?.definition || null })
   annotate(tables, nodes, stored.rows)
   origins.set(files, { ask, loading: new Map() })
@@ -158,7 +159,7 @@ export function joined(paths, graphs) {
     for (const t of graph.result.tables)
       if (!t.imported && !tables.has(t.name))
         tables.set(t.name, { name: t.name, schema: t.schema, row: t.row, producers: t.columns,
-          file: t.file, temp: t.temp, node: t.row.node, range: t.range, fields: t.fields, dep: t.dep })
+          file: t.file, temp: t.temp, node: t.row.node, range: t.range, fields: t.fields, dep: t.dep, expansion: t.expansion })
     for (const n of graph.result.nodes)
       if (!nodes.has(n.id)) nodes.set(n.id, { ...n, line: n.range?.start.line })
   })
@@ -172,7 +173,7 @@ export function joined(paths, graphs) {
  * columns, and so is every operation that writes one of them. One that is not listed is
  * not, also when it shares its row producer with a stored one. A node is
  * unstored when it feeds only durable tables that are not. A column producer
- * can be sliced alone through `table.column`.
+ * can be sliced alone through `table.column`. Loop bodies are marked after their loop.
  */
 export function annotate(tables, nodes, rows) {
   const output = (node, port) => node + '\0' + (port ?? '')
@@ -200,4 +201,5 @@ export function annotate(tables, nodes, rows) {
     const field = Object.entries(table.producers || {}).find(([, r]) => r.node === n.id && r.node !== table.row.node)?.[0]
     if (field) n.slice_target = `${table.name}.${field}`
   }
+  markBodies({ tables, nodes })
 }

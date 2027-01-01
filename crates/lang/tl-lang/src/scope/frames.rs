@@ -48,6 +48,26 @@ impl Expansions {
         scope
     }
 
+    /// Whether `k` is a `let` as written in a module or loop body. Locals of an
+    /// expanded fn and synthetic arguments are not.
+    pub fn declares(&self, k: &str) -> bool {
+        let (scope, name) = split(k);
+        !self.function(scope) && !name.starts_with('$')
+    }
+
+    /// Whether `scope` is the body of an expanded fn.
+    pub fn function(&self, scope: &str) -> bool {
+        self.scopes.get(scope).is_some_and(|scope| matches!(scope.opened, Opened::Function(_)))
+    }
+
+    /// The file whose module contains `scope`, behind all calls and loops.
+    pub fn module<'a>(&'a self, mut scope: &'a str) -> &'a str {
+        while let Some(Expansion { caller, .. }) = self.scopes.get(scope) {
+            scope = caller;
+        }
+        scope
+    }
+
     /// The loop whose body contains `scope`, also behind calls of a fn.
     pub fn enclosing_loop<'a>(&'a self, scope: &'a str) -> Option<&'a str> {
         match &self.scopes.get(self.owner(scope))?.opened {
@@ -71,30 +91,41 @@ impl Compiler<'_> {
         result
     }
 
-    /// Record the fn calls that produced `id`, emitted for site `k`. A node
-    /// shared by identical calls keeps the chain of its first emission.
+    /// Record the statement and the fn calls that produced `id`, emitted for
+    /// site `k`. A node shared by identical calls keeps those of its first
+    /// emission.
     pub(crate) fn trace(&mut self, k: &str, id: &NodeId) -> Result<()> {
         let mut scope = split(k).0;
-        if !self.expansions.scopes.contains_key(scope) || self.map.expansions.contains_key(id) {
+        let expanded = self.expansions.scopes.contains_key(scope);
+        let known = self.map.spans.contains_key(id) && (!expanded || self.map.expansions.contains_key(id));
+        // Only an `external` is declared outside of any statement.
+        if known || !expanded && self.expansions.statements.is_empty() {
             return Ok(());
         }
         let mut at = self.expansions.statement()?;
+        let mut owner = None;
         let mut frames = Vec::new();
         while let Some(expansion) = self.expansions.scopes.get(scope) {
-            // A loop body is not a call. Its statement is the loop binding.
-            if let Opened::Function(function) = &expansion.opened {
-                frames.push(ExpansionFrame {
+            match &expansion.opened {
+                Opened::Function(function) => frames.push(ExpansionFrame {
                     function: split(function).1.into(),
                     call: located(&expansion.caller, expansion.call),
                     body: located(scope, at),
-                });
+                }),
+                // A loop body is not a call. Its statement is the loop
+                // binding, and it owns the nodes that its own statements emit.
+                Opened::Loop(_) => {
+                    owner.get_or_insert_with(|| located(scope, at));
+                }
             }
             at = expansion.call;
             scope = &expansion.caller;
         }
+        let owner = owner.unwrap_or_else(|| located(scope, at));
+        self.map.spans.entry(id.clone()).or_insert(owner);
         if !frames.is_empty() {
             frames.reverse();
-            self.map.expansions.insert(id.clone(), frames);
+            self.map.expansions.entry(id.clone()).or_insert(frames);
         }
         Ok(())
     }

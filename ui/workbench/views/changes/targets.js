@@ -21,9 +21,9 @@ export function targetPicker(pick) {
     (all[at + (e.key === 'ArrowDown' ? 1 : -1)] ?? filter).focus()
   } })
 
-  const row = ({ target, name, meta }) => h('button.chg-item.plan-target', { title: target, 'aria-current': target === current ? 'true' : null, dataset: { target },
+  const row = ({ target, name, meta, size }) => h('button.chg-item.plan-target', { title: target, 'aria-current': target === current ? 'true' : null, dataset: { target },
     onClick: () => { if (target !== current) pick(target) } },
-  targetIcon(target, data, listed.kinds), h('span.name', name), h('span.grow'), target === current ? icon('check', 'plan-tick') : h('span.plan-meta', meta))
+  targetIcon(target, data, listed.kinds), h('span.name', name), h('span.grow'), target === current ? icon('check', 'plan-tick') : [h('span.plan-meta', meta), size && h('span.plan-size', size)])
 
   function draw() {
     const held = list.contains(document.activeElement) ? /** @type {HTMLElement} */ (document.activeElement).dataset.target ?? '' : null

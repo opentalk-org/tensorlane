@@ -10,7 +10,8 @@ const widths = new Map()   // table → {column → px}, kept for the session
 const initial = (name, type) => name === '_pos' ? 72 : name === '_id' ? 132
   : /^list/.test(type) ? 230 : isNumericType(type) ? 124 : /bytes|binary/i.test(type) ? 180 : /bool/.test(type) ? 76 : 190
 
-export function table({ onCursor, onSort, onMore, onOpen }) {
+/** `onHead(event, column)` is asked for a column header's menu. System columns (`_pos`, `_id`) are nobody's code: they have none. */
+export function table({ onCursor, onSort, onMore, onOpen, onHead = null }) {
   const head = h('div.thead')
   const spacer = h('div.spacer')
   const rowsEl = h('div.rows')
@@ -28,6 +29,7 @@ export function table({ onCursor, onSort, onMore, onOpen }) {
       class: [t.sort === c.name && 'sorted', c.name.startsWith('_') && 'sys', isNumericType(c.type) && 'right'].filter(Boolean).join(' '),
       title: `${c.name}: ${c.type}${c.op ? '\ncomputed by ' + c.op : ''}\nClick to sort`,
       onClick: e => { if (!e.target.closest('.grip')) onSort(c.name) },
+      onContextmenu: onHead && !c.name.startsWith('_') && (e => onHead(e, c.name)),
     }, h('span.n', c.name), !c.name.startsWith('_') && h('span.ty.t-' + family(c.type), c.type),
       t.sort === c.name && icon(t.desc ? 'down' : 'chevron', 'sorti'),
       h('span.grip', { onPointerdown: e => resize(e, c) }))), h('div.th.fill'))

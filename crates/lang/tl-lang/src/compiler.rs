@@ -69,6 +69,7 @@ pub(crate) fn build(
     if let Some(record) = check {
         record(Observed::Complete(&c.map));
     }
+    c.map.bindings = c.fn_bindings();
     c.map.tables.retain(|p, _| {
         let (file, name) = split(p);
         modules.contains_key(file) && !name.starts_with('$')
@@ -89,6 +90,10 @@ pub struct Compiler<'a> {
     pub persist: crate::tune::Persistence,
     pub batch_limits: Map<NodeId, u32>,
     pub(crate) views: Map<NodeId, Set<NodeId>>, // Per-writer views and their spreads.
+    /// Calls over spreads in the loop bodies being lowered, by the body's scope.
+    pub(crate) loop_spreads: Map<String, Vec<(NodeId, tl_graph::SpreadSource)>>,
+    /// The same for the scalars folded into their queries.
+    pub(crate) loop_scalars: Map<String, Vec<(NodeId, tl_graph::SqlScalar)>>,
     pub exports: Map<String, String>,
     // Resolve return expressions in the macro, but all annotated types in the caller.
     pub annotation_sites: Map<String, String>,

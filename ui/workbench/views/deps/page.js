@@ -141,7 +141,7 @@ export function render(_tab, root) {
         h('dt', 'Pinned'), h('dd.mono', e.rev, e.sha ? ` (${short(e.sha)})` : ' (not locked)'),
         h('dt', 'Status'), h('dd', e.kind === 'dev' ? 'dev: tl.local.toml overrides the pin with a local checkout'
           : { current: 'up to date', behind: `${e.newer} newer commit(s) upstream`, diverged: `diverged, ${e.newer} upstream commit(s) not pinned`,
-            unknown: e.to ? 'the upstream checkout lacks the pinned commit' : 'upstream is outside this scan' }[e.lag] ?? 'pinned; not compared with its upstream'),
+            unknown: e.to ? 'the upstream checkout lacks the pinned commit' : 'upstream is outside this scan' }[e.lag] ?? 'pinned, not compared with its upstream'),
         e.store && [h('dt', 'Store'), h('dd', 'requires the upstream store')]),
       h('h4', 'Imported tables'), tables)
     try {

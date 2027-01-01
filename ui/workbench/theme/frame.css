@@ -20,7 +20,7 @@
 .hist-body { flex: 1; overflow: auto; min-height: 0; }
 /* Both tables use one column grid across the whole page, so names, dates and actions line up. */
 table.hist { width: 100%; min-width: 620px; table-layout: fixed; border-collapse: separate; border-spacing: 0; font-size: 12.5px; }
-col.col-status { width: max(64px, 5vw); } col.col-rows { width: max(70px, 8vw); }
+col.col-status { width: max(124px, 8vw); } col.col-rows { width: max(70px, 8vw); }
 col.col-date, col.col-git { width: max(92px, 13vw); } col.col-acts { width: max(100px, 10vw); }
 table.hist th { position: sticky; top: 0; background: var(--bg-0); text-align: left; font-weight: 600; color: var(--fg-2); font-size: 11px;
   padding: 0 10px; height: 28px; border-bottom: 1px solid var(--line); z-index: 1; }
@@ -36,6 +36,7 @@ tr.current .hist-name > .t { font-weight: 600; }
 .hist-status { display: inline-flex; color: var(--ok); vertical-align: middle; }
 .hist-status.failed { color: var(--fail); } .hist-status.cancelled { color: var(--fg-3); }
 .hist-status svg.i { width: 15px; height: 15px; }
+.hist-going { margin-left: 8px; color: var(--fg-1); font-variant-numeric: tabular-nums; }
 table.hist th:is(.num, .acts) { text-align: right; }
 table.hist .num { padding-right: 3vw; }
 table.hist td.num { text-align: right; font-family: var(--mono); color: var(--fg-1); }
@@ -192,8 +193,10 @@ svg.lanes circle.node.running { stroke: var(--run); }
 .log { display: grid; grid-template-columns: 64px 130px 50px 1fr; gap: 8px; padding: 1px 12px; font-family: var(--mono); font-size: 11.5px; }
 .log.stderr { background: color-mix(in srgb, var(--fail) 7%, transparent); }
 .log .lt, .log .ls { color: var(--fg-3); }
-.log .lo { color: var(--accent); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.log .lo { display: block; color: var(--accent); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.log button.lo { font: inherit; text-align: left; } table.calls .btn.link { display: inline; font: inherit; }
 .log .lm { white-space: pre-wrap; word-break: break-word; }
+.drawer-live p { margin: 0 0 10px; } .drawer-note { margin: 0; padding: 8px 12px 2px; }
 .errs details.err summary { display: flex; align-items: center; gap: 8px; padding: 6px 12px; cursor: pointer; }
 .errs .et { color: var(--fail); font-family: var(--mono); }
 .errs .em { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

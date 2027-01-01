@@ -24,7 +24,7 @@ const HEALTH = {
 /** GPU share in devices from thousandths of a device: 500 → "0.5 GPU". */
 const gpus = millis => `${+(millis / 1000).toFixed(3)} GPU`
 /** Seconds-level age of the coordinator's last heartbeat or sample. */
-const seen = ms => ms ? duration(Math.max(0, Date.now() - ms)) + ' ago' : '—'
+const seen = ms => ms ? duration(Math.max(0, Date.now() - ms)) + ' ago' : '-'
 const VRAM_UNKNOWN = 'Not reported: the node has no GPU, or a device does not report its memory'
 
 export function nodesTable(nodes, { rates, open, history, historyError, toggle }) {
@@ -55,7 +55,7 @@ export function nodesTable(nodes, { rates, open, history, historyError, toggle }
           h('td.fleet-name', { title: id }, icon(isOpen ? 'down' : 'chevron', 'fleet-chev'), icon('server', 'fleet-srv'),
             h('span', name), tag && h('code.faint', tag)),
           h('td', { title: meaning },
-            h('span.fleet-health.' + dot, h('i.dot.' + dot), n.health ?? '—')),
+            h('span.fleet-health.' + dot, h('i.dot.' + dot), n.health ?? '-')),
           h('td.num', { title: n.last_seen_ms ? 'Last heartbeat or sample at ' + new Date(n.last_seen_ms).toLocaleString() : 'Not reported' },
             seen(n.last_seen_ms)),
           h('td.fleet-cap', meter(busy, n.slots), h('span.num', `${count(busy)} / ${count(n.slots)}`)),
@@ -71,7 +71,7 @@ export function nodesTable(nodes, { rates, open, history, historyError, toggle }
           h('td.num', h('span.faint', '↓ '), bytes(u.payload_read_bytes), h('span.faint', '  ↑ '), bytes(u.payload_written_bytes)),
           h('td.num', { class: u.queued_uploads ? 'warn' : u.pending_uploads ? '' : 'faint', title: 'pending / queued uploads' },
             `${count(u.pending_uploads ?? 0)} / ${count(u.queued_uploads ?? 0)}`),
-          h('td.num', running ? h('b', { class: held[id] ? 'fleet-held' : 'faint' }, count(held[id] ?? 0)) : h('span.faint', '—')),
+          h('td.num', running ? h('b', { class: held[id] ? 'fleet-held' : 'faint' }, count(held[id] ?? 0)) : h('span.faint', '-')),
           h('td.num.faint', { title: `${count(jobs.reduce((a, j) => a + j.leases, 0))} leases over these runs` },
             history ? `${history.truncated ? '≥' : ''}${count(jobs.length)} ${jobs.length === 1 ? 'run' : 'runs'}` : '')),
         isOpen && h('tr.fleet-detail', h('td', { colSpan: COLUMNS.length }, detail(id, u, rate?.throttling, jobs, history, historyError))),
@@ -126,9 +126,9 @@ const runsTable = jobs => h('table.fleet-runs', h('caption', 'Runs ', h('span.fa
     return h('tr', { onClick: () => openRun(run) },
       h('td', { title: `${run.title}\nrun ${run.run_id}` }, h('button.fleet-run-open', run.title)),
       h('td', h('span.fleet-health.' + status, h('i.dot.' + status), status)),
-      h('td', { title: run.branch }, run.branch ?? '—'),
-      h('td', h('code', short(run.git_sha) || '—')),
-      h('td', run.started ? ago(run.started) : '—'),
+      h('td', { title: run.branch }, run.branch ?? '-'),
+      h('td', h('code', short(run.git_sha) || '-')),
+      h('td', run.started ? ago(run.started) : '-'),
       h('td.num', duration(run.active ? run.elapsed : took(run))),
       h('td.num', count(run.leases)))
   })))

@@ -128,8 +128,8 @@ impl Invocation {
             }
             Command::Share(args) => commands::share(place, args, branch, json).await,
             Command::RevokeShare { id } => commands::revoke(place, &id, json).await,
-            Command::Gc { dry_run, drop, config } => {
-                let gc = Gc { dry_run, drop, branch, ..Gc::default() };
+            Command::Gc { dry_run, drop, mode, config } => {
+                let gc = Gc { dry_run, drop, mode, branch, ..Gc::default() };
                 commands::gc(place, gc, &config, json).await
             }
             Command::MigrateRefs(args) | Command::Store(Store::MigrateRefs(args)) => {

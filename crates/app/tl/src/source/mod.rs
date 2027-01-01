@@ -1,5 +1,6 @@
 //! Code of a project: frozen from Git, compiled, and laid out for the processes that run it.
 mod catalog;
+mod compiled;
 mod server;
 mod shared;
 mod tree;
@@ -17,6 +18,7 @@ use tl_run::Preview;
 use tl_source::Vfs;
 
 pub use catalog::Catalog;
+pub use compiled::Compiled;
 pub use server::{ProjectSources, STAGED, uncommitted};
 pub use tree::Tree;
 pub use upstreams::{Siblings, on_disk};

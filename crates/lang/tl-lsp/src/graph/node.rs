@@ -1,10 +1,12 @@
 //! One operation of `tensorlane/graph`, in the same shape at module level and
 //! inside a loop body.
-use super::{Labels, definition, invocation, kind, loops, render_schema};
+use super::{Labels, definition, invocation, kind, loops, render_schema, statements::Statements};
 use crate::{Value, expansion::Documents, json};
 use std::sync::{Mutex, PoisonError};
-use tl_core::{Map, Result};
-use tl_graph::{Compilation, ComputeShape, DesiredGraph, NodeId, OpKind, OpNode};
+use tl_core::{Map, Result, Set};
+use tl_graph::{
+    Compilation, ComputeShape, DesiredGraph, InputRef, NodeId, OpKind, OpNode, SpreadSource, SqlScalar,
+};
 use tl_leaf::Sources;
 
 /// Where the called functions of a snapshot are defined, by file and name.
@@ -17,7 +19,10 @@ pub(crate) struct Nodes<'a> {
     /// A Keep selector names an operation by its one unambiguous binding.
     pub selectors: Map<&'a NodeId, &'a String>,
     pub chains: Documents<'a>,
+    pub statements: Statements<'a>,
     definitions: &'a Definitions,
+    /// The open files and the module-level operations that the graph shows.
+    shown: (&'a Set<&'a str>, &'a Set<&'a NodeId>),
 }
 
 impl<'a> Nodes<'a> {
@@ -27,6 +32,7 @@ impl<'a> Nodes<'a> {
         labels: &'a Labels,
         chains: Documents<'a>,
         definitions: &'a Definitions,
+        shown: (&'a Set<&'a str>, &'a Set<&'a NodeId>),
     ) -> Self {
         let selectors = c
             .names
@@ -35,7 +41,8 @@ impl<'a> Nodes<'a> {
             .filter(|(_, ids)| ids.len() == 1)
             .map(|(name, ids)| (ids.first().unwrap(), name))
             .collect();
-        Self { c, sources, labels, selectors, chains, definitions }
+        let statements = Statements::new(sources, &c.names.spans);
+        Self { c, sources, labels, selectors, chains, statements, definitions, shown }
     }
 
     /// Where a called function is defined. Nobody waits while a file is parsed, and only what was found is kept.
@@ -51,27 +58,18 @@ impl<'a> Nodes<'a> {
     }
 
     /// `scopes` resolve input columns: the loop body, if any, then the module
-    /// graph. `location` is the declaring file and range.
+    /// graph. `owner` is the loop of that body. `location` is the declaring
+    /// file and range.
     pub fn render(
         &self,
         scopes: &[&DesiredGraph],
+        owner: Option<&NodeId>,
         n: &OpNode,
-        location: Option<(&str, &Value)>,
+        location: Option<(&str, Value)>,
         tables: &[&String],
     ) -> Result<Value> {
         let id = &n.id;
         let (kind, name) = kind(n);
-        let inputs = n
-            .inputs
-            .iter()
-            .map(|(slot, r)| {
-                let port = r.port.as_deref().unwrap_or_default();
-                let col = r.column.and_then(|i| {
-                    scopes.iter().find_map(|g| g.nodes.get(&r.node))?.outputs.get(port)?.get(i)
-                });
-                json!({"id":r.node,"port":port,"column":col.map(|f|&f.name),"ordinal":r.column,"slot":slot})
-            })
-            .collect::<Vec<_>>();
         let outputs = n.outputs.values().flatten().map(|f| &f.name).collect::<Vec<_>>();
         let ports = n
             .outputs
@@ -87,14 +85,35 @@ impl<'a> Nodes<'a> {
                 (port, fields)
             })
             .collect::<Map<_, _>>();
-        let mut node = json!({"id":id,"kind":kind,"name":name,"op_hash":n.op_hash,"inputs":inputs,
-            "outputs":outputs,"ports":ports,"persist":n.persist,"range":location.map(|l|l.1),
-            "path":location.map(|l|l.0),"actor":!n.actors.is_empty(),"tables":tables});
-        // A loop body inherits its loop's fn chain; only module-level nodes carry one.
-        if scopes.len() == 1
-            && let Some(frames) = self.c.names.expansions.get(id)
+        let (path, range) = location.unzip();
+        let mut read = inputs(scopes, &n.inputs);
+        // A folded scalar is no input of the query, but it was written as one:
+        // in an open file or where the query is located.
+        let (open, active) = self.shown;
+        let bodies = &scopes[..scopes.len() - 1];
+        let folded = scalars(self.c, owner, id)
+            .filter(|s| open.contains(s.file.as_str()) || path == Some(s.file.as_str()))
+            .map(|s| &s.input)
+            .filter(|r| active.contains(&r.node) || bodies.iter().any(|g| g.nodes.contains_key(&r.node)));
+        read.extend(folded.enumerate().map(|(i, r)| input(scopes, &format!("scalar:{i}"), r)));
+        let mut node = json!({"id":id,"kind":kind,"name":name,"op_hash":n.op_hash,"inputs":read,
+            "outputs":outputs,"ports":ports,"persist":n.persist,"range":range,
+            "path":path,"actor":!n.actors.is_empty(),"tables":tables});
+        // A `let` or `extend` column in a fn is no table of the graph.
+        if tables.is_empty()
+            && let Some(name) = self.c.names.bindings.get(id)
         {
+            node["binding"] = json!(name);
+        }
+        // The chain of a node in a loop body starts with the fn calls around the loop.
+        if let Some(frames) = self.c.names.expansions.get(id) {
             node["expansion"] = self.chains.render(frames);
+        }
+        // The results of a call over a spread: its calls per writer and their
+        // views fold back into the one call written, over its own inputs.
+        if let (Some(calls), Some(source)) = (self.c.names.spreads.get(id), written(self.c, owner, id)) {
+            node["spread"] =
+                json!({"calls":calls,"views":source.views,"inputs":inputs(scopes, &source.inputs)});
         }
         if let OpKind::Compute { shape, runtime, call } = &n.kind {
             node["shape"] = json!(shape);
@@ -123,4 +142,37 @@ impl<'a> Nodes<'a> {
         }
         Ok(node)
     }
+}
+
+/// The call over a spread that a node was written as in the body of the loop
+/// `owner`, or at module level. Loops with equal calls share the node, but
+/// each can read a spread of its own.
+pub(super) fn written<'a>(
+    c: &'a Compilation,
+    owner: Option<&NodeId>,
+    id: &NodeId,
+) -> Option<&'a SpreadSource> {
+    c.names.spread_sources.get(id)?.iter().find(|source| source.owner.as_ref() == owner)
+}
+
+/// The scalars that a query was written over in the body of the loop `owner`,
+/// or at module level, in any file.
+pub(super) fn scalars<'a>(
+    c: &'a Compilation,
+    owner: Option<&NodeId>,
+    id: &NodeId,
+) -> impl Iterator<Item = &'a SqlScalar> {
+    c.names.sql_scalars.get(id).into_iter().flatten().filter(move |s| s.owner.as_ref() == owner)
+}
+
+/// The inputs of a call in slot order, each with the name of its column.
+fn inputs(scopes: &[&DesiredGraph], inputs: &Map<String, InputRef>) -> Vec<Value> {
+    inputs.iter().map(|(slot, r)| input(scopes, slot, r)).collect()
+}
+
+fn input(scopes: &[&DesiredGraph], slot: &str, r: &InputRef) -> Value {
+    let port = r.port.as_deref().unwrap_or_default();
+    let col =
+        r.column.and_then(|i| scopes.iter().find_map(|g| g.nodes.get(&r.node))?.outputs.get(port)?.get(i));
+    json!({"id":r.node,"port":port,"column":col.map(|f|&f.name),"ordinal":r.column,"slot":slot})
 }

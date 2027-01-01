@@ -10,6 +10,14 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { locateChromium, until } from './workbench.js'
+import { failureRows } from '../workbench/modes.js'
+
+// What an operation failed with is told once, though the run ends with the same words. An error of the run's own stays.
+const lost = 'the worker call timed out', failing = (error, failures = { Actor: [{ sequence: 1, rows: [['a', lost]] }] }) => failureRows({ error, failures }).map(f => [f.op ?? f.error_type, f.message])
+assert.deepEqual(failing({ Call: lost }), [['Actor', lost]])
+assert.deepEqual(failing({ Storage: 'the disk is full' }), [['Storage failed', 'the disk is full'], ['Actor', lost]])
+assert.deepEqual(failing({ Call: lost }, {}), [['Run failed (Call)', lost]])
+assert.deepEqual(failing({ Storage: '' }, { Actor: [{ sequence: 1, rows: [['a', '']] }] }), [['Storage failed', ''], ['Actor', '']], 'no words are not the same words')
 
 const binary = resolve(process.env.TL_BIN || 'target/debug/tl')
 const root = mkdtempSync(join(tmpdir(), 'tl-changes-')), cwd = join(root, 'orchard')
@@ -237,7 +245,8 @@ try {
   const op = await page.evaluate(async () => (await import('/workbench/lib/store.js')).state.data.tables.find(t => t.name === 'pipeline.tlane:nums').row.node)
   const doing = (state, rows, more = {}) => store(({ set }, run) => set({ run }), { branch: 'main', progress: { run: 'r2', state: 'Running', completed_rows: rows }, live: { completed_stages: 1, pending_stages: 2, ops: { [op]: { state, calls: 3, rows_sealed: rows } } }, ...more })
   await doing('Running', 7)
-  await page.locator('.plan-strip.live').getByText('Running · 1/3 · 7 rows').waitFor()
+  const strip = page.locator('.plan-strip.live'), says = (...texts) => Promise.all(texts.map(text => strip.getByText(text, { exact: true }).waitFor()))
+  await says('Running', '1/3 stages', '7 rows')
   assert.equal(await go.isVisible(), false)
   await page.locator('.plan-state.running').waitFor()
   const halt = await page.locator('.plan-strip.live').getByText('Stop').elementHandle()
@@ -250,7 +259,7 @@ try {
   // In the list too a new answer leaves the focus where it is.
   await halt.focus()
   await doing('Running', 10)
-  await page.locator('.plan-strip.live').getByText('10 rows').waitFor()
+  await says('10 rows')
   assert.equal(await halt.evaluate(e => e === document.activeElement), true)
   // A run of another branch, of none that is known or of another target marks nothing, though it names the same operation;
   // neither does what failed in an operation that has changed since.
@@ -258,13 +267,16 @@ try {
   const marked = page.locator('.plan-state, .chg-graph .card:is(.mark-running, .mark-failed)')
   for (const shape of ['Show as graph', 'Show as list']) {
     await page.getByLabel(shape).click()
-    for (const more of [{ branch: 'dev' }, { branch: undefined }, { branch: 'try/main' }, { run_message: 'run other' }, { run_message: 'continuous extra.tlane' },
-      { ...failure(`r2/${op}/0`), run_message: 'run other' }, failure('r2/before/0'), failure(null)]) {
+    for (const more of [{ branch: 'dev' }, { branch: undefined }, { branch: 'try/main' }, { run_message: 'run pipeline.tlane' }, { run_message: 'continuous pipeline.tlane' },
+      { ...failure(`r2/${op}/0`), run_message: 'run pipeline.tlane' }, failure('r2/before/0'), failure(null)]) {
       await doing('Running', 7, more)
       await page.waitForFunction(() => !document.querySelector('.plan-wait'))   // a run that ended is planned after
       assert.equal(await marked.count(), 0, `${shape}: ${JSON.stringify(more)}`)
-      await doing('Running', 7, { run_message: 'run nums' })
-      await marked.first().waitFor()
+      // Words that name no target of the project are somebody's own.
+      for (const run_message of ['run nums', 'run fast']) {
+        await doing('Running', 7, { run_message })
+        await marked.first().waitFor()
+      }
     }
     await doing('Failed', 7, failure(`r2/${op}/0`))
     await marked.first().waitFor()
@@ -343,7 +355,7 @@ try {
   await pressed
   await page.evaluate(async () => { const { state, set } = await import('/workbench/lib/store.js'); Object.assign(globalThis, { kept: state.data }); set({ data: null }) })
   refuse()
-  await page.locator('.toast.error').getByText('The plan changed since it was shown').waitFor()
+  await page.locator('.toast.error').getByText('The plan has changed').waitFor()
   assert.ok((await refused).status() >= 400)
   await page.unroute('**/Run')
   await page.evaluate(async () => (await import('/workbench/lib/store.js')).set({ data: /** @type {any} */ (globalThis).kept }))

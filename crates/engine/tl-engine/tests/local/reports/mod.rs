@@ -1,8 +1,10 @@
 //! What runs, plans and versions tell about themselves.
 mod costs;
+mod files;
 mod offline;
 mod progress;
 mod storage;
+mod unused;
 mod versions;
 
 use tl_graph::Compilation;

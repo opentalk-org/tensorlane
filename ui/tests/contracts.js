@@ -76,7 +76,6 @@ const nodes = () => [{ id: 'rows', tables: ['a.tlane:clips'], inputs: [] }, { id
   await new Promise(done => setTimeout(done, 400))
   assert.equal(asked, 0)
 }
-
 // SQL says times as ISO 8601, in UTC when no zone is given; the API and logs in seconds.
 const at = Date.UTC(2026, 11, 29, 10, 0, 1) / 1000
 for (const time of [at, String(at), '2026-12-29T10:00:01Z', '2026-12-29T10:00:01', '2026-12-29 10:00:01', '2026-12-29T12:00:01+02:00'])
@@ -114,16 +113,16 @@ assert.equal(ago(0), when(0), 'the epoch is a time')
   const { CHECKOUT, LOCAL, catchUp, connect, ownRun, renew, sourceSnapshot, versionOf } = await import('../workbench/host.js')
   const { set, state } = await import('../workbench/lib/store.js')
   let edits = 1, asked = 0, broken = false
-  useFetch(async url => {
+  useFetch(async (url, init) => {
     const operation = url.split('/').at(-1), fingerprint = 'f' + edits
-    if (operation === 'PlanFiles') asked++
+    if (operation === 'PlanFiles') asked += JSON.parse(init.body).source_only ? 1 : 100   // nobody looks at the plans
     if (broken) throw Error('the disk is gone')
     const answer = { PlanFiles: { source: { frozen: edits }, fingerprint, plans: [] }, PlanFingerprint: { local: true, head: 'h', fingerprint } }[operation]
     return new Response(`${JSON.stringify({ [operation]: answer })}\n"Done"\n`)
   })
   connect(null, 'demo')
   set({ branch: 'main', commit: 'h', data: { branch: 'main', commit: 'h', head: 'h' } })
-  assert.deepEqual([await versionOf(LOCAL), await versionOf(LOCAL), asked], [{ frozen: 1 }, { frozen: 1 }, 1])
+  assert.deepEqual([...await Promise.all([versionOf(LOCAL), versionOf(LOCAL)]), await versionOf(LOCAL), asked], [{ frozen: 1 }, { frozen: 1 }, { frozen: 1 }, 1])
   edits = 2
   await catchUp()
   assert.deepEqual([await versionOf(LOCAL), asked], [{ frozen: 2 }, 2])
@@ -163,9 +162,9 @@ assert.equal(ago(0), when(0), 'the epoch is a time')
   })
   const fresh = (branch = 'main', commit = 'h') => { connect(null, 'demo'); calls.length = 0; meanwhile = () => {}; set({ branch, commit: commit === 'h' ? null : commit, run: null, data: { branch, commit, head: 'h' } }) }
   fresh('main', 'old')
-  await assert.rejects(startRun({ target: 'a.tlane', to: 'dev' }), { message: 'Branch dev already exists — pick a new branch name' })
+  await assert.rejects(startRun({ target: 'a.tlane', to: 'dev' }), { message: 'Branch dev already exists. Pick a new branch name' })
   set({ branch: 'dev', commit: 'old', data: { branch: 'dev', commit: 'old', head: 'h' } })
-  await assert.rejects(startRun({ target: 'a.tlane', to: 'main' }), { message: 'Branch main already exists — pick a new branch name' })
+  await assert.rejects(startRun({ target: 'a.tlane', to: 'main' }), { message: 'Branch main already exists. Pick a new branch name' })
   assert.equal(calls.some(([operation]) => operation === 'Run'), false)
   // What was pressed for one page never starts once it shows another project, branch, version or target.
   for (const leave of [() => set({ branch: 'dev' }), () => connect(null, 'other'), () => set({ commit: 'older' }), () => set({ data: null }), () => { shows = false }]) {
@@ -176,7 +175,7 @@ assert.equal(ago(0), when(0), 'the epoch is a time')
     const pressed = startRun({ target: 'a.tlane', to: 'new', plan: 'p1', still: () => shows })
     leave()
     answer()
-    await assert.rejects(pressed, /^Error: Not started: the page shows something else by now$/)
+    await assert.rejects(pressed, /^Error: Not started because the page has changed$/)
     assert.deepEqual([calls.some(([operation]) => operation === 'Run'), state.run], [false, null])
   }
   fresh()

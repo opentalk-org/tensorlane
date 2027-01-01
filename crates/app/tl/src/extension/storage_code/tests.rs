@@ -117,6 +117,8 @@ fn results_without_a_name_go_to_the_code_that_makes_them() {
         intermediates_bytes: sum,
         unit_cache_bytes: 60,
         metadata_bytes: 3,
+        unused_bytes: 8,
+        unused_objects: 2,
         intermediates,
         unit_cache: vec![cached(None, 30), cached(Some(double), 20), cached(Some("gone".into()), 10)],
         ..StorageOther::default()
@@ -134,6 +136,7 @@ fn results_without_a_name_go_to_the_code_that_makes_them() {
     assert!(parts.iter().enumerate().all(|(i, parts)| i == 3 || parts.is_empty()), "{parts:?}");
     assert_eq!(tables[3].bytes, 1100);
     assert_eq!(answer["intermediates"], json!([item("inc", 1, 40), item(UNKNOWN, 1, 7)]));
+    assert_eq!((&answer["unused_bytes"], &answer["unused_objects"]), (&json!(8), &json!(2)));
 
     // One entry for each variable, whatever the number of iterations. `first` has a column of another operation.
     let [entry] = answer["loops"].as_array().unwrap().as_slice() else { panic!("{answer}") };

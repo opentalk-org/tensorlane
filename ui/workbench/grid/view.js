@@ -8,6 +8,8 @@ import { count, tableName, short } from '../lib/format.js'
 import { text } from './cells.js'
 import { table as grid } from './table.js'
 import { menu } from '../shell/menu.js'
+import { entityMenu } from '../lib/entity.js'
+import { expand } from '../graph/loops.js'
 import { dialog } from '../shell/dialog.js'
 import { download, csv, jsonLines } from './export.js'
 import { evictedPanel, readEviction } from '../views/storage/evicted.js'
@@ -34,6 +36,7 @@ export function render(tab, root) {
     onSort: name => sortBy(name),
     onMore: () => more(),
     onOpen: (row, column) => select({ table: key, node: tableNode(), column, row, open: true }),
+    onHead: (e, column) => entityMenu(() => ({ table: key, column }), { here: 'rows', returnFocusTo: () => view.el.querySelector('.tbody') })(e),
   })
   const bar = h('div.tbar.data-bar', tab.lead,
     h('label.wherewrap', icon('filter'), filter),
@@ -102,9 +105,13 @@ export function render(tab, root) {
     status()
   }
   function annotate(schema) {
-    const ops = new Map((state.data?.nodes || []).map(n => [n.id, n.name]))
-    const row = tableNode()
-    return schema.map(c => ({ ...c, op: c.node && c.node !== row ? ops.get(c.node) : null }))
+    // The server names a loop as the producer of all it returns; its body says which operation makes each column.
+    const flat = expand(state.data), made = flat?.tables.find(x => x.name === key)
+    const ops = new Map((flat?.nodes || []).map(n => [n.id, n.name])), row = made?.row.node
+    return schema.map(c => {
+      const node = made?.producers?.[c.name]?.node ?? (made?.loop ? row : c.node)
+      return { ...c, op: node && node !== row ? ops.get(node) : null }
+    })
   }
   const reload = sc.latest(async ({ signal, active }, opts = {}) => {
     if (!state.data) return mount(stage, loading('Connecting…'))
@@ -147,7 +154,7 @@ export function render(tab, root) {
     loadMore()
   }
   function sortBy(name) {
-    if (total > SORT_LIMIT) return status(`Sorting is disabled above ${count(SORT_LIMIT)} rows; filter first or use SQL.`)
+    if (total > SORT_LIMIT) return status(`Sorting is disabled above ${count(SORT_LIMIT)} rows. Filter first or use SQL.`)
     if (t.sort === name && t.desc) Object.assign(t, { sort: null, desc: false })
     else Object.assign(t, { sort: name, desc: t.sort === name })
     reload({ keepSchema: true })
@@ -202,10 +209,10 @@ export function render(tab, root) {
       if (first == null) throw Error('Load rows before reading block statistics')
       const r = await tableRows({ table: key, block: first, statistics: t.schema.map(({ op, ...c }) => c) }, undefined, at)
       const stats = r.columns || {}
-      mount(out, h('p.muted', `Blocks ${count(r.scope[0] + 1)}–${count(r.scope[1])}, ${count(r.rows)} rows before filtering`),
+      mount(out, h('p.muted', `Blocks ${count(r.scope[0] + 1)}-${count(r.scope[1])}, ${count(r.rows)} rows before filtering`),
         h('table.plain#columns', h('thead', h('tr', ['Column', 'Type', 'Min', 'Max', 'Nulls'].map(x => h('th', x)))),
           h('tbody', t.schema.map(c => { const v = stats[c.name]
-            return h('tr', h('td', c.name), h('td', h('code', c.type)), h('td.num', { title: text(v?.min ?? '') }, text(v?.min ?? '—')), h('td.num', { title: text(v?.max ?? '') }, text(v?.max ?? '—')), h('td.num', count(v?.null_count))) }))))
+            return h('tr', h('td', c.name), h('td', h('code', c.type)), h('td.num', { title: text(v?.min ?? '') }, text(v?.min ?? '-')), h('td.num', { title: text(v?.max ?? '') }, text(v?.max ?? '-')), h('td.num', count(v?.null_count))) }))))
     } catch (e) { mount(out, h('p.err', e.message)) }
   }
 

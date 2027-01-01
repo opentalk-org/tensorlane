@@ -21,7 +21,7 @@ export const decidedPlan = plan => ({ ...plan, nodes: (plan.nodes || []).map(dec
 export function reason(node,localOnly=false) {
   const text=[...new Set(node?.reasons)].filter(k=>!localOnly || k!=='UpstreamChanged').map(k=>reasons[k]||k)
   if(node?.failure) text.unshift('Run '+node.failure.slice(0,10)+' failed')
-  return text.join(' · ')
+  return text.join(', ')
 }
 // Preserve the full planner key for every action. Only qualify labels that collide.
 export const bindingName = key => key.slice(key.lastIndexOf(':')+1)
@@ -44,7 +44,7 @@ export function displayNames(nodes) {
 }
 export function volume(stage,label=bindingName) {
   const exact = stage?.volume?.Exact
-  if (exact) return `≤ ${Number(exact.rows_upper_bound).toLocaleString()} input rows · ${exact.chunks} ${exact.chunks===1?'chunk':'chunks'}`
+  if (exact) return `<= ${Number(exact.rows_upper_bound).toLocaleString()} input rows, ${exact.chunks} ${exact.chunks===1?'chunk':'chunks'}`
   const by = [...new Set(stage?.volume?.Dynamic?.blocked_by)]
   if(by.length>2) return 'Waiting for '+by.length+' inputs'
   return by.length ? 'Waiting for ' + by.map(label).join(', ') : 'Input size unknown'
@@ -64,7 +64,7 @@ export function indexPlan(plan) {
     if (!stages.has(node)) stages.set(node, [])
     stages.get(node).push(s)
   }
-  return { labels, stages, counts, summary: [...counts].map(([k,v]) => v + ' ' + k.toLowerCase()).join(' · ') }
+  return { labels, stages, counts, summary: [...counts].map(([k,v]) => v + ' ' + k.toLowerCase()).join(', ') }
 }
 
 export function linkGraph(graph, plan) {

@@ -33,7 +33,7 @@ function AppCard({ app, onMint }) {
       <button class="btn ghost icon small" title="Mint token" onClick=${() => onMint(app)}><${Icon} name="key" /></button>
     </header>
     <dl class="apps-grants">
-      ${app.entry && !run ? html`<dt>Run</dt><dd title="Run this in the project folder; it prints the app’s address"><code class="apps-chip apps-run">tl app run ${app.name}</code></dd>` : null}
+      ${app.entry && !run ? html`<dt>Run</dt><dd title="Run this in the project folder. It prints the app’s address"><code class="apps-chip apps-run">tl app run ${app.name}</code></dd>` : null}
       ${GRANTS.map(([label, key]) => html`<dt key=${label}>${label}</dt><dd>${app[key]?.length
         ? app[key].map(s => html`<code key=${s} class="apps-chip">${s}</code>`)
         : html`<span class="faint">None</span>`}</dd>`)}

@@ -1,5 +1,6 @@
 //! Planning: one read of the branch, one probe, and the pure planner in between.
 mod costs;
+mod files;
 mod head;
 mod probe;
 mod seed;

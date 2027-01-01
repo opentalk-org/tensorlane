@@ -6,6 +6,8 @@ import { state, set, layout, select, go, sideShown, toggleSide } from '../lib/st
 import { shortcut } from '../lib/platform.js'
 import { model, kindOf } from '../graph/model.js'
 import { load } from '../host.js'
+import { complete, ensureFiles } from '../program.js'
+import { facets, openPlace } from '../lib/entity.js'
 import { exclusive } from './popover.js'
 import { canPreview, canRun, RUN_KEYS, togglePreview } from './runactions.js'
 import { openRunPop } from './runpop.js'
@@ -29,7 +31,7 @@ const SCOPES = [
   { group: 'Files', chip: 'File', key: 'f', re: /^(file:\s*|f\s+)/i, placeholder: 'Open source file' },
   { group: 'Commands', chip: '>', key: '>', re: /^>\s*/, placeholder: 'Run command' },
 ]
-const ORDER = ['Commands', 'Tables', 'Operations', 'Files', 'Runs']
+const ORDER = ['Commands', 'Presets', 'Tables', 'Operations', 'Definitions', 'Files', 'Runs']
 const rowsHint = n => n == null ? '' : `, ${compact(n)} ${n === 1 ? 'row' : 'rows'}`
 
 function tables(d) {
@@ -37,8 +39,17 @@ function tables(d) {
     group: 'Tables', label: c.title, hint: (c.file || '') + rowsHint(c.rows), glyph: () => tableSymbol(c.kind),
     words: c.aliases.join(' '), columns: c.columns.map(x => x.name),
     run: () => { select({ table: c.key, node: c.row.node }); go.data(c.key) },
+    define: () => { const at = facets({ card: c }).tlane; if (at) { select({ table: c.key, node: c.row.node }); openPlace(at) } },
   }))
 }
+
+/** What runs by name: its Run Plan where a run may start, else the file that declares it. */
+const presets = d => (d.presets || []).map(name => ({ group: 'Presets', label: name, hint: 'tl.toml', glyph: () => plain('layers'),
+  run: () => canRun() ? openRunPlan(name) : go.source('tl.toml') }))
+
+/** The types, actors and `fn` helpers of the .tlane files that are read. */
+const definitions = d => d.files.filter(f => f.path.endsWith('.tlane')).flatMap(f => symbols(d, f.path).filter(s => !s.card)
+  .map(s => ({ group: 'Definitions', label: s.name, hint: `${s.kind}, ${f.path}:${s.line + 1}`, glyph: () => symbol(s.kind), run: () => go.source(f.path, s.line) })))
 
 /** Every operation at its definition: Python/Rust ops where the editor resolved
  * them (including loop bodies without a graph node), SQL and loops in .tlane. */
@@ -109,7 +120,7 @@ function entries() {
   const d = state.data
   if (!d) return commands()
   return [
-    ...commands(), ...tables(d), ...operations(d),
+    ...commands(), ...presets(d), ...tables(d), ...operations(d), ...definitions(d),
     ...d.files.map(f => ({ group: 'Files', label: f.path, glyph: () => fileIcon(f.path),
       hint: f.text == null ? '' : `${f.text.split('\n').length} lines`, run: () => go.source(f.path) })),
     ...runs().map(r => ({ group: 'Runs', label: r.title, status: statusOf(r), glyph: () => plain('commit'),
@@ -167,7 +178,7 @@ export function palette() {
   const list = h('div.plist', { role: 'listbox' })
   const legend = h('div.pal-legend', SCOPES.map(sc => h('button.pal-key', { title: `${sc.chip} scope`, onClick: () => { setScope(sc); input.focus() } },
     h('kbd', sc.key === '>' ? '>' : sc.key + ' '), sc.group.toLowerCase())),
-  h('span.grow'), h('span', h('kbd', '↑↓'), ' move'), h('span', h('kbd', '↵'), ' open'), h('span', h('kbd', 'esc'), ' close'))
+  h('span.grow'), h('span', h('kbd', '↑↓'), ' move'), h('span', h('kbd', '↵'), ' open'), h('span', { title: 'Open the definition of a table instead of its rows' }, h('kbd', shortcut('⌘↵')), ' .tlane'), h('span', h('kbd', 'esc'), ' close'))
   const wrap = h('div.palette-wrap', { onPointerdown: e => { if (e.target === wrap) close() } },
     h('div.cmdk.float', h('div.phead', icon('search'), chip, input, h('kbd', 'esc')), list, legend))
 
@@ -205,7 +216,7 @@ export function palette() {
     mount(list, shown.length ? shown.map((e, i) => [
       e.group !== group && (group = e.group) && h('div.pgroup', e.group, h('span.pal-count', groups.get(e.group).length)),
       h('div.pitem', { role: 'option', 'aria-selected': String(i === index), onPointermove: () => { if (index !== i) { index = i; paintSelection() } },
-        onClick: () => choose(i) },
+        onClick: e => choose(i, e.metaKey || e.ctrlKey) },
       e.glyph(),
       e.status && h('i.dot.' + e.status),
       h('span.pal-label', marked(e.label, e.at)),
@@ -218,9 +229,19 @@ export function palette() {
     list.querySelectorAll('.pitem').forEach((el, i) => el.setAttribute('aria-selected', String(i === index)))
     list.querySelector('[aria-selected=true]')?.scrollIntoView({ block: 'nearest' })
   }
-  function choose(i) { const e = shown[i]; close(); e?.run() }
+  /** Open an entry; `define` opens the definition of a table instead of its rows. */
+  function choose(i, define = false) {
+    const e = shown[i]
+    close()
+    if (define && e?.define) e.define()
+    else e?.run()
+  }
   // Run history loads asynchronously; refresh the entries while open.
-  const unsubscribe = subscribe(() => { all = entries(); render() })
+  const refresh = () => { all = entries(); render() }
+  const unsubscribe = subscribe(refresh)
+  // So do the definitions in files that nothing has opened yet. A file that cannot be read says so when it is opened.
+  const unread = (state.data?.files || []).filter(f => f.path.endsWith('.tlane') && !complete(f)).map(f => f.path)
+  if (unread.length) ensureFiles(state.data, unread).then(() => { if (wrap.isConnected) refresh() }, () => {})
   function close() { unsubscribe(); wrap.remove(); dismiss = null }
   dismiss = close
   input.addEventListener('input', () => {
@@ -232,7 +253,7 @@ export function palette() {
   input.addEventListener('keydown', e => {
     if (e.key === 'ArrowDown') { e.preventDefault(); index = Math.min(shown.length - 1, index + 1); paintSelection() }
     else if (e.key === 'ArrowUp') { e.preventDefault(); index = Math.max(0, index - 1); paintSelection() }
-    else if (e.key === 'Enter') { e.preventDefault(); choose(index) }
+    else if (e.key === 'Enter') { e.preventDefault(); choose(index, e.metaKey || e.ctrlKey) }
     else if (e.key === 'Escape') close()
     else if (e.key === 'Backspace' && scope && !input.value) { e.preventDefault(); setScope(null) }
   })

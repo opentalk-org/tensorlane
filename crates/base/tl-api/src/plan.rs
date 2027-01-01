@@ -63,7 +63,7 @@ pub struct PlanFiles {
     pub hosted: bool,
     /// The checkout's `PlanFingerprint` when it was frozen.
     pub fingerprint: Option<String>,
-    /// One for each file that defines tables.
+    /// One for each file that defines tables, or none if only the source was asked for.
     pub plans: Vec<FilePlan>,
 }
 

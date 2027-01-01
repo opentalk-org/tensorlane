@@ -6,16 +6,22 @@
 // wire runs left to right unless it closes a cycle, and that the default
 // (bundled) view stays at or under a crossing ceiling per fixture.
 // Then the graph view (graph/view.js) draws demo_rl in a browser: clicks,
-// focus, zoom, drags and what it leaves behind when it closes.
-import { readFileSync } from 'node:fs'
+// focus, zoom, drags and what it leaves behind when it closes. Last, what code,
+// Data and the Explorer say of the cards that are not one stored table each.
+import { execFileSync, spawn } from 'node:child_process'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
-import { extname } from 'node:path'
+import { tmpdir } from 'node:os'
+import { extname, join, resolve } from 'node:path'
+import { createInterface } from 'node:readline'
 import { strict as assert } from 'node:assert'
 import { chromium } from 'playwright-core'
 import { layout } from '../workbench/graph/layered/place.js'
 import { expand } from '../workbench/graph/loops.js'
 import { lineage, model } from '../workbench/graph/model.js'
-import { locateChromium } from './workbench.js'
+import { checkCollapseView } from './fixtures/model/collapse.js'
+import { checkDrawn } from './fixtures/model/spread.js'
+import { locateChromium, until } from './workbench.js'
 
 const W = 244
 /** Most crossings in the bundled view: the layout's result when this test was written. */
@@ -209,6 +215,7 @@ try {
   await page.evaluate(() => window.set({ data: { ...window.data } }))
   await page.locator('.viewport:not(.dragging)').waitFor()
   await lets('eval_delta')
+  for (const check of [checkDrawn, checkCollapseView]) await check(page, card)
 
   // Closing cancels every frame asked for: the first fit, a redraw in another theme and a move.
   const left = await page.evaluate(async () => {
@@ -233,4 +240,161 @@ try {
 } finally {
   await browser.close()
   server.close()
+}
+
+// Code, Data and the Explorer of a project whose tables come from a loop, from one call for several, and from columns on
+// lines of their own; some have no rows.
+const EDGE = 'edge.tlane', code = `from "ops.py" import double, negate, halves
+let base = [1, 2]
+let (low, high) = halves(base.value)
+let wide = base extend {
+    big = double(wide.value)
+    less = negate(wide.big)
+}
+let few = wide pick { value, big }
+let (kept, history) = loop(max_iters = 2) {
+    let seen = [...base, ...prior]
+    let prior = sql\`SELECT value FROM \${seen} WHERE value < 0\`
+    let made = double(seen.value)
+    return (made, seen)
+}
+fn again(xs) {
+    let once = double(xs.value)
+    return once
+}
+let (same, more, calls) = loop(max_iters = 2) {
+    let copy = base
+    let extra = base extend { big = negate(extra.value) }
+    let input = [...base, ...inner]
+    let inner = again(input)
+    return (copy, extra, inner)
+}
+temp let gone = double(low.value)
+let last = negate(gone.value)
+`, ops = 'def double(x: int) -> int: return x * 2\ndef negate(x: int) -> int: return -x\ndef halves(x: int) -> tuple[int, int]: return x // 2, x - x // 2\n'
+const binary = resolve(process.env.TL_BIN || 'target/debug/tl'), root = mkdtempSync(join(tmpdir(), 'tl-edges-')), cwd = join(root, 'orchard')
+const env = { ...process.env, HOME: root, XDG_CONFIG_HOME: join(root, '.config') }
+for (const name of ['TL_STORE', 'TL_BRANCH', 'TL_AUTH_TOKEN', 'TL_SERVER']) delete env[name]
+const tl = (...args) => execFileSync(binary, args, { cwd, env, encoding: 'utf8', timeout: 45000 })
+let edges, session
+try {
+  const write = (path, text) => writeFileSync(join(cwd, path), text)
+  execFileSync('git', ['init', '-q', cwd], { env })
+  tl('init')
+  write('ops.py', ops)
+  write(EDGE, code)
+  for (const args of [['check', '--update-lock'], ['run', EDGE]]) tl(...args)
+  write(EDGE, code + 'let unrun = double(last.value)\n')
+  tl('run', EDGE + ':few')
+  session = spawn(binary, ['ui', '--port', '0', '--json'], { cwd, env, stdio: ['ignore', 'pipe', 'inherit'] })
+  const line = await createInterface({ input: session.stdout })[Symbol.asyncIterator]().next()
+  assert(!line.done, 'No Workbench URL')
+  edges = await chromium.launch({ executablePath: locateChromium(env), headless: true, args: ['--disable-dev-shm-usage'] })
+  const page = await edges.newPage({ viewport: { width: 1440, height: 900 } }), errors = []
+  page.setDefaultTimeout(10000)
+  page.on('pageerror', e => errors.push(e.message))
+  await page.goto(JSON.parse(line.value).url)
+  await page.locator('.graph .card').first().waitFor()
+  const store = (act, arg) => page.evaluate(`(async () => (${act})(await import('/workbench/lib/store.js'), ${JSON.stringify(arg ?? null)}))()`)
+  const openCode = async path => { await store(({ go }, path) => go.source(path), path); await page.locator('.sourceview:visible .ln').first().waitFor() }
+  const at = (start, text = code + 'let unrun') => page.locator('.sourceview:visible .ln').nth(text.split('\n').findIndex(l => l.trimStart().startsWith(start)))
+  /** A line's dot and badges, `*` where one opens rows. */
+  const marked = start => at(start).evaluate(el => [el.querySelector('.gut .dot')?.className, ...[...el.querySelectorAll('.eol-item')].map(i => (i.classList.contains('link') ? '*' : '') + i.textContent)])
+  await page.evaluate(async () => Object.assign(window, ...await Promise.all(['lib/store', 'lib/entity', 'graph/loops', 'graph/model', 'modes'].map(path => import(`/workbench/${path}.js`)))))
+  await openCode(EDGE)
+  for (const [start, ...want] of [['let made', 'dot stored', '*✓ 2 rows'], ['let seen', 'dot stored', '*✓ 2 rows'], ['let prior', 'dot unstored', '○ not stored'],
+    ['let (kept', 'dot stored', '*kept✓ 2 rows', '*history✓ 2 rows'], ['let (low', 'dot stored', '*low✓ 2 rows', '*high✓ 2 rows'],
+    ['let wide', 'dot stored', '*✓ 2 rows'], ['big =', 'dot stored', '*✓ stored'], ['less =', 'dot stored', '*✓ stored'], ['let few', 'dot stored', '*✓ 2 rows'],
+    ['let (same', 'dot stored', '*same✓ 2 rows', '*more✓ 2 rows', '*calls✓ 4 rows'], ['let copy', 'dot stored', '*copy✓ 2 rows'], ['let extra', 'dot stored', '*✓ 2 rows'],
+    ['temp let gone', 'dot idle', '○ not stored'], ['let unrun', 'dot unstored', '○ not stored']]) assert.deepEqual(await marked(start), want, start)
+  assert.notEqual(await at('temp let gone').locator('.gut .dot').evaluate(el => getComputedStyle(el).boxShadow), 'none', 'a hollow dot')
+
+  // A `fn` that a loop's body calls is a box in the loop's, and opens in the code there. Its operation is at its own statement.
+  assert.deepEqual(await page.evaluate(key => {
+    const { rowNode: node, scopes } = window.model(window.expand(window.state.data)).cards.find(c => c.key === key)
+    return [...scopes.map(s => s.kind), window.facets({ node }).tlane.line]
+  }, EDGE + ':calls'), ['file', 'loop', 'fn', code.split('\n').findIndex(l => l.includes('let once'))])
+  const toggle = () => at('let inner').locator('.xp-toggle').click()
+  await toggle()
+  assert.match(await page.locator('.ln.xln').filter({ hasText: 'let once' }).innerText(), /4 rows/)
+  await toggle()
+  await at('let (same').locator('.eol-item').first().click()
+  assert.equal(await store(({ state }) => state.table), EDGE + ':same', 'not the equal table outside')
+  await page.locator('.dgrid:visible .tr[data-i="1"]').waitFor()   // its card has the name of the other one, and still its rows open
+  await page.locator('.dgrid:visible .tr[data-i="0"] .td[data-j="0"]').dblclick(); await page.locator('.peek:visible').getByText('value').first().waitFor(); await page.keyboard.press('Escape')
+  await openCode(EDGE)
+  await at('let prior').locator('.eol-item').hover()
+  assert.equal(await at('let prior').locator('.eol-item').evaluate(el => getComputedStyle(el).textDecorationLine), 'none', 'no link')
+
+  // Only what is committed opens: under the name that has it, whatever a run has made so far or a stored base has.
+  assert.deepEqual(await page.evaluate(() => {
+    const table = (name, node, more, column = node) => ({ name: 'a.tlane:' + name, file: 'a.tlane', schema: [{ name: 'v' }], row: { node }, producers: { v: { node: column, column: 0 } }, stored: false, ...more })
+    const node = (id, inputs = []) => ({ id, name: id, kind: 'Compute', inputs, tables: [], ports: {}, status: 'stored', rows: 9 }), files = [], opens = data => name => { const { key, disabled } = window.facets({ table: 'a.tlane:' + name }, data).rows; return [key.slice(8), disabled] }
+    const same = opens({ files, nodes: [node('x')], tables: [table('a', 'x', { temp: true }), table('bb', 'x', { stored: true, rows: 2 })] })
+    const live = { files, nodes: [node('y'), node('z'), node('w')], tables: [table('base', 'y', { stored: true, rows: 9 }), table('wide', 'y', {}, 'z'), table('fresh', 'w')] }
+    const before = opens({ ...live })('wide')
+    window.applyLive(live, { ops: { y: { state: 'Reused' }, w: { state: 'Running', calls: 1, rows_sealed: 5 } } })
+    return [same('a'), same('bb'), before, ...['base', 'wide', 'fresh'].map(opens(live)), window.model(live).cards.map(c => c.rows ?? null)]
+  }), [['bb', false], ['bb', false], ['wide', true], ['base', false], ['wide', true], ['fresh', true], [9, null, 5]])
+
+  // Each badge has the card of its own table or column. What is never stored has no rows and no Run there.
+  const hover = page.locator('.hover.float:visible'), title = hover.locator('.hc-head strong')
+  const card = async (start, n, name) => { await page.mouse.move(5, 5); await hover.waitFor({ state: 'hidden' }); await at(start).locator('.eol-item').nth(n).hover(); await title.filter({ hasText: new RegExp(`^${name}$`) }).waitFor() }
+  const actions = () => hover.locator('.hc-actions button').allInnerTexts()
+  await card('let (low', 1, 'high')
+  await card('less =', 0, 'wide')
+  assert.equal(await hover.locator('.hc-field').innerText(), '.less')
+  await card('let (kept', 1, 'seen')
+  assert.match(await hover.locator('.hc-head').innerText(), /history/)
+  assert.deepEqual((await actions()).filter(a => /^(Rows|Run)$/.test(a)), ['Rows', 'Run'])
+  for (const [start, name] of [['let prior', 'prior'], ['temp let gone', 'gone']]) {
+    await card(start, 0, name)
+    assert.deepEqual((await actions()).filter(a => /^(Rows|Query|Run|Try)$/.test(a)), [], name)
+    await at(start).locator('.eol-item').click()
+    assert.equal(await store(({ state }) => state.tab), 'src:' + EDGE, 'nothing opens')
+    await at(start).locator('.eol-item').click({ button: 'right' })
+    assert.equal(await page.locator('.menu button').filter({ hasText: 'Open Rows' }).isDisabled(), true)
+    await page.keyboard.press('Escape')
+  }
+  await at('let made').locator('.eol-item').click()
+  assert.deepEqual(await store(({ state }) => [state.tab, state.table]), ['data', EDGE + ':kept'], 'under the name that it is stored by')
+
+  // System columns are nobody's code; the others have a menu.
+  const head = name => page.locator('.dgrid:visible .th').filter({ hasText: new RegExp(`^${name}`) })
+  for (const name of ['_pos', '_id']) { await head(name).first().click({ button: 'right' }); assert.equal(await page.locator('.menu').count(), 0, name) }
+  await head('value').first().click({ button: 'right' })
+  await page.locator('.menu').waitFor()
+  await page.keyboard.press('Escape')
+
+  // A table without rows says so, with its other views. No other table takes its place.
+  const none = page.locator('.exp-grid:visible .state')
+  for (const name of ['unrun', 'gone', 'nowhere']) {
+    await store(({ go }, table) => go.data(table), EDGE + ':' + name)
+    await none.filter({ hasText: `${name} has no stored rows in this run` }).waitFor()
+    assert.deepEqual([await page.locator('.dgrid:visible').count(), await page.locator('.data-lead:visible').getByText(EDGE).count()], [0, name === 'nowhere' ? 0 : 1], name)
+  }
+  await store(({ set, state }) => set({ table: null, data: { ...state.data, tables: state.data.tables.map(t => ({ ...t, stored: false, rows: undefined })), nodes: state.data.nodes.map(n => ({ ...n, status: 'unstored', rows: undefined })) } }))
+  await none.filter({ hasText: 'No stored tables' }).waitFor()
+
+  // The Explorer lists what a call is unpacked into, not the call too, and every operation of a Python file once.
+  const listed = path => page.evaluate(async path => (await import('/workbench/views/outline.js')).symbols((await import('/workbench/lib/store.js')).state.data, path).map(s => [s.kind, s.name, s.nodes?.length > 0]), path)
+  assert.deepEqual((await listed(EDGE)).filter(([kind]) => kind === 'card').map(([, name]) => name), ['base', 'low', 'high', 'wide', 'few', 'kept', 'history', 'same', 'more', 'calls', 'gone', 'last', 'unrun'])
+  assert.deepEqual(await listed('ops.py'), ['double', 'negate', 'halves'].map(name => ['op', name, true]))
+  // Ctrl+click goes to the calls from an operation's name, not from its parameters.
+  await openCode('ops.py')
+  const place = await at('def halves', ops).locator('.tx').evaluate(async el => {
+    const { x, y, width, height } = (await import('/workbench/views/code/text.js')).rangeOf(el, 11, 12).getBoundingClientRect()
+    return [x + width / 2, y + height / 2]
+  })
+  for (const act of [() => page.keyboard.down('Control'), () => page.mouse.click(...place), () => page.keyboard.up('Control')]) await act()
+  assert.equal(await store(({ state }) => state.tab), 'src:ops.py')
+  await at('def halves', ops).locator('.tx').getByText('halves').click({ modifiers: ['Control'] })
+  await until(page, () => /edge\.tlane/.test(document.querySelector('#tabsbar .active')?.textContent))
+
+  assert.deepEqual(errors, [])
+  console.log('ok code, data and explorer: loops, unpacked tables, columns and tables without rows')
+} finally {
+  await edges?.close()
+  session?.kill()
+  rmSync(root, { recursive: true, force: true })
 }

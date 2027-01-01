@@ -98,6 +98,36 @@ fn collection_follows_a_stored_policy() {
 }
 
 #[test]
+fn a_collection_follows_its_mode_and_says_what_went() {
+    let desk = Desk::started();
+    desk.append(&[("a", -1)]);
+    // Edits only add to what is there, but a run leaves records of its own.
+    desk.tl("run a.tlane:a").ok();
+    desk.append(&[("b", -2)]);
+    assert_ne!(desk.tl("run a.tlane:odd").code, 0);
+    let policy = json!({"mode": "ttl", "ttl": 3600, "keep_failed": 3600}).to_string();
+    desk.args(&["gc", "--config", "set", &policy]).ok();
+    desk.age();
+    let gc = |line: &str| desk.tl(line).json()[0]["Collection"].take();
+    let manual = gc("--json gc --dry-run");
+    assert_eq!((&manual["mode"], &manual["evicted_commits"]), (&json!("manual"), &json!(0)));
+    assert_eq!(manual["expired_failures"], 1, "{manual}");
+    for mode in ["compact", "full"] {
+        let dry = gc(&format!("--json gc --dry-run --mode {mode}"));
+        assert_eq!(dry["mode"], mode);
+        assert_eq!(dry["evicted_commits"].as_u64().unwrap() > 0, mode == "full", "{dry}");
+        assert!(dry["compacted_packs"].is_u64(), "{dry}");
+    }
+    let said = desk.tl("gc --dry-run --mode auto").ok();
+    assert!(said.contains(" old versions, 1 failed runs"), "{said}");
+    let done = gc("--json gc --mode auto");
+    assert_eq!((&done["mode"], &done["expired_failures"]), (&json!("auto"), &json!(1)));
+    let [evicted, deleted] = ["evicted_bytes", "deleted_bytes"].map(|part| done[part].as_u64().unwrap());
+    assert!(done["evicted_commits"].as_u64().unwrap() > 0 && evicted > 0 && evicted <= deleted, "{done}");
+    assert_eq!(desk.sql("SELECT count(*) AS n FROM \"a.tlane:numbers\""), json!([{"n": 2}]));
+}
+
+#[test]
 fn a_computed_table_can_be_given_up_and_comes_back() {
     let desk = Desk::started();
     desk.append(&[("a", 1)]);

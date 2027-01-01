@@ -28,14 +28,15 @@ pub(super) struct Index {
     pub bindings: Set<String>,
     pub records: Map<String, Schema>,
     pub constants: Set<String>,
-    // Identifier byte ranges only. The flag excludes unresolvable local scopes
-    // and named argument labels from live previews.
+    locals: super::locals::Locals,
+    // Identifier byte ranges only, without locals and labels. The flag allows
+    // live previews, which other revisions and unfinished code cannot have.
     symbols: Map<usize, (usize, bool)>,
     qualified: Map<usize, String>,
 }
 
 mod symbols;
-pub(super) use symbols::qualified;
+pub(super) use symbols::{label, qualified};
 pub(super) fn ty(t: &TypeSpec) -> String {
     t.to_string()
 }
@@ -312,8 +313,11 @@ impl Index {
                                     add(n, t, role, detail, hint);
                                 }
                                 if local {
-                                    for (_, scope) in index.scopes.range_mut(range.clone()) {
-                                        scope.binding.clone_from(n);
+                                    for (at, scope) in index.scopes.range_mut(range.clone()) {
+                                        // A projection in a loop's body belongs to a local.
+                                        if !index.locals.contains(*at) {
+                                            scope.binding.clone_from(n);
+                                        }
                                     }
                                 }
                                 projection::declare(&binding.value, table, n, part, &mut add);
@@ -375,25 +379,7 @@ impl Index {
             scope.fill(&mut index);
         }
         for (offset, items) in selections {
-            let scope = index.scopes.get(&offset);
-            let columns = scope.map(|s| s.columns(&index)).unwrap_or_default();
-            for item in items {
-                let t = item.source;
-                if scope.is_some_and(|s| s.historical) {
-                    index.symbols.insert(t.start, (t.end, false));
-                }
-                index.selected.insert(t.start, columns.select(t, item.optional));
-                if let Some(alias) = item.alias
-                    && !index.qualified.contains_key(&alias.start)
-                {
-                    let qualified = scope
-                        .filter(|s| !s.binding.is_empty())
-                        .map(|s| format!("{}.{}", s.binding, alias.text))
-                        .unwrap_or_default();
-                    index.qualified.insert(alias.start, qualified);
-                    index.symbols.insert(alias.start, (alias.end, false));
-                }
-            }
+            index.select(offset, items);
         }
         Ok(index)
     }

@@ -9,6 +9,7 @@ import { model } from '../graph/model.js'
 import { tableName } from '../lib/format.js'
 import { forget, textOf } from '../views/sql/tabs.js'
 import { contextMenu } from './menu.js'
+import { entityMenuItems, storedCards, storedUnder } from '../lib/entity.js'
 import { runCapsule } from './runs.js'
 import { load } from '../host.js'
 
@@ -64,7 +65,7 @@ export function stage() {
     const query = state.sql
     if (state.tab === 'data' && query && !state.queries.includes(query)) replacing(() => set({ queries: [...state.queries, query] }))
     if (state.tab === 'data' && !state.sql) {
-      const table = state.table ?? cards()[0]?.key
+      const table = state.table ?? storedCards(state.data)[0]?.key
       if (table && (table !== state.table || !state.tables.includes(table)))
         replacing(() => set({ table, tables: state.tables.includes(table) ? state.tables : [...state.tables, table] }))
     }
@@ -98,12 +99,15 @@ export function stage() {
     else { renderTabs(); show() }
   }
   const close = id => closeMany([id])
-  /** The tab's menu. What each item closes is fixed here: a tab opened or closed meanwhile changes nothing. */
+  /** The tab's menu: the other views of its table or file, then ways to close. What each item closes is fixed here: a tab opened or closed meanwhile changes nothing. */
   function tabMenu(x, y, t) {
     const at = opened.indexOf(t.id)
     if (at < 0) return
     const others = opened.filter(id => id !== t.id), before = opened.slice(0, at), after = opened.slice(at + 1), all = [...opened]
+    const elsewhere = t.id.startsWith('tbl:') ? entityMenuItems({ table: t.id.slice(4) }, { here: 'rows' })
+      : t.id.startsWith('src:') ? entityMenuItems({ file: t.id.slice(4) }, { here: t.id.endsWith('.tlane') ? 'tlane' : 'impl' }) : []
     contextMenu(x, y, [
+      ...elsewhere, ...elsewhere.length ? ['-'] : [],
       { label: 'Close', disabled: !t.close, run: () => close(t.id) },
       { label: 'Close Others', disabled: !others.length, run: () => closeMany(others) },
       { label: 'Close to the Right', disabled: !after.length, run: () => closeMany(after) },
@@ -114,7 +118,7 @@ export function stage() {
   }
   function describeTab(id, list) {
     if (id.startsWith('src:')) return { id, label: id.split('/').at(-1).replace('src:', ''), title: id.slice(4), icon: fileIcon(id.slice(4)), close: true }
-    if (id.startsWith('tbl:')) return { id, label: tableName(id.slice(4)), title: id.slice(4), icon: tableSymbol(list.find(c => c.key === id.slice(4))?.kind), close: true }
+    if (id.startsWith('tbl:')) return { id, label: tableName(id.slice(4)), title: id.slice(4), icon: tableSymbol(storedUnder(list, id.slice(4))?.kind), close: true }
     if (id.startsWith('sql:')) return { id, label: 'SQL ' + id.slice(4), title: textOf(id.slice(4)) || 'SQL', icon: icon('terminal'), close: true }
     const other = opening(id)
     if (other) return { id, label: other.name, title: other.name, icon: icon(other.icon), close: true }

@@ -3,6 +3,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::{Duration, SystemTime},
 };
 
 use serde_json::Value;
@@ -145,6 +146,22 @@ impl Desk {
 
     pub fn feed(&self, line: &str, input: &str) -> Said {
         Self::finish(self.command(&line.split(' ').collect::<Vec<_>>()), input)
+    }
+
+    /// Make everything in the store two days old.
+    pub fn age(&self) {
+        let old = SystemTime::now() - Duration::from_secs(2 * 86_400);
+        let mut dirs = vec![self.root().join(".tensorlane")];
+        while let Some(dir) = dirs.pop() {
+            for path in std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()) {
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    let file = std::fs::File::options().write(true).open(path).unwrap();
+                    file.set_modified(old).unwrap();
+                }
+            }
+        }
     }
 
     pub fn sql(&self, statement: &str) -> Value {

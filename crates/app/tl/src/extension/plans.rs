@@ -22,6 +22,7 @@ pub(super) async fn files(
     caller: &Caller,
     branch: &str,
     commit: Option<CommitId>,
+    source_only: bool,
 ) -> Result<PlanFiles> {
     let (project, hosted) = (&*host.project, host.fixed().await?);
     caller.scope.branch(branch)?;
@@ -30,35 +31,58 @@ pub(super) async fn files(
         Engine::log(&project.engine, caller, commit, 1).await?;
     }
     // Read before the code, so that a change in between makes the plan look old rather than new.
-    let print = if hosted {
+    let print = if hosted || commit.is_some() {
         None
     } else {
         let root = project.root.clone();
         blocking(move || Ok(repository(&root)?.fingerprint(&root)?.map(|print| print.to_string()))).await?
     };
-    let source = commit.clone().map_or(Source::Current, Source::Recorded);
-    let frozen = sources(project, hosted).freeze(branch, &source, &Map::new()).await?;
-    let (source, fingerprint) = match commit {
-        Some(commit) => (Revision::Commit(commit), None),
+    let compiled = if source_only {
+        None
+    } else {
+        let source = commit.clone().map_or(Source::Current, Source::Recorded);
+        Some(sources(project, hosted).freeze(branch, &source, &Map::new()).await?)
+    };
+    let source = match commit {
+        Some(commit) => Revision::Commit(commit),
         // Its newest code, which has no other name: a hosted project takes no proposals.
-        None if hosted => (Revision::Checkout, None),
+        None if hosted => Revision::Checkout,
         None => {
             let root = project.root.clone();
             let (now, overrides) = blocking(move || Code::Checkout.freeze(&repository(&root)?)).await?;
-            if now != frozen.preview {
+            if compiled.as_ref().is_some_and(|frozen| now != frozen.preview) {
                 return Err(Error::PlanStale);
             }
-            (Revision::Proposed(now, overrides), print)
+            Revision::Proposed(now, overrides)
         }
     };
+    let plans = match &compiled {
+        Some(frozen) => plans(project, caller, branch, frozen).await,
+        None => Vec::new(),
+    };
+    Ok(PlanFiles { source, hosted, fingerprint: print, plans })
+}
+
+/// The plan of each file. All that can be are made from one read of the store.
+async fn plans(project: &Project, caller: &Caller, branch: &str, frozen: &Frozen) -> Vec<FilePlan> {
     let names = frozen.compilation.names.tables.keys();
     // Those of dependencies start with the alias.
     let files = names.filter_map(|name| name.rsplit_once(':')).map(|(file, _)| file);
     let files: Set<&str> = files.filter(|file| !file.starts_with('@') && file.ends_with(".tlane")).collect();
-    let plans = files.into_iter().map(|file| plan(project, caller, branch, &frozen, file));
+    let files: Vec<_> = files.into_iter().collect();
+    let together = if files.len() > 1 {
+        // What a file needs may fail to be read for all. Alone, each says so itself.
+        project.engine.plan_files(caller, &frozen.compilation, branch, &files).await.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let known = together.into_iter().chain(std::iter::repeat(None));
+    let plans = files.into_iter().zip(known).map(async |(file, known)| match known {
+        Some(summary) => FilePlan { file: file.to_owned(), summary: Some(summary), error: None },
+        None => plan(project, caller, branch, frozen, file).await,
+    });
     // The compiler cannot tell that the closure is `Send` once this is part of a larger future.
-    let plans = stream::iter(plans).buffered(PLANS).collect().boxed().await;
-    Ok(PlanFiles { source, hosted, fingerprint, plans })
+    stream::iter(plans).buffered(PLANS).collect().boxed().await
 }
 
 /// A file that has no plan says why, and the others still have theirs.

@@ -236,3 +236,27 @@ fn code_by_its_git_name_needs_the_right_to_all_code() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn naming_the_source_of_a_checkout_needs_what_its_plans_need() -> Result<()> {
+    let ask = |branch: &str, commit: Option<&str>| Operation::PlanFiles {
+        branch: branch.into(),
+        commit: commit.map(Into::into),
+        source_only: true,
+    };
+    let viewer = Access::preset("viewer")?;
+    let mut whole = viewer.clone();
+    whole.grant(Permission::Code, None);
+    whole.allows(&ask("main", None))?;
+    whole.allows(&ask("main", Some("c1")))?;
+    let limited = Access { branches: Some(Set::from(["exp/*".into()])), ..whole.clone() };
+    let mut narrow = Access::default();
+    narrow.grant(Permission::Read, Some("a.tlane:x".into()));
+    narrow.grant(Permission::Code, None);
+    for (access, operation) in
+        [(&viewer, ask("main", None)), (&limited, ask("main", None)), (&narrow, ask("main", None))]
+    {
+        assert!(matches!(access.allows(&operation), Err(Error::PermissionDenied(_))));
+    }
+    Ok(())
+}

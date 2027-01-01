@@ -7,7 +7,7 @@ mod other;
 mod storage;
 mod versions;
 
-pub use collections::Collection;
+pub use collections::{Collection, gc_mode};
 pub use compare::{CommitComparison, OutputChange, OutputSize};
 pub use evicted::EvictedOutput;
 pub use other::{StorageCachedOp, StorageIntermediate, StorageOther};

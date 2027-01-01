@@ -79,6 +79,18 @@ impl LocalEngine {
         head: &Head,
         accepted: &Map<NodeId, NodeState>,
     ) -> Result<(ProbeResult, Given)> {
+        let (mut probe, given) = self.facts(spec, head, accepted).await?;
+        keys.bind_closed_inputs(&mut probe)?;
+        Ok((probe, given))
+    }
+
+    /// The same before anything is known from the graph alone.
+    pub(super) async fn facts(
+        &self,
+        spec: &ProbeSpec,
+        head: &Head,
+        accepted: &Map<NodeId, NodeState>,
+    ) -> Result<(ProbeResult, Given)> {
         let mut probe = ProbeResult { binding: spec.binding.clone(), epoch: EPOCH, ..ProbeResult::default() };
         let mut given = Given::default();
         self.editable(spec, head, &mut probe, &mut given).await?;
@@ -98,7 +110,6 @@ impl LocalEngine {
         self.growth(spec, head, &mut probe, &given).await?;
         let proofs = accepted.iter().map(|(id, node)| (id.clone(), node.result.proof.clone()));
         probe.accepted = proofs.filter(|(id, _)| spec.nodes.contains(id)).collect();
-        keys.bind_closed_inputs(&mut probe)?;
         Ok((probe, given))
     }
 

@@ -71,6 +71,16 @@ export function mount(el, ...children) {
   return el
 }
 
+/**
+ * Show `nodes` in `el`. What already reads so stays, with its focus and a press that is under way.
+ * @param {Element} el
+ * @param {any[]} nodes
+ */
+export function place(el, nodes) {
+  const next = nodes.filter(Boolean), now = [...el.childNodes]
+  if (next.length !== now.length || next.some((node, i) => node !== now[i] && !node.isEqualNode(now[i]))) mount(el, next)
+}
+
 // Icons: 24-unit strokes, drawn here so the Workbench has no font or sprite dependency.
 const PATHS = {
   graph: 'M5 6h4v4H5zM15 14h4v4h-4zM15 4h4v4h-4zM9 8h6M9 8l6 8',
@@ -118,6 +128,9 @@ const PATHS = {
   fit: 'M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5',
   plus: 'M12 5v14M5 12h14',
   minus: 'M5 12h14',
+  fold: 'M7 4l5 5 5-5M7 20l5-5 5 5',
+  unfold: 'M7 9l5-5 5 5M7 15l5 5 5-5',
+  method: 'M12 3l8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9',
   filter: 'M4 5h16l-6 7v6l-4 2v-8z',
   more: 'M6 12h.01M12 12h.01M18 12h.01',
   file: 'M6 3h8l4 4v14H6zM14 3v4h4',

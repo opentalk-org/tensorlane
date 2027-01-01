@@ -23,13 +23,17 @@ function planMark(op) {
 /** `card → {kind, word, title} | null` for the graph of `view.after`. */
 export function marks(view) {
   const planned = Boolean(view.summary)
-  const ops = new Map(view.ops.filter(op => planned ? op.inPlan : moved(op) && !op.removed).map(op => [op.id, op])), tables = new Map(view.tables.map(t => [t.name, t]))
+  const ops = new Map(view.ops.filter(op => planned || moved(op) && !op.removed).map(op => [op.id, op])), tables = new Map(view.tables.map(t => [t.name, t]))
   const nodes = new Map(expand(view.after).nodes.map(n => [n.id, n]))
-  return card => {
+  const markOf = card => {
+    if (card.type === 'fn') return markOfAll(card.members, markOf)
     const ids = new Set([card.op?.id, card.row?.node, ...card.columns.map(c => c.producer)].filter(Boolean))
     // A loop runs as one operation: its body's cards carry the loop's state.
     for (const id of [...ids]) for (const loop of nodes.get(id)?.loops || []) ids.add(loop.node.id)
-    const found = [...ids].map(id => ops.get(id)).filter(Boolean)
+    // A call over a union spread is one operation for each writer: its card counts the rows of them all.
+    const copies = new Set([...ids].flatMap(id => nodes.get(id)?.spreadCalls ?? [])), rows = [...copies].reduce((sum, id) => sum + (ops.get(id)?.live?.rows ?? 0), 0)
+    const found = [...new Set([...ids, ...copies])].map(id => ops.get(id)).filter(op => op && (!planned || op.inPlan || op.live))
+      .map(op => copies.has(op.id) && op.live ? { ...op, live: { ...op.live, rows } } : op)
     const table = tables.get(card.key)
     const all = found.map(planned ? planMark : opMark).filter(Boolean)
     if (table?.changed && !all.length) all.push(table.status === 'added' ? ['new', 'new']
@@ -40,6 +44,12 @@ export function marks(view) {
     return { kind, word: by ? `${word}, ${by > 0 ? '+' : '−'}${count(Math.abs(by))}` : word,
       title: [...new Set(found.flatMap(op => op.reasons.length ? [`${op.name}: ${op.reasons.join(', ')}`] : []))].join('\n') }
   }
+  return markOf
+}
+/** The mark of a collapsed `fn`: the first in rank of its cards', whose counts are their own. */
+function markOfAll(cards, markOf) {
+  const all = cards.map(card => ({ card, mark: markOf(card) })).filter(x => x.mark).sort((a, b) => RANK.indexOf(a.mark.kind) - RANK.indexOf(b.mark.kind))
+  return all.length ? { kind: all[0].mark.kind, word: all[0].mark.word.split(', ')[0], title: all.map(({ card, mark }) => `${card.title}: ${mark.word}`).join('\n') } : null
 }
 
 /**

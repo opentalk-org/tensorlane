@@ -7,9 +7,10 @@
   --t-str: #1d9a63; --t-num: #c66a15; --t-list: #2f6fdb; --t-bytes: #9246c9; --t-bool: #a28a10;
   --t-time: #0e8ea3; --t-obj: #c63d78; --t-row: #6b7385;
 }
-.graph { position: absolute; inset: 0; overflow: hidden; background: var(--bg-0);
+/* Clipped, not hidden: a hidden box still scrolls to what is focused or found in it, and the view (graph/view.js) would not know. */
+.graph { position: absolute; inset: 0; overflow: clip; background: var(--bg-0);
   background-image: radial-gradient(var(--grid-dot) 1px, transparent 1.2px); background-size: 22px 22px; }
-.viewport { position: absolute; inset: 0; overflow: hidden; cursor: default; outline: none; touch-action: none; }
+.viewport { position: absolute; inset: 0; overflow: clip; cursor: default; outline: none; touch-action: none; }
 .viewport.dragging { cursor: grabbing; }
 /* No will-change: the browser paints such a layer for 100% zoom and scales it, which blurs names and wires at every
    other zoom and paints 16 times the pixels at 25%. */
@@ -23,6 +24,11 @@
 .frame .label { position: absolute; top: 9px; left: 14px; display: flex; align-items: center; gap: 6px;
   color: var(--fg-2); font: 600 var(--fs-sm) var(--mono); }
 .frame .label svg { width: 13px; height: 13px; }
+.frame-jump { display: inline-flex; align-items: center; gap: 6px; padding: 0; border: 0; background: none; color: inherit; font: inherit; white-space: nowrap; cursor: pointer; }
+.frame-toggle, .card-expand { display: inline-grid; place-items: center; flex: none; width: 18px; height: 18px; padding: 0; border: 0; border-radius: 4px; background: none; color: inherit; cursor: pointer; opacity: .6; }
+:is(.frame-toggle, .card-expand):is(:hover, :focus-visible) { opacity: 1; background: color-mix(in srgb, var(--s-op) 18%, transparent); }
+:is(.frame-toggle, .card-expand) svg { width: 12px; height: 12px; }
+.frame-jump:hover { text-decoration: underline; text-underline-offset: 3px; }
 
 /* Cards. */
 /* No paint containment: it would cut off the sockets on the edge. */
@@ -40,14 +46,21 @@
 .card .hd::before { content: ""; position: absolute; left: -1px; top: -1px; bottom: 0; width: 3px; border-radius: 9px 0 0 0; background: var(--kind); }
 .card.input { --kind: var(--k-input); } .card.python { --kind: var(--k-python); } .card.sql { --kind: var(--k-sql); }
 .card.loop { --kind: var(--k-union); } .card.union { --kind: var(--k-union); } .card.scalar { --kind: var(--k-python); }
+/* A collapsed `fn` box (graph/collapse.js). */
+.card.fn { --kind: var(--s-op); border-style: solid; border-color: color-mix(in srgb, var(--s-op) 45%, var(--line)); background: color-mix(in srgb, var(--s-op) 5%, var(--bg-2)); }
+.card.fn:hover { border-color: var(--s-op); } .card.fn.selected { border-color: var(--accent); }
+.card.fn .hd { gap: 6px; padding-right: 6px; } .card.fn .hd > svg { flex: none; width: 14px; height: 14px; color: var(--s-op); }
 .card .name { font-weight: 650; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .card .alias { color: var(--fg-3); font-size: var(--fs-xs); }
 .card .rows { color: var(--fg-2); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; white-space: nowrap; flex: none; }
+.card .rows.link { padding: 0; border: 0; background: none; font-family: inherit; line-height: inherit; cursor: pointer; }
+.card .rows.link:hover { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
 .card .opline { display: flex; align-items: center; gap: 7px; height: 22px; padding: 0 12px; font-size: var(--fs-xs);
   color: var(--fg-2); border-bottom: 1px solid var(--line); white-space: nowrap; overflow: hidden; }
 .card .opline .fn { color: var(--s-op); font-family: var(--mono); font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
 .card .opline .shape { color: var(--fg-3); overflow: hidden; text-overflow: ellipsis; }
 .card.op .opline .fn { color: var(--kind); }
+.card .copies { flex: none; padding: 0 5px; border: 1px solid var(--line); border-radius: 8px; color: var(--fg-3); font-variant-numeric: tabular-nums; line-height: 14px; }
 .card .col { display: flex; align-items: center; gap: 6px; height: 21px; padding: 0 12px; font: var(--fs-sm) var(--mono); color: var(--fg-1); }
 .card .col:first-of-type { margin-top: 4px; }
 .card .col:hover { background: var(--bg-3); }
@@ -65,8 +78,8 @@
 .t-bool { --t: var(--t-bool); } .t-time { --t: var(--t-time); } .t-obj { --t: var(--t-obj); } .t-row { --t: var(--t-row); }
 .sock[class*=" t-"] { border-color: var(--t); }
 
-/* Wires. */
-.wire { fill: none; stroke: color-mix(in srgb, var(--t, var(--t-row)) 55%, var(--bg-2)); stroke-width: 1.6; transition: opacity .12s; }
+/* Wires. Neither they nor sockets fade: each hovered line changes hundreds of them, and a fade restyles them in every frame. */
+.wire { fill: none; stroke: color-mix(in srgb, var(--t, var(--t-row)) 55%, var(--bg-2)); stroke-width: 1.6; }
 .wire.row, .wire.feed { stroke: var(--wire); stroke-width: 2.2; }
 .wire.row { stroke-dasharray: 5 4; }
 .wire.hot { stroke: var(--t, var(--fg-1)); stroke-width: 2; opacity: 1; }
@@ -77,15 +90,23 @@
 
 /* Far zoom: headers only (graph/render.js `far`). */
 /* The header fills the card and names keep their size on screen (graph/view.js --unzoom). */
-.viewport.far .card .hd { position: absolute; inset: 0; height: auto; padding: 8px 10px; align-items: flex-start; border-bottom: 0; border-radius: 9px; }
-.viewport.far .card .hd > :not(.name, .dot, .st) { display: none; }
+/* A column of the name and what the card is; `wrap` puts what has no room below the name beside it, where it is clipped. */
+.viewport.far .card .hd { position: absolute; inset: 0; height: auto; padding: 8px 10px; flex-flow: column wrap; place-content: flex-start; align-items: flex-start; gap: 6px 12px; overflow: clip; overflow-clip-margin: 1px; border-bottom: 0; border-radius: 9px; }
+.viewport.far .card .hd > :not(.name, .far-meta, .dot, .st) { display: none; }
+/* Its margin keeps the corners free for the state and for what changed. */
+.viewport.far .card .far-meta { width: 100%; max-width: 100%; margin-bottom: min(calc(14px + 7px * var(--unzoom)), 34px); color: var(--fg-2); font-size: min(calc(8px * var(--unzoom)), 24px); line-height: 1.2; overflow: hidden; text-overflow: ellipsis; }
 /* The state is a dot in the corner; its word returns with the columns. */
 .viewport.far .card .hd > .st { position: static; font-size: 0; }
-.viewport.far .card .hd .dot { position: absolute; right: 14px; bottom: 14px; width: calc(7px * var(--unzoom)); height: calc(7px * var(--unzoom)); }
+.viewport.far .card .hd .dot { position: absolute; right: 8px; bottom: 8px; width: min(calc(7px * var(--unzoom)), 20px); height: min(calc(7px * var(--unzoom)), 20px); }
 /* No word breaks: a long one makes the name smaller, down to a size where it is cut off instead. */
-.viewport.far .card .name { --fit: max(26px, calc(370px / var(--word))); font-size: min(calc(10.5px * var(--unzoom)), 42px, var(--fit)); line-height: 1.05; white-space: normal; overflow: hidden; text-overflow: ellipsis; max-height: 100%; }
+.viewport.far .card .name { --fit: max(26px, calc(370px / var(--word))); font-size: min(calc(10.5px * var(--unzoom)), 42px, var(--fit)); line-height: 1.05; white-space: normal; overflow: hidden; text-overflow: ellipsis; width: 100%; max-height: 100%; }
+/* The name ends above the dot, and on a low card before it: there the margin keeps the width of the column. */
+.viewport.far .card:not(.short):has(.st) .name { max-height: calc(100% - 22px); }
+.viewport.far .card.short .name { --fit: max(26px, calc(330px / var(--word))); width: calc(100% - 22px); max-height: 100%; margin-right: 22px; }
+/* The name of a call is long and its card often short: two lines fit above one output. */
+.viewport.far .card.fn .name { --fit: 22px; overflow-wrap: anywhere; }
 .viewport.far .frame .label { font-size: min(calc(11px * var(--unzoom)), 30px); top: 4px; white-space: nowrap; }
-.viewport.far .frame .label svg { width: 1em; height: 1em; }
+.viewport.far .frame .label svg { width: 1em; height: 1em; } .viewport.far .frame-toggle { width: 1.4em; height: 1.4em; font-size: inherit; }
 
 /* Overlays. */
 .gtools { position: absolute; top: 10px; left: 10px; display: flex; align-items: center; gap: 2px; padding: 3px; z-index: 3; max-width: calc(100% - 20px); }
@@ -116,14 +137,14 @@
 /* Key columns: brighter name after the key mark. */
 .card .col.key .cname { color: var(--fg-0); font-weight: 600; }
 /* Unwired sockets stay faint until the card is hovered or selected. */
-.sock:not(.wired) { opacity: .28; transform: scale(.75); transition: opacity .12s, transform .12s; }
+.sock:not(.wired) { opacity: .28; transform: scale(.75); }
 .card:hover .sock, .card.selected .sock { opacity: 1; transform: none; }
 .card .fn.link { cursor: pointer; }
 .card .fn.link:hover { text-decoration: underline; text-underline-offset: 2px; }
 /* A producer line's input socket: square-ish like the row socket, in the op color. */
 .sock.fn { border-color: var(--s-op); border-radius: 3px; }
 /* Hover: what reads what inside a card (render.js `readsOf`). */
-.card .col.reads { background: color-mix(in srgb, var(--s-op) 14%, transparent); }
+.card :is(.col, .sec).reads { background: color-mix(in srgb, var(--s-op) 20%, transparent); box-shadow: inset 2px 0 0 var(--s-op); }
 .card .col.reads .cname { color: var(--fg-0); }
 .card .sec .dot { flex: none; }
 /* A fn call or a loop is boxed inside its file: solid, tinted by its kind. */
@@ -132,7 +153,6 @@
 .frame.loop { border-color: color-mix(in srgb, var(--k-union) 50%, var(--line)); background: color-mix(in srgb, var(--k-union) 6%, transparent); }
 .frame.fn .label { color: color-mix(in srgb, var(--s-op) 80%, var(--fg-1)); font-weight: 500; }
 .frame.loop .label { color: color-mix(in srgb, var(--k-union) 80%, var(--fg-1)); }
-.card .sec.reads { background: color-mix(in srgb, var(--s-op) 14%, transparent); }
 /* A loop's previous-iteration read: a dashed back edge under the body (graph/loops.js). */
 .wire.prev { stroke: color-mix(in srgb, var(--k-union) 75%, var(--fg-3)); stroke-width: 1.8; stroke-dasharray: 2 4; }
 .prev-label { fill: color-mix(in srgb, var(--k-union) 85%, var(--fg-1)); font: 600 10px var(--mono); }

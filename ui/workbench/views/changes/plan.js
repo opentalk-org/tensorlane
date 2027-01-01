@@ -6,7 +6,7 @@ import { state, set } from '../../lib/store.js'
 import { db, LOCAL } from '../../host.js'
 import { applyLive, applyPlan, live, nodeIds, runStatus } from '../../modes.js'
 import { indexPlan, volume } from '../../../ide/plan.js'
-import { short } from '../../lib/format.js'
+import { short, tableName } from '../../lib/format.js'
 import { defaultTarget, pickTarget, targets } from '../../shell/runtarget.js'
 import { atHead } from '../../launch.js'
 import { patiently, programAt } from './model.js'
@@ -40,12 +40,20 @@ export function newBranch(data) {
 export const branchNames = data => new Set(['main', data.branch, ...(data.branches ?? []).map(b => typeof b === 'string' ? b : b.name)])
 
 /** The owner's plan of `target`: at the head for its branch, else of the earlier version for the new branch `into`. */
-const planTarget = (target, data, into) => patiently(() => db(data.branch).plan(target,
-  atHead(data) ? {} : { commit: data.commit, from: data.commit, branch: into || newBranch(data) }))
+const planTarget = (target, data, into, signal) => patiently(() => db(data.branch).plan(target,
+  { signal, ...!atHead(data) && { commit: data.commit, from: data.commit, branch: into || newBranch(data) } }), signal)
 
-/** Everything a Run Plan shows beside the changed files. `before` and `after` are both sides' programs. */
-export async function planDetails({ a, b, list, target, into }, data) {
-  const [before, after, summary] = await Promise.all([programAt(a), programAt(b), planTarget(target, data, into)])
+/** Ask for both sides' programs and the plan, while the changed files are still being read. Whoever needs the answer
+    hears of an error; without the files nobody may. `signal` stops the plan. */
+export function askPlan({ a, b, target, into }, data, signal) {
+  const asked = Promise.all([programAt(a), programAt(b), planTarget(target, data, into, signal)])
+  asked.catch(() => {})
+  return asked
+}
+
+/** Everything a Run Plan shows beside the changed files, from what `askPlan` asked for. */
+export async function planDetails({ list, target }, asked) {
+  const [before, after, summary] = await asked
   // What only a reused result was made of is left alone, whatever state it is in.
   const nodes = summary.nodes.map(n => n.pruned ? { ...n, state: 'Cached', reasons: [] } : n)
   const marked = { tables: after.tables, nodes: after.nodes.map(n => ({ ...n })) }
@@ -67,10 +75,19 @@ function volumes({ nodes, stages }, tables) {
   return found
 }
 
-/** Whether `run` says itself that it is of something else than the target of `view`: its plan is another one, and its message names another target (`startRun`). */
-function isOther({ plan_hash, run_message }, { target, summary }) {
-  const named = plan_hash && plan_hash === summary?.plan_hash ? null : /^(?:run|continuous) (\S+)$/.exec(run_message ?? '')?.[1]
-  return Boolean(named) && ![target, target.split(':').at(-1)].includes(named)
+/** The targets that the message of `run` names as `startRun` writes it, several where tables share a name. None for words of somebody's own, such as `run fast`. */
+export function namedBy(run, data) {
+  const name = /^(?:run|continuous) (\S+)$/.exec(run?.run_message ?? '')?.[1]
+  if (!name) return []
+  const { presets, files, tables } = targets(data), whole = [...presets, ...files, ...tables].find(target => target === name)
+  return whole ? [whole] : tables.filter(target => tableName(target) === name)
+}
+
+/** Whether `run` says itself that it is of something else than the target of `view`: its plan is another one, and its message names another target. */
+function isOther(run, { target, summary }, data) {
+  if (run.plan_hash && run.plan_hash === summary?.plan_hash) return false
+  const named = namedBy(run, data)
+  return named.length > 0 && !named.includes(target)
 }
 
 /**
@@ -94,7 +111,7 @@ function failedIn(run, view) {
  * branch, as a try is, or of another target says nothing here, and none does at an earlier version.
  */
 export function markLive(view, run, data) {
-  const here = Boolean(run) && atHead(data) && run.branch === data.branch && !isOther(run, view), on = here && live(run)
+  const here = Boolean(run) && atHead(data) && run.branch === data.branch && !isOther(run, view, data), on = here && live(run)
   const failed = here ? failedIn(run, view) : {}
   // What stopped the head's last run stays marked until the next one.
   const failures = ['failed', 'partial'].includes(runStatus(run?.progress)) ? failed : {}
@@ -103,7 +120,10 @@ export function markLive(view, run, data) {
   if (on) applyLive(marked, { ops, failures: failed })
   const now = new Map(marked.nodes.map(n => [n.id, n]))
   for (const op of view.ops ?? []) {
-    const n = now.get(op.id), known = on && op.inPlan && (same || Object.hasOwn(ops, op.id) || n?.status === 'failed')
+    // The run may be of more than this target: what it names is shown, also outside the plan.
+    const n = now.get(op.id), known = on && n && (Object.hasOwn(ops, op.id) || op.inPlan && same)
+    op.active = on
+    op.failures = failed[op.id] ?? []
     op.live = known ? { status: n.status, calls: n.live?.calls ?? null, rows: n.live?.rows ?? null }
       : op.inPlan && Object.hasOwn(failures, op.id) ? { status: 'failed', calls: null, rows: null } : null
   }

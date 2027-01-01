@@ -54,6 +54,7 @@ fn every_documented_command_parses() {
         "tl pin rm p-1",
         "tl unpin p-1",
         "tl gc --dry-run",
+        "tl gc --dry-run --mode compact",
         "tl gc --config get",
         "tl gc --config set {}",
         "tl store rm --yes demo --force",
@@ -103,6 +104,9 @@ fn contradictions_are_refused() {
         "tl tag v1 -d v1",
         "tl tag --run r-1",
         "tl gc --dry-run --config get",
+        "tl gc --mode auto --config get",
+        "tl gc --mode auto --drop a.tlane:t",
+        "tl gc --mode some",
         "tl migrate-refs --to sqlite",
         "tl node --scale 2 --drain",
         "tl sql SELECT --format xml",
@@ -115,6 +119,20 @@ fn contradictions_are_refused() {
     }
     let Command::Run { flags, .. } = command("tl run a.tlane:t --try 5") else { panic!("expected Run") };
     assert_eq!(flags.try_rows, NonZeroU64::new(5));
+}
+
+#[test]
+fn a_collection_is_manual_unless_told_otherwise() {
+    for (line, expected) in [
+        ("tl gc", CollectionMode::Manual),
+        ("tl gc --mode manual", CollectionMode::Manual),
+        ("tl gc --mode auto", CollectionMode::Auto),
+        ("tl gc --mode compact", CollectionMode::Compact),
+        ("tl gc --mode full", CollectionMode::Full),
+    ] {
+        let Command::Gc { mode, .. } = command(line) else { panic!("{line}") };
+        assert_eq!(mode, expected, "{line}");
+    }
 }
 
 #[test]

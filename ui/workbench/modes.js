@@ -63,6 +63,26 @@ export function applyPlan(data, plans) {
       n.plan = { state: p.state, reasons: p.reasons, pending: p.pending }
     }
   }
+  markBodies(data)
+}
+
+/**
+ * Mark the bodies of loops. A loop runs as one operation, so an operation of its body that makes a returned binding has
+ * the state of the table it is returned as, and in a plan or a run the loop's own. What else it makes is never stored.
+ * The bodies are copied: every load of a program shares them.
+ */
+export function markBodies({ tables = [], nodes }) {
+  const byName = new Map(tables.map(t => [t.name, t])), makes = (t, n) => [t.row, ...Object.values(t.columns || {})].some(r => r.node === n.id)
+  for (const loop of nodes) if (loop.body) {
+    const mark = n => {
+      const made = loop.body.tables.filter(t => makes(t, n)), names = made.flatMap(t => t.exports ?? [])
+      if (!names.length) return { ...n, status: 'unstored', plan: null, live: null, rows: undefined }
+      const as = names.map(name => byName.get(name)).filter(Boolean), kept = as.find(t => t.stored)
+      const status = !['stored', 'unstored', 'evicted'].includes(loop.status) ? loop.status : kept ? 'stored' : as.some(t => t.evicted) ? 'evicted' : 'unstored'
+      return { ...n, status, plan: loop.plan, live: null, rows: kept?.rows }
+    }
+    loop.body = { ...loop.body, nodes: loop.body.nodes.map(mark) }
+  }
 }
 
 /**
@@ -80,6 +100,12 @@ export function planTotals(plans) {
 
 // The owner's live operation states, as marks.
 const LIVE = { Running: 'running', Done: 'done', Reused: 'reuse', Failed: 'failed' }
+const URGENCY = ['running', 'failed', 'waiting', 'done', undefined, 'reuse']
+/** Order of live marks, what is under way first. What the run says nothing of comes before what it only reused. */
+export const byUrgency = (a, b) => URGENCY.indexOf(a) - URGENCY.indexOf(b)
+/** What the active run did so far, one entry for each operation that it has reached: what is under way first. */
+export const liveOps = run => Object.entries(run?.live?.ops ?? {})
+  .map(([op, o]) => ({ op, status: LIVE[o.state], calls: o.calls, rows_sealed: o.rows_sealed })).sort((a, b) => byUrgency(a.status, b.status))
 
 /**
  * Mark nodes with what the active run is doing: `ops` is the owner's live map
@@ -95,11 +121,32 @@ export function applyLive(data, { ops = {}, failures = {} }) {
     else n.status = n.plan?.state === 'Cached' ? 'reuse' : n.plan ? 'waiting' : null
     if (o && n.status !== 'reuse') n.rows = o.rows_sealed
   }
+  markBodies(data)
+}
+
+/** `data` as the active `run` leaves it so far, with nodes of its own. Without a plan nothing is known of what the run does not name. */
+export function asLive(data, run) {
+  const shown = { ...data, mode: 'live', nodes: data.nodes.map(n => ({ ...n, plan: n.plan ?? null })) }
+  applyLive(shown, { ops: run.live?.ops, failures: run.failures })
+  return shown
 }
 
 /** Every failed assignment of a run, `{op, sequence, call, worker, attempts, rows}`, first failure first. */
 export const failedAssignments = run => Object.entries(run?.failures || {})
   .flatMap(([op, list]) => list.map(f => ({ op, ...f }))).sort((a, b) => a.sequence - b.sequence)
+
+/**
+ * Everything known to have failed in `run`, one entry for each row, the run's own error first unless it only
+ * repeats what an operation failed with. While a run goes on its owner may tell only which operations failed:
+ * those say that the rest is still to come.
+ */
+export function failureRows(run) {
+  const told = failedAssignments(run).flatMap(f => f.rows.map(([id, message]) => (
+    { op: f.op, call: f.call, _id: id, message, attempts: f.attempts, error_type: 'Failure', worker: f.worker })))
+  const said = new Set(told.map(f => f.message)), known = new Set(told.flatMap(f => [f.op, f.call?.split('/')[1]]))
+  const untold = liveOps(run).filter(o => o.status === 'failed' && !known.has(o.op))
+  return [...runFailures(run).filter(f => !f.message || !said.has(f.message)), ...told, ...untold.map(({ op }) => ({ op, message: 'Errors appear when the run finishes', error_type: 'Failure' }))]
+}
 
 const rowsText = n => n == null ? '' : `${Intl.NumberFormat(undefined, { notation: 'compact' }).format(n)} ${n === 1 ? 'row' : 'rows'}`
 
@@ -114,22 +161,28 @@ export function describe(node, rows) {
   return (LABEL[status] || status) + (status === 'reuse' && rows != null ? ', ' + rowsText(rows) : reasons)
 }
 
+/** What makes a card's rows, in the card's own state where that is whether it is stored: another table of the same operation may not be. */
+function rowOf(card) {
+  const row = card.rowNode || card.op
+  return ['stored', 'unstored'].includes(card.status) && row?.status !== card.status ? { ...row, status: card.status } : row
+}
+
 /**
  * A table card's mark: the most expensive of its row producer and column
  * producers. When a column, not the row, sets it, the text names the columns,
- * e.g. "recompute: snr_db operation code changed".
+ * e.g. "recompute: snr_db (operation code changed)".
  */
 export function describeCard(card, nodes) {
   const byId = nodes instanceof Map ? nodes : new Map(nodes.map(n => [n.id, n]))
-  const row = card.rowNode || card.op
+  const row = rowOf(card)
   const status = card.status || row?.status
   if (!status || !card.columns?.length || row?.status === status) return describe(row || card, card.rows)
   const moved = card.columns.filter(c => c.producer !== card.row?.node && byId.get(c.producer)?.status === status)
   const why = moved.map(c => {
     const reasons = byId.get(c.producer)?.plan?.reasons || []
-    return reasons.length ? `${c.name}: ${reasons.map(reasonText).join(', ')}` : c.name
+    return reasons.length ? `${c.name} (${reasons.map(reasonText).join(', ')})` : c.name
   })
-  return `${LABEL[status] || status}: ${why.slice(0, 3).join('; ')}${why.length > 3 ? ` +${why.length - 3}` : ''}`
+  return `${LABEL[status] || status}: ${why.slice(0, 3).join(', ')}${why.length > 3 ? ` +${why.length - 3}` : ''}`
 }
 
 // Short causes for badges, local causes first (as in the editor extension).
@@ -155,7 +208,7 @@ export function badge(node, rows) {
 /** A table card's badge: a column, not the row, may set its state; then it names the column. */
 export function cardBadge(card, nodes) {
   const byId = nodes instanceof Map ? nodes : new Map(nodes.map(n => [n.id, n]))
-  const row = card.rowNode || card.op
+  const row = rowOf(card)
   if (!card.status || row?.status === card.status || !card.columns?.length) return badge(row, card.rows)
   const moved = card.columns.filter(c => c.producer !== card.row?.node && byId.get(c.producer)?.status === card.status)
   const first = byId.get(moved[0]?.producer)
@@ -182,18 +235,21 @@ export function runFailures(run) {
  * not reused, and return each operation with a cause of its own (code,
  * arguments, new source rows, …), nearest first. "An input changed", and new
  * rows coming from a changed input, are not causes: the walk continues there.
+ * What a loop's body makes has the causes of the loop, which is planned as one operation.
  */
 export function causes(starts, nodes) {
-  const byId = nodes instanceof Map ? nodes : new Map(nodes.map(n => [n.id, n]))
+  const byId = new Map(nodes instanceof Map ? nodes : nodes.map(n => [n.id, n]))
+  for (const n of [...byId.values()]) for (const { node } of n.loops ?? []) byId.set(node.id, node)
+  const whole = n => n.loops?.[0].node ?? n
   const found = [], seen = new Set()
-  let level = starts.filter(Boolean)
+  let level = starts.filter(Boolean).map(whole)
   for (let depth = 0; level.length; depth++) {
     const next = []
     for (const n of level) {
       if (seen.has(n.id)) continue
       seen.add(n.id)
       const reasons = n.plan?.reasons || []
-      const upstream = (n.inputs || []).map(e => byId.get(e.id)).filter(up => up?.status && up.status !== 'reuse')
+      const upstream = (n.inputs || []).map(e => byId.get(e.id)).filter(Boolean).map(whole).filter(up => up.status && up.status !== 'reuse')
       // New rows that arrive from a changed input pass through; they are
       // a cause only where no input upstream changed (the source of the rows).
       const passing = r => r === 'UpstreamChanged' || (r === 'NewInputChunks' && upstream.length > 0)
@@ -218,3 +274,12 @@ export function runStatus(progress) {
 }
 /** @param {import('./lib/types.js').RunObservation | null | undefined} run */
 export const live = run => runStatus(run?.progress) === 'running'
+/**
+ * The later of two answers about one run, which may arrive in another order than they were given. `b` when they do not say.
+ * @template {import('./lib/types.js').RunObservation} R @param {R} a @param {R} b
+ */
+export function later(a, b) {
+  if (!live(a) || !live(b)) return live(a) ? b : a
+  const told = run => [run.live?.elapsed_ms ?? 0, run.progress.completed_rows ?? 0], [x, y] = [told(a), told(b)]
+  return (x[0] - y[0] || x[1] - y[1]) > 0 ? a : b
+}

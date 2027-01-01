@@ -85,10 +85,16 @@ impl LocalEngine {
         plan: &Plan,
         pricing: &Pricing,
     ) -> Result<Map<Hash, CostHistory>> {
-        let ran: Set<&Hash> = head.meta.nodes.values().map(|node| &node.op_hash).collect();
-        let stages = plan.stages().iter().filter_map(|stage| plan.graph().nodes.get(&stage.node_id));
-        let mut wanted: Set<&Hash> = stages.map(|op| &op.op_hash).collect();
-        wanted.retain(|op| ran.contains(op) && !pricing.history.contains_key(*op));
+        self.measured(head, wanted(head, plan, pricing), pricing).await
+    }
+
+    /// The newest measurements of these operations. What is found of one does not depend on the others.
+    pub(super) async fn measured(
+        &self,
+        head: &Head,
+        mut wanted: Set<&Hash>,
+        pricing: &Pricing,
+    ) -> Result<Map<Hash, CostHistory>> {
         let mut found = Map::new();
         let Some(id) = head.id.clone().filter(|_| !wanted.is_empty()) else { return Ok(found) };
         let mut history = std::pin::pin!(self.history(Some((id, head.commit.clone()))));
@@ -105,6 +111,14 @@ impl LocalEngine {
         }
         Ok(found)
     }
+}
+
+/// Operations that `plan` runs and an earlier run may have measured.
+pub(super) fn wanted<'a>(head: &'a Head, plan: &Plan, pricing: &Pricing) -> Set<&'a Hash> {
+    let stages = plan.stages().iter().filter_map(|stage| plan.graph().nodes.get(&stage.node_id));
+    let runs: Set<&Hash> = stages.map(|op| &op.op_hash).collect();
+    let ran = head.meta.nodes.values().map(|node| &node.op_hash);
+    ran.filter(|op| runs.contains(op) && !pricing.history.contains_key(*op)).collect()
 }
 
 /// Take what these records say about the operations that are still `wanted`. A part of the calls says nothing about the

@@ -5,12 +5,17 @@ mod expansion;
 #[path = "../../../tl-lang/tests/fixtures/mod.rs"]
 mod fixtures;
 mod historical;
+mod loop_bodies;
 mod loops;
 mod lsp;
 mod mounted;
 mod projection;
+mod provenance;
 mod recovery;
+mod scopes;
 mod shared;
+mod spreads;
+mod statements;
 mod unpack;
 mod whole;
 use serde_json::{Value, json};

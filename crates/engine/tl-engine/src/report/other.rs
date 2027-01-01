@@ -41,8 +41,12 @@ pub struct StorageOther {
     /// What commits know about their runs and results: calls, errors, logs, and proofs that the cache does not have.
     pub telemetry_bytes: u64,
     pub git_bytes: u64,
-    /// All that is left: the frames of packs, data that nothing or only a version that is not listed refers to, shares,
-    /// actor state, and rows of runs in progress.
+    /// Objects that nothing refers to and that a collection can delete now.
+    pub unused_bytes: u64,
+    /// Zero if they cannot be told from those of versions that the policy gives up.
+    pub unused_objects: u64,
+    /// All that is left: the frames of packs, unused data that is too new to delete, data of versions that are not
+    /// listed, shares, actor state, and rows of runs in progress.
     pub overhead_bytes: u64,
     /// `intermediates_bytes` by result, the largest first.
     pub intermediates: Vec<StorageIntermediate>,
@@ -58,6 +62,13 @@ pub(super) struct Stored {
     git: u64,
 }
 
+/// What a collection would delete besides the versions that the policy gives up.
+#[derive(Default)]
+pub(super) struct Unused {
+    pub bytes: u64,
+    pub objects: u64,
+}
+
 /// Cut entries where all of them have more than `left`, and leave out empty ones. Returns what they have.
 fn fit<T>(entries: &mut Vec<T>, left: &mut u64, bytes: impl Fn(&mut T) -> &mut u64) -> u64 {
     let before = *left;
@@ -71,13 +82,15 @@ fn fit<T>(entries: &mut Vec<T>, left: &mut u64, bytes: impl Fn(&mut T) -> &mut u
 }
 
 impl StorageOther {
-    /// Split `other`. The store can change while it is read, so no part gets more than the ones before it left.
+    /// Split `other`. The store can change while it is read, so no part gets more than the ones before it left. Unused
+    /// commits and manifests are in `stored.metadata` too, so the exact parts come before that.
     pub(super) fn new(
         other: u64,
         mut intermediates: Vec<StorageIntermediate>,
         mut unit_cache: Vec<StorageCachedOp>,
         records: u64,
         stored: &Stored,
+        unused: &Unused,
     ) -> Self {
         intermediates.sort_by_key(|entry| Reverse(entry.bytes));
         unit_cache.sort_by_key(|entry| Reverse(entry.bytes));
@@ -89,11 +102,14 @@ impl StorageOther {
             left -= bytes;
             bytes
         };
+        let (telemetry_bytes, unused_bytes) = (take(records), take(unused.bytes));
         Self {
             intermediates_bytes,
             unit_cache_bytes,
+            telemetry_bytes,
+            unused_bytes,
+            unused_objects: if unused_bytes == 0 { 0 } else { unused.objects },
             metadata_bytes: take(stored.metadata),
-            telemetry_bytes: take(records),
             git_bytes: take(stored.git),
             overhead_bytes: left,
             intermediates,
@@ -102,7 +118,7 @@ impl StorageOther {
     }
 
     pub fn total(&self) -> u64 {
-        let results = [self.intermediates_bytes, self.unit_cache_bytes];
+        let results = [self.intermediates_bytes, self.unit_cache_bytes, self.unused_bytes];
         let rest = [self.metadata_bytes, self.telemetry_bytes, self.git_bytes, self.overhead_bytes];
         results.into_iter().chain(rest).fold(0, u64::saturating_add)
     }
@@ -140,8 +156,22 @@ mod tests {
         let entry = |op: &str, bytes| StorageCachedOp { op_hash: Some(op.into()), bytes };
         let stored = Stored { total: 0, metadata: 5, git: 5 };
         let cached = vec![entry("a", 1), entry("b", 7), entry("none", 0), entry("c", 4)];
-        let other = StorageOther::new(10, Vec::new(), cached, 5, &stored);
+        let other = StorageOther::new(10, Vec::new(), cached, 5, &stored, &Unused::default());
         assert_eq!(other.unit_cache, [entry("b", 7), entry("c", 3)]);
         assert_eq!((other.unit_cache_bytes, other.metadata_bytes, other.total()), (10, 0, 10));
+    }
+
+    #[test]
+    fn unused_data_counts_before_the_metadata_that_it_is_in() {
+        let stored = Stored { total: 0, metadata: 9, git: 5 };
+        let split = |other| {
+            let unused = Unused { bytes: 6, objects: 2 };
+            let split = StorageOther::new(other, Vec::new(), Vec::new(), 4, &stored, &unused);
+            assert_eq!(split.total(), other);
+            (split.telemetry_bytes, split.unused_bytes, split.unused_objects, split.metadata_bytes)
+        };
+        assert_eq!(split(12), (4, 6, 2, 2));
+        assert_eq!(split(5), (4, 1, 2, 0));
+        assert_eq!(split(4), (4, 0, 0, 0));
     }
 }

@@ -33,12 +33,12 @@ export function pending() {
 /** The page to load first, or null when this one can show it. */
 function address(ask, mode) {
   if (!mode.projects && (ask.page === 'projects' || ask.project && ask.project !== project()))
-    throw Error('this window shows one project; `tl ui --scan` serves several')
+    throw Error('this window shows one project, `tl ui --scan` serves several')
   if (ask.page === 'projects') return siteOf() === 'projects' ? null : '/?projects'
   const query = new URLSearchParams(), here = siteOf() === 'projects' ? null : project(), name = ask.project ?? here
   const branch = ask.branch ?? (name === here ? new URLSearchParams(location.search).get('branch') : null)
   if (mode.projects) {
-    if (!name) throw Error('the tab shows the project list; name a project with --project')
+    if (!name) throw Error('the tab shows the project list, name a project with --project')
     query.set('project', name)
   }
   if (siteOf() === 'workbench' && (!mode.projects || name === new URLSearchParams(location.search).get('project'))) return null
@@ -139,7 +139,7 @@ async function open(ask) {
 }
 
 async function app(name) {
-  if (!runsApps()) throw Error(`this window does not run apps; use \`tl app run ${name}\` or \`tl ui --scan\``)
+  if (!runsApps()) throw Error(`this window does not run apps. Use \`tl app run ${name}\` or \`tl ui --scan\``)
   openApp(name)
 }
 
@@ -152,7 +152,7 @@ async function graph(sel, name) {
 
 async function table(ask, at) {
   const stored = state.data.tables.find(t => t.name === at.table)
-  if (!stored?.stored && stored?.rows == null) throw Error(`${at.table} has no stored rows in this run; \`--graph\` shows it in the pipeline`)
+  if (!stored?.stored && stored?.rows == null) throw Error(`${at.table} has no stored rows in this run. \`--graph\` shows it in the pipeline`)
   if (state.sel.open) set({ sel: {} })
   go.data(at.table)
   await tick(0)

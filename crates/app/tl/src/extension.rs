@@ -96,8 +96,8 @@ impl Extension for HostOperations {
                 Reply::Editor(code::answer(self, caller, &branch, at, requests).await?)
             }
             Operation::Changes(request) => Reply::Changes(changes::between(self, caller, *request).await?),
-            Operation::PlanFiles { branch, commit } => {
-                Reply::PlanFiles(Box::new(plans::files(self, caller, &branch, commit).await?))
+            Operation::PlanFiles { branch, commit, source_only } => {
+                Reply::PlanFiles(Box::new(plans::files(self, caller, &branch, commit, source_only).await?))
             }
             Operation::SnapshotTables { commit, after, .. } => {
                 let tables = plans::tables(&self.project, caller, commit, after.as_deref()).await?;

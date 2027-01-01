@@ -93,7 +93,7 @@ try {
   const firstRun = await planned(() => play.click())
   assert.deepEqual([firstRun.plan.selection.target, firstRun.message], [{ File: { path: 'extra.tlane', names: [] } }, 'run extra.tlane'])
   await page.locator('.plan-status').getByText('Done').waitFor()
-  await page.locator('.plan-same').getByText('All 1 operations cached — nothing will recompute').waitFor()
+  await page.locator('.plan-same').getByText('1 operation is cached - nothing will recompute').waitFor(); assert.deepEqual([await page.locator('.chg-sum .pill').allInnerTexts(), await page.locator('.plan-fold').innerText(), await page.locator('.plan-what > .faint').count()], [['1 cached'], 'Cached\n(1)', 0], 'said once each')
   // What is reused is folded away, and opens with the keyboard.
   assert.equal(await page.locator('.chg-table').count(), 0)
   await page.locator('.plan-fold').press('Enter')
@@ -115,7 +115,7 @@ try {
   assert.deepEqual(await targets(), ['pipeline.tlane:more'])
   await page.keyboard.press('Enter')
   await page.locator('.chg-pane h3').getByText('Will compute').waitFor()
-  assert.equal((await page.locator('.chg-sum').innerText()).trim(), '1 recompute · 0 cached')
+  assert.deepEqual(await page.locator('.chg-sum .pill').allInnerTexts(), ['1 recompute'])
   assert.deepEqual(await planOf(), ['compare', 'pipeline.tlane:more', 'run'])
   assert.equal(await target('pipeline.tlane:more').getAttribute('aria-current'), 'true')
   assert.match(await page.evaluate(() => location.hash), /ct=pipeline\.tlane%3Amore/)
@@ -139,7 +139,7 @@ try {
   assert.deepEqual(await pop.locator('[role=group][aria-label]:has([role=option])').evaluateAll(all => all.map(g => [g.getAttribute('aria-label'), [...g.querySelectorAll('[role=option]')].map(o => o.dataset.target)])),
     [['Presets', ['daily']], ['Files', ['pipeline.tlane', 'extra.tlane']], ['Tables', ['pipeline.tlane:nums', 'pipeline.tlane:more', 'extra.tlane:five']]])
   assert.match(await option('pipeline.tlane').innerText(), /2 tables/)
-  assert.match(await option('pipeline.tlane:nums').innerText(), /pipeline\.tlane · 2/)
+  assert.match(await option('pipeline.tlane:nums').innerText(), /pipeline\.tlane\s+2 rows/)
   await page.keyboard.press('Escape')
   assert.equal(await pop.count(), 0)
   assert.equal(await page.evaluate(() => document.activeElement.className), 'run-pick')
@@ -207,11 +207,11 @@ try {
 
   // A card's menu selects the card and runs it, and so does its own button. The Explorer has the same for files and tables.
   await store(({ go }) => go.lineage())
-  const card = page.locator('.graph .card:visible').filter({ hasText: 'nums' }), items = page.locator('.menu').getByRole('menuitem')
+  const card = page.locator('.graph .card:visible').filter({ hasText: 'nums' }), items = page.locator('.menu').getByRole('menuitem'), labels = () => items.locator('.grow').allInnerTexts()
   await card.click({ button: 'right' })
-  assert.deepEqual(await items.allInnerTexts(), ['Plan & Run nums', 'Run nums now', 'Try 50 rows', 'Watch', 'Open rows', 'Open code'])
+  assert.deepEqual(await labels(), ['Open Rows', 'Open in .tlane', 'Plan & Run nums', 'Run nums now', 'Try 50 rows', 'Watch'])
   await names('nums')
-  const own = await ran(() => items.nth(1).click(), false)
+  const own = await ran(() => items.nth(3).click(), false)
   assert.deepEqual([own.plan.selection.target, own.plan.source], [{ File: { path: 'pipeline.tlane', names: ['nums'] } }, undefined])
   assert.equal(await store(({ state }) => state.view), 'run', '"now" runs without the plan')
   for (const [label, mode] of [['Plan & Run nums', 'run'], ['Try 50 rows', 'try'], ['Watch', 'watch']]) {
@@ -232,11 +232,11 @@ try {
   assert.equal(await store(({ state }) => state.tab), 'lineage', 'the button does not open the file')
   await store(({ go }) => go.lineage())
   await file.click({ button: 'right' })
-  assert.deepEqual(await items.allInnerTexts(), ['Plan & Run extra.tlane', 'Run extra.tlane now', 'Watch', 'Open code'])
+  assert.deepEqual(await labels(), ['Open in .tlane', 'Show in Lineage', 'Plan & Run extra.tlane', 'Run extra.tlane now', 'Watch'])
   await page.keyboard.press('Escape'); await file.locator('.twisty').click()
   const row = page.locator('.tree .item').filter({ hasText: 'five' })
   await row.click({ button: 'right' })
-  assert.deepEqual(await items.allInnerTexts(), ['Plan & Run five', 'Run five now', 'Try 50 rows', 'Watch', 'Open rows', 'Open code'])
+  assert.deepEqual(await labels(), ['Open Rows', 'Open in .tlane', 'Show in Lineage', 'Plan & Run five', 'Run five now', 'Try 50 rows', 'Watch'])
   await page.keyboard.press('Escape')
 
   // History opens the same launcher, and its button stays the same element when the target changes.
@@ -289,7 +289,7 @@ try {
   assert.deepEqual([aside.plan.source, aside.plan.branch, aside.expected_plan_hash], [{ Recorded: older }, 'aside', hash]); await page.unroute('**/Plan')
   assert.equal(await headOf(), kept, 'the branch keeps its head')
   const again = await page.evaluate(async ([commit, to]) => (await import('/workbench/launch.js')).startRun({ target: 'extra.tlane', commit, to }).catch(e => e.message), [older, 'aside'])
-  assert.equal(again, 'Branch aside already exists — pick a new branch name')
+  assert.equal(again, 'Branch aside already exists. Pick a new branch name')
 
   // The shortcut plans what Run says and there runs it, but not where no Run is shown, nor from under a dialog, a menu or a field.
   await store(({ set }) => set({ view: 'storage' }))
@@ -331,19 +331,19 @@ try {
   const running = { branch: 'main', progress: { run: 'r1', state: 'Running', completed_rows: 1200 } }
   await play.focus()
   await page.evaluate(run => import('/workbench/lib/store.js').then(({ set }) => set({ run })), running)
-  assert.equal(await page.locator('.run-progress').innerText(), 'Running · 1,200 rows')
+  assert.equal(await page.locator('.run-progress').innerText(), 'Running (1,200 rows)')
   assert.deepEqual([await pick.isVisible(), await page.evaluate(() => document.activeElement.className)], [false, 'run-progress'])
   await page.locator('.run-cap .run-stop').focus()
   await page.evaluate(run => import('/workbench/lib/store.js').then(({ set }) => set({ run: { ...run, live: { completed_stages: 4, pending_stages: 8 } } })), running)
-  assert.equal(await page.locator('.run-progress').innerText(), 'Running · 4/12')
+  assert.equal(await page.locator('.run-progress').innerText(), 'Running (4/12)')
   assert.equal(await page.evaluate(() => document.activeElement.className), 'run-stop')
   await page.locator('.run-progress').click()
-  assert.deepEqual(await store(({ state }) => [state.layout.bottomOpen, state.layout.drawer]), [true, 'logs'])
-  await page.evaluate(run => import('/workbench/lib/store.js').then(({ set }) => set({ run: { ...run, progress: { ...run.progress, state: { Failed: {} } } } })), running)
+  assert.deepEqual(await store(({ state }) => [state.view, Boolean(state.changes?.target)]), ['compare', true], 'the progress leads to the live Run Plan')
+  await page.locator('.plan-strip.live').getByText('4/12 stages').waitFor()
+  await page.evaluate(run => import('/workbench/lib/store.js').then(({ set }) => set({ view: 'run', changes: null, run: { ...run, progress: { ...run.progress, state: { Failed: {} } } } })), running)
   assert.equal((await page.locator('.run-ended').innerText()).replace(/\s+/g, ' '), 'Failed Retry Errors')
   await page.locator('.run-ended').getByText('Errors').click()
   assert.equal(await store(({ state }) => state.layout.drawer), 'errors')
-
   // A table's hover card runs, tries and keeps old results, each with its icon.
   const offered = () => page.evaluate(async () => {
     const { runActions } = await import('/workbench/views/code/actions.js')
@@ -373,7 +373,7 @@ try {
   assert.equal(await page.locator('.tree-run, .card-run').count(), 0)
   assert.deepEqual(await offered(), [])
   await card.click({ button: 'right' })
-  assert.deepEqual(await items.allInnerTexts(), ['Open rows', 'Open code'])
+  assert.deepEqual(await labels(), ['Open Rows', 'Open in .tlane'])
   await page.keyboard.press('Escape')
   await page.keyboard.press('Control+Shift+Enter')
   await page.evaluate(async () => { const { runHead, watch, tryRows } = await import('/workbench/shell/runactions.js'); await Promise.all([runHead('extra.tlane'), watch('extra.tlane'), tryRows('extra.tlane:five', 1)]) })

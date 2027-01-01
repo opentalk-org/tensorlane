@@ -18,7 +18,7 @@ export function reading(n, fmt = count) {
   return h('span.num', { class: /^0\D*$/.test(text) ? 'faint' : '' }, text)
 }
 export const duration = ms => {
-  if (ms == null) return '—'
+  if (ms == null) return '-'
   const s = Math.round(ms / 1000)
   if (s < 60) return s + 's'
   if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`

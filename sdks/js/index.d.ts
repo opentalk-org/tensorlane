@@ -67,9 +67,10 @@ export interface Project {
   /** Calls of one actor keep its state until it is closed. */
   actor(name: string, options?: { at?: string; commit?: string }): Actor
 
-  plan(target: Target, options?: RunOptions): Promise<Plan>
-  /** What a run of each file would do. `source` is the planned code, which `code` and `changes` read as a version. */
-  planFiles(options?: { commit?: string }): Promise<{ source: Source | string; hosted: boolean; fingerprint: string | null; plans: { file: string; summary?: Plan; error?: string }[] }>
+  plan(target: Target, options?: RunOptions & Signal): Promise<Plan>
+  /** What a run of each file would do. `source` is the planned code, which `code` and `changes` read as a version.
+      With `sourceOnly` nothing is planned, and that code need not compile. */
+  planFiles(options?: { commit?: string; sourceOnly?: boolean }): Promise<{ source: Source | string; hosted: boolean; fingerprint: string | null; plans: { file: string; summary?: Plan; error?: string }[] }>
   planFingerprint(): Promise<{ fixed: boolean; fingerprint: string | null; head: string | null; local: boolean | null }>
   run(target: Target, options?: RunOptions & {
     message?: string
@@ -160,8 +161,10 @@ export interface Project {
     policy(): Promise<any>
     setPolicy(policy: object): Promise<any>
     /** What was or would be freed. With the `stamp` of a dry run it goes on only if nothing changed since.
-        `candidates` adds those of the same dry run. */
-    collect(options?: { dryRun?: boolean; drop?: string | null; policy?: Record<string, any> | null; stamp?: number | null; candidates?: boolean }): Promise<Record<string, any>>
+        `candidates` adds those of the same dry run. By `mode`, which is 'manual' by default, it takes only what nothing
+        uses, with 'auto' also history that the policy gives up, with 'compact' also mostly unused packs, and with
+        'full' all of that. `drop` withdraws a table or column instead, and takes no other `mode`. */
+    collect(options?: { dryRun?: boolean; drop?: string | null; policy?: Record<string, any> | null; stamp?: number | null; mode?: 'manual' | 'auto' | 'compact' | 'full'; candidates?: boolean }): Promise<Record<string, any>>
     /** Each stored output the policy considers, and why it stays or goes. */
     candidates(): Promise<Record<string, any>[]>
   }

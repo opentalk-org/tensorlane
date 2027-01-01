@@ -1,9 +1,8 @@
 //! Collection, pins, comparisons, secrets and tokens.
-use tl_api::{Change, CollectionMode, Gc, Maintenance, Reply, Secrets, Tokens};
+use tl_api::{Change, Gc, Maintenance, Reply, Secrets, Tokens};
 use tl_core::{Error, Result, invalid, runtime};
-use tl_engine::{PinKind, PinRef};
+use tl_engine::{PinKind, PinRef, gc_mode};
 use tl_run::{Caller, GcPolicy};
-use tl_types::GcMode;
 
 use super::Task;
 use crate::http::{Answer, complete, lines};
@@ -47,9 +46,7 @@ fn policy(text: &str) -> Result<GcPolicy> {
 
 /// One collection of a project at a time runs here, so that none of them changes what another one has checked.
 async fn collect(server: &Server, project: &Project, caller: &Caller, gc: Gc) -> Result<Vec<Reply>> {
-    if gc.policy.is_some() && !gc.dry_run {
-        return Err(invalid("only a dry run takes another policy"));
-    }
+    gc.check()?;
     let own = gc.policy.as_deref().map(policy).transpose()?;
     let turn = server.collections.get(&project.name).ok_or_else(|| runtime("a project without a turn"))?;
     let _turn = turn.lock().await;
@@ -80,15 +77,13 @@ async fn collect(server: &Server, project: &Project, caller: &Caller, gc: Gc) ->
             selected: 1,
             selected_bytes: left.bytes,
             stamp: state,
+            mode: gc.mode,
+            evicted_commits: 0,
+            evicted_bytes: 0,
+            compacted_packs: 0,
         })]);
     }
-    let mode = match gc.mode {
-        CollectionMode::Manual => GcMode::Manual,
-        CollectionMode::Auto => GcMode::Auto,
-        CollectionMode::Compact => GcMode::Compact,
-        CollectionMode::Full => GcMode::Full,
-    };
-    let done = project.engine.gc_with(caller, mode, gc.dry_run, policy, gc.stamp).await?;
+    let done = project.engine.gc_with(caller, gc_mode(gc.mode), gc.dry_run, policy, gc.stamp).await?;
     if let Some(counts) = server.counts.get(&project.name).filter(|_| !gc.dry_run) {
         counts.free(done.deleted_bytes);
     }
@@ -104,6 +99,10 @@ async fn collect(server: &Server, project: &Project, caller: &Caller, gc: Gc) ->
         selected: done.deleted_objects,
         selected_bytes: done.deleted_bytes,
         stamp: state,
+        mode: gc.mode,
+        evicted_commits: done.evicted_commits,
+        evicted_bytes: done.evicted_bytes,
+        compacted_packs: done.compacted_packs,
     })];
     if gc.dry_run && !gc.brief {
         let left = project.engine.leftovers(caller, &gc.branch, policy).await?.into_iter();

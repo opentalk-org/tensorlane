@@ -9,7 +9,10 @@ import { count, short, when, ago } from '../../lib/format.js'
 import { subscribe, rows, status, more, openRun, shownRow } from './commits.js'
 import { lanesSvg, statusOf } from './graph.js'
 import { openChanges, commitChanges } from '../changes/page.js'
-import { runControls } from '../../shell/runs.js'
+import { isBusy, onBusy, runControls, stopRun } from '../../shell/runs.js'
+import { mayRun } from '../../launch.js'
+import { live } from '../../modes.js'
+import { openActive, vitals } from '../changes/live.js'
 import { db } from '../../host.js'
 import { codeOnly } from '../storage/evicted.js'
 import { describes } from '../../lib/screen.js'
@@ -33,6 +36,15 @@ export function render(_tab, root) {
   let listed = []  // the rows on screen
   let picks = []   // commits ticked for comparison, at most two; a third replaces the first
   const toggle = commit => { picks = picks.includes(commit) ? picks.filter(x => x !== commit) : [...picks, commit].slice(-2); paint() }
+  const going = h('span.hist-going'), sofar = h('span')   // what the active run's row says, in place with each answer
+  let halt = null   // its Stop
+  const follow = () => {
+    if (halt) halt.disabled = isBusy(state.run?.progress?.run)
+    const now = live(state.run) ? vitals(state.run) : null
+    going.textContent = now ? now.stalled ? 'Stalled' : now.stages ?? '' : ''
+    going.title = now ? [now.status, now.stages, now.eta, now.elapsed].filter(Boolean).join(', ') : ''
+    sofar.textContent = now?.rows ? count(state.run.progress.completed_rows) : ''
+  }
   const branches = branchList()
   const controls = runControls()
   mount(root, h('div.viewbar', controls.el, h('span.grow'), marked, h('div.hist-filter', filter)), branches.el, body)
@@ -51,7 +63,12 @@ export function render(_tab, root) {
       button => confirmInline(button, `Move ${branch} back to ${short(c.commit)}?`, 'Move back', () => changeBranch(branch, 'reset', c.commit)))
   }
 
+  let drawn = null   // the loaded version that the list is of
   function paint() {
+    drawn = state.data
+    const active = mayRun() && live(state.run) && state.run.progress.run
+    halt = active ? rowAction('stop', 'Stop', `tl cancel ${short(active)}`, () => stopRun(active), 'danger') : null
+    follow()
     const st = status()
     const all = rows()
     const q = filter.value.trim().toLowerCase()
@@ -71,8 +88,9 @@ export function render(_tab, root) {
       h('thead', h('tr', h('th', 'Run'), h('th', 'Status'), h('th.num', 'Rows'), h('th', 'Date'), h('th', 'Git'), h('th.acts', 'Actions'))),
       h('tbody', shown.map(c => h('tr', {
         class: [c.commit === current && 'current', picks.includes(c.commit) && 'marked'].filter(Boolean).join(' '), 'data-commit': c.commit, 'aria-current': c.commit === current ? 'true' : null,
-        title: c.local ? 'The checkout differs from the head: planned against it, not run' : c.active ? `Running now\nrun ${c.run_id}` : `${c.title}\ncommit ${c.commit}\nrun ${c.run_id}`,
+        title: c.local ? 'The checkout differs from the head: planned against it, not run' : c.active ? `Running now: show its progress\nrun ${c.run_id}` : `${c.title}\ncommit ${c.commit}\nrun ${c.run_id}`,
         onClick: e => { if ((e.metaKey || e.ctrlKey) && !c.active) toggle(c.commit)
+          else if (c.active) openActive(c)
           else openRun(c) },
       },
       h('td.desc', h('div.hist-name',
@@ -80,12 +98,13 @@ export function render(_tab, root) {
           onClick: e => { e.stopPropagation(); toggle(c.commit) } }),
         q ? h('i.dot.' + statusOf(c)) : lanesSvg(c.lanes, statusOf(c), ROW), h('span.t', c.title),
         c.heads.map(b => h('span.ref-pill', { class: b === state.branch ? 'current' : '' }, icon('branch'), b)),
-        c.commit === current && !c.local && !c.active && codeOnly() && h('span.pill', { title: 'Collection removed every stored output of this run; its code and graph stay browsable.' }, 'code only'))),
-      h('td', statusMark(c)), h('td.num', c.local || c.active ? '' : count(c.completed_rows)),
+        c.commit === current && !c.local && !c.active && codeOnly() && h('span.pill', { title: 'Garbage collection removed the stored outputs of this run. You can still browse its code and graph.' }, 'code only'))),
+      h('td', statusMark(c), c.active && going), h('td.num', c.active ? sofar : c.local ? '' : count(c.completed_rows)),
       h('td.when', { title: c.created_at ? when(c.created_at) : '' }, ago(c.created_at)), h('td.mono', short(c.git_sha)),
       h('td.acts',
+        c.active && halt,
         !c.active && rowAction('diff', 'Changes', c.local ? 'Local changes against the head: files and what a run would recompute' : 'Files this run changed and what it recomputed', () => commitChanges(c)),
-        !c.local && !c.active && rowAction('refresh', 'Plan this again', 'What running this code on ' + c.branch + ' would reuse or recompute now', () => openRun(c, true)),
+        !c.local && !c.active && rowAction('refresh', 'Plan this again', 'See what running this code on ' + c.branch + ' would recompute now', () => openRun(c, true)),
         resettable.has(c.commit) && resetLink(c)))))),
     st.more && h('button.btn.ghost.small.more', { disabled: st.busy, onClick: () => more() }, st.busy ? 'Loading…' : 'Load older runs'),
     released && h('p.faint.hist-released', released))
@@ -96,7 +115,7 @@ export function render(_tab, root) {
     const gone = r.collections.filter(c => c.expired_failures > 0)
     if (!gone.length) return
     const n = gone.reduce((sum, c) => sum + c.expired_failures, 0)
-    released = `${count(n)} failed ${n === 1 ? 'run was' : 'runs were'} released by GC (keep_failed), most recently ${ago(gone[0].at)}; they no longer appear here.`
+    released = `${count(n)} failed ${n === 1 ? 'run was' : 'runs were'} released by GC (keep_failed), most recently ${ago(gone[0].at)}. They no longer appear here.`
     paint()
   }).catch(e => { released = 'The GC log could not be read: ' + e.message; paint() })
   sc.add(describes('history', { describe: full => {
@@ -108,7 +127,10 @@ export function render(_tab, root) {
   sc.listen(filter, 'input', paint)
   sc.add(subscribe(paint))
   sc.add(subscribeBranches(paint))
-  sc.on(['data'], paint)
+  sc.on(['run'], follow)
+  sc.add(onBusy(follow))
+  // Each answer of an active run marks the same version again, which changes nothing here.
+  sc.on(['data'], ({ data }) => { if (!data || !drawn || data.branches !== drawn.branches || data.mode !== drawn.mode || data.can_run !== drawn.can_run) paint() })
   sc.add(branches.close)
   sc.add(controls.close)
   paint()

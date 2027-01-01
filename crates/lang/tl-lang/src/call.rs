@@ -229,7 +229,9 @@ impl Compiler<'_> {
         if let Some(writers) = &writers {
             // The binding names the spread of the results. Each writer's
             // call is a site of the op that follows the binding's tier.
-            node = spread::results(&node, writers);
+            let result = spread::results(&node, writers);
+            self.record_spread(k, &result.id, node.inputs, &views);
+            node = result;
             self.map.spreads.insert(node.id.clone(), writers.iter().map(|call| call.id.clone()).collect());
             self.sites.push(site(&node, "", Some(site_idx)));
         }

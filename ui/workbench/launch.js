@@ -2,7 +2,7 @@
 // the run goes on where it was started, but only that branch's own page follows it.
 import { NotFound, PermissionDenied } from './sdk/index.js'
 import { state, set } from './lib/store.js'
-import { db, followRun, projectName, settled, show } from './host.js'
+import { catchUp, db, followRun, projectName, settled, show } from './host.js'
 import { live } from './modes.js'
 import { retried } from './retry.js'
 
@@ -38,25 +38,26 @@ export async function startRun({ target, commit = state.data?.commit, keep = nul
   // Before the first run there is no head: the checkout runs on the branch itself.
   const earlier = Boolean(commit && head && commit !== head)
   if (earlier) {
-    if (!to || to === state.branch) throw Error('An earlier version runs into another branch. Name one')
+    if (!to || to === state.branch) throw Error('An earlier version needs a new branch to run into. Enter a name')
     // Results of old code would become the head of a branch that somebody works on.
     if (to === 'main' || (await project.branches()).some(branch => branch.name === to))
-      throw Error(`Branch ${to} already exists — pick a new branch name`)
+      throw Error(`Branch ${to} already exists. Pick a new branch name`)
     // The owner took a while to answer: the press was for the page as it was.
-    if (!here() || state.commit !== at || !settled() || !still()) throw Error('Not started: the page shows something else by now')
+    if (!here() || state.commit !== at || !settled() || !still()) throw Error('Not started because the page has changed')
   }
   const label = target.includes(':') ? target.split(':')[1] : target
   const cache = keep ? `KEEP ${keep}` : null, message = cache ?? (rows ? '' : `run ${label}`)
-  const { id, branch } = await project.run(target, { ...earlier && { commit, from: commit, branch: to }, cache, plan, tryRows: rows ?? null, message })
-  if (here()) followRun({ branch, progress: { run: id, state: 'Queued', completed_rows: 0 }, run_message: message || target })
+  const { id, branch, info } = await project.run(target, { ...earlier && { commit, from: commit, branch: to }, cache, plan, tryRows: rows ?? null, message })
+  // The answer already has the run's first state, and all of a run that had nothing to compute.
+  if (here()) followRun({ progress: { run: id, state: 'Queued', completed_rows: 0 }, ...info, branch: branch ?? info?.branch, run_message: info?.run_message || message || target })
   return id
 }
 
-/** Repeat what failed in run `id`, and follow that unless the user went elsewhere or follows another run by now. */
-export async function retryRun(id) {
+/** Repeat what failed in run `id` of `branch`, and follow that unless the user went elsewhere or follows another run by now. */
+export async function retryRun(id, branch = state.run?.progress?.run === id && state.run.branch || state.branch) {
   permitted()
-  const here = staying(), { run, commit } = state
-  const info = await retried(db(run?.progress?.run === id && run.branch || state.branch), id, here)
+  const here = staying(), { commit } = state
+  const info = await retried(db(branch), id, here)
   const next = info.progress.run, other = live(state.run) && ![id, next].includes(state.run.progress.run)
   if (here() && state.commit === commit && !other) followRun(info)
   return next
@@ -113,7 +114,10 @@ async function attend(project, info) {
     if (ended) return forget(info)
     if (waits()) {
       const latest = await project.runs.latest().catch(() => null)   // none before the first run
-      if (latest && waits() && live(latest.info)) followRun(latest.info)
+      if (latest && waits() && live(latest.info)) {
+        await catchUp()   // an edit may have started it: then the loaded head is not what runs
+        if (waits()) followRun(latest.info)
+      }
     }
     await new Promise(done => setTimeout(done, WATCH_MS[Number(document.hidden)]))
   }

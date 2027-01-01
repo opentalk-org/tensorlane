@@ -7,3 +7,6 @@ edition.workspace = true
 tl-run.workspace = true
 serde.workspace = true
 tl-core.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

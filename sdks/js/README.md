@@ -58,7 +58,7 @@ Answers keep the field names of the API, so they are in snake_case. Integers bey
 | Sharing | `db.share(table, { at, columns, filter })`, `db.revokeShare(id)`, `db.fetch`, `db.pull` and `db.push(remote, url, branch, { slice })`, `db.migrateRefs('object' \| 'postgres')` |
 | `db.code` | `files()`, `read(path)`, `check()`, `format(path)`, `types(language)`, `editor(requests)`, `ask(method, path, params)`, each with `{ at }` |
 | `db.apps` | `list()`, `views()`, `start(name)`, `stop(name)`, `status(name)` |
-| `db.storage` | `usage()`, `evicted({ at })`, `collect({ dryRun })`, `candidates()`, `policy()`, `setPolicy(policy)` |
+| `db.storage` | `usage()`, `evicted({ at })`, `collect({ dryRun, mode })`, `candidates()`, `policy()`, `setPolicy(policy)` |
 | `db.secrets` | `list()`, `get(name)`, `set(name, value)`, `remove(name)` |
 | `db.tokens` | `list()`, `create(name, { preset, allow, branches, expires, limits })`, `revoke(token)` |
 | Operate | `db.health()`, `db.resources()`, `db.doctor()`, `db.telemetry()`, `db.permissions()`, `db.services()`, `db.service(name)`: `scale(replicas)`, `drain()`; `db.delete({ confirm, preview })` |

@@ -10,14 +10,14 @@ use super::recovery::Changes;
 fn occurrences(text: &str, aliases: &Set<&str>, declaration: Option<usize>) -> Result<Vec<Range<usize>>> {
     let mut ranges = vec![];
     let tokens = syntax::lex(text)?.into_iter().filter(|t| t.kind != Kind::Comment).collect::<Vec<_>>();
-    // A macro parameter or local binding can shadow a file-level table.
+    // A parameter or a binding of a fn or loop can shadow a file-level table.
     let mut keywords = Set::new();
     let mut scopes = syntax::sections(text, &mut keywords)?
         .into_iter()
-        .filter_map(|(range, item)| {
-            let super::Item::Fn(_, mut names, body, ..) = item else { return None };
-            names.extend(body.iter().flat_map(tl_syntax::names));
-            Some((range, names))
+        .map(|(range, item)| {
+            let start = tokens.partition_point(|t| t.start < range.start);
+            let end = tokens.partition_point(|t| t.end <= range.end);
+            (range, super::locals::Locals::new(&tokens[start..end], &item))
         })
         .peekable();
     let fields = super::projection::fields(&tokens, &keywords)
@@ -28,22 +28,20 @@ fn occurrences(text: &str, aliases: &Set<&str>, declaration: Option<usize>) -> R
             scopes.next();
         }
         let scope = scopes.peek().filter(|(s, _)| s.contains(&token.start));
-        let visible = |path: &str| {
-            let root = path.split('.').next().unwrap();
-            aliases.contains(path) && !scope.is_some_and(|(_, locals)| locals.iter().any(|n| n == root))
+        let visible = |path: &str, at| {
+            aliases.contains(path) && !scope.is_some_and(|(_, locals)| locals.shadows(at, path))
         };
         if super::is_symbol(&tokens, i)
             && !keywords.contains(&token.start)
             && !fields.contains(&token.start)
-            && (Some(token.start) == declaration
-                || !tokens.get(i + 1).is_some_and(|n| matches!(n.text, "=" | ":")))
-            && visible(index::qualified(&tokens, i).as_deref().unwrap_or(token.text))
+            && (Some(token.start) == declaration || !index::label(&tokens, i))
+            && index::qualified(&tokens, i).is_some_and(|path| visible(&path, token.start))
         {
             ranges.push(token.start..token.end);
         }
         if token.kind == Kind::Sql {
             for (range, name) in super::semantic::splices(token) {
-                if visible(&name) {
+                if visible(&name, range.start) {
                     ranges.push(range);
                 }
             }

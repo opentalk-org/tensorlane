@@ -4,6 +4,7 @@
 // changes no element, and hover, selection and search only change classes.
 import { h, s } from '../lib/h.js'
 import { G, cardHeight } from './layout.js'
+import { fnSocket } from './model.js'
 import { cardEl, frameEl, trace, traceBox, wireEl, wireGroups } from './render.js'
 
 /** Below this zoom a card is only its header (theme/graph.css .far). */
@@ -11,10 +12,20 @@ export const FAR = .55
 
 /** @typedef {{ x: number, y: number, w: number, h: number }} Rect */
 /**
- * What is marked: the cards in `focus` (null for all), the selected card's id and its column, and whether a card
- * matches the search (null without one).
- * @typedef {{ focus: Set<string> | null, selected?: string, column?: string, matches: ((card: any) => boolean) | null }} Look
+ * A line of a card, by the socket that its wires use: a column's name, or an operation's `fnSocket`.
+ * @typedef {{ card: string, socket: string }} Port
  */
+/**
+ * What to mark: the cards in `focus` (null for all), the selected card's id and its column, whether a card
+ * matches the search (null without one), and the `port` under the pointer, whose own wires go before the focus.
+ * @typedef {{ focus: (() => Set<string>) | null, selected?: string, column?: string, matches: ((card: any) => boolean) | null, port?: Port | null }} Look
+ */
+/** The port that an element of the page is in. @param {Element} el @returns {Port | null} */
+export function portAt(el) {
+  const line = /** @type {HTMLElement | null} */ (el.closest('.col[data-column], .sec[data-fn], .opline[data-fn]'))
+  const card = /** @type {HTMLElement | null | undefined} */ (line?.closest('.card'))
+  return card ? { card: card.dataset.card, socket: line.dataset.column ?? fnSocket(line.dataset.fn) } : null
+}
 
 /** @param {Rect} a @param {Rect} b */
 export const meets = (a, b) => a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
@@ -25,14 +36,15 @@ const at = r => `translate(${r.x}px, ${r.y}px)`
 
 /**
  * `options(card)` is what `cardEl` draws a card with, `states` whether a loop's box says how far it is, and
- * `focusLost()` runs when the element with the keyboard focus is taken out.
+ * `focusLost()` runs when the element with the keyboard focus is taken out. `toggle(key)` collapses the `fn` box of that key.
  */
-export function scene({ options, states, focusLost }) {
+export function scene({ options, states, focusLost, toggle }) {
   const svg = s('svg', { class: 'wires' }), layer = h('div.cards'), frames = h('div.frames')
   const byId = new Map()   // card id → its item
   let cards = [], wires = [], boxes = [], routes = new Map()
-  /** @type {Look} */
+  /** @type {Omit<Look, 'focus'> & { focus: Set<string> | null }} */
   let look = { focus: null, matches: null }
+  let lit = null   // the wire items at `look.port`, each with its ends there; null when it has none
   /** @type {{ area: Rect, k: number, far: boolean } | null} */
   let mounted = null   // the area whose items are in the page, and the zoom it was chosen for
 
@@ -53,7 +65,7 @@ export function scene({ options, states, focusLost }) {
   }
   function syncAll() {
     if (!mounted) return
-    sync(frames, boxes, item => place(frameEl(item.box, states), item))
+    sync(frames, boxes, item => place(frameEl(item.box, states, toggle), item))
     sync(svg, wires, paintWire)
     sync(layer, cards, item => {
       const el = cardEl(item.card, { far: mounted.far, ...options(item.card) })
@@ -76,14 +88,26 @@ export function scene({ options, states, focusLost }) {
     item.column = column
     return el
   }
-  /** The element of a wire group as the focus wants it; a bundle inside the focus is split into its wires. */
+  /** The wires at a port. Only its card's are looked at. @param {Port} port */
+  function wiresAt({ card, socket }) {
+    const found = new Map()
+    for (const item of byId.get(card)?.wires ?? []) {
+      const { from, to, ends } = item.group
+      const here = ends.filter(end => from === card && end.column === socket || to === card && end.toColumn === socket)
+      if (here.length) found.set(item, new Set(here))
+    }
+    return found.size ? found : null
+  }
+  /** The element of a wire group as the port or the focus wants it; a bundle that is lit is split into its wires. */
   function paintWire(item) {
-    const { focus } = look, hot = Boolean(focus?.has(item.group.from) && focus.has(item.group.to))
-    const split = hot && item.group.ends.length > 1
+    const { focus } = look, { from, to, ends } = item.group, here = lit?.get(item)
+    const hot = lit ? Boolean(here) : Boolean(focus?.has(from) && focus.has(to))
+    const split = hot && ends.length > 1
     const el = item.forms[split ? 'split' : 'whole'] ??= wireEl(item.group, item.trace, split)
-    for (const part of el.localName === 'g' ? el.children : [el]) {
-      part.classList.toggle('hot', hot && part.classList.contains('wire'))
-      part.classList.toggle('dim', Boolean(focus) && !hot)
+    for (const [i, part] of [...el.localName === 'g' ? el.children : [el]].entries()) {
+      const on = hot && (!split || !here || here.has(ends[i]))   // a split group has one path for each end
+      part.classList.toggle('hot', on && part.classList.contains('wire'))
+      part.classList.toggle('dim', Boolean(focus) && !on)
     }
     return el
   }
@@ -115,7 +139,7 @@ export function scene({ options, states, focusLost }) {
     /** Take a new layout; the next `cull` draws it. */
     load(model, placed) {
       for (const item of [...cards, ...wires, ...boxes]) if (item.el) drop(item)
-      mounted = null
+      mounted = lit = null
       routes = placed.routes
       cards = model.cards.map(card => ({ id: card.id, card, ...placed.pos.get(card.id), w: G.width, h: cardHeight(card, false), el: null, moved: false, wires: [], boxes: [] }))
       byId.clear()
@@ -149,7 +173,8 @@ export function scene({ options, states, focusLost }) {
     },
     /** @param {Look} next */
     mark(next) {
-      look = next
+      lit = next.port ? wiresAt(next.port) : null
+      look = { ...next, focus: lit ? new Set([...lit.keys()].flatMap(({ group }) => [group.from, group.to])) : next.focus?.() ?? null }
       const selected = byId.get(look.selected)
       if (selected && !selected.el) syncAll()   // the keyboard needs it wherever it is
       for (const item of cards) if (item.el) paintCard(item)

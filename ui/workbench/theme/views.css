@@ -35,7 +35,7 @@ svg.spark { width: 100%; height: 64px; display: block; margin-bottom: 8px; }
 svg.spark path { fill: none; stroke: var(--accent); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
 .pad { padding: 6px 0; }
 
-.meta-wrap { padding: 10px 14px; }
+.meta-wrap { padding: 10px 14px; } .meta-live { padding: 10px 14px 0; }
 /* As many columns as the drawer has room for. */
 .meta-grid { columns: 520px auto; column-gap: 32px; font-family: var(--mono); font-size: 12px; }
 .meta-row { display: grid; grid-template-columns: 120px 1fr; gap: 12px; padding: 3px 0; break-inside: avoid; }
@@ -154,7 +154,7 @@ pre.code-body { margin: 0; padding: 8px 0; font-size: 12.5px; line-height: 20px;
 .data-bar :is(.btn.outline, .field, .wherewrap, .tpick, .seg) { border: 1px solid var(--line-strong); background: var(--bg-1); color: var(--fg-1); }
 .data-bar :is(.btn.outline, .tpick):hover:not(:disabled) { background: var(--bg-3); }
 .data-bar .btn.outline[aria-pressed=true] { background: var(--accent-soft); color: var(--fg-0); }
-.data-bar .btn.icon { width: 28px; }
+.data-bar .btn.icon { width: 28px; } .data-bar .btn svg.fi { width: 14px; height: 14px; flex: none; }
 .data-bar .wherewrap .where { height: 24px; border: 0; background: none; font-size: var(--fs-mono); }
 .data-bar .wherewrap { flex: 1 1 200px; }
 .data-bar .seg { padding: 2px; }
@@ -332,3 +332,5 @@ dialog.modal:has(.sqlc) { width: min(560px, 94vw); }
 @media (max-width: 900px) { .stg-page { grid-template-columns: 1fr; } }
 .app-frame { display: block; flex: 1; width: 100%; min-height: 0; border: 0; background: white; }
 .app-output { max-width: 900px; max-height: 50vh; overflow: auto; text-align: left; white-space: pre-wrap; }
+/* In code, its hovers and the Explorer an entry without a mark is a hollow dot: nothing is stored there. */
+:is(.gut, .hc, .tree) .dot.idle { background: transparent; box-shadow: inset 0 0 0 1.5px var(--idle); }

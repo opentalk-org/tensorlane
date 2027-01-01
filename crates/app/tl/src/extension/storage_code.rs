@@ -298,6 +298,7 @@ impl StorageCode {
             "intermediates": rest.list(),
             "unit_cache_bytes": other.unit_cache_bytes, "unit_cache_ops": cached.list(),
             "metadata_bytes": other.metadata_bytes, "telemetry_bytes": other.telemetry_bytes,
+            "unused_bytes": other.unused_bytes, "unused_objects": other.unused_objects,
             "git_bytes": other.git_bytes, "overhead_bytes": other.overhead_bytes,
         });
         (folded.into_iter().map(Items::list).collect(), answer)

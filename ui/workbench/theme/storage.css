@@ -6,7 +6,7 @@
 .sto-grid { width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 12.5px; }
 .sto > .sto-grid, .sto > div > .sto-grid { min-width: 1000px; }
 .sto-grid col.sto-name { width: 28%; } .sto-grid col.sto-num { width: 9%; } .sto-grid col.sto-keep { width: 19%; }
-.sto-grid col.sto-when { width: 11%; } .sto-grid col.sto-acts { width: 6%; }
+.sto-grid col.sto-when { width: 11%; } .sto-grid col.sto-acts { width: max(100px, 6vw); }
 .sto-grid :is(th, td) { height: 32px; padding: 0 12px; box-sizing: border-box; text-align: left; vertical-align: middle; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-bottom: 1px solid var(--line); }
 .sto-grid th { height: 28px; font-size: 11px; font-weight: 600; color: var(--fg-2); background: var(--bg-1); }
 .sto-grid .num { text-align: right; font-variant-numeric: tabular-nums; }
@@ -34,6 +34,9 @@
 /* Confirmations and the rule form. */
 dialog.modal:has(.sto-confirm) { width: min(600px, 92vw); }
 .sto-confirm { display: flex; flex-direction: column; gap: 14px; }
+.sto-plan { display: flex; flex-direction: column; gap: 14px; }
+.sto-option { display: flex; align-items: center; gap: 8px; font-size: 12.5px; cursor: pointer; }
+.sto-option input { margin: 0; }
 .sto-facts { display: grid; grid-template-columns: 200px 1fr; gap: 8px 10px; font-size: 12.5px; }
 .sto-list { max-height: 320px; overflow: auto; border: 1px solid var(--line); border-radius: var(--radius); }
 .sto-list tr:last-child td { border-bottom: 0; }

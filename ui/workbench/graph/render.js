@@ -4,7 +4,7 @@ import { tableSymbol, symbol } from '../lib/symbols.js'
 import { describe, describeCard, LABEL } from '../modes.js'
 import { state as store, go } from '../lib/store.js'
 import { h, s, icon } from '../lib/h.js'
-import { compact } from '../lib/format.js'
+import { compact, counted, rowsText } from '../lib/format.js'
 import { G, visibleColumns, cardHeight, sockets, lines, fnLines, trunkKey, wireKey } from './layout.js'
 import { fnSocket } from './model.js'
 import { expand, prevRoute } from './loops.js'
@@ -22,13 +22,29 @@ export function family(type) {
   return t ? 'obj' : 'row'
 }
 
-function opLine(card, index) {
+/** An output of a collapsed `fn` is a whole table, not a value of a type. */
+const columnFamily = (card, column) => family(card.type === 'fn' ? null : column?.type)
+
+function opLine(card, index, links) {
   const n = card.op
   if (!n) return null
   const shape = n.invocation || (n.kind === 'Loop' ? `${n.steps ?? '?'} steps` : n.kind === 'Sql' ? 'SQL query' : n.shape)
-  const name = card.type === 'op' ? (n.kind === 'Loop' ? 'loop' : n.kind === 'Sql' ? 'sql' : 'op') : n.kind === 'Sql' ? 'sql' : n.name
-  return h('div.opline', { dataset: { fn: n.id, summary: summary(n, card, shape, index) } }, fnName(n, name), shape && h('span.shape', shape))
+  const name = card.type === 'op' ? (n.kind === 'Loop' ? 'loop' : n.kind === 'Sql' ? 'sql' : card.title === n.name ? 'op' : n.name) : n.kind === 'Sql' ? 'sql' : n.name
+  return h('div.opline', { dataset: { fn: n.id, summary: summary(n, card, shape, index) } }, fnName(n, name, links), shape && h('span.shape', shape), copies(n))
 }
+/** What makes a card's rows, in a word or two. */
+const opWord = n => (n.kind === 'Sql' ? 'SQL' : n.kind === 'Loop' ? 'loop' : n.kind === 'Input' ? 'input' : n.name) + (n.spreadCount > 1 ? ` ×${n.spreadCount}` : '')
+/** What a card says below its name when it is too small for its columns: what makes it and how much it is. */
+export function farMeta(card) {
+  const { columns, members, op, rowNode } = card
+  if (card.type === 'fn') return [counted(members.length, 'card'), columns.length && counted(columns.length, 'output')].filter(Boolean).join(', ')
+  const made = new Set(columns.map(c => c.producer)).size, rows = card.rows ?? op?.rows
+  const by = op ? opWord(op) : made > 1 ? counted(made, 'op') : rowNode && opWord(rowNode)
+  // An operation that fills tables lists those, not columns.
+  return [by !== card.title && by, rows != null && rowsText(rows), columns.length && counted(columns.length, card.feeds?.length ? 'output' : 'col')].filter(Boolean).join(', ')
+}
+/** How many calls a call over a union spread is (spreads.js). */
+const copies = n => n.spreadCount > 1 && h('span.copies', { title: `Runs independently on ${n.spreadCount} union writers` }, '×' + n.spreadCount)
 
 /**
  * What every card of a program looks up, built once: its operations by id and the first table that each fills.
@@ -46,40 +62,52 @@ function indexOf(program) {
 }
 
 /**
- * A card. `run` runs its table, for one that can run; the keyboard has it in the card's menu. A `far` card is too
+ * A card. `run` runs its table, for one that can run, and `rows` opens its stored rows; the keyboard has both in the
+ * card's menu. `links`: operation names open their code. A `far` card is too
  * small to read its columns: it has only what theme/graph.css .far shows of the header. `same`: unchanged beside changes.
+ * `expand` opens the box of a collapsed `fn` again.
  */
-export function cardEl(card, { far = false, program = store.data, mark, same = false, run = null }) {
-  const rows = card.rows ?? card.op?.rows
+export function cardEl(card, { far = false, program = store.data, mark, same = false, links = true, run = null, rows: openRows = null, expand: unfold = null }) {
+  const rows = card.rows ?? card.op?.rows, isFn = card.type === 'fn'
   const index = indexOf(program)
   const title = card.type === 'table' ? describeCard(card, index.nodes) : describe(card.op || card, card.rows)
-  const words = card.title.split(/(?<=_)/)
+  const words = far ? card.title.split(isFn ? /(?<=[_( ])/ : /(?<=_)/) : [], meta = far && farMeta(card)
+  // Too low for the name and the state's dot below it (theme/graph.css .short).
+  const short = far && mark === undefined && card.status && cardHeight(card, false) < 130
   const el = h('div.card', {
-    class: [card.type, card.kind, card.temp && 'temp', card.status === 'evicted' && 'evicted', mark && 'mark-' + mark.kind, same && 'same'].filter(Boolean).join(' '),
+    class: [card.type, !isFn && card.kind, card.temp && 'temp', card.status === 'evicted' && 'evicted', mark && 'mark-' + mark.kind, same && 'same', short && 'short'].filter(Boolean).join(' '),
     dataset: { card: card.id }, style: { width: G.width + 'px', height: cardHeight(card, false) + 'px' }, tabindex: -1,
   },
-  h('div.hd', { title: [card.key, ...card.aliases?.length ? ['also ' + card.aliases.join(', ')] : []].join('\n') },
-    !far && (card.type === 'table' ? tableSymbol(card.kind) : symbol(card.kind, card.op)),
+  h('div.hd', { title: isFn ? [card.title, ...card.scope.at ? [`${card.scope.at.file}:${card.scope.at.range.start.line + 1}`] : []].join('\n') : [card.key, ...card.aliases?.length ? ['also ' + card.aliases.join(', ')] : []].join('\n') },
+    !far && (isFn ? icon('method') : card.type === 'table' ? tableSymbol(card.kind) : symbol(card.kind, card.op)),
     run && h('button.card-run', { title: `Run ${card.key}`, 'aria-label': `Run ${card.title}`, tabindex: -1, onClick: e => { e.stopPropagation(); run() } }, icon('play')),
-    // Zoomed out, a name wraps at its underscores, as large as its longest word allows (theme/graph.css .far).
-    h('span.name', { style: `--word: ${words.reduce((most, word) => Math.max(most, word.length), 0)}` }, words.flatMap((part, i) => i ? [h('wbr'), part] : [part])),
+    !far && openRows && h('button.card-rows', { title: `Open rows of ${card.key}`, 'aria-label': `Open rows of ${card.title}`, tabindex: -1, onClick: e => { e.stopPropagation(); openRows() } }, icon('table')),
+    // Zoomed out, a name wraps at its underscores, as large as its longest word allows (theme/graph.css .far). Otherwise it
+    // is one line: a `wbr` would break it even under `white-space: nowrap`.
+    far ? h('span.name', { style: `--word: ${words.reduce((most, word) => Math.max(most, word.length), 0)}` }, words.flatMap((part, i) => i ? [h('wbr'), part] : [part]))
+      : h('span.name', card.title),
+    meta && h('div.far-meta', meta),
     !far && [
       card.aliases?.length ? h('span.alias', '+' + card.aliases.length) : null,
       card.table?.exports?.length ? h('span.alias.export', { title: 'Returned by the loop as '
         + card.table.exports.map(k => k.split(':').at(-1)).join(', ') }, 'out') : null,
       h('span.grow'),
-      rows != null && h('span.rows', `${compact(rows)} ${rows === 1 ? 'row' : 'rows'}`)],
+      isFn && h('span.rows', counted(card.members.length, 'card')),
+      rows != null && (openRows
+        ? h('button.rows.link', { title: `Open rows of ${card.key}`, tabindex: -1, onClick: e => { e.stopPropagation(); openRows() } }, rowsText(rows))
+        : h('span.rows', rowsText(rows)))],
     // A long name keeps its room: the state shrinks to its dot (word in the tooltip).
     // `mark`: how the card changed (Changes), null when it did not; it replaces the run's state.
-    mark !== undefined ? mark && h('span.mark', { title: mark.title }, mark.word) : state(card.status, title, card.title.length + (rows != null ? String(compact(rows)).length + 5 : 0) > 13)))
-  if (!far) body(el, card, index)
+    mark !== undefined ? mark && h('span.mark', { title: mark.title }, mark.word) : state(card.status, title, isFn || card.title.length + (rows != null ? String(compact(rows)).length + 5 : 0) > 13),
+    !far && isFn && unfold && h('button.card-expand', { title: 'Expand fn box', 'aria-label': `Expand ${card.title}`, tabindex: -1, onClick: e => { e.stopPropagation(); unfold() } }, icon('unfold'))))
+  if (!far) body(el, card, index, links)
   return el
 }
 
 /** What a card has below its header, and the sockets on its edge. */
-function body(el, card, index) {
+function body(el, card, index, links) {
   const cols = visibleColumns(card)
-  el.append(...[card.opLine && opLine(card, index), ...lines(card, false).map(l => l.section ? section(index.nodes.get(l.section), card, index) : h('div.col', {
+  el.append(...[card.opLine && opLine(card, index, links), ...lines(card, false).map(l => l.section ? section(index.nodes.get(l.section), card, index, links) : h('div.col', {
     class: l.column.key ? 'key' : null,
     dataset: { column: l.column.name },
     title: `${l.column.name}: ${l.column.type}${l.column.key ? ', key' : ''}`,
@@ -93,7 +121,7 @@ function body(el, card, index) {
   const wired = (side, key) => card.wired?.[side].has(key) ? '.wired' : ''
   for (const side of ['in', 'out']) {
     el.append(h('i.sock.row.' + side + wired(side, ''), { style: { top: G.header / 2 - 4 + 'px' } }))
-    for (const c of cols) el.append(h('i.sock.' + side + '.t-' + family(c.type) + wired(side, c.name),
+    for (const c of cols) el.append(h('i.sock.' + side + '.t-' + columnFamily(card, c) + wired(side, c.name),
       { style: { top: at.get(c.name) - 4 + 'px' } }))
   }
   // Hover shows what reads what inside the card: a function line lights the
@@ -124,13 +152,13 @@ function summary(n, card, shape, index) {
   return [call, shape, n.status && `${LABEL[n.status] ?? n.status}: ${describe(n, n.rows)}`].filter(Boolean).join('\n')
 }
 
-function section(n, card, index) {
+function section(n, card, index, links) {
   if (!n || n.kind === 'Input') return h('div.sec', h('span.fn.plain', 'stored input'))
   const shape = n.invocation || (n.kind === 'Sql' ? 'SQL query' : n.shape)
   // Arguments and state show in the hover (hover.js); hovering also lights
   // the columns read (`readsOf`). The state is a dot here.
   return h('div.sec', { dataset: { fn: n.id, summary: summary(n, card, shape, index) } },
-    fnName(n, n.kind === 'Sql' ? 'sql' : n.name), h('span.grow'), n.status && h('i.dot.' + n.status))
+    fnName(n, n.kind === 'Sql' ? 'sql' : n.name, links), copies(n), h('span.grow'), n.status && h('i.dot.' + n.status))
 }
 
 /** The word for a state ("reused", "recompute", …), colored by it. */
@@ -179,8 +207,8 @@ export function wireGroups(model) {
       if (prev) lanes.set(loop, lane + 1)
       groups.set(id, { id, from: a.id, to: b.id, prev, loop, lane, ends: [] })
     }
-    const type = w.from.column != null ? a.columns.find(c => c.name === w.from.column)?.type : null
-    groups.get(id).ends.push({ key, kind: w.kind, column: w.from.column, cls: `wire ${w.kind} t-${family(type)}`, from: height(w.from), to: height(w.to) })
+    const type = columnFamily(a, w.from.column != null ? a.columns.find(c => c.name === w.from.column) : null)
+    groups.get(id).ends.push({ key, kind: w.kind, column: w.from.column, toColumn: w.to.column, cls: `wire ${w.kind} t-${type}`, from: height(w.from), to: height(w.to) })
   }
   const bundled = g => Number(g.ends.length > 1)
   return [...groups.values()].sort((a, b) => bundled(a) - bundled(b))
@@ -265,11 +293,24 @@ function longest(pts) {
 }
 
 const GLYPH = { file: 'file', fn: 'method', loop: 'refresh', dep: 'link' }
-/** The box of a scope (file, fn call, loop, dependency). `states`: a loop's box says how far the loop is. */
-export const frameEl = (box, states) => h('div.frame.' + box.kind, { title: box.at ? `${box.at.file}:${box.at.range.start.line + 1}` : box.label },
-  h('span.label', icon(GLYPH[box.kind] || 'file'), box.label, box.kind === 'dep' && depExtras(box), box.kind === 'loop' && states && loopState(box.node)))
+/** Where a box is written: a file, the call of a fn, a loop. A dependency has a link of its own. */
+function frameAt({ kind, key, at, node }) {
+  if (kind === 'fn') return { file: at.file, line: at.range.start.line }
+  // In a `fn` the loop is written in its body, not where the `fn` is called.
+  if (kind === 'loop') { const body = node?.expansion?.at(-1)?.body; return body ? { file: body.file, line: body.range.start.line } : node?.path && { file: node.path, line: node.line } }
+  return kind === 'file' && key !== 'file:' && { file: key.slice(5), line: null }
+}
+/** The box of a scope (file, fn call, loop, dependency). Of the shown run (`states`), its name opens its code, a loop's
+ * says how far the loop is and a dependency's opens its project. `onToggle(key)` collapses a `fn`. */
+export function frameEl(box, states, onToggle = null) {
+  const at = states && frameAt(box), name = [icon(GLYPH[box.kind] || 'file'), box.label]
+  return h('div.frame.' + box.kind, { title: box.at ? `${box.at.file}:${box.at.range.start.line + 1}` : box.label },
+    h('span.label', at ? h('button.frame-jump', { title: `Open ${at.file}${at.line == null ? '' : ':' + (at.line + 1)}`, tabindex: -1, onClick: () => go.source(at.file, at.line) }, name) : name,
+      box.kind === 'fn' && onToggle && h('button.frame-toggle', { title: 'Collapse fn box', 'aria-label': `Collapse ${box.label}`, tabindex: -1, onClick: e => { e.stopPropagation(); onToggle(box.key) } }, icon('fold')),
+      box.kind === 'dep' && states && depExtras(box), box.kind === 'loop' && states && loopState(box.node)))
+}
 
-/** A loop box carries its loop's state: its body's operations have none of their own. */
+/** A loop box carries its loop's state, how far it is included. */
 function loopState(n) {
   const st = n?.status
   return st && h('span.st.' + st, { title: describe(n, n.rows) }, h('i.dot.' + st), LABEL[st] ?? st)
@@ -279,9 +320,9 @@ function loopState(n) {
  * An operation's name; when its definition is known (loaded with the
  * program, so no request) a click opens it instead of selecting the card.
  */
-function fnName(n, label) {
+function fnName(n, label, links) {
   const at = n.source
-  if (!at?.file) return h('span.fn', label)
+  if (!at?.file || !links) return h('span.fn', label)
   return h('span.fn.link', {
     onClick: e => { e.stopPropagation(); go.source(at.file, at.line - 1) } }, label)
 }

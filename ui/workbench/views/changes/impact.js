@@ -4,7 +4,7 @@
 //   - B is Local changes: the plan says what would run, and why.
 //   - Any other pair: op_hash changes (`tl diff`) say what differs.
 import { tableName } from '../../lib/format.js'
-import { nodeIds, reasonText } from '../../modes.js'
+import { byUrgency, nodeIds, reasonText } from '../../modes.js'
 
 const PLANNED = { recompute: 'recomputes', partial: 'new rows only', new: 'first run', reuse: 'reused' }
 
@@ -90,6 +90,11 @@ export const moved = op => !['reused', 'same'].includes(op.status)
 /** What a Run Plan reuses, and what it computes. An operation outside the plan is neither. */
 export const isCached = op => op.inPlan && op.status === 'reused'
 export const isComputed = op => op.inPlan && op.status !== 'reused'
+/** The same while a run is under way, which knows better than the plan and may reach operations outside it. */
+export const isReused = op => op.live?.status ? op.live.status === 'reuse' : isCached(op)
+export const isWorked = op => op.live?.status ? op.live.status !== 'reuse' : isComputed(op)
+/** `items` with what the active run is at first; without one they keep their order. */
+export const urgent = items => [...items].sort((a, b) => byUrgency(a.live?.status, b.live?.status))
 
 /** Whether a moved `op` is listed: input data that only appeared or went is told by its table; an edit or a failure is not. */
 export const isListed = op => op.node.kind !== 'Input' || op.status === 'failed' || (op.edited && op.node.tables?.length > 0)

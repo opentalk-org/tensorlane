@@ -2,10 +2,13 @@
 use tl_api::{PlanNode, PlanOrigin, PlanStage, PlanSummary, Volume};
 use tl_core::Map;
 use tl_graph::{NodeId, PortId};
-use tl_plan::{HistoricalInput, NodePlanState, Reason, ResolvedTable};
+use tl_plan::{HistoricalInput, NodePlanState, Plan, Pricing, Reason, ResolvedTable};
+use tl_run::StoreId;
 use tl_types::{WorkKind, WorkVolume};
 
-use super::{Prepared, label, name};
+use super::head::{Head, key};
+use super::targets::Names;
+use super::{Prepared, label};
 
 fn reason(reason: &Reason) -> String {
     match reason {
@@ -50,6 +53,36 @@ impl Prepared {
         label(&self.names, id, ports.cloned())
     }
 
+    pub(super) fn summary(&self, branch: &str) -> PlanSummary {
+        let shown = Shown {
+            head: &self.head,
+            plan: &self.plan,
+            names: &Names::new(&self.names),
+            upstream: &self.given.upstream,
+            pricing: &self.pricing,
+            store: &self.store,
+        };
+        shown.summary(branch)
+    }
+}
+
+/// Everything that clients see of a plan.
+pub(super) struct Shown<'a> {
+    pub head: &'a Head,
+    pub plan: &'a Plan,
+    /// Names after KEEP.
+    pub names: &'a Names,
+    pub upstream: &'a Map<NodeId, StoreId>,
+    pub pricing: &'a Pricing,
+    pub store: &'a StoreId,
+}
+
+impl Shown<'_> {
+    fn label(&self, id: &NodeId) -> String {
+        let mut ports = self.plan.resolved().nodes.get(id).into_iter().flat_map(|node| node.tables.keys());
+        ports.find_map(|port| self.names.get(&key(id, port))).cloned().unwrap_or_else(|| id.0.clone())
+    }
+
     /// The version of a table that the source names, and the store behind it.
     fn origin(
         &self,
@@ -59,7 +92,7 @@ impl Prepared {
     ) -> PlanOrigin {
         let fields = |table: &ResolvedTable| table.schema.iter().map(|field| field.name.clone()).collect();
         PlanOrigin {
-            store: self.given.upstream.get(id).unwrap_or(&self.store).clone(),
+            store: self.upstream.get(id).unwrap_or(self.store).clone(),
             commit: version.commit.clone(),
             ports: tables.iter().map(|(port, table)| (port.clone(), fields(table))).collect(),
         }
@@ -77,7 +110,7 @@ impl Prepared {
     }
 
     pub(super) fn summary(&self, branch: &str) -> PlanSummary {
-        let (plan, report) = (&self.plan, self.plan.report());
+        let (plan, report) = (self.plan, self.plan.report());
         let nodes = plan.graph().nodes.iter().filter_map(|(id, node)| {
             let resolved = plan.resolved().nodes.get(id)?;
             let (state, reasons) = state(&resolved.state);
@@ -104,10 +137,10 @@ impl Prepared {
                 }
             },
         });
-        let targets = plan.targets().iter().map(|target| {
-            let key = target.into();
-            name(&self.names, &key).unwrap_or_else(|| target.node.0.clone())
-        });
+        let targets = plan
+            .targets()
+            .iter()
+            .map(|target| self.names.get(&target.into()).cloned().unwrap_or_else(|| target.node.0.clone()));
         PlanSummary {
             plan_hash: plan.plan_hash().clone(),
             branch: branch.to_owned(),

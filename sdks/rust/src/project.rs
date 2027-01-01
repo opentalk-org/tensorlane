@@ -99,7 +99,8 @@ impl Project {
         self.plan_target(target)
     }
     pub async fn plan_files(&self, commit: Option<CommitId>) -> Result<PlanFiles> {
-        self.wire.read(&Operation::PlanFiles { branch: self.at().await?, commit }, "PlanFiles").await
+        let operation = Operation::PlanFiles { branch: self.at().await?, commit, source_only: false };
+        self.wire.read(&operation, "PlanFiles").await
     }
     pub async fn plan_fingerprint(&self) -> Result<PlanFingerprint> {
         self.wire.read(&Operation::PlanFingerprint { branch: self.at().await? }, "PlanFingerprint").await

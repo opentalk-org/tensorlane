@@ -1,7 +1,7 @@
 //! Everything that `tl-client` asks of a server, over HTTP and over HTTPS.
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tl_api::Change;
+use tl_api::{Change, CollectionMode};
 use tl_client::{Gc, RunState};
 
 use crate::host::{Host, OPERATOR, Options};
@@ -105,8 +105,10 @@ async fn tour(host: Host) {
     assert!(db.pins().await.unwrap().is_empty());
     let dry = db.storage().collect(Gc { dry_run: true, ..Gc::default() }).await.unwrap();
     let Some(Change::Collection { dry_run: true, stamp, .. }) = dry else { panic!("{dry:?}") };
-    let done = db.storage().collect(Gc { stamp: Some(stamp), ..Gc::default() }).await.unwrap();
-    assert!(matches!(done, Some(Change::Collection { dry_run: false, .. })), "{done:?}");
+    let mode = CollectionMode::Auto;
+    let done = db.storage().collect(Gc { stamp: Some(stamp), mode, ..Gc::default() }).await.unwrap();
+    let auto = matches!(done, Some(Change::Collection { dry_run: false, mode: CollectionMode::Auto, .. }));
+    assert!(auto, "{done:?}");
     assert!(db.storage().collect(Gc { stamp: Some(stamp ^ 1), ..Gc::default() }).await.is_err());
     assert_eq!(db.storage().policy().await.unwrap().len(), 1);
     assert_eq!(db.sql(A).all::<Row>().await.unwrap(), rows(&[2, 4]), "collection takes nothing in use");

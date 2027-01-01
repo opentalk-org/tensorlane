@@ -47,7 +47,7 @@ pub use plan::resolve as resolve_target;
 pub use progress::RunEvents;
 pub use report::{
     Collection, CommitComparison, EvictedOutput, Keeper, OutputChange, OutputSize, StorageBreakdown,
-    StorageCachedOp, StorageIntermediate, StorageOther, StoredTable, StoredVersion,
+    StorageCachedOp, StorageIntermediate, StorageOther, StoredTable, StoredVersion, gc_mode,
 };
 pub use requests::{
     ActiveRun, ActorInvoke, ActorReply, EditSource, MigrateRefsResult, PlanOutcome, RetryRequest, RunDetails,

@@ -100,10 +100,17 @@ impl Code {
         match self {
             Self::Recorded(sha) => Ok((repo.run_source("", sha)?, Map::new())),
             Self::Frozen(source, overrides) => Ok((source.clone(), overrides.clone())),
-            Self::Checkout => repo.proposal(repo.root(), false, |view| {
-                bounded(view)?;
-                Ok(tl_lang::project_manifest(view, None)?.deps.into_keys().collect())
-            }),
+            Self::Checkout => {
+                let (source, overrides) = repo.proposal(repo.root(), false, |view| {
+                    bounded(view)?;
+                    Ok(tl_lang::project_manifest(view, None)?.deps.into_keys().collect())
+                })?;
+                // Only dependencies that something replaces are looked up in the manifest.
+                if overrides.is_empty() {
+                    bounded(&repo.at_preview(&source)?)?;
+                }
+                Ok((source, overrides))
+            }
         }
     }
 

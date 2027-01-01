@@ -13,7 +13,7 @@ use tl_worker::HostCapacity;
 
 use crate::executor::{Executor, usable_gpus};
 use crate::paths::Scratch;
-use crate::source::{Catalog, ProjectSources};
+use crate::source::{Catalog, Compiled, ProjectSources};
 use crate::store::Remotes;
 
 /// The part of a cluster that this process is for one store.
@@ -49,6 +49,8 @@ pub struct Project {
     pub engine: LocalEngine,
     pub executor: Arc<Executor>,
     pub catalog: Arc<Catalog>,
+    /// What all requests have compiled of its code.
+    compiled: Arc<Compiled>,
     /// Its part of a cluster.
     pub member: Option<Member>,
 }
@@ -90,11 +92,12 @@ impl Project {
             builder = builder.cluster(mesh.clone(), owner.clone());
         }
         let engine = builder.build()?;
-        Ok(Self { root: root.to_owned(), store, engine, executor, catalog, member })
+        Ok(Self { root: root.to_owned(), store, engine, executor, catalog, compiled: Arc::default(), member })
     }
 
     pub fn sources(&self) -> ProjectSources {
         let shared = self.member.is_some().then(|| self.store.clone());
-        ProjectSources::new(self.root.clone(), self.engine.clone(), self.catalog.clone(), shared)
+        let (catalog, compiled) = (self.catalog.clone(), self.compiled.clone());
+        ProjectSources::new(self.root.clone(), self.engine.clone(), catalog, compiled, shared)
     }
 }

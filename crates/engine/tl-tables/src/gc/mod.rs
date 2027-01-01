@@ -2,6 +2,7 @@
 //! younger than the grace period is touched, so a run in progress never loses what it has uploaded.
 mod cache;
 mod compact;
+mod evicted;
 mod lease;
 mod pages;
 mod prices;
@@ -211,8 +212,7 @@ impl Run<'_> {
             self.store.local().delete_batch(&keys).await?;
             keys.iter().filter_map(|key| commit_id(key)).for_each(|id| self.store.forget(id));
         }
-        self.report.deleted_objects += batch.len() as u64;
-        self.report.deleted_bytes += batch.iter().map(|entry| entry.len).sum::<u64>();
+        self.count(&batch);
         Ok(())
     }
 

@@ -48,7 +48,7 @@ async fn storage_is_told_by_the_code_behind_it() {
     let (usage, other) = (&usage["Storage"], &usage["Storage"]["other"]);
 
     let tables = usage["tables"].as_array().unwrap();
-    let size = |table: &Value| table["bytes"].as_u64().unwrap() + table["shared_bytes"].as_u64().unwrap();
+    let size = |table: &Value| (table["bytes"].as_u64().unwrap(), table["shared_bytes"].as_u64().unwrap());
     assert!(tables.is_sorted_by(|a, b| size(a) >= size(b)), "the largest first: {usage}");
     let after = tables.iter().find(|table| table["name"] == "a.tlane:after");
     assert!(entry(&after.unwrap()["intermediates"], "double")["bytes"].as_u64().unwrap() > 0, "{usage}");
@@ -68,7 +68,7 @@ async fn storage_is_told_by_the_code_behind_it() {
     assert_eq!(sum(&looped["items"]), looped["bytes"].as_u64().unwrap());
     assert_eq!(other["intermediates_bytes"], sum(&other["loops"]) + sum(&other["intermediates"]));
     assert_eq!(other["unit_cache_bytes"], sum(&other["unit_cache_ops"]));
-    let rest = ["intermediates", "unit_cache", "metadata", "telemetry", "git", "overhead"];
+    let rest = ["intermediates", "unit_cache", "metadata", "telemetry", "unused", "git", "overhead"];
     let rest = rest.map(|part| other[format!("{part}_bytes")].as_u64().unwrap()).iter().sum::<u64>();
     assert_eq!(usage["other_bytes"], rest);
     assert_eq!(usage["stored"], sum(&usage["tables"]) + rest);

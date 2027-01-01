@@ -8,6 +8,9 @@ import { h, icon } from '../../lib/h.js'
 import { semantic, captures, line as paint } from '../../lib/highlight.js'
 import { worst, describe } from '../../modes.js'
 import { ensureFile } from '../../program.js'
+import { columnCard } from './text.js'
+import { expand } from '../../graph/loops.js'
+import { model } from '../../graph/model.js'
 
 const FUNCTION = 12   // LSP SymbolKind.Function
 
@@ -15,6 +18,25 @@ const FUNCTION = 12   // LSP SymbolKind.Function
 const frameKey = f => `${f.function}@${f.call.file}:${f.call.range.start.line}:${f.call.range.start.character}`
 /** The chain prefix that names one opened call, from the outermost frame. */
 const chainKey = frames => frames.map(frameKey).join('>')
+
+/**
+ * `data` with everything that calls of `fn`s in its code made: also the operations that calls in the body of a loop made,
+ * and each table of a call that has no operation of its own there (it extends or picks from another), as if it were one.
+ */
+export function called(data) {
+  const flat = expand(data), shown = new Map(flat.nodes.map(n => [n.id, n]))
+  // The calls of a union spread are the one that is written; a loop stays one operation.
+  const nodes = data.nodes.filter(n => n.body || shown.has(n.id)).map(n => shown.get(n.id) ?? n)
+  // A loop that a `fn` runs is one statement of that `fn`, so what is in its body is no line of it.
+  for (const n of flat.nodes) if (n.expansion?.length && n.loops && !n.loops[0].node.expansion?.length) nodes.push(n)
+  const chains = new Map(flat.nodes.map(n => [n.id, chainKey(n.expansion ?? [])]))
+  for (const card of model(flat).cards) for (const t of card.same ?? []) if (t.expansion?.length && card.rowNode) {
+    const own = chainKey(t.expansion)
+    if (![t.row, ...Object.values(t.producers ?? {})].some(r => chains.get(r.node) === own))
+      nodes.push({ id: 'table:' + t.name, name: card.title, status: card.status, rows: card.rows, expansion: t.expansion, card, key: t.name })
+  }
+  return { ...data, nodes }
+}
 
 /** Nodes whose expansion chain starts with `prefix` and goes at least one level deeper. */
 function members(data, prefix) {
@@ -70,11 +92,11 @@ export function expansion(prefix, ctx) {
     const direct = here.filter(n => n.expansion.length === depth + 1)
     const deeper = nested[0] && [...prefix, nested[0].expansion[depth + 1]]
     const opened = deeper && ctx.open.has(chainKey(deeper))
-    const status = here.length ? worst(here.map(n => n.status)) : null
+    const status = here.length ? worst(here.map(n => n.status)) || 'idle' : null
     // Each line names its own source, so hover and go-to-definition ask about it (hover.js).
     rows.push(h('div.ln.xln', { class: here.length ? 'anchor' : '', dataset: { line: i, path: file } },
       h('span.gut', deeper && twisty(opened, () => ctx.toggle(chainKey(deeper))),
-        h('span.no', i + 1), status && h('i.dot.' + status, { title: here.map(n => `${n.name}: ${describe(n, null)}`).join('\n') })),
+        h('span.no', i + 1), status && h('i.dot.' + status, { title: here.map(n => `${n.name}: ${describe(n, n.rows)}`).join('\n') })),
       h('span.tx', paint(colors.lines[i] ?? '', colors.primary.get(i), colors.secondary.get(i))),
       direct.length > 0 && ctx.eol(anchored(direct, ctx.cards), true)))
     if (opened) rows.push(expansion(deeper, ctx))
@@ -93,15 +115,12 @@ function defined(symbols, name, lines) {
 
 /**
  * The (card, node) pairs eol badges take. A row producer shows its table's
- * badge; a column producer its own, named `table.column`; anything else its node.
+ * badge, anything else its own (text.js `columnCard`).
  */
 function anchored(nodes, cards) {
   return nodes.map(n => {
     const table = cards.find(c => c.type === 'table' && c.op?.id === n.id)
-    if (table) return { node: n, card: table }
-    const owner = cards.find(c => c.type === 'table' && c.columns.some(col => col.producer === n.id))
-    const column = owner?.columns.find(col => col.producer === n.id)
-    return { node: n, card: { type: 'op', key: owner?.key ?? n.id, title: owner ? `${owner.title}.${column.name}` : n.name, op: n } }
+    return n.card ? { node: n.card.rowNode, card: n.card, key: n.key } : { node: n, card: table ?? columnCard(n, cards) }
   })
 }
 

@@ -13,7 +13,7 @@ const STEP = 5                              // seconds per ←/→
 const POSTER_WIDTH = 640                    // posters serve the player too; cells scale them down
 
 const clock = t => {
-  if (!Number.isFinite(t)) return '–:––'
+  if (!Number.isFinite(t)) return '--:--'
   const s = Math.floor(t % 60), m = Math.floor(t / 60) % 60, hr = Math.floor(t / 3600)
   return (hr ? hr + ':' + String(m).padStart(2, '0') : m) + ':' + String(s).padStart(2, '0')
 }
@@ -75,7 +75,7 @@ function poster(v) {
 /** Grid cell: poster thumbnail, duration badge, frame size. */
 export function videoCell(v) {
   const thumb = h('span.vid-thumb', icon('play', 'vid-glyph'))
-  const badge = h('span.vid-dur', '–:––')
+  const badge = h('span.vid-dur', '--:--')
   const dims = h('span.faint', bytes(v.length))
   const el = h('span.vid-cell', { dataset: { video: v.media } }, thumb, badge, dims)
   poster(v).then(p => {
@@ -97,7 +97,7 @@ export function videoPlayer(v) {
   const msg = h('div.vp-msg')
   const stage = h('div.vp-stage', video, big, msg)
   const play = button('Play / pause (space)', () => toggle(), icon('play', 'vp-play'), icon('pause', 'vp-pause'))
-  const time = h('span.vp-time', '0:00 / –:––')
+  const time = h('span.vp-time', '0:00 / --:--')
   const buffered = h('div.vp-buffered')
   const played = h('div.vp-played')
   const hover = h('span.vp-hover')

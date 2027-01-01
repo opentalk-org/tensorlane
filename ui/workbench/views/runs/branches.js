@@ -84,7 +84,7 @@ function actions(b, selectedHead) {
     out.push(rowAction('union', `Fast-forward ${b.name} to ${selected}`, `Move ${b.name} forward to ${short(selectedHead.commit)}`,
       () => changeBranch(b.name, 'fastForward', selectedHead.commit)))
   if (!b.protected)
-    out.push(rowAction('trash', `Delete ${b.name}`, 'Deletes the name; Git is unchanged',
+    out.push(rowAction('trash', `Delete ${b.name}`, 'Deletes the branch name. Git is unchanged',
       button => confirmInline(button, `Delete ${b.name}?`, 'Delete', () => changeBranch(b.name, 'delete')), 'danger'))
   return out
 }

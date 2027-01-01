@@ -202,7 +202,7 @@ try {
   // A run's own code can be planned again; its results are one click away.
   await planAgain(live, commit)
   const results = live.locator('.run-dock').getByRole('button', { name: 'Results' })
-  await live.locator('.run-dock button[title*="Everything would be reused"]').waitFor()
+  await live.locator('.run-dock button[title*="Nothing to recompute"]').waitFor()
   await results.click()
   await results.waitFor({ state: 'hidden' })
   await live.close()

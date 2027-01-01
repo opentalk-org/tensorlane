@@ -104,6 +104,9 @@ async fn a_collection_does_what_its_mode_says() {
         let (status, answer) = ask(&host, OPERATOR, "Maintenance", gc).await;
         assert_eq!(status, 200, "{mode}: {answer}");
     }
+    let gc = json!({ "Gc": { "dry_run": true, "drop": "a.tlane:a", "branch": "main", "mode": "auto" } });
+    let (status, answer) = ask(&host, OPERATOR, "Maintenance", gc).await;
+    assert!(status == 400 && answer.to_string().contains("mode cannot be used with drop"), "{answer}");
     let gc = json!({ "Gc": { "dry_run": true, "drop": null, "branch": "main", "mode": "some" } });
     assert_eq!(ask(&host, OPERATOR, "Maintenance", gc).await.0, 400);
 }

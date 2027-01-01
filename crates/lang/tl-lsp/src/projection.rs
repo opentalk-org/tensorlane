@@ -3,7 +3,7 @@
 use super::{Expr, Kind, Map, Set, Token, Value, index::Index, json};
 
 mod tokens;
-pub(super) use tokens::{complete, fields, items};
+pub(super) use tokens::{PickItem, complete, fields, items};
 
 #[derive(Default)]
 struct Writer {
@@ -270,6 +270,16 @@ impl<'a> Origin<'a> {
             Self::Alias { ty, .. } => *ty,
         }
     }
+
+    /// Where the statement with the tokens `part` writes the column's name.
+    fn token<'t, 's>(&self, part: &'t [Token<'s>]) -> Option<&'t Token<'s>> {
+        match self {
+            Self::Extend(name, col) => part.iter().find(|t| t.start >= col.span.start && t.text == *name),
+            Self::Alias { alias, .. } => {
+                part.windows(2).rev().find(|w| w[0].text == "as" && w[1].text == *alias).map(|w| &w[1])
+            }
+        }
+    }
 }
 
 fn origins<'a>(expr: &'a Expr, out: &mut Map<&'a str, Origin<'a>>) {
@@ -305,6 +315,13 @@ fn origins<'a>(expr: &'a Expr, out: &mut Map<&'a str, Origin<'a>>) {
     }
 }
 
+/// Where a statement writes the columns that it adds or renames itself.
+pub(super) fn columns<'a, 't, 's>(source: &'a Expr, part: &'t [Token<'s>]) -> Map<&'a str, &'t Token<'s>> {
+    let mut cols = Map::new();
+    origins(source, &mut cols);
+    cols.into_iter().filter_map(|(name, origin)| Some((name, origin.token(part)?))).collect()
+}
+
 pub(super) fn declare(
     source: &Expr,
     table: Option<&tl_graph::PortRef>,
@@ -315,21 +332,7 @@ pub(super) fn declare(
     let mut cols = Map::new();
     origins(source, &mut cols);
     for (c, origin) in cols {
-        let token = match origin {
-            Origin::Extend(orig, _) => part
-                .iter()
-                .position(|t| t.text == "extend")
-                .and_then(|start| {
-                    part[start..]
-                        .windows(2)
-                        .find(|w| w[0].text == orig && matches!(w[1].text, "=" | ":" | "," | ")"))
-                })
-                .map(|w| &w[0]),
-            Origin::Alias { alias, .. } => {
-                part.windows(2).rev().find(|w| w[0].text == "as" && w[1].text == alias).map(|w| &w[1])
-            }
-        };
-        let Some(t) = token else { continue };
+        let Some(t) = origin.token(part) else { continue };
         let ty = table.and_then(|t| t.schema.iter().find(|f| f.name == c).map(|f| &f.ty)).or(origin.ty());
         let detail = ty.map_or_else(String::new, |x| format!(": {x}"));
         let temp = table.map_or_else(|| origin.is_temp(), |t| t.temp.contains(c));

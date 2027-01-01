@@ -115,31 +115,27 @@ impl PlanRequest {
         base: Option<(&Compilation, &BaseSnapshot<'_>)>,
     ) -> Result<Self> {
         let Compilation { graph, names } = current;
-        let mut origins = Set::new();
-        let mut version_columns = Map::new();
-        let targets = resolve_targets(&graph, &names, paths, &mut origins, &mut version_columns)?;
-        let cache = match cache {
-            Some(program) => {
-                let prior = base.map(|(c, _)| (&c.graph, &c.names));
-                let mut rules = cache_rules(program, &graph, &names, prior, &targets, &mut origins)?;
-                if let Some((old, snapshot)) = base {
-                    keys::bind_prior(&mut rules, old, snapshot.keep_map)?;
-                }
-                rules
+        let mut request = Self { graph, branch: Some(branch), ..Self::default() };
+        request.select(&names, paths)?;
+        if let Some(program) = cache {
+            let prior = base.map(|(c, _)| (&c.graph, &c.names));
+            let Self { graph, targets, origins, .. } = &mut request;
+            request.cache = cache_rules(program, graph, &names, prior, targets, origins)?;
+            if let Some((old, snapshot)) = base {
+                keys::bind_prior(&mut request.cache, old, snapshot.keep_map)?;
             }
-            None => Vec::new(),
-        };
-        let bound_commit = base.map(|(_, snapshot)| snapshot.id.clone());
-        Ok(Self {
-            graph,
-            origins,
-            targets,
-            version_columns,
-            cache,
-            branch: Some(branch),
-            bound_commit,
-            ..Self::default()
-        })
+        }
+        request.bound_commit = base.map(|(_, snapshot)| snapshot.id.clone());
+        Ok(request)
+    }
+
+    /// Ask for these paths instead, without another copy of the graph.
+    pub fn select(&mut self, names: &SourceMap, paths: &[String]) -> Result<()> {
+        self.origins.clear();
+        self.version_columns.clear();
+        self.targets =
+            resolve_targets(&self.graph, names, paths, &mut self.origins, &mut self.version_columns)?;
+        Ok(())
     }
 
     /// Replace local version slots before applying the destination's KEEP

@@ -7,8 +7,8 @@ use tl_objects::ObjectEntry;
 use tl_refs::{RefKeys, RefListEntry, RefState};
 use tl_run::{CommitId, Eviction, RunId};
 use tl_types::{
-    ActorCheckpoint, Commit, FailedRunRecord, InboxEntry, InboxWatermark, RunRecord, RunStatus, decode_cbor,
-    encode_cbor,
+    ActorCheckpoint, Commit, FailedRunRecord, InboxEntry, InboxWatermark, PackId, RunRecord, RunStatus,
+    decode_cbor, encode_cbor,
 };
 
 use super::pages::Pages;
@@ -54,6 +54,12 @@ pub(super) struct Marks {
     pub history: HashSet<(CommitId, bool)>,
     /// Commits whose history from there on goes by its price.
     pub expiring: Vec<Commit>,
+    /// Commits whose history from there on is too old for the policy.
+    pub expired: Vec<Commit>,
+    /// Revisions that the policy gives up.
+    pub evicted: HashSet<CommitId>,
+    /// Their files and other objects, whether or not something else needs those.
+    pub evicted_objects: HashSet<String>,
     /// When each commit was stored, by the clock of the store.
     pub stored: Map<CommitId, u64>,
     /// What the head of each branch took in from the inbox.
@@ -64,6 +70,15 @@ impl Marks {
     pub fn new(track_chunks: bool) -> Self {
         let reach = || Reach { chunks: track_chunks.then(Map::new), ..Reach::default() };
         Self { pinned: reach(), tips: reach(), ..Self::default() }
+    }
+
+    /// The tree pages that are marked, with all that is below them.
+    pub fn pages(&self) -> HashMap<PackId, Map<u32, (u32, u64)>> {
+        let mut found = self.pinned.pages.clone();
+        for (file, pages) in &self.tips.pages {
+            found.entry(*file).or_default().extend(pages);
+        }
+        found
     }
 
     /// Keep the sources of the runs that made a commit.
@@ -138,6 +153,7 @@ impl Run<'_> {
         if let Some(cache) = cache {
             self.cache(&cache).await?;
         }
+        self.note_expired().await;
         self.unused_runs(git)
     }
 
@@ -205,6 +221,7 @@ impl Run<'_> {
             // A commit that is not listed yet is new.
             let replaced_ms = self.marks.stored.get(&id).copied().unwrap_or(self.now);
             if self.expired(replaced_ms, protected) {
+                self.marks.expired.push(child);
                 break;
             }
             if self.prices().is_some() && !protected && self.now.saturating_sub(replaced_ms) > self.keep_ms(0)

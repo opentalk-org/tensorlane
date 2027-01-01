@@ -1,5 +1,6 @@
 // Menus: `menu` under its button, `contextMenu` at the pointer. One is open at a time.
-// Items: {label, run(event), check?, keep?, hint?, title?, danger?, disabled?}; `keep` leaves it open.
+// Items: {label, run(event), icon?, check?, keep?, hint?, title?, danger?, disabled?}; `keep` leaves it open and
+// `icon` is a name (lib/h.js) or an element.
 // A string item other than '-' is a section heading.
 import { h, icon, mount } from '../lib/h.js'
 import { exclusive } from './popover.js'
@@ -32,6 +33,7 @@ function menuKey(e) {
 /** Show `items`. `place(width, height)` answers the wanted corner. */
 function open(items, place) {
   closeOthers()
+  const icons = items.some(item => item.icon)   // the labels line up
   const el = h('div.menu.float', {
     role: 'menu', onKeydown: menuKey, onContextmenu: e => e.preventDefault(),
     // A press beside the items keeps the focus; one on the menu's own scrollbar scrolls.
@@ -49,7 +51,8 @@ function open(items, place) {
       e.currentTarget.setAttribute('aria-checked', String(item.check))
       mount(e.currentTarget.querySelector('.check'), item.check ? icon('check') : null)
     },
-  }, item.check != null && h('span.check', item.check ? icon('check') : null), h('span.grow', item.label), item.hint && h('span.faint', item.hint))))
+  }, item.check != null && h('span.check', item.check ? icon('check') : null),
+  icons && h('span.menu-icon', typeof item.icon === 'string' ? icon(item.icon) : item.icon), h('span.grow', item.label), item.hint && h('span.faint', item.hint))))
   document.body.append(el)
   const w = el.offsetWidth, ht = el.offsetHeight, [x, y] = place(w, ht)
   el.style.left = Math.max(8, Math.min(innerWidth - w - 8, x)) + 'px'

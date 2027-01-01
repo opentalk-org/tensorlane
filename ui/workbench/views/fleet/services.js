@@ -20,7 +20,7 @@ export function telemetryFacts(telemetry) {
   const hits = telemetry.cache_hits ?? 0, lookups = hits + (telemetry.cache_misses ?? 0)
   return [
     telemetry.total_commits != null && fact('Cache hits',
-      h('span.num', { class: lookups ? '' : 'faint' }, lookups ? `${Math.round(100 * hits / lookups)}%` : '—'),
+      h('span.num', { class: lookups ? '' : 'faint' }, lookups ? `${Math.round(100 * hits / lookups)}%` : '-'),
       h('span.faint', `${count(hits)} of ${count(lookups)}`)),
     loop && fact('Loop ' + loop.op,
       h('span.num', 'iter ', count(loop.iteration)),
@@ -75,7 +75,7 @@ export function onlineServicesTable(services, onRefresh) {
       h('td.num', s.shadow_target
         ? [s.shadow_target, h('span.faint', `  flushed ${count(s.shadow_flushed || 0)}`),
           s.shadow_dropped > 0 && h('span.bad', `  dropped ${count(s.shadow_dropped)}`)]
-        : h('span.faint', '—')),
+        : h('span.faint', '-')),
       h('td', h('div.fleet-svc-actions',
         h('button.btn.outline.small', { onClick: () => scale(s) }, 'Scale'),
         h('button.btn.ghost.danger.small', { onClick: () => drain(s) }, 'Drain')))))))
