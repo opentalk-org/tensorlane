@@ -23,14 +23,22 @@ fn frame(seq: u64, payload: PayloadRef) -> SpoolFrame {
     SpoolFrame { seq, payload, last: false }
 }
 
-/// Bytes of the open files in `dir`, which have no names any more.
-fn on_disk(dir: &TempDir) -> u64 {
-    let files = std::fs::read_dir("/proc/self/fd").unwrap().filter_map(|entry| {
-        let path = entry.ok()?.path();
-        let target = std::fs::read_link(&path).ok()?;
-        target.starts_with(dir.path()).then(|| std::fs::metadata(&path).map_or(0, |file| file.len()))
-    });
-    files.sum()
+/// Bytes of the open files in `dir`, which have no names any more (measurable via `/proc/self/fd` on Linux).
+fn on_disk(dir: &TempDir) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let files = std::fs::read_dir("/proc/self/fd").unwrap().filter_map(|entry| {
+            let path = entry.ok()?.path();
+            let target = std::fs::read_link(&path).ok()?;
+            target.starts_with(dir.path()).then(|| std::fs::metadata(&path).map_or(0, |file| file.len()))
+        });
+        Some(files.sum())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = dir;
+        None
+    }
 }
 
 async fn is_blocked<T>(task: &mut tokio::task::JoinHandle<T>) -> bool {
@@ -55,7 +63,9 @@ async fn a_stalled_partition_does_not_let_the_disk_grow() {
         }
         let (ram, spilled) = spool.usage();
         assert!(ram.bytes <= RAM.bytes && spilled <= max_bytes, "{spilled}");
-        assert!(on_disk(&dir) <= spilled, "{} bytes on disk, {spilled} counted", on_disk(&dir));
+        if let Some(disk) = on_disk(&dir) {
+            assert!(disk <= spilled, "{disk} bytes on disk, {spilled} counted");
+        }
         for offset in 0..2 {
             assert_eq!(soon(active.next()).await.unwrap().unwrap().payload, bytes(seq, SIZE));
             active.ack(2 * seq + offset + 1).unwrap();
@@ -65,7 +75,10 @@ async fn a_stalled_partition_does_not_let_the_disk_grow() {
         assert_eq!(soon(stalled.next()).await.unwrap().unwrap().payload, bytes(seq, SIZE));
     }
     stalled.ack(next).unwrap();
-    assert_eq!((spool.usage(), on_disk(&dir)), ((Credit::default(), 0), 0));
+    assert_eq!(spool.usage(), (Credit::default(), 0));
+    if let Some(disk) = on_disk(&dir) {
+        assert_eq!(disk, 0);
+    }
 }
 
 #[tokio::test]
@@ -83,7 +96,10 @@ async fn nothing_overflows_without_a_budget() {
         async move { spool.push(0, frame(4, payload)).await }
     });
     assert!(is_blocked(&mut fifth).await, "the ring has four slots");
-    assert_eq!((spool.usage().1, on_disk(&dir)), (0, 0));
+    assert_eq!(spool.usage().1, 0);
+    if let Some(disk) = on_disk(&dir) {
+        assert_eq!(disk, 0);
+    }
     soon(cursor.next()).await.unwrap().unwrap();
     cursor.ack(1).unwrap();
     soon(fifth).await.unwrap().unwrap();
@@ -105,7 +121,7 @@ async fn batches_count_with_their_encoded_size() {
     assert!(is_blocked(&mut producer).await);
     let mut cursor = spool.cursor(0, 0, 0).unwrap();
     for seq in 0..100 {
-        assert!(spool.usage().1 <= max_bytes && on_disk(&dir) <= max_bytes);
+        assert!(spool.usage().1 <= max_bytes && on_disk(&dir).is_none_or(|disk| disk <= max_bytes));
         assert_eq!(soon(cursor.next()).await.unwrap().unwrap().payload, PayloadRef::Batch(batch(1)));
         cursor.ack(seq + 1).unwrap();
     }

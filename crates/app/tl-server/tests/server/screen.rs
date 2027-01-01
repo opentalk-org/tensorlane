@@ -147,8 +147,9 @@ async fn one_project_takes_no_room_and_no_address_from_another() {
     let ours = host.token(access()).await;
     let other = tl_run::StoreId("other".into());
     let theirs = host.server.registry().create(&other, "x", access()).await.unwrap().1;
+    let http = reqwest::Client::new();
     let say = async |token: &str, client: &str, address: &str| {
-        let request = reqwest::Client::new().post(format!("{}/screen/report", host.address));
+        let request = http.post(format!("{}/screen/report", host.address));
         let body = json!({"client": client, "browser": "", "tabs": []}).to_string();
         let answer = request.bearer_auth(token).header("host", address).body(body).send().await.unwrap();
         answer.status().as_u16()

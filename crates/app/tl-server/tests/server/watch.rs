@@ -220,6 +220,9 @@ async fn a_token_for_some_branches_goes_on_only_in_their_history() {
         said.push((status, answer.replace(&since, "")));
     }
     assert_eq!(said[0], said[1]);
+    // Close the earlier `main` subscription so its background poll cannot race with the 403 check below.
+    drop(own);
+    tokio::time::sleep(Duration::from_millis(50)).await;
     host.reached();
     let (status, _) = records(&host, &token, "Subscribe", ask("hidden", json!(hidden))).await;
     assert_eq!((status, host.reached()), (403, vec![]));

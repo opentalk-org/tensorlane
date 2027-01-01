@@ -2,6 +2,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 
+#[cfg(target_os = "linux")]
 use rustix::fs::inotify;
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::{Value, json};
@@ -153,21 +154,26 @@ async fn a_request_outlives_an_owner_that_never_started() {
     lock.lock().unwrap();
     std::fs::remove_file(kind("json")).unwrap();
 
-    // It looks at the lock again and again.
-    let seen = inotify::init(inotify::CreateFlags::NONBLOCK).unwrap();
-    inotify::add_watch(&seen, kind("lock"), inotify::WatchFlags::OPEN).unwrap();
     let asked = desk.command("--json api");
     let asked = tokio::task::spawn_blocking(move || crate::desk::finish(asked, ""));
-    let looked = async {
-        let (mut looks, mut room) = (0, [std::mem::MaybeUninit::uninit(); 4096]);
-        while looks < 100 {
-            match inotify::Reader::new(&seen, &mut room).next() {
-                Ok(_) => looks += 1,
-                Err(_) => tokio::task::yield_now().await,
+    #[cfg(target_os = "linux")]
+    {
+        // It looks at the lock again and again.
+        let seen = inotify::init(inotify::CreateFlags::NONBLOCK).unwrap();
+        inotify::add_watch(&seen, kind("lock"), inotify::WatchFlags::OPEN).unwrap();
+        let looked = async {
+            let (mut looks, mut room) = (0, [std::mem::MaybeUninit::uninit(); 4096]);
+            while looks < 100 {
+                match inotify::Reader::new(&seen, &mut room).next() {
+                    Ok(_) => looks += 1,
+                    Err(_) => tokio::task::yield_now().await,
+                }
             }
-        }
-    };
-    soon("the lock", looked).await;
+        };
+        soon("the lock", looked).await;
+    }
+    #[cfg(not(target_os = "linux"))]
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     drop(lock);
     let said = soon("the answer", asked).await.unwrap().json();
     assert!(said["url"].as_str().unwrap().starts_with("unix:"), "{said}");

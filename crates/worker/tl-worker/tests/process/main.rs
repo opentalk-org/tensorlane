@@ -60,16 +60,34 @@ async fn stage(fixture: &Fixture, op: OpNode, rows: i64, process: Arc<Subprocess
 
 /// Processes that this one started and that are not reaped, zombies included, apart from other tests'.
 fn children() -> Vec<String> {
-    let mut found = Vec::new();
-    for task in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
-        let children = std::fs::read_to_string(task.path().join("children")).unwrap_or_default();
-        found.extend(children.split_whitespace().map(str::to_owned));
+    #[cfg(target_os = "linux")]
+    {
+        let mut found = Vec::new();
+        for task in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
+            let children = std::fs::read_to_string(task.path().join("children")).unwrap_or_default();
+            found.extend(children.split_whitespace().map(str::to_owned));
+        }
+        found
     }
-    found
+    #[cfg(not(target_os = "linux"))]
+    {
+        let pid = std::process::id().to_string();
+        let out = std::process::Command::new("pgrep").args(["-P", &pid]).output();
+        match out {
+            Ok(out) if out.status.success() => {
+                String::from_utf8_lossy(&out.stdout).split_whitespace().map(str::to_owned).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
 }
 
 async fn round_trips() {
-    for frames in [FrameMode::Memfd, FrameMode::Inline] {
+    #[cfg(target_os = "linux")]
+    let modes = [FrameMode::Memfd, FrameMode::Inline];
+    #[cfg(not(target_os = "linux"))]
+    let modes = [FrameMode::Inline];
+    for frames in modes {
         let fixture = fixture(config());
         let process = process(op("twice"), |config| config.frames = frames);
         // Several frames in both directions.

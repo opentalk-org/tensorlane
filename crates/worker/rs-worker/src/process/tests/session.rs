@@ -9,6 +9,9 @@ use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixDatagram;
 use std::time::Duration;
 
+/// Shared-memory `memfd` frames require Linux; other Unix platforms use inline frames.
+const SEALED: bool = cfg!(target_os = "linux");
+
 fn sockets() -> Result<(UnixStream, UnixStream)> {
     let pair = UnixStream::pair()?;
     for socket in [&pair.0, &pair.1] {
@@ -101,7 +104,7 @@ fn repeated(session: bool) -> Result<()> {
             request(&mut control)?;
             control.try_clone()?
         };
-        let sealed = session || i % 2 == 0;
+        let sealed = SEALED && (session || i % 2 == 0);
         exchange(&mut turn, rows, session, sealed)?;
     }
     control.shutdown(Shutdown::Write)?;
@@ -150,11 +153,11 @@ fn trailing_input_or_late_panic_ends_the_session() -> Result<()> {
             })
         });
         request(&mut control)?;
-        exchange(&mut endpoint(&control)?, &[3], true, true)?;
+        exchange(&mut endpoint(&control)?, &[3], true, SEALED)?;
         // Queue the malformed request before transferring the descriptor.
         // Its rejection must not depend on a race with the user call.
         let (mut turn, peer) = sockets()?;
-        ipc::send(&mut turn, true, &batch(&[4]))?;
+        ipc::send(&mut turn, SEALED, &batch(&[4]))?;
         if tail {
             turn.write_all(b"X")?;
         }
@@ -186,7 +189,7 @@ fn retained_input_prevents_reuse() -> Result<()> {
     });
     request(&mut control)?;
     let mut turn = endpoint(&control)?;
-    ipc::send(&mut turn, true, &batch(&[4]))?;
+    ipc::send(&mut turn, SEALED, &batch(&[4]))?;
     turn.shutdown(Shutdown::Write)?;
     let mut tag = [0];
     turn.read_exact(&mut tag)?;
@@ -234,7 +237,7 @@ fn leased_blob_range_pass_through_and_upload() -> Result<()> {
     values.append_value(descriptor).unwrap();
     let mut batch = RecordBatch::try_from_iter([("x", Arc::new(values.finish()) as ArrayRef)]).unwrap();
     batch.schema_metadata_mut().insert("tl.blobs".into(), "1".into());
-    ipc::send(&mut turn, true, &batch)?;
+    ipc::send(&mut turn, SEALED, &batch)?;
     let mut range = [0; 69];
     turn.read_exact(&mut range)?;
     assert_eq!(range[0], b'R');

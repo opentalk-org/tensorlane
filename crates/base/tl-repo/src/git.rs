@@ -224,6 +224,11 @@ pub fn direct(root: &Path, name: &str) -> Result<Option<GitRevision>> {
     let bytes =
         git(root, &["for-each-ref", "--count=1", "--format=%(refname)%00%(objectname)%00%(symref)", name])?;
     if bytes.is_empty() {
+        // Older Git (e.g. Apple Git 2.39) omits unborn symbolic refs from `for-each-ref` and allows
+        // `update-ref --no-deref ... 0000...` to overwrite them; reject any symref explicitly.
+        if output(command(root).args(["symbolic-ref", "--quiet", name]))?.status.success() {
+            return Err(invalid("expected a direct Git reference"));
+        }
         return Ok(None);
     }
     let mut fields = utf8(&bytes)?.trim_end().split('\0');
