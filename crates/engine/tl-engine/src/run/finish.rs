@@ -11,6 +11,7 @@ use super::record::update_ref;
 use super::units::{cancelled, driver, sources};
 use super::{CACHED, COMPLETED_ROWS, FAILED_NODE, LEASES, PLAN_HASH, REPLACES, Run};
 use crate::RunOutcome;
+use crate::access;
 use crate::engine::now_ms;
 use crate::plan::{SCOPE, key};
 use crate::publish::Candidate;
@@ -147,6 +148,8 @@ impl Run {
             pulse: Some(self.presence.pulse.clone()),
         };
         let head = &self.prepared.head;
+        let demand = self.engine.demand(Some(&self.request.caller), &candidate.branch, &head.rules()?);
+        access::provenance(&candidate.branch, demand, &candidate.commit.git)?;
         let token = head.state.token.clone();
         match &head.tip {
             Some(_) => self.engine.publish_seeded(candidate, token).await,

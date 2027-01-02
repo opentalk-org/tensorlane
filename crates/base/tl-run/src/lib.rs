@@ -84,6 +84,13 @@ impl Caller {
     pub fn unlimited(principal: impl Into<String>, store: StoreId) -> Self {
         Caller { principal: principal.into(), store, scope: Scope::everything(), once: None }
     }
+
+    /// The same one, who brings only what somebody committed to `branch`.
+    pub fn committing(&self, branch: &str) -> Self {
+        let mut scope = Scope::clone(&self.scope);
+        scope.committed.insert(branch.to_owned());
+        Caller { scope: scope.into(), ..self.clone() }
+    }
 }
 
 /// Match both the data commit and the Git keep-ref before releasing a run.

@@ -1,6 +1,9 @@
 //! Buckets of S3-compatible services. Whoever opens one brings the credentials.
-use tl_core::{Result, invalid};
-use tl_objects::{Credentials, Provider, S3Objects, S3ObjectsConfig, SharedCredentialsProvider};
+use tl_core::{Result, Set, invalid};
+use tl_objects::{Credentials, Objects, Provider, S3Objects, S3ObjectsConfig, SharedCredentialsProvider};
+
+/// Objects of one request for names.
+const PAGE: usize = 1000;
 
 /// The services that this knows, which differ in their conditional writes and in the address of a bucket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,10 +64,30 @@ impl Bucket {
         place.trim_end_matches('/').to_owned()
     }
 
+    /// The names directly below this prefix, as far as something is below them. Each may have a store.
+    pub async fn names(&self) -> Result<Set<String>> {
+        let (objects, mut names, mut after) = (self.open()?, Set::new(), None);
+        loop {
+            let page = objects.list("", after.as_deref(), PAGE).await?;
+            names.extend(page.iter().filter_map(|object| Some(object.key.split_once('/')?.0.to_owned())));
+            match page.last().filter(|_| page.len() == PAGE) {
+                // A zero follows the slash, so this is behind everything that the last name has.
+                Some(last) => {
+                    let name = last.key.split_once('/').map(|(name, _)| format!("{name}0"));
+                    after = Some(name.unwrap_or_else(|| last.key.clone()));
+                }
+                None => return Ok(names),
+            }
+        }
+    }
+
     /// Whether one of the two places is inside the other.
     pub fn overlaps(&self, other: &Self) -> bool {
-        let [a, b] = [self, other].map(|bucket| format!("{}/", bucket.location()));
-        self.endpoint == other.endpoint && (a.starts_with(&b) || b.starts_with(&a))
+        // One endpoint may have two names of its service.
+        let place = |bucket: &Self| format!("{}/{}", bucket.name, bucket.prefix.trim_matches('/'));
+        let [a, b] = [self, other].map(|bucket| format!("{}/", place(bucket).trim_end_matches('/')));
+        self.endpoint.trim_end_matches('/') == other.endpoint.trim_end_matches('/')
+            && (a.starts_with(&b) || b.starts_with(&a))
     }
 
     pub(super) fn open(&self) -> Result<S3Objects> {
@@ -95,6 +118,7 @@ mod tests {
         };
         assert!(at("a").overlaps(&at("a/b")) && at("a/b").overlaps(&at("a")) && at("").overlaps(&at("a")));
         assert!(!at("a").overlaps(&at("ab")));
+        assert!(at("a").overlaps(&Bucket { endpoint: "https://s3.example.invalid/".into(), ..at("a/b") }));
         assert!(!at("a").overlaps(&Bucket { endpoint: "https://other.example.invalid".into(), ..at("a") }));
         assert_eq!((at("").location(), at("a/").location()), ("s3://data".into(), "s3://data/a".into()));
         assert!(!format!("{:?}", at("a")).contains("hidden"));

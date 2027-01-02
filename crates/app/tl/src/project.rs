@@ -38,7 +38,7 @@ pub struct Setup {
 impl Setup {
     /// The project at `root` of this machine alone, with the inputs that the environment names.
     pub fn local(root: &Path) -> Result<Self> {
-        let remotes = Remotes::Local(root.to_owned());
+        let remotes = Remotes::Local { root: root.to_owned(), login: None };
         Ok(Self { inputs: crate::store::inputs()?, compute: true, member: None, remotes })
     }
 }
@@ -61,11 +61,12 @@ pub struct Project {
 impl Project {
     pub fn open(root: &Path, store: ProjectStore, setup: Setup) -> Result<Self> {
         let Setup { mut inputs, compute, member, remotes } = setup;
+        let hosted = matches!(remotes, Remotes::Hosted);
         let scratch = Scratch::new()?;
         let capacity = HostCapacity::sample(scratch.path(), usable_gpus())?;
         let bare = GitRepository::open(root).is_ok_and(|repo| repo.bare());
-        // A bare repository has no files that a pipeline could read.
-        if !bare {
+        // A bare repository has no files that a pipeline could read, and those of a server belong to whoever runs it.
+        if !bare && !hosted {
             inputs.insert(0, InputPlace::Project(root.to_owned()));
         }
         let stores = store.stores(StoreUse {
@@ -90,6 +91,7 @@ impl Project {
             .refs_opener(Arc::new(store.clone()))
             .archive(archive)
             .mirrors(store.place.origins())
+            .hosted(hosted)
             .parallelism(units);
         if let Some(Member { mesh, owner, .. }) = &member {
             builder = builder.cluster(mesh.clone(), owner.clone());

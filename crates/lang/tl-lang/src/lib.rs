@@ -64,13 +64,13 @@ pub fn data_files(graph: &tl_graph::DesiredGraph, files: &mut crate::Set<String>
     }
 }
 
-/// Check folded inputs after macro expansion, including loop bodies.
+/// Check folded inputs of some operations after macro expansion, including loop bodies.
 /// Private paths must not leave the checkout, even in a proposal.
-pub fn portable(graph: &tl_graph::DesiredGraph) -> Result<()> {
+pub fn portable<'a>(nodes: impl IntoIterator<Item = &'a tl_graph::OpNode>) -> Result<()> {
     use tl_graph::{InputSpec, OpKind};
-    for node in graph.nodes.values() {
+    for node in nodes {
         match &node.kind {
-            OpKind::Loop { body, .. } => portable(body)?,
+            OpKind::Loop { body, .. } => body.nodes.values().try_for_each(|node| portable([node]))?,
             OpKind::Input(InputSpec::External { uri, .. })
                 if tl_core::repo_path(uri).is_err()
                     && !["https://", "s3://", "gs://", "r2://", "hf://"]

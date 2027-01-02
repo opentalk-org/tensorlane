@@ -43,7 +43,8 @@ async fn checkout(dir: &Path) -> Arc<Project> {
     }
     let host = StoreHost { cache, postgres: None };
     let store = ProjectStore::open(Place::Disk(dir.join("store")), &host).await.unwrap();
-    let setup = Setup { inputs: Vec::new(), compute: false, member: None, remotes: Remotes::Hosted };
+    let remotes = Remotes::Local { root: root.clone(), login: None };
+    let setup = Setup { inputs: Vec::new(), compute: false, member: None, remotes };
     Arc::new(Project::open(&root, store, setup).unwrap())
 }
 
@@ -195,7 +196,11 @@ async fn a_bare_repository_takes_and_plans_only_what_has_a_commit() {
     let same = sources(&served, true).freeze("main", &Source::Tree(tree), &Map::new()).await.err().unwrap();
     assert_eq!(refused.to_string(), same.to_string());
     assert!(refused.to_string().contains("no uncommitted code"), "{refused}");
-    assert!(host(&served, true).stage(Preview::Commit(commit.clone()), None).await.unwrap(), "send the pack");
+    let staged = async |sha| host(&served, true).stage(Preview::Commit(sha), None).await.unwrap();
+    assert!(!staged(commit.clone()).await, "it has what somebody pushed");
+    git(&work.root, &["commit", "-qam", "second"]);
+    let next = GitRevision::parse(&git(&work.root, &["rev-parse", "HEAD"])).unwrap();
+    assert!(staged(next).await, "send the pack");
     let code = sources(&served, true).freeze("main", &Source::Commit(commit), &Map::new()).await.unwrap();
     assert!(!code.edited);
 }

@@ -253,3 +253,34 @@ fn held_stream_allows_independent_source_reads() {
         assert_eq!(data, b"source");
     });
 }
+
+#[test]
+fn an_archived_tree_cannot_have_ignore_rules_without_end() {
+    let dir = checkout();
+    let root = dir.path();
+    write(root, "sub/.gitignore", "#".repeat(1 << 20));
+    write(root, "kept", "");
+    let read = |sha: &str| {
+        let sha = GitRevision::parse(sha).unwrap();
+        GitRepository::open(root).unwrap().at_commit(&sha, &Default::default())
+    };
+    let files = read(&commit(root)).unwrap().own_files().unwrap();
+    assert_eq!(
+        files.iter().map(|file| (&*file.path, file.size)).collect::<Vec<_>>(),
+        [("kept", 0), ("sub/.gitignore", 1 << 20)]
+    );
+    write(root, "sub/.gitignore", "#".repeat((1 << 20) + 1));
+    let Err(error) = read(&commit(root)) else { panic!("it was read") };
+    assert!(error.to_string().contains("sub/.gitignore"), "{error}");
+
+    // All of them share one limit, whatever mounts them.
+    for at in 0..33 {
+        write(root, &format!("sub/{at}/.gitignore"), "#".repeat(1 << 20));
+        write(root, &format!("@lib/{at}/.gitignore"), "#".repeat(1 << 20));
+    }
+    write(root, "sub/.gitignore", "");
+    let Err(error) = read(&commit(root)) else { panic!("it was read") };
+    assert!(error.to_string().contains(".gitignore"), "{error}");
+    fs::remove_dir_all(root.join("sub")).unwrap();
+    assert!(read(&commit(root)).is_ok());
+}

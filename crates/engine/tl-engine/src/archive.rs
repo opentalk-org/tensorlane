@@ -4,19 +4,26 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use futures_util::TryStreamExt;
-use tl_core::{Map, Result, runtime};
+use tl_core::{Error, Map, Result, invalid, runtime};
 use tl_graph::Compilation;
-use tl_objects::ByteStream;
+use tl_objects::Objects;
+use tl_refs::{RefKeys, Refs};
 use tl_repo::{Dependency, GitRepository, GitVfs, RunHistory};
 use tl_run::{GitRevision, GitRun, Preview};
 use tl_source::Vfs;
+use tl_tables::{GitRef, decode_cbor, git_pack_keys};
+use tl_types::RawHash;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 use crate::engine::compile;
+use crate::refs::names;
+use crate::rows::raw_hash_of;
 use crate::seams::{RunArchive, SourcePack};
 
 /// Lines of one diff that stay in memory.
 const DIFF_LINES: usize = 20_000;
+/// Most bytes of a pack that is unpacked only to read it.
+const MAX_PACK: u64 = 4 << 30;
 
 /// The dependencies of one project as its lock pins them.
 pub fn source_pins(view: &dyn Vfs) -> Result<Map<String, Dependency>> {
@@ -71,16 +78,73 @@ pub(crate) async fn mirrored(dir: &Path, sha: &str) -> Result<bool> {
     known.await.map_err(runtime)?
 }
 
-/// Put the source of a fetched version into the bare repository at `dir`, once its pack proves to be complete.
-/// The pack goes to a file as it comes, so that its size does not matter here.
-pub(crate) async fn mirror(dir: &Path, sha: &str, mut pack: ByteStream) -> Result<()> {
+/// The pack that a store archived for a run whose source is the commit `sha`, with the hash of its content.
+pub(crate) async fn archived_pack(
+    refs: &dyn Refs,
+    run: &str,
+    sha: &str,
+) -> Result<Option<(String, RawHash)>> {
+    let Some(body) = refs.get(&RefKeys::git(run)).await?.body else { return Ok(None) };
+    let known: GitRef = decode_cbor(&body)?;
+    let [hash] = known.pack_hashes.as_slice() else {
+        return Err(invalid(format!("the source of commit {sha} is not in one pack")));
+    };
+    if known.git_sha != sha {
+        return Err(invalid(format!("the store has {} as the source of {sha}", known.git_sha)));
+    }
+    let (raw, [pack, _]) = (raw_hash_of(hash)?, git_pack_keys(hash));
+    Ok(Some((pack, raw)))
+}
+
+/// Put the pack of the commit `sha` into a file as it comes, so that its size does not matter here. Fails if it has
+/// more than `most` bytes or not the content that its name says.
+pub(crate) async fn download(
+    objects: &dyn Objects,
+    (pack, hash): (String, RawHash),
+    sha: &str,
+    most: u64,
+) -> Result<File> {
+    let mut pack = objects.get_stream(&pack, None, None).await.map_err(|error| match error {
+        Error::NotFound(_) => Error::VersionGone(format!("the source {sha}")),
+        error => error,
+    })?;
     let mut file = tokio::fs::File::from_std(tempfile::tempfile().map_err(runtime)?);
+    let (mut left, mut content) = (most, blake3::Hasher::new());
     while let Some(part) = pack.try_next().await? {
+        let rest = left.checked_sub(part.len() as u64);
+        left = rest.ok_or_else(|| invalid("the archived source is too large"))?;
+        content.update(&part);
         file.write_all(&part).await.map_err(runtime)?;
+    }
+    if *content.finalize().as_bytes() != hash {
+        return Err(runtime(format!("the archived source of {sha} is damaged")));
     }
     file.flush().await.map_err(runtime)?;
     file.rewind().await.map_err(runtime)?;
-    let file = file.into_std().await;
+    Ok(file.into_std().await)
+}
+
+/// The files that the store behind `refs` and `objects` archived for a run, read from a new repository at `dir`. This
+/// needs no checkout. `None` if the store has no source of the run.
+pub async fn unpack_run(
+    (refs, objects): (&dyn Refs, &dyn Objects),
+    run: &str,
+    sha: &str,
+    dir: &Path,
+) -> Result<Option<GitVfs>> {
+    if run.is_empty() {
+        return Ok(None);
+    }
+    names::id("run", run)?;
+    let Some(pack) = archived_pack(refs, run, sha).await? else { return Ok(None) };
+    let file = download(objects, pack, sha, MAX_PACK).await?;
+    let (dir, sha) = (dir.to_owned(), sha.to_owned());
+    let unpacked = tokio::task::spawn_blocking(move || GitRepository::unpack_commit(&dir, &sha, file));
+    unpacked.await.map_err(runtime)?.map(Some)
+}
+
+/// Put the source of a fetched version into the bare repository at `dir`, once its pack proves to be complete.
+pub(crate) async fn mirror(dir: &Path, sha: &str, file: File) -> Result<()> {
     let (dir, sha) = (dir.to_owned(), sha.to_owned());
     let kept = tokio::task::spawn_blocking(move || {
         let _held = hold(&dir)?;

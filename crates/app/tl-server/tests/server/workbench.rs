@@ -28,6 +28,7 @@ async fn serve(assets: Assets) -> String {
         registry,
         projects: Vec::new(),
         listed: Vec::new(),
+        catalog: None,
         admission: None,
         visitors: None,
         assets: Some(assets),

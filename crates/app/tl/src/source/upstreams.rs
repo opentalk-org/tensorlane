@@ -1,7 +1,7 @@
 //! Which projects beside this one its dependencies are, and how old their pins are. Everything here comes from
 //! `tl.toml`, `tl.lock`, `tl.local.toml` and Git on this machine: it opens no store and fetches nothing.
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use tl_core::{Map, Result, Set, runtime};
@@ -19,7 +19,7 @@ const FRESH: Duration = Duration::from_secs(5);
 /// The projects that one server or window shows, by the names that it has for them.
 #[derive(Default)]
 pub struct Siblings {
-    roots: Vec<(String, PathBuf)>,
+    roots: RwLock<Vec<(String, PathBuf)>>,
     index: Mutex<Option<(Instant, Arc<Index>)>>,
 }
 
@@ -76,11 +76,21 @@ impl Index {
 
 impl Siblings {
     pub fn new(roots: Vec<(String, PathBuf)>) -> Arc<Self> {
-        Arc::new(Self { roots, index: Mutex::default() })
+        Arc::new(Self { roots: RwLock::new(roots), index: Mutex::default() })
     }
 
-    pub fn root(&self, name: &str) -> Option<&PathBuf> {
-        self.roots.iter().find(|(known, _)| known == name).map(|(_, root)| root)
+    pub fn add(&self, name: &str, root: &Path) {
+        // Locked first, so that nobody keeps an index without it.
+        let mut index = self.index.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut roots = self.roots.write().unwrap_or_else(PoisonError::into_inner);
+        roots.retain(|(known, _)| known != name);
+        roots.push((name.to_owned(), root.to_owned()));
+        *index = None;
+    }
+
+    pub fn root(&self, name: &str) -> Option<PathBuf> {
+        let roots = self.roots.read().unwrap_or_else(PoisonError::into_inner);
+        roots.iter().find(|(known, _)| known == name).map(|(_, root)| root.clone())
     }
 
     fn index(&self) -> Arc<Index> {
@@ -90,7 +100,7 @@ impl Siblings {
         {
             return index.clone();
         }
-        let index = Arc::new(Index::of(&self.roots));
+        let index = Arc::new(Index::of(&self.roots.read().unwrap_or_else(PoisonError::into_inner)));
         *last = Some((Instant::now(), index.clone()));
         index
     }
@@ -147,7 +157,7 @@ impl Siblings {
     fn compare(&self, project: &str, sha: &str) -> Result<(Lag, Option<u64>, Vec<String>)> {
         let unknown = (Lag::Unknown, None, Vec::new());
         let (Some(root), Ok(pin)) = (self.root(project), GitRevision::parse(sha)) else { return Ok(unknown) };
-        let upstream = repository(root)?;
+        let upstream = repository(&root)?;
         let (lag, newer) = match upstream.lag(&pin)? {
             Distance::Current => (Lag::Current, 0),
             Distance::Behind { newer } => (Lag::Behind, newer),

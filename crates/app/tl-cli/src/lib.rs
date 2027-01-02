@@ -9,6 +9,7 @@ mod auth;
 mod commands;
 mod discover;
 mod dispatch;
+mod extract;
 mod files;
 mod host;
 mod hosted;
@@ -24,7 +25,7 @@ pub use args::Invocation;
 pub use auth::{Endpoint, credential};
 pub use discover::{Discovered, discover, neighbours};
 pub use dispatch::exit;
-pub use host::{LocalHost, LocalProject, Opened, Service};
+pub use host::{LocalHost, LocalProject, Opened, ServerSetup, Service};
 pub use screen::{Announced, announce};
 pub use settings::bucket_profile;
 /// What `tl fmt` makes of a file, for editors behind a server.

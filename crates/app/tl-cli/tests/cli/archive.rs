@@ -80,6 +80,7 @@ async fn an_editor_reads_the_source_of_a_run_from_its_server_and_doctor_says_wha
             objects: None,
         }],
         listed: Vec::new(),
+        catalog: None,
         admission: None,
         visitors: None,
         assets: None,

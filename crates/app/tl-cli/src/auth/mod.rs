@@ -6,6 +6,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use tl_client::Listing;
 use tl_core::{Error, Result, invalid, runtime};
 use url::{Host, Url};
 
@@ -137,6 +138,12 @@ impl Endpoint {
         Ok(self)
     }
 
+    /// Whether this is for the project at `https://host/project`.
+    pub fn serves(&self, address: &str) -> Result<bool> {
+        let Some(project) = self.project.clone() else { return Ok(false) };
+        Ok(project_at(address)? == Some((checked(&self.url)?, project)))
+    }
+
     pub(crate) fn server(&self) -> Result<tl_client::Server> {
         let token = self.token.as_deref().ok_or_else(denied)?;
         tl_client::server(&self.url, &[token], self.ca.as_deref()).map_err(crate::place::fault)
@@ -203,9 +210,23 @@ pub(crate) fn remote(alias: &str) -> Result<Endpoint> {
     }
 }
 
+/// The login called `alias` for one project. One that was made for another project is never used for it.
+pub(crate) fn project(alias: &str, project: &str) -> Result<Endpoint> {
+    let found = remote(alias)?;
+    match found.project.as_deref().filter(|own| *own != project) {
+        Some(own) => {
+            Err(Error::PermissionDenied(format!("the login {alias} is for the project {own}, not {project}")))
+        }
+        None => Ok(Endpoint { url: checked(&found.url)?, project: Some(project.to_owned()), ..found }),
+    }
+}
+
 /// The server and project of `https://host/project`, with or without a slash behind it, or `None` for an address of another kind.
 pub(crate) fn project_at(address: &str) -> Result<Option<(String, String)>> {
-    let Some((scheme @ ("http" | "https"), rest)) = address.split_once("://") else { return Ok(None) };
+    let web = |scheme: &str| ["http", "https"].iter().any(|known| scheme.eq_ignore_ascii_case(known));
+    let Some((scheme, rest)) = address.split_once("://").filter(|(scheme, _)| web(scheme)) else {
+        return Ok(None);
+    };
     let (host, project) = rest.split_once('/').unwrap_or((rest, ""));
     let project = project.strip_suffix('/').unwrap_or(project);
     if matches!(project, "" | "." | "..") || project.contains(['/', '\\', '?', '#']) {
@@ -215,12 +236,14 @@ pub(crate) fn project_at(address: &str) -> Result<Option<(String, String)>> {
 }
 
 /// The credential for `https://host/project`, as transfers name another store. The address itself never has one.
-/// A login that was made for one project is never used for another.
+/// A login that was made for one project is never used for another, and that of the environment comes first.
 pub fn credential(address: &str) -> Result<Option<Endpoint>> {
     let Some((server, project)) = project_at(address)? else { return Ok(None) };
-    let mut known: Vec<Endpoint> = from_environment()?.into_iter().collect();
-    known.extend(saved(&files::private_folder(LOGINS)?)?);
-    Ok(fitting(known, server, project))
+    let named = fitting(from_environment()?.into_iter().collect(), &server, &project);
+    Ok(match named {
+        Some(found) => Some(found),
+        None => fitting(saved(&files::private_folder(LOGINS)?)?, &server, &project),
+    })
 }
 
 /// Every login in a folder that others may change meanwhile.
@@ -243,14 +266,14 @@ fn saved(folder: &Path) -> Result<Vec<Endpoint>> {
     Ok(known)
 }
 
-fn fitting(known: Vec<Endpoint>, server: String, project: String) -> Option<Endpoint> {
+fn fitting(known: Vec<Endpoint>, server: &str, project: &str) -> Option<Endpoint> {
     let fits = |found: &Endpoint| {
         checked(&found.url).is_ok_and(|url| url == server)
-            && found.project.as_ref().is_none_or(|own| *own == project)
+            && found.project.as_ref().is_none_or(|own| own == project)
     };
     // One made for the project comes before one that only fits the server.
     let best = known.into_iter().filter(fits).min_by_key(|found| found.project.is_none())?;
-    Some(Endpoint { url: server, project: Some(project), ..best })
+    Some(Endpoint { url: server.to_owned(), project: Some(project.to_owned()), ..best })
 }
 
 /// `alias:project` for the project that a login was made for.
@@ -270,12 +293,14 @@ pub(crate) async fn login(name: Option<&str>, args: Login, json: bool) -> Result
         let read = files::read(&path, MAX_CREDENTIAL);
         login.ca = Some(read.map_err(|error| invalid(format!("cannot read {}: {error}", path.display())))?);
     }
-    let projects = login.server()?.projects().await.map_err(crate::place::fault)?;
+    let Listing { projects, creates } =
+        login.server()?.projects().listing().await.map_err(crate::place::fault)?;
     // A server lists nothing for a token that it does not know, which is no error to it.
-    if projects.is_empty() {
+    if projects.is_empty() && !creates {
         return Err(Error::PermissionDenied("the token opens no project of this server".into()));
     }
-    if let ([only], None) = (projects.as_slice(), &login.project) {
+    // One that makes projects is for all of them, however many there are by now.
+    if let ([only], None, false) = (projects.as_slice(), &login.project, creates) {
         login.project = only["name"].as_str().map(str::to_owned);
     }
     files::save(&location(name)?, &login)?;
@@ -289,93 +314,5 @@ pub(crate) fn logout(name: Option<&str>, json: bool) -> Result<u8> {
     applied(json)
 }
 
-#[test]
-fn tokens_only_go_over_tls_or_to_this_machine() {
-    for good in
-        ["https://tl.example.com", "https://tl.example.com:8443/", "http://127.0.0.1:7750", "http://[::1]:1"]
-    {
-        assert_eq!(checked(good).unwrap(), good.trim_end_matches('/'));
-    }
-    for bad in [
-        "http://tl.example.com",
-        "https://a@host",
-        "https://host/project",
-        "https://host?x=1",
-        "host",
-        "ftp://h",
-    ] {
-        assert!(checked(bad).is_err(), "{bad}");
-    }
-    let of = |url: &str| Endpoint { url: url.into(), token: Some("secret".into()), ..Endpoint::default() };
-    assert!(of("https://a").bind("https://a/").is_ok());
-    assert!(of("https://a").bind("https://b").is_err());
-    assert!(!format!("{:?}", of("https://a")).contains("secret"));
-}
-
-#[test]
-fn a_credential_without_a_token_is_refused() {
-    let token = |text: &str| Endpoint::parse(text).map(|found| found.token.unwrap_or_default());
-    assert_eq!(token("tl_abc").unwrap(), "tl_abc");
-    assert_eq!(token(r#"{"token":"tl_abc","url":"https://a"}"#).unwrap(), "tl_abc");
-    for bad in ["", "{", "{}", r#"{"token":null}"#, r#"{"token":""}"#, r#"{"url":"https://a","token":" "}"#] {
-        assert!(matches!(token(bad), Err(Error::PermissionDenied(_))), "{bad}");
-    }
-}
-
-#[test]
-fn no_login_gets_in_the_way_of_a_bucket() {
-    for refused in [remote("bucket").map(drop), project_of("bucket").map(drop)] {
-        let refused = refused.unwrap_err().to_string();
-        assert!(refused.contains("reserved for [bucket.<name>]"), "{refused}");
-    }
-}
-
-#[test]
-fn an_address_names_exactly_one_project() {
-    let found = |address: &str| project_at(address).unwrap();
-    assert_eq!(found("https://a:8443/audio"), Some(("https://a:8443".into(), "audio".into())));
-    assert_eq!(found("https://a:8443/audio/"), found("https://a:8443/audio"));
-    assert_eq!((found("s3://bucket/a/b"), found("cluster:audio")), (None, None));
-    for bad in [
-        "https://a",
-        "https://a/",
-        "https://a//",
-        "https://a/audio//",
-        "https://a/audio/x",
-        "https://a//audio",
-        "https://a/x/../audio",
-        "https://a/audio?x=1",
-        "https://a/audio#x",
-        "https://me@a/audio",
-        "http://example.com/audio",
-    ] {
-        assert!(project_at(bad).is_err(), "{bad}");
-    }
-}
-
-#[test]
-fn a_login_for_one_project_is_never_used_for_another() {
-    let dir = tempfile::tempdir().unwrap();
-    let login = |file: &str, project: Option<&str>, token: &str| {
-        let (url, project) = ("https://tl.example.com".to_owned(), project.map(str::to_owned));
-        let endpoint = Endpoint { url, token: Some(token.into()), ca: None, project };
-        files::save(&dir.path().join(file), &endpoint).unwrap();
-    };
-    let token = |project: &str| {
-        let (server, project) = project_at(&format!("https://tl.example.com/{project}")).unwrap().unwrap();
-        let found = fitting(saved(dir.path()).unwrap(), server, project.clone())?;
-        assert_eq!(found.project, Some(project));
-        found.token
-    };
-    login("a", Some("projA"), "for-a");
-    assert_eq!((token("projA").as_deref(), token("projB")), (Some("for-a"), None));
-    login("any", None, "for-any");
-    assert_eq!((token("projA").as_deref(), token("projB").as_deref()), (Some("for-a"), Some("for-any")));
-
-    // What is no login does not get in the way.
-    login("b.0123.part", Some("projB"), "half");
-    fs::create_dir(dir.path().join("folder")).unwrap();
-    fs::write(dir.path().join("note"), "text").unwrap();
-    std::os::unix::fs::symlink("gone", dir.path().join("link")).unwrap();
-    assert_eq!(token("projB").as_deref(), Some("for-any"));
-}
+#[cfg(test)]
+mod tests;

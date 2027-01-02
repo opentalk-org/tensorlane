@@ -81,7 +81,8 @@ impl GitRepository {
         } else {
             let candidate = match clean {
                 Some(base) => base.clone(),
-                _ => commit(&self.root, snapshot, &message)?,
+                // The same changes are the same commit, whoever made them and whenever.
+                _ => commit(&self.root, snapshot, &message, Some("@0 +0000"))?,
             };
             match update(&self.root, &name, None, Some(&candidate)) {
                 Ok(()) => candidate,

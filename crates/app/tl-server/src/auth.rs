@@ -136,6 +136,7 @@ impl Server {
                     project: None,
                     access: access.clone(),
                     objects: None,
+                    visitor: true,
                 })
             }),
         };
@@ -155,19 +156,19 @@ impl Server {
 
     /// The project of this name for a sender who has it, open or not.
     pub(crate) async fn find(
-        &self,
+        self: &Arc<Self>,
         project: &str,
         headers: &HeaderMap,
         way: Way,
     ) -> std::result::Result<(Slot, Credential), Refusal> {
         let credential = self.identify(headers, way).await?.ok_or(Refusal::Unknown)?;
-        let slot = self.projects.get(project).filter(|slot| credential.covers(slot.store().as_ref()));
-        let slot = slot.ok_or(Refusal::Unknown)?.clone();
         // A token for objects only is no caller of the API.
         if credential.objects.is_some() {
             return Err(Refusal::Unknown);
         }
+        // It counts before it can open anything.
         self.admit(&credential)?;
+        let slot = self.reach(project, &credential).await?.ok_or(Refusal::Unknown)?.slot.clone();
         if matches!(slot, Slot::Open(_)) && self.removed(project) {
             return Err(crate::lifecycle::gone(project).into());
         }

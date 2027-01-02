@@ -12,12 +12,14 @@ use tl_api::{
 };
 use tl_client::{Kind, Launch, Migrated, Nested, Project, Shared, Transfer, Transferred, Type};
 use tl_core::{Error, Result, invalid, runtime};
-use tl_run::{CommitId, GcPolicy};
+use tl_engine::RemoteStore;
+use tl_run::{CommitId, GcPolicy, Preview};
 
 use super::{
-    Again, INSPECTED_BYTES, INSPECTED_ROWS, Inspected, Order, Peer, Place, Share, Wanted, sources, too_large,
+    Again, Code, INSPECTED_BYTES, INSPECTED_ROWS, Inspected, Order, Peer, Place, Revised, Share, Wanted,
+    code, sources, too_large,
 };
-use crate::{auth::Endpoint, settings::Branch};
+use crate::{auth::Endpoint, hosted, settings::Branch, source::blocking};
 
 pub(crate) struct Remote {
     /// On the selected branch.
@@ -25,6 +27,9 @@ pub(crate) struct Remote {
     /// On no branch, for runs whose branch the server decides.
     base: Project,
     branch: Branch,
+    endpoint: Endpoint,
+    /// Of the project.
+    name: String,
 }
 
 /// What a client reports, as every command reports it.
@@ -43,23 +48,26 @@ pub(crate) fn fault(error: tl_client::Error) -> Error {
     }
 }
 
-/// Why a server did not take the commit of this checkout.
-fn refused(error: tl_client::Error, commit: Option<String>) -> Error {
-    match (fault(error), commit) {
-        (Error::NotFound(why), Some(commit)) => Error::NotFound(format!(
-            "{why}. This checkout is at {commit}, which the server needs too: push it"
-        )),
-        (error, _) => error,
-    }
-}
-
+/// The rest of `packed` lives in `hosted::packed`.
 impl Remote {
     pub async fn open(endpoint: &Endpoint, project: &str, branch: Branch) -> Result<Self> {
         let base = endpoint.open(project).await?;
-        Ok(Self { project: base.on(branch.or(None)), base, branch })
+        let (endpoint, name) = (endpoint.clone(), project.to_owned());
+        Ok(Self { project: base.on(branch.or(None)), base, branch, endpoint, name })
     }
 
-    fn launch(&self, order: Order) -> Launch {
+    /// Describe a run to the server, which has the source of this checkout by then.
+    async fn launch(&self, order: Order) -> Result<Launch> {
+        if let Some(snapshot) = order.snapshot.clone() {
+            let source = Preview::Commit(snapshot.sha.clone());
+            if self.base.stage_source(source.clone(), None).await.map_err(fault)? {
+                let (of, target) = (source.clone(), order.target.clone());
+                let pack = blocking(move || hosted::packed(&snapshot, &of, &target)).await?;
+                if self.base.stage_source(source, Some(pack)).await.map_err(fault)? {
+                    return Err(runtime("the server did not keep the source that it asked for"));
+                }
+            }
+        }
         // The server knows the branch of its presets, and what it uses without any.
         let branch = match &order.target {
             Target::Preset(_) => self.branch.named.clone(),
@@ -69,8 +77,8 @@ impl Remote {
         if let Some(branch) = branch {
             launch = launch.branch(branch);
         }
-        if let Some(commit) = order.commit {
-            launch = launch.commit(commit);
+        if let Some(snapshot) = order.snapshot {
+            launch = launch.commit(snapshot.sha.as_str());
         }
         if let Some(cache) = order.cache {
             launch = launch.cache(cache);
@@ -84,7 +92,7 @@ impl Remote {
         if let Some(hash) = order.expected_plan_hash {
             launch = launch.expect_hash(hash);
         }
-        if order.locked { launch.locked() } else { launch }
+        Ok(if order.locked { launch.locked() } else { launch })
     }
 
     /// The last state of a run that has started.
@@ -122,20 +130,16 @@ where
 #[async_trait]
 impl Place for Remote {
     async fn plan(&self, order: Order) -> Result<PlanSummary> {
-        let commit = order.commit.clone();
-        self.launch(order).show().await.map_err(|error| refused(error, commit))
+        self.launch(order).await?.show().await.map_err(fault)
     }
 
     async fn run(&self, order: Order, detach: bool) -> Result<RunInfo> {
-        let commit = order.commit.clone();
-        let info = self.launch(order).start().await.map_err(|error| refused(error, commit))?.info;
+        let info = self.launch(order).await?.start().await.map_err(fault)?.info;
         if detach { Ok(info) } else { self.end(info).await }
     }
 
     async fn follow(&self, order: Order, debounce: Duration) -> Result<RunInfo> {
-        let commit = order.commit.clone();
-        let followed = self.launch(order).follow(debounce, None).await;
-        Ok(followed.map_err(|error| refused(error, commit))?.info)
+        Ok(self.launch(order).await?.follow(debounce, None).await.map_err(fault)?.info)
     }
 
     async fn retry(&self, again: Again) -> Result<RunInfo> {
@@ -155,6 +159,29 @@ impl Place for Remote {
 
     async fn source(&self, run: &str, wanted: Wanted) -> Result<Value> {
         sources::remote(&self.project, self.find(Some(run)).await?.info, wanted).await
+    }
+
+    async fn version(&self, reference: &str) -> Result<Revised> {
+        let newest = self.log(Some(reference), 1).await?.into_iter().next();
+        let newest = newest.ok_or_else(|| Error::NotFound(format!("{reference} has no version")))?;
+        Ok(Revised { commit: Some(newest.commit), run_id: newest.run_id, git_sha: newest.git_sha })
+    }
+
+    async fn code(&self, of: &Revised, name: &str, wanted: code::Wanted<'_>) -> Result<Option<Code>> {
+        let Endpoint { url, token, ca, .. } = &self.endpoint;
+        let packed = async {
+            let token = token.as_deref().unwrap_or_default();
+            let store = RemoteStore::on_server(url, &self.name, token, ca.as_deref()).await?;
+            code::archived((&*store.refs, &*store.objects), of).await
+        };
+        match packed.await {
+            // The token sees only some of the data, or the server does not hand out objects or has its refs in
+            // PostgreSQL. A store that is damaged says something else.
+            Err(why @ (Error::PermissionDenied(_) | Error::NotFound(_))) => {
+                code::served(&self.project, of, name, wanted, why).await.map(Some)
+            }
+            found => found,
+        }
     }
 
     async fn settled(&self, run: Option<&str>, limit: Duration) -> Result<RunInfo> {

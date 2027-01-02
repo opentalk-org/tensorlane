@@ -1,5 +1,6 @@
 //! Tokens for some tables, whatever else they allow, and collections whose reasons changed.
 use tl_core::Error;
+use tl_tables::Tables;
 use tl_types::GcMode;
 
 use super::*;
@@ -170,4 +171,42 @@ async fn a_previewed_collection_is_stale_after_any_change_of_its_reasons() {
         assert!(matches!(collect(*old).await, Err(Error::PlanStale)));
     }
     assert!(collect(stamps[4]).await.is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_project_keeps_uncommitted_code_and_data_off_its_own_branches() {
+    let rig = Rig::new();
+    let (source, _) = sources(&rig);
+    let strict = || caller().committing("release");
+    let [_, dirty, _] = unclean();
+    let run = async |caller: Caller, branch: &str, from: Option<&str>, git: &GitRun| {
+        let options = RunOptions { from: from.map(str::to_owned), trial: None };
+        let order = by(caller, vec![], git.clone());
+        let order = RunSubmission { branch: branch.into(), force_commit_on_hit: true, ..order };
+        rig.engine.run_with(order, options, &source).await
+    };
+    rig.append(&target(&source, "numbers"), [1]).await;
+    denied(run(strict(), "release", Some("main"), &dirty).await);
+    run(strict(), "release", Some("main"), &clean("c0de")).await.unwrap();
+    rig.append(&target(&source, "numbers"), [2]).await;
+    run(strict(), "exp", Some("main"), &dirty).await.unwrap();
+    let head = async |branch: &str| rig.engine.stores().tables().resolve_head(branch).await.unwrap().0;
+    let before = head("release").await;
+    // Code that is committed brings no data that is not, neither to a branch nor to a new one.
+    denied(run(strict(), "release", Some("exp"), &clean("c0de")).await);
+    denied(run(caller().committing("new"), "new", Some("exp"), &clean("c0de")).await);
+    denied(rig.engine.plan_with_from(&strict(), &source, "release", &[], None, Some("exp")).await);
+    let forward = BranchChange::FastForward("exp".into());
+    denied(rig.engine.change_branch(&caller().committing("main"), "main", &forward).await);
+    assert_eq!(head("release").await, before);
+
+    // Versions that the branch has already are none that it gets.
+    run(caller(), "old", Some("exp"), &clean("c0de")).await.unwrap();
+    run(caller(), "fork", Some("old"), &clean("c0de")).await.unwrap();
+    let own = || caller().committing("old");
+    run(own(), "old", None, &clean("c0de")).await.unwrap();
+    let (old, fork) = (head("old").await, head("fork").await);
+    assert_ne!(old, fork, "each has a commit of its own");
+    run(own(), "old", Some("fork"), &clean("c0de")).await.unwrap();
+    denied(run(strict(), "release", Some("fork"), &clean("c0de")).await);
 }

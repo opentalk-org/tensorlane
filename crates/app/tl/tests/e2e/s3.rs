@@ -80,9 +80,17 @@ impl S3 {
         objects.kept.insert(key.into(), (data.into(), version));
     }
 
+    pub fn remove(&self, key: &str) {
+        assert!(self.objects.lock().unwrap().kept.remove(key).is_some(), "{key}");
+    }
+
     /// The contents of `store.toml`.
     pub fn header(&self) -> Vec<u8> {
-        self.objects.lock().unwrap().kept["store.toml"].0.clone()
+        self.get("store.toml")
+    }
+
+    pub fn get(&self, key: &str) -> Vec<u8> {
+        self.objects.lock().unwrap().kept[key].0.clone()
     }
 
     pub fn strangers(&self) -> usize {

@@ -4,11 +4,12 @@ use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 
-use tl_core::{Map, Result, invalid, runtime};
+use tl_cli::ServerSetup;
+use tl_core::{Result, invalid, runtime};
 use tl_engine::{InputPlace, ProjectStore, RefsBackend};
 use tl_mesh::{PeerListener, Relay};
 use tl_repo::GitRepository;
-use tl_server::{Admission, Door, Server, ServerConfig, random_token};
+use tl_server::{Admission, Door, ProjectCatalog, Server, ServerConfig, random_token};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use url::{Host, Url};
@@ -19,16 +20,14 @@ use super::cluster::{
 };
 use super::config::{Config, ProjectConfig};
 use super::gateways::{Gateways, gateways};
-use super::{offer, stopped};
-use crate::extension::HostOperations;
+use super::projects::Projects;
+use super::stopped;
 use crate::keys::{kek, registry};
 use crate::paths::{private_dir, private_file};
-use crate::project::{Project, Setup};
-use crate::source::Siblings;
-use crate::store::{Remotes, open};
+use crate::store::open;
 
 /// The code of a project, in a repository of its own unless the configuration names one.
-fn source(config: &Config, name: &str, project: &ProjectConfig) -> Result<std::path::PathBuf> {
+pub fn source(config: &Config, name: &str, project: &ProjectConfig) -> Result<std::path::PathBuf> {
     if let Some(source) = &project.source {
         let repo = GitRepository::open(source)
             .map_err(|error| invalid(format!("project {name}: {error}: {}", source.display())))?;
@@ -39,14 +38,14 @@ fn source(config: &Config, name: &str, project: &ProjectConfig) -> Result<std::p
         }
         return Ok(source.clone());
     }
-    let own = config.root.join("repositories").join(name);
+    let own = config.repository(name);
     if !own.exists() {
         GitRepository::init_sources(&own)?;
     }
     Ok(own)
 }
 
-async fn store(config: &Config, name: &str, project: &ProjectConfig) -> Result<ProjectStore> {
+pub async fn store(config: &Config, name: &str, project: &ProjectConfig) -> Result<ProjectStore> {
     let store = open(config.place(name, project)?).await?;
     match project.refs.unwrap_or(config.refs.backend).into() {
         RefsBackend::Postgres => store.start_on_postgres().await,
@@ -58,8 +57,8 @@ async fn store(config: &Config, name: &str, project: &ProjectConfig) -> Result<P
 }
 
 /// The part of this server in the cluster of one project.
-struct Clustered {
-    joined: Joined,
+pub struct Clustered {
+    pub joined: Joined,
     /// Serves nodes that nobody can connect to.
     _relay: Arc<Relay>,
     renewing: JoinHandle<()>,
@@ -101,7 +100,7 @@ fn relay_address(bound: SocketAddr, named: Option<&str>, public_url: Option<&str
 }
 
 /// Join the project with a mesh, and let others in.
-async fn cluster(
+pub async fn cluster(
     root: &Path,
     store: ProjectStore,
     listen: SocketAddr,
@@ -154,10 +153,14 @@ async fn cluster(
     Ok((Clustered { joined, _relay: relay, renewing }, cluster))
 }
 
-pub async fn serve(path: &Path, listen: Option<SocketAddr>, json: bool) -> Result<()> {
-    let config = Config::read(path)?;
+pub async fn serve(setup: &ServerSetup, listen: Option<SocketAddr>, json: bool) -> Result<()> {
+    let config = match setup {
+        ServerSetup::Config(path) => Config::read(path)?,
+        ServerSetup::Root(root) => Config::at(root)?,
+    };
     let listen = listen.unwrap_or(config.listen);
     config.check_address(listen)?;
+    config.check_environment()?;
     let (tls, stopped) = (config.tls()?, stopped()?);
     let assets = super::workbench::assets()?;
     private_dir(&config.root)?;
@@ -169,66 +172,35 @@ pub async fn serve(path: &Path, listen: Option<SocketAddr>, json: bool) -> Resul
 
     let meets = !config.worker.is_empty() || std::env::var_os("TL_PEER_ADDR").is_some();
     let mut peers = address()?;
-    if config.project.len() > 1 {
+    if config.several() {
         // Every project has peers of its own, which cannot share a port.
         peers.set_port(0);
     }
-    let (mut projects, mut offered) = (Map::new(), Vec::new());
-    let (mut members, mut clusters) = (Vec::new(), Map::new());
-    let mut roots = Vec::new();
-    for (name, entry) in &config.project {
-        roots.push((name.clone(), source(&config, name, entry)?));
-    }
-    let siblings = Siblings::new(roots.clone());
-    for ((name, entry), (_, root)) in config.project.iter().zip(roots) {
-        let store = store(&config, name, entry).await?;
-        let inputs = config.inputs(entry)?;
-        let project = if meets {
-            let (member, cluster) = cluster(&root, store, peers, inputs, &config).await?;
-            clusters.insert(name.clone(), cluster);
-            let project = member.joined.project.clone();
-            members.push(member);
-            project
-        } else {
-            let setup = Setup { inputs, compute: config.compute, member: None, remotes: Remotes::Hosted };
-            Arc::new(Project::open(&root, store, setup)?)
-        };
-        let branch = entry.branch.clone().unwrap_or_else(|| "main".into());
-        let extension = HostOperations::new(project.clone(), name.clone(), true);
-        offered.push(offer(extension, branch.clone(), siblings.clone())?);
-        projects.insert(name.clone(), (project, branch));
-    }
     let control = open(config.control()?).await?;
     let labels = config.worker.iter().map(|(name, worker)| (name.clone(), worker.labels.clone())).collect();
-    let admission = meets.then(|| Arc::new(Clusters { projects: clusters, labels }) as Arc<dyn Admission>);
+    let clusters = Clusters::new(labels);
+    let (url, discovers) = (config.public_url.clone(), config.discovers());
+    let projects = Projects::new(config, meets.then_some(peers), clusters.clone(), control.clone());
     let server = Server::new(ServerConfig {
         kek: kek(&control.id)?,
         registry: registry(&control, Some(&token))?,
-        projects: offered,
+        projects: projects.configured().await?,
         listed: Vec::new(),
-        admission,
+        catalog: discovers.then(|| projects.clone() as Arc<dyn ProjectCatalog>),
+        admission: meets.then_some(clusters as Arc<dyn Admission>),
         visitors: None,
         assets,
-        url: config.public_url.clone(),
+        url: url.clone(),
     })?;
     let gateways = gateways(&projects, &server, &token, tls.clone()).await?;
 
     let address = listener.local_addr().map_err(runtime)?;
     let scheme = if tls.is_some() { "https" } else { "http" };
-    let url = config.public_url.clone().unwrap_or_else(|| format!("{scheme}://{address}"));
+    let url = url.unwrap_or_else(|| format!("{scheme}://{address}"));
     say(&url, gateways.as_ref(), json)?;
     let ended = server.serve(Door::Tcp(listener, tls), stopped).await;
     drop(gateways);
-    // Others take over what still runs here once they know that it stopped.
-    for (project, _) in projects.values() {
-        project.executor.worker.stop().await;
-    }
-    let mut left = Ok(());
-    for member in members {
-        member.joined.stop().await;
-        left = left.and(member.joined.leave().await);
-    }
-    ended.and(left)
+    ended.and(projects.stop().await)
 }
 
 fn say(url: &str, gateways: Option<&Gateways>, json: bool) -> Result<()> {

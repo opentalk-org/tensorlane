@@ -37,6 +37,8 @@ pub(crate) struct Services {
     pub refs_opener: Option<Arc<dyn RefsOpener>>,
     pub archive: Option<Arc<dyn RunArchive>>,
     pub mirrors: Option<PathBuf>,
+    /// Whether others send the code of its runs.
+    pub hosted: bool,
     pub pricing: Pricing,
     /// Units that run in this process at once.
     pub slots: Arc<Semaphore>,
@@ -94,6 +96,7 @@ pub struct EngineBuilder {
     refs_opener: Option<Arc<dyn RefsOpener>>,
     archive: Option<Arc<dyn RunArchive>>,
     mirrors: Option<PathBuf>,
+    hosted: bool,
     pricing: Pricing,
     heartbeat: Duration,
     limits: Limits,
@@ -127,6 +130,12 @@ impl EngineBuilder {
     /// Keep the sources of fetched versions in this directory, one bare repository for each other store.
     pub fn mirrors(mut self, dir: PathBuf) -> Self {
         self.mirrors = Some(dir);
+        self
+    }
+
+    /// Serve people who send code from elsewhere. Then `main` and `v*` take only what somebody committed.
+    pub fn hosted(mut self, hosted: bool) -> Self {
+        self.hosted = hosted;
         self
     }
 
@@ -167,6 +176,7 @@ impl EngineBuilder {
             refs_opener: self.refs_opener,
             archive: self.archive,
             mirrors: self.mirrors,
+            hosted: self.hosted,
             pricing: self.pricing,
             slots: Arc::new(Semaphore::new(self.limits.parallelism)),
             actors: Actors::default(),
@@ -198,6 +208,7 @@ impl LocalEngine {
             refs_opener: None,
             archive: None,
             mirrors: None,
+            hosted: false,
             pricing: Pricing::default(),
             heartbeat: HEARTBEAT,
             limits: Limits { parallelism: cores * 2, sql_memory: 512 << 20 },

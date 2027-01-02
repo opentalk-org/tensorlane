@@ -350,6 +350,7 @@ async fn own(asked: &str) -> Result<()> {
         registry,
         projects: vec![served(&project, name.clone(), branch, Arc::default(), None)?],
         listed: Vec::new(),
+        catalog: None,
         admission: None,
         visitors: None,
         assets: None,

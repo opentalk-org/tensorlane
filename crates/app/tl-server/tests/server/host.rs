@@ -1,10 +1,8 @@
 //! A server on a port of its own, with two projects and everything that a host supplies.
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use bytes::Bytes;
 use futures_util::StreamExt;
 use serde_json::Value;
 use tl_api::{Access, Operation, Permission, Source, Visitors};
@@ -13,13 +11,14 @@ use tl_engine::{ActorOutcome, ActorTurn, Feed, LocalEngine, SecretGrants, UnitEx
 use tl_refs::ObjectRefs;
 use tl_run::{GitRevision, GitRun, Preview, StoreId};
 use tl_server::{
-    Admission, Assets, ControlStore, Dependency, Door, Extension, Frozen, Held, Kek, Method, Preset, Project,
-    Registry, Server, ServerConfig, Sources, Stored, Tls, Vault,
+    Admission, Assets, Dependency, Door, Extension, Frozen, Held, Kek, Method, Preset, Project, Registry,
+    Server, ServerConfig, Sources, Tls, Vault,
 };
 use tl_types::PackReceipt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+pub use crate::memory::Memory;
 use crate::rig::{OPS, Rig, compile_with, engine_config, objects, stores};
 use crate::shelf::{Rules, Shelf};
 use crate::spy::Spy;
@@ -42,32 +41,6 @@ class Counter:
     def add(self, by: int) -> int: return by
     def up(self, by: int) -> Iterator[int]: yield by
 ";
-
-/// Control documents in memory. It sees what a real store would.
-#[derive(Default)]
-pub struct Memory(pub Mutex<BTreeMap<String, (u64, Bytes)>>);
-
-#[async_trait]
-impl ControlStore for Memory {
-    async fn read(&self, name: &str, known: Option<&str>) -> Result<Option<Stored>> {
-        let found = self.0.lock().unwrap().get(name).cloned();
-        let found = found.map_or_else(Stored::default, |(version, body)| Stored {
-            body: Some(body),
-            version: Some(version.to_string()),
-        });
-        Ok((known.is_none() || found.version.as_deref() != known).then_some(found))
-    }
-
-    async fn swap(&self, name: &str, version: Option<&str>, body: Bytes) -> Result<bool> {
-        let mut all = self.0.lock().unwrap();
-        let known = all.get(name).map(|(version, _)| *version);
-        if known.map(|version| version.to_string()).as_deref() != version {
-            return Ok(false);
-        }
-        all.insert(name.into(), (known.unwrap_or_default() + 1, body));
-        Ok(true)
-    }
-}
 
 /// The same code for every request, and the branches that were asked for. Only in a tree that somebody sends does
 /// `quick` run something else, and only that of a version has an app with the name of the version.
@@ -220,6 +193,7 @@ fn code(engine: &LocalEngine, more: &str) -> Frozen {
         apps: Vec::new(),
         actors,
         dependencies: vec![shared],
+        protects: Arc::new(|branch| branch == "main"),
         file: Arc::new(move |_| Ok(source.clone())),
     }
 }
@@ -260,34 +234,33 @@ impl Host {
         let (shelf, reached, rules) =
             (Arc::new(Shelf::default()), Arc::default(), Arc::new(Rules::default()));
         let code = Arc::new(Mutex::new(code(&rig.engine, options.source)));
-        let host = |tokens: &Arc<Memory>, secrets: &Arc<Memory>| {
-            let project = |name: &str, store: StoreId, secrets: Arc<Memory>| Project {
-                name: name.into(),
-                branch: "main".into(),
-                engine: Arc::new(Spy { engine: rig.engine.clone(), reached: Arc::clone(&reached) }),
-                sources: Arc::new(Code(code.clone(), frozen.clone())),
-                vault: Vault::new(secrets, Kek::new(&KEY), &store),
-                store,
-                retention: rules.clone(),
-                hosted: options.hosted,
-                extension: options.extension.clone(),
-                objects: Some(shelf.clone()),
-            };
-            Server::new(ServerConfig {
-                kek: Kek::new(&KEY),
-                registry: Registry::new(tokens.clone(), &Kek::new(&KEY), Some(OPERATOR)).unwrap(),
-                projects: vec![
-                    project("demo", demo(), secrets.clone()),
-                    project("other", StoreId("other".into()), Arc::default()),
-                ],
-                listed: Vec::new(),
-                admission: options.admission.clone(),
-                visitors: options.visitors.clone(),
-                assets: options.assets.as_deref().map(Assets::of),
-                url: options.url.clone(),
-            })
+        let project = |name: &str, store: StoreId, secrets: Arc<Memory>| Project {
+            name: name.into(),
+            branch: "main".into(),
+            engine: Arc::new(Spy { engine: rig.engine.clone(), reached: Arc::clone(&reached) }),
+            sources: Arc::new(Code(code.clone(), frozen.clone())),
+            vault: Vault::new(secrets, Kek::new(&KEY), &store),
+            store,
+            retention: rules.clone(),
+            hosted: options.hosted,
+            extension: options.extension.clone(),
+            objects: Some(shelf.clone()),
         };
-        let server = host(&tokens, &secrets).unwrap();
+        let server = Server::new(ServerConfig {
+            kek: Kek::new(&KEY),
+            registry: Registry::new(tokens.clone(), &Kek::new(&KEY), Some(OPERATOR)).unwrap(),
+            projects: vec![
+                project("demo", demo(), secrets.clone()),
+                project("other", StoreId("other".into()), Arc::default()),
+            ],
+            listed: Vec::new(),
+            catalog: None,
+            admission: options.admission.clone(),
+            visitors: options.visitors.clone(),
+            assets: options.assets.as_deref().map(Assets::of),
+            url: options.url.clone(),
+        })
+        .unwrap();
         let (address, ca, stop) = listen(&server, options.tls).await;
         Self {
             rig,
@@ -368,7 +341,7 @@ impl Host {
     }
 }
 
-async fn listen(
+pub async fn listen(
     server: &Arc<Server>,
     tls: bool,
 ) -> (String, Option<Vec<u8>>, tokio::sync::oneshot::Sender<()>) {

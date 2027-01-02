@@ -62,11 +62,10 @@ pub fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
     Ok(out.stdout)
 }
 
-/// A blob of up to `limit` bytes. No more than that is read of a larger one, which is None.
-pub fn small_blob(root: &Path, id: &GitRevision, limit: u64) -> Result<Option<Vec<u8>>> {
-    let mut cmd = command(root);
-    cmd.args(["cat-file", "blob", id.as_str()]).stdin(Stdio::null()).stdout(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|_| invalid("cannot start Git"))?;
+/// What a command prints, of up to `limit` bytes. No more than that is read of a longer output, which is None.
+pub fn bounded(cmd: &mut Command, limit: u64) -> Result<Option<Vec<u8>>> {
+    let child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).spawn();
+    let mut child = child.map_err(|_| invalid("cannot start Git"))?;
     let mut bytes = Vec::new();
     // Dropping the pipe ends a Git that has more to say.
     let read = child.stdout.take().unwrap().take(limit + 1).read_to_end(&mut bytes);
@@ -75,7 +74,11 @@ pub fn small_blob(root: &Path, id: &GitRevision, limit: u64) -> Result<Option<Ve
     if bytes.len() as u64 > limit {
         return Ok(None);
     }
-    if status.success() { Ok(Some(bytes)) } else { Err(invalid("git cat-file failed")) }
+    if status.success() { Ok(Some(bytes)) } else { Err(invalid("cannot read a Git object")) }
+}
+
+pub fn small_blob(root: &Path, id: &GitRevision, limit: u64) -> Result<Option<Vec<u8>>> {
+    bounded(command(root).args(["cat-file", "blob", id.as_str()]), limit)
 }
 
 /// Drain stdout while writing. Both pipes can fill on large path lists.

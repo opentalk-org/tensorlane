@@ -6,7 +6,7 @@ use std::time::Duration;
 use arrow_array::RecordBatch;
 use async_trait::async_trait;
 use tl_api::{Permission, Query, TelemetryReport};
-use tl_core::{Map, Result, invalid};
+use tl_core::{Result, invalid};
 use tl_gateway::{
     EngineGatewayBackend, GatewayBackend, GatewayServer, GatewaySession, OtlpConfig, OtlpExporter,
     PgWireConfig, QueryPermit, Quotas, TelemetryProvider, TokenAuthenticator, TokenGrant, TokenRegistry,
@@ -17,8 +17,8 @@ use tl_server::{Server, Tls};
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
+use super::projects::Projects;
 use crate::extension::HostOperations;
-use crate::project::Project;
 
 /// How often the counters go to a collector.
 const EXPORT: Duration = Duration::from_secs(2);
@@ -145,7 +145,7 @@ fn address(listen: &str) -> Result<SocketAddr> {
 /// Start what the environment asks for. It serves one project to the tokens of `server`. `operator` is the token
 /// that may do everything there.
 pub async fn gateways(
-    projects: &Map<String, (Arc<Project>, String)>,
+    projects: &Projects,
     server: &Arc<Server>,
     operator: &str,
     tls: Option<Tls>,
@@ -155,6 +155,13 @@ pub async fn gateways(
         return Ok(None);
     }
     let named = std::env::var("TL_PROJECT").ok().filter(|name| !name.is_empty());
+    if let Some(name) = &named {
+        server.open(name).await?;
+    }
+    let projects = projects.opened();
+    if let Some(name) = named.as_ref().filter(|name| !projects.contains_key(*name)) {
+        return Err(invalid(format!("there is no project {name}, which TL_PROJECT names")));
+    }
     let (name, (project, branch)) = match &named {
         Some(name) => projects.get_key_value(name),
         None => projects.iter().next().filter(|_| projects.len() == 1),

@@ -20,20 +20,22 @@ use crate::{
     settings::{Location, Selected},
 };
 
+mod code;
 mod local;
 mod remote;
 mod sources;
 
+pub(crate) use code::{Code, MAX_FILE, Revised, plain};
 pub(crate) use local::Local;
 pub(crate) use remote::fault;
-pub(crate) use sources::{Wanted, shown};
+pub(crate) use sources::{Wanted, shown, version};
 
 /// What to plan or run.
 #[derive(Clone)]
 pub(crate) struct Order {
     pub target: Target,
-    /// The commit whose source a server runs. Without one it runs what it has.
-    pub commit: Option<String>,
+    /// The source that a server gets and runs. Without it, it runs what it has.
+    pub snapshot: Option<crate::hosted::Snapshot>,
     /// One ordered `--cache` program.
     pub cache: Option<String>,
     /// The version whose data it starts from.
@@ -69,6 +71,14 @@ pub(crate) struct Peer {
     pub url: String,
 }
 
+impl Peer {
+    /// Whether a `tl server` has it, which takes no objects and opens no other store.
+    pub fn served(&self) -> bool {
+        let scheme = self.url.split_once("://").map(|(scheme, _)| scheme.to_ascii_lowercase());
+        matches!(scheme.as_deref(), Some("http" | "https"))
+    }
+}
+
 /// An answer for the table views of an editor.
 pub(crate) struct Inspected {
     pub snapshot: Snapshot,
@@ -99,6 +109,10 @@ pub(crate) trait Place: Send + Sync {
     async fn settled(&self, run: Option<&str>, limit: Duration) -> Result<RunInfo>;
     /// Source that a run used.
     async fn source(&self, run: &str, wanted: Wanted) -> Result<Value>;
+    /// The version that a branch, tag or commit stands for.
+    async fn version(&self, reference: &str) -> Result<Revised>;
+    /// The archived files of a version, or `None` if nobody kept them. `name` is a branch or tag that has it.
+    async fn code(&self, of: &Revised, name: &str, wanted: code::Wanted<'_>) -> Result<Option<Code>>;
     /// Failed operations of the branch whose names start with `prefix`.
     async fn failures(&self, prefix: &str, after: Option<(String, String)>) -> Result<FailurePage>;
     /// Every later state of a run up to its last one.

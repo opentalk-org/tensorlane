@@ -40,7 +40,7 @@ use tl_graph::Compilation;
 use tl_run::{Caller, CommitId, GcCandidate, GcPolicy, GitRun, RunId, StoreId};
 use tl_types::{GcMode, GcReport, ShareSpec, TargetKey, WorkUnit};
 
-pub use archive::{GitArchive, archived_source, source_pins};
+pub use archive::{GitArchive, archived_source, source_pins, unpack_run};
 pub use engine::{EngineBuilder, LocalEngine};
 pub use files::with_files;
 pub use plan::resolve as resolve_target;
@@ -67,8 +67,8 @@ pub use stores::{
 
 // Types of other crates that the methods of `Engine` take and return.
 pub use tl_exec::Feed;
-pub use tl_objects::ByteStream;
-pub use tl_refs::RefsBackend;
+pub use tl_objects::{ByteStream, Objects};
+pub use tl_refs::{Refs, RefsBackend};
 pub use tl_tables::{BatchStream, EditOp, PinKind, PinRef};
 
 /// Engine runtime configuration shared by local in-process runs and `tl-server`.

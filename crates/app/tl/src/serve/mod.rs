@@ -8,6 +8,7 @@ mod gateways;
 pub mod hosted;
 pub mod node;
 pub mod owner;
+mod projects;
 pub mod workbench;
 
 use std::sync::Arc;

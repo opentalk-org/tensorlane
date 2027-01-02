@@ -1,9 +1,10 @@
 //! The Git sources behind the commits of other stores.
 use bytes::Bytes;
-use tl_core::{Error, Result, Set, invalid, runtime};
+use tl_core::{Error, Map, Result, Set, invalid, runtime};
 use tl_objects::Payload;
 use tl_refs::RefKeys;
-use tl_run::CommitId;
+use tl_repo::{GitRepository, GitVfs, Repository};
+use tl_run::{CommitId, GitRevision, GitRun};
 use tl_storage::Storage;
 use tl_tables::{GitRef, Tables, decode_cbor, git_pack_keys};
 use tl_types::{Commit, Extent};
@@ -22,27 +23,41 @@ impl LocalEngine {
         let mirrors = self.services().mirrors.as_ref();
         let mirrors = mirrors.filter(|_| !commit.git.run_id.is_empty() && !commit.git.git_sha.is_empty());
         let Some(mirrors) = mirrors else { return Ok(String::new()) };
-        let Some(body) = remote.refs.get(&RefKeys::git(&commit.git.run_id)).await?.body else {
+        let sha = &commit.git.git_sha;
+        let Some(pack) = archive::archived_pack(&*remote.refs, &commit.git.run_id, sha).await? else {
             return Ok(String::new());
         };
-        let (known, sha) = (decode_cbor::<GitRef>(&body)?, &commit.git.git_sha);
-        let [hash] = known.pack_hashes.as_slice() else {
-            return Err(invalid(format!("the source of commit {sha} is not in one pack")));
-        };
-        if known.git_sha != *sha {
-            return Err(invalid(format!("the other store has {} as the source of {sha}", known.git_sha)));
-        }
         let dir = mirrors.join(format!("{:016x}", remote.origin));
         if !archive::mirrored(&dir, sha).await? {
-            let [pack, _] = git_pack_keys(hash);
-            let pack = remote.tables.local().get_stream(&pack, None, None).await;
-            let pack = pack.map_err(|error| match error {
-                Error::NotFound(_) => Error::VersionGone(format!("the source {sha}")),
-                error => error,
-            })?;
+            let pack = archive::download(&**remote.tables.local(), pack, sha, u64::MAX).await?;
             archive::mirror(&dir, sha, pack).await?;
         }
         Ok(sha.clone())
+    }
+
+    /// The version that a branch, tag or commit stands for, and the run that its code is from. Unlike `log` this asks
+    /// nothing of the store that a fetched version came from.
+    pub async fn code_of(&self, reference: &str) -> Result<(CommitId, GitRun)> {
+        let id = self.identify(reference).await?.0;
+        let commit = self.stores().tables().read_commit(0, &id).await?;
+        let commit = commit.ok_or_else(|| Error::VersionGone(format!("commit {id}")))?;
+        Ok((id, commit.git))
+    }
+
+    /// The files of a version that was fetched, without its dependencies. `None` if no fetch kept them.
+    pub async fn fetched_source(&self, commit: &CommitId) -> Result<Option<GitVfs>> {
+        let Some(mirrors) = &self.services().mirrors else { return Ok(None) };
+        let Some(commit) = self.stores().tables().read_commit(0, commit).await? else { return Ok(None) };
+        let sha = commit.git.git_sha;
+        for origin in commit.origins.keys() {
+            let dir = mirrors.join(format!("{origin:016x}"));
+            if dir.is_dir() && archive::mirrored(&dir, &sha).await? {
+                let sha = GitRevision::parse(&sha)?;
+                let read = move || GitRepository::open(&dir)?.at_commit(&sha, &Map::new());
+                return tokio::task::spawn_blocking(read).await.map_err(runtime)?.map(Some);
+            }
+        }
+        Ok(None)
     }
 
     /// Copy the Git packs of the runs behind the commits that `sink` gets. Returns the number of new objects.

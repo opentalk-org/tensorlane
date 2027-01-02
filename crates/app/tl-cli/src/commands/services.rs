@@ -9,7 +9,7 @@ use std::{
 use tl_api::Visitors;
 use tl_core::{Result, invalid, runtime};
 
-use crate::{Discovered, LocalHost, Service, discover, settings::selected};
+use crate::{Discovered, LocalHost, ServerSetup, Service, discover, settings::selected};
 
 /// Serve one project, or with `scan` those below a directory.
 pub(crate) async fn workbench(
@@ -57,11 +57,11 @@ fn inside(root: &Path, path: &Path) -> Result<String> {
 
 pub(crate) async fn server(
     host: &Arc<dyn LocalHost>,
-    config: PathBuf,
+    setup: ServerSetup,
     listen: Option<SocketAddr>,
     json: bool,
 ) -> Result<u8> {
-    host.serve(Service::Server { config, listen }, json).await
+    host.serve(Service::Server { setup, listen }, json).await
 }
 
 /// Work for the server that a credential names.

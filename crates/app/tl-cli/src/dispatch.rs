@@ -6,7 +6,7 @@ use tl_api::{BranchChange, Gc, TagChange};
 use tl_core::{Error, Result, runtime};
 
 use crate::{
-    LocalHost,
+    LocalHost, ServerSetup,
     args::{AppCommand, Command, Hidden, Invocation},
     auth::{self, Action, Auth},
     commands::{self, Store},
@@ -56,7 +56,11 @@ impl Invocation {
                 let view = view.as_deref();
                 commands::workbench(&host, (store, branch), listen, scan, view, visitors.into(), json).await
             }
-            Command::Server { config, listen } => commands::server(&host, config, listen, json).await,
+            Command::Server { config, root, listen } => {
+                let config = || ServerSetup::Config(config.unwrap_or_else(|| "server.toml".into()));
+                commands::server(&host, root.map_or_else(config, ServerSetup::Root), listen, json).await
+            }
+            Command::Project(command) => command.run(json).await,
             Command::Node { join_token_file, server, scale: None, drain: false } => {
                 commands::join(&host, &join_token_file, server.as_deref(), json).await
             }
@@ -83,9 +87,9 @@ impl Invocation {
             Command::Run { flags, .. } if commands::hands_over(&selected(store.clone(), None)?, &flags) => {
                 commands::hand_over(json).await
             }
-            // The store of the source is all that this needs, wherever it runs.
-            Command::Push { source: Some(source), to, slice } if source.contains(':') => {
-                commands::push_from(&host, &source, branch, &to, slice.as_deref(), json).await
+            // Which store this opens depends on both ends.
+            Command::Push { source, to, slice } => {
+                commands::push(&host, (store, branch), source, &to, slice.as_deref(), json).await
             }
             command => Self { command, json, locked, store, branch }.on_project(host).await,
         }
@@ -93,8 +97,8 @@ impl Invocation {
 
     /// Commands that mean the same for a local project and one on a server.
     async fn on_project(self, host: Arc<dyn LocalHost>) -> Result<u8> {
-        let Self { command, json, locked, store, branch: named } = self;
-        let selected = selected(store, named.clone())?;
+        let Self { command, json, locked, store, branch } = self;
+        let selected = selected(store, branch)?;
         let place = place::open(&selected, &host).await?;
         let (place, branch) = (place.as_ref(), selected.branch());
         match command {
@@ -124,11 +128,6 @@ impl Invocation {
             }
             Command::Fetch(from) => commands::fetch(place, &from, json).await,
             Command::Pull { from, slice } => commands::pull(place, &from, slice.as_deref(), json).await,
-            Command::Push { source, to, slice } => {
-                let source = source.unwrap_or(branch);
-                let (named, slice) = (named.as_deref(), slice.as_deref());
-                commands::push(place, &selected.location, &source, named, &to, slice, json).await
-            }
             Command::Share(args) => commands::share(place, args, branch, json).await,
             Command::RevokeShare { id } => commands::revoke(place, &id, json).await,
             Command::Gc { dry_run, drop, mode, config } => {
@@ -145,6 +144,7 @@ impl Invocation {
             Command::Token(token) => token.run(place, &selected, json).await,
             Command::Secret(secret) => commands::secret(place, secret.request()?, json).await,
             Command::Log { limit } => commands::log(place, limit, json).await,
+            Command::Code(args) => commands::code(place, branch, args, json).await,
             Command::Sql { statement, params, format } => {
                 let format = if json { Format::Json } else { format };
                 commands::sql(place, statement, params.as_deref(), format).await

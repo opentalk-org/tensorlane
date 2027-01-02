@@ -62,13 +62,20 @@ pub(crate) struct Lease {
 #[derive(Clone)]
 pub(crate) struct Credential {
     pub principal: String,
-    /// `None` for the operator, who has all projects.
+    /// `None` for the operator and for visitors, who have all projects.
     pub project: Option<StoreId>,
     pub access: Arc<Access>,
     pub objects: Option<ObjectScope>,
+    /// Whoever comes without a token where that is allowed.
+    pub visitor: bool,
 }
 
 impl Credential {
+    /// Whether it is the token of whoever runs the server.
+    pub fn operator(&self) -> bool {
+        self.project.is_none() && self.objects.is_none() && !self.visitor
+    }
+
     /// Whether it is for the project with this store. One without a store is only for the operator.
     pub fn covers(&self, store: Option<&StoreId>) -> bool {
         self.project.as_ref().is_none_or(|project| Some(project) == store)
@@ -125,7 +132,13 @@ impl Registry {
             && proven(proof)
         {
             let access = Arc::new(Access::everything());
-            return Ok(Some(Credential { principal: id, project: None, access, objects: None }));
+            return Ok(Some(Credential {
+                principal: id,
+                project: None,
+                access,
+                objects: None,
+                visitor: false,
+            }));
         }
         let tokens = self.tokens.read().await?;
         let Some(record) = tokens.get(&id) else { return Ok(None) };
@@ -138,6 +151,7 @@ impl Registry {
             project: Some(record.project.clone()),
             access: Arc::new(record.token.access.clone()),
             objects: record.objects.clone(),
+            visitor: false,
         }))
     }
 

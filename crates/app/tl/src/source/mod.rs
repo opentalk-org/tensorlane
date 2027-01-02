@@ -1,6 +1,7 @@
 //! Code of a project: frozen from Git, compiled, and laid out for the processes that run it.
 mod catalog;
 mod compiled;
+mod read;
 mod server;
 mod shared;
 mod tree;

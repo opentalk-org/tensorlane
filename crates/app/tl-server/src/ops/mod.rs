@@ -16,7 +16,7 @@ mod tables;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use tl_api::{Operation, Permission, Reply, Source};
+use tl_api::{BranchChange, Operation, Permission, Reply, Source};
 use tl_core::{Error, Result, invalid};
 use tl_run::{Caller, Once, Preview};
 
@@ -89,6 +89,13 @@ impl Task {
         }
     }
 
+    /// The caller as the engine has to take it for what is already in a store and may get to `branch`.
+    async fn bound(&self, caller: &Caller, branch: &str) -> Result<Caller> {
+        let project = &self.entry.project;
+        let strict = project.hosted && project.sources.protects(branch).await?;
+        Ok(if strict { caller.committing(branch) } else { caller.clone() })
+    }
+
     /// The name of a change. A sender with several projects may use one key in each.
     pub fn once(&self, caller: &Caller, key: &str, name: &str, body: &[u8]) -> Once {
         Once::new(&caller.principal, &format!("{} {key}", self.entry.project.store.0), name, body)
@@ -155,6 +162,10 @@ impl Task {
                 self.change(&by, work).await
             }
             Op::ChangeBranch { branch, change } => {
+                let caller = match change {
+                    BranchChange::FastForward(_) => self.bound(&caller, &branch).await?,
+                    _ => caller,
+                };
                 let (by, work) = (caller.clone(), async move {
                     lines(&[Reply::Moved(engine.change_branch(&caller, &branch, &change).await?)])
                 });
@@ -228,8 +239,11 @@ impl Task {
     /// Take the Git pack of a source, or without one say whether it is needed.
     async fn stage(&self, caller: &Caller, source: Preview, pack: Bytes) -> Result<Answer> {
         brings(caller)?;
+        if !caller.scope.granted("run") {
+            return Err(Error::PermissionDenied("this token does not allow run".into()));
+        }
         let host = self.entry.project.extension.clone().ok_or_else(|| unavailable("source staging"))?;
-        let uploads = self.server.counts.get(&self.entry.project.name).map(|counts| counts.upload());
+        let uploads = self.server.counts(&self.entry.project.name).map(|counts| counts.upload());
         let work = async move {
             let _upload = uploads;
             let needed = host.stage(source, (!pack.is_empty()).then_some(pack)).await?;
@@ -247,7 +261,7 @@ impl Task {
             _ => false,
         };
         let (server, project) = (self.server.clone(), self.entry.project.clone());
-        let life = if removes { Some(server.life(&project.name)?.clone()) } else { None };
+        let life = if removes { Some(server.life(&project.name)?) } else { None };
         let work = async move {
             let idle = || match removes && server.continuous.runs_in(&project.store) {
                 true => Err(invalid("a continuous run uses this project, stop it first")),

@@ -111,14 +111,18 @@ impl Counts {
 }
 
 impl Server {
+    pub(crate) fn counts(&self, project: &str) -> Option<Arc<Counts>> {
+        self.projects.get(project).map(|kept| kept.counts.clone())
+    }
+
     /// Count a query that another protocol of this process runs, until the result is dropped.
     pub fn query(&self, project: &str) -> Option<Ongoing> {
-        self.counts.get(project).map(|counts| counts.query())
+        self.counts(project).map(|counts| counts.query())
     }
 
     /// Add what only the server knows to a report of its host.
     pub fn measure(&self, project: &str, report: &mut TelemetryReport) {
-        let Some(counts) = self.counts.get(project) else { return };
+        let Some(counts) = self.counts(project) else { return };
         report.active_queries = counts.queries();
         (report.cache_hits, report.cache_misses) = (counts.hits.load(Relaxed), counts.misses.load(Relaxed));
         report.gc_reclaimed_bytes = counts.freed.load(Relaxed);
@@ -130,7 +134,7 @@ impl Server {
             match reply {
                 Reply::Telemetry(report) => self.measure(project, report),
                 Reply::Resources(resources) => {
-                    let open = self.counts.get(project).map_or(0, |counts| counts.queries());
+                    let open = self.counts(project).map_or(0, |counts| counts.queries());
                     resources.health.active_queries = open;
                     resources.available_queries =
                         resources.query_slots.saturating_sub(usize::try_from(open).unwrap_or(usize::MAX));

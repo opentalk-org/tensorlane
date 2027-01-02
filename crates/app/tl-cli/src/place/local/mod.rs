@@ -12,11 +12,13 @@ use tl_api::{
 };
 use tl_client::{Migrated, Shared, Transfer, Transferred};
 use tl_core::{Error, Result, invalid};
-use tl_engine::{PinKind, PinRef, RefsBackend, ShareRequest, TableDiff, TransferOutcome, TransferRequest};
+use tl_engine::{
+    Engine, PinKind, PinRef, RefsBackend, ShareRequest, TableDiff, TransferOutcome, TransferRequest,
+};
 use tl_run::{Caller, CommitId, GcPolicy};
 use tokio::time::timeout_at;
 
-use super::{Again, Inspected, Order, Peer, Place, Share, Wanted, sources};
+use super::{Again, Code, Inspected, Order, Peer, Place, Revised, Share, Wanted, code, sources};
 use crate::{
     LocalHost, Opened,
     host::LocalProject,
@@ -40,6 +42,33 @@ const PAUSES: (Duration, Duration) = (Duration::from_millis(50), Duration::from_
 const TAGS: usize = 1000;
 /// Failed operations of one page.
 const FAILURES: usize = 100;
+
+impl Opened {
+    /// Exchange a branch, or the rows that `slice` selects from it, with another store.
+    pub(crate) async fn transfer(
+        &self,
+        transfer: Transfer,
+        peer: &Peer,
+        branch: &str,
+        slice: Option<&str>,
+    ) -> Result<Transferred> {
+        let request = TransferRequest {
+            remote: peer.name.clone(),
+            remote_url: peer.url.clone(),
+            branch: branch.to_owned(),
+            slice_sql: slice.map(str::to_owned),
+        };
+        let engine: &dyn Engine = &*self.engine;
+        let caller = Caller::unlimited("local", self.store.clone());
+        let moved = match transfer {
+            Transfer::Fetch => engine.fetch(&caller, request).await?,
+            Transfer::Pull => engine.pull(&caller, request).await?,
+            Transfer::Push => engine.push(&caller, request).await?,
+        };
+        let TransferOutcome { origin, commit, git, objects_copied } = moved;
+        Ok(Transferred { origin, commit, git, objects_copied })
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct Local {
@@ -120,6 +149,28 @@ impl Place for Local {
         let info = Self::run_info(self, &self.at(), Some(run)).await?;
         let root = self.project.root.clone();
         blocking(move || sources::local(&root, info, wanted)).await
+    }
+
+    async fn version(&self, reference: &str) -> Result<Revised> {
+        let (commit, git) = self.opened.engine.code_of(reference).await?;
+        Ok(Revised { commit: Some(commit), run_id: git.run_id, git_sha: git.git_sha })
+    }
+
+    async fn code(&self, of: &Revised, _name: &str, _wanted: code::Wanted<'_>) -> Result<Option<Code>> {
+        let (engine, stores) = (&self.opened.engine, self.opened.engine.stores());
+        if let Some(found) = code::archived((&**stores.refs(), &*stores.objects()), of).await? {
+            return Ok(Some(found));
+        }
+        if let Some(commit) = &of.commit
+            && let Some(view) = engine.fetched_source(commit).await?
+        {
+            return blocking(move || Code::git(view, None).map(Some)).await;
+        }
+        // The checkout around a command has nothing to do with the store of a bucket.
+        if self.project.bucket.is_some() {
+            return Ok(None);
+        }
+        code::checked_out(&self.project.root, of).await
     }
 
     async fn settled(&self, run: Option<&str>, limit: Duration) -> Result<RunInfo> {
@@ -284,20 +335,7 @@ impl Place for Local {
         branch: &str,
         slice: Option<&str>,
     ) -> Result<Transferred> {
-        let request = TransferRequest {
-            remote: peer.name.clone(),
-            remote_url: peer.url.clone(),
-            branch: branch.to_owned(),
-            slice_sql: slice.map(str::to_owned),
-        };
-        let engine = self.engine();
-        let moved = match transfer {
-            Transfer::Fetch => engine.fetch(&self.caller, request).await?,
-            Transfer::Pull => engine.pull(&self.caller, request).await?,
-            Transfer::Push => engine.push(&self.caller, request).await?,
-        };
-        let TransferOutcome { origin, commit, git, objects_copied } = moved;
-        Ok(Transferred { origin, commit, git, objects_copied })
+        self.opened.transfer(transfer, peer, branch, slice).await
     }
 
     async fn migrate_refs(&self, to: &str) -> Result<Migrated> {

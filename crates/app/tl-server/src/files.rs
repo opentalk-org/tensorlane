@@ -125,7 +125,7 @@ impl Task {
         }
         let (engine, once) = (self.entry.project.engine.clone(), caller.once.clone());
         let ttl_s = ask.ttl_s.unwrap_or(WAIT_S).clamp(1, LONGEST_WAIT_S);
-        let uploads = self.server.counts.get(&self.entry.project.name).map(|counts| counts.upload());
+        let uploads = self.server.counts(&self.entry.project.name).map(|counts| counts.upload());
         let work = async move {
             let _upload = uploads;
             let descriptor = engine.put_blob(&caller, data, ttl_s).await?;
@@ -225,8 +225,8 @@ pub(crate) async fn serve(
     ticket: &str,
     request: Request<Incoming>,
 ) -> std::result::Result<Response<Body>, Refusal> {
-    let slot = server.projects.get(project);
-    if let Some(Slot::Listed(listed)) = slot
+    let slot = server.projects.get(project).map(|kept| kept.slot.clone());
+    if let Some(Slot::Listed(listed)) = &slot
         && request.method() == Method::GET
         && unhex(ticket).is_some()
     {

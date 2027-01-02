@@ -281,8 +281,10 @@ impl Server {
         if self.assets.as_ref().is_some_and(|assets| assets.apps) {
             mode["apps"] = true.into();
         }
-        if let (Some(_), Some(only), 1) = (&self.visitors, self.projects.values().next(), self.projects.len())
+        if self.visitors.is_some()
+            && let [only] = self.projects.all().as_slice()
         {
+            let only = &only.slot;
             mode["projects"] = self.assets.as_ref().is_some_and(|assets| assets.lists).into();
             mode["project"] = only.name().into();
             mode["branch"] = only.branch().into();

@@ -43,7 +43,7 @@ fn ordered(selected: &Selected, args: SelectionArgs, locked: bool) -> Result<Ord
     let cwd = env::current_dir().map_err(runtime)?;
     // Both sides of the comparison without symbolic links.
     let cwd = cwd.canonicalize().map_err(runtime)?;
-    let (target, commit) = match &selected.location {
+    let (target, snapshot) = match &selected.location {
         Location::Remote { .. } => hosted::target(&cwd, &args.target, &args.names)?,
         Location::Local(_) | Location::Bucket(_) => {
             let root = selected.root.canonicalize().map_err(runtime)?;
@@ -52,7 +52,7 @@ fn ordered(selected: &Selected, args: SelectionArgs, locked: bool) -> Result<Ord
     };
     Ok(Order {
         target,
-        commit,
+        snapshot,
         cache: args.cache,
         from: args.from,
         try_rows: None,

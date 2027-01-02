@@ -286,6 +286,17 @@ impl DesiredGraph {
         }
         Ok(id)
     }
+
+    /// These operations and all that they need.
+    pub fn needed<'a>(&'a self, ids: impl IntoIterator<Item = &'a NodeId>) -> Set<&'a NodeId> {
+        let (mut used, mut left) = (Set::new(), ids.into_iter().collect::<Vec<_>>());
+        while let Some(id) = left.pop() {
+            if let Some(node) = self.nodes.get(id).filter(|_| used.insert(id)) {
+                left.extend(node.inputs.values().map(|input| &input.node));
+            }
+        }
+        used
+    }
 }
 
 /// Display names are local projections of the same ordered physical fields.

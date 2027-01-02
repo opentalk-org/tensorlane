@@ -61,7 +61,7 @@ pub(super) fn local(root: &Path, info: RunInfo, wanted: Wanted) -> Result<Value>
 }
 
 /// The version that a run made, which is how a server finds the source of the run.
-fn version(info: &RunInfo) -> Result<&String> {
+pub(crate) fn version(info: &RunInfo) -> Result<&String> {
     let made = match &info.progress.state {
         RunState::Succeeded(commit) | RunState::Partial(commit) => Some(commit),
         _ => info.failed_commit.as_ref(),

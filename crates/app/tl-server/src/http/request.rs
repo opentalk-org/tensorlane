@@ -5,12 +5,11 @@ use bytes::{Bytes, BytesMut};
 use http_body_util::BodyExt;
 use hyper::HeaderMap;
 use hyper::body::{Body, Incoming};
-use tl_api::{Access, Operation, Permission};
+use tl_api::{Access, MAX_UPLOAD, Operation, Permission};
 use tl_core::{Error, Result, invalid, runtime};
 use tokio::time::{sleep, timeout};
 
 pub(crate) const MAX_JSON: usize = 16 << 20;
-const MAX_EDIT: usize = 64 << 20;
 /// How long a sender may stay silent within a request.
 const SILENCE: Duration = Duration::from_secs(60);
 /// The slowest sender may take a minute and this much for each second after that.
@@ -20,7 +19,7 @@ const REFUSED: (usize, Duration) = (64 << 10, Duration::from_millis(100));
 /// How long a refused sender with more to say keeps its connection. Closing one with unread bytes also throws away
 /// the answer, which needs up to a few round trips.
 const LINGER: Duration = Duration::from_secs(1);
-const TOO_LARGE: (usize, Duration) = (MAX_EDIT, Duration::from_secs(10));
+const TOO_LARGE: (usize, Duration) = (MAX_UPLOAD, Duration::from_secs(10));
 
 /// The next part of a body.
 async fn next(body: &mut Incoming) -> Result<Option<Bytes>> {
@@ -131,19 +130,20 @@ pub(super) async fn operation(
         drain(body).await;
         return Err(missing());
     }
-    let needed = match name {
-        "Edit" | "BlobPut" => Some((Permission::Edit, "edit")),
-        "StageSource" => Some((Permission::Code, "code")),
-        _ => None,
+    let needed: &[Permission] = match name {
+        "Edit" | "BlobPut" => &[Permission::Edit],
+        // Code is sent to run it.
+        "StageSource" => &[Permission::Code, Permission::Run],
+        _ => &[],
     };
-    let upload = needed.is_some();
+    let upload = !needed.is_empty();
     // Which table it names stands in the request. Nobody without the right to any gets to send that much.
-    if let Some((_, right)) = needed.filter(|(permission, _)| !access.allow.contains_key(permission)) {
+    if let Some(right) = needed.iter().find(|permission| !access.allow.contains_key(permission)) {
         drain(body).await;
-        return Err(Error::PermissionDenied(format!("this token does not allow {right}")));
+        return Err(Error::PermissionDenied(format!("this token does not allow {}", right.name())));
     }
     let whole =
-        if upload { read_metered(body, MAX_EDIT, meter).await? } else { read(body, MAX_JSON).await? };
+        if upload { read_metered(body, MAX_UPLOAD, meter).await? } else { read(body, MAX_JSON).await? };
     let (mut json, mut rows) = (whole.clone(), Bytes::new());
     if upload && let Some(end) = json.iter().position(|byte| *byte == b'\n') {
         rows = json.split_off(end + 1);

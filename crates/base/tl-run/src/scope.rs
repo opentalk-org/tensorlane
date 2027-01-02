@@ -19,6 +19,8 @@ pub struct Scope {
     /// Whether it may use code the project does not have yet.
     pub code: bool,
     pub limits: crate::Limits,
+    /// Branches whose project keeps uncommitted changes off them. The engine only knows the rules of the store.
+    pub committed: Set<String>,
     /// The names of all its permissions, for a page that hides what it may
     /// not do. Each operation was checked against the token itself.
     pub granted: Option<Set<&'static str>>,
@@ -46,6 +48,7 @@ impl Scope {
             branches: None,
             code: true,
             limits: Default::default(),
+            committed: Set::new(),
             granted: None,
         })
     }

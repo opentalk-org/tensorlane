@@ -12,8 +12,8 @@ use tl_types::RefEnvelope;
 
 use super::bucket::Bucket;
 use super::documents::is_build;
-use super::header::{HEADER, Header};
-use super::place::directory;
+use super::header::HEADER;
+use super::place::{Place, identity};
 use super::project::{ProjectStore, StoreHost};
 use crate::RemoteStore;
 use crate::migrate::home;
@@ -26,10 +26,6 @@ pub fn is_upstream(key: &str) -> bool {
         || key == RefKeys::migrated_to()
         || key.starts_with(RefKeys::heads())
         || key.starts_with(&RefKeys::git(""))
-}
-
-fn missing(place: &str) -> Error {
-    Error::NotFound(format!("there is no store at {place}"))
 }
 
 impl ProjectStore {
@@ -98,18 +94,9 @@ impl ProjectStore {
 impl RemoteStore {
     /// The store directory at `path`, or that of the project there.
     pub async fn on_disk(path: &Path, host: &StoreHost) -> Result<Self> {
-        let place = path.display().to_string();
-        for root in [&path.join(".tensorlane"), path] {
-            if let Some(header) = Header::read(&root.join(HEADER))? {
-                if let Some(bucket) = header.bucket {
-                    return Err(invalid(format!("the data of {place} is in {bucket}, use that address")));
-                }
-                let id = StoreId(header.store_id);
-                let objects = directory(root, host, &id)?;
-                return Self::over(&place, Arc::new(objects), id).await;
-            }
-        }
-        Err(missing(&place))
+        let place = Place::on_disk(path)?;
+        let (objects, id) = place.existing(host).await?;
+        Self::over(&path.display().to_string(), objects, id).await
     }
 
     pub async fn in_bucket(bucket: &Bucket) -> Result<Self> {
@@ -123,8 +110,7 @@ impl RemoteStore {
     }
 
     async fn identified(place: &str, objects: Arc<dyn Objects>) -> Result<Self> {
-        let (header, _) = objects.get(HEADER).await?.ok_or_else(|| missing(place))?;
-        let id = StoreId(Header::parse(&header)?.store_id);
+        let id = identity(&*objects, place).await?;
         Self::over(place, objects, id).await
     }
 
@@ -133,7 +119,8 @@ impl RemoteStore {
         match home(refs.get(RefKeys::migrated_to()).await?.body.as_deref()) {
             Some(RefsBackend::Object) => Ok(Self { objects, refs: Arc::new(refs), store_id: Some(id) }),
             Some(RefsBackend::Postgres) => {
-                Err(invalid(format!("the refs of {place} are in PostgreSQL, which only its own hosts reach")))
+                let why = format!("the refs are in PostgreSQL, which only its own hosts reach: {place}");
+                Err(Error::PermissionDenied(why))
             }
             None => Err(invalid(format!("the store at {place} is closed"))),
         }

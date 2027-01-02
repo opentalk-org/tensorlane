@@ -6,6 +6,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use tl_core::{Result, invalid, runtime};
+use tl_run::StoreId;
 
 pub(super) const HEADER: &str = "store.toml";
 const VERSION: u32 = 2;
@@ -38,6 +39,14 @@ impl Header {
             return Err(invalid("store.toml has no valid store_id"));
         }
         Ok(header)
+    }
+
+    /// The store whose data is at `place`, beside this header.
+    pub fn here(self, place: &str) -> Result<StoreId> {
+        match self.bucket {
+            Some(bucket) => Err(invalid(format!("the data of {place} is in {bucket}, use that address"))),
+            None => Ok(StoreId(self.store_id)),
+        }
     }
 
     pub fn text(&self) -> Result<String> {

@@ -37,6 +37,10 @@ fn every_documented_command_parses() {
         "tl retry --only-errors --workers 2 --filter x",
         "tl log -n 5",
         "tl diff main..experiment",
+        "tl code",
+        "tl code main q.tlane --json",
+        "tl code exp/v1 --store bucket:company --out recovered",
+        "tl code --branch exp/v1 --out recovered",
         "tl reset c --branch dev",
         "tl branch",
         "tl branch main --fast-forward dev",
@@ -64,6 +68,10 @@ fn every_documented_command_parses() {
         "tl store migrate-refs --to postgres",
         "tl migrate-refs --to object",
         "tl server --config server.toml --listen 127.0.0.1:0",
+        "tl server --root dir",
+        "tl project ls",
+        "tl --json project ls c",
+        "tl project create c:audio --bucket alpha",
         "tl node --join-token-file - --server https://host",
         "tl worker --scale ops=2",
         "tl node --drain",
@@ -119,6 +127,7 @@ fn contradictions_are_refused() {
         "tl wait --timeout 20",
         "tl app run rater --sql 5432",
         "tl push",
+        "tl code main q.tlane --out recovered",
     ] {
         assert!(parse(line).is_err(), "{line}");
     }

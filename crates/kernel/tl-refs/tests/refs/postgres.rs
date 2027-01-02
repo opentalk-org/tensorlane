@@ -39,10 +39,14 @@ impl Schema {
         objects(&self.dir)
     }
 
-    async fn connect(&self) -> PostgresRefs {
+    fn config(&self) -> PostgresRefsConfig {
         let join = if self.url.contains('?') { '&' } else { '?' };
         let url = format!("{}{join}options[search_path]={}", self.url, self.name);
-        PostgresRefs::connect(&PostgresRefsConfig { url, max_conns: 4 }, self.objects()).await.unwrap()
+        PostgresRefsConfig { url, max_conns: 4 }
+    }
+
+    async fn connect(&self) -> PostgresRefs {
+        PostgresRefs::connect(&self.config(), self.objects()).await.unwrap()
     }
 
     async fn drop(self) {
@@ -138,5 +142,19 @@ async fn a_cutover_loses_no_postgres_write() {
         assert_eq!(fenced.generation, 2 * round + 1);
         assert!(refs.cas(fence, fenced.token.as_ref(), None).await.unwrap());
     }
+    schema.drop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_existing_database_is_never_set_up() {
+    let Some(schema) = Schema::create().await else { return };
+    for _ in 0..2 {
+        let refs = PostgresRefs::existing(&schema.config(), schema.objects()).await.unwrap();
+        assert!(refs.get("refs/a").await.is_err(), "the first look made the tables");
+    }
+    let made = schema.connect().await;
+    assert!(made.cas("refs/a", None, body("x")).await.unwrap());
+    let refs = PostgresRefs::existing(&schema.config(), schema.objects()).await.unwrap();
+    assert_eq!(refs.get("refs/a").await.unwrap().body, body("x"));
     schema.drop().await;
 }

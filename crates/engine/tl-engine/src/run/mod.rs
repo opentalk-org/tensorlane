@@ -169,7 +169,8 @@ impl LocalEngine {
             prepared.same_inputs(retry)?;
             prepared.bind_filter(retry)?;
         }
-        access::provenance(&request.branch, &prepared.head.rules()?, &request.git)?;
+        let demand = self.demand(Some(&caller), &request.branch, &prepared.head.rules()?);
+        access::provenance(&request.branch, demand, &request.git)?;
         self.admit(&access, &mut request, &prepared).await?;
         if let Some(once) = &caller.once
             && !self.claim_run(&request.branch, &id, once).await?

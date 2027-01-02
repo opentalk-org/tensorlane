@@ -54,6 +54,13 @@ pub struct Opened {
     pub retention: GcPolicy,
 }
 
+/// What `tl server` starts from.
+pub enum ServerSetup {
+    Config(PathBuf),
+    /// Only the directory with its state, for projects on this machine.
+    Root(PathBuf),
+}
+
 /// A process that runs until a signal stops it.
 pub enum Service {
     /// `tl ui`.
@@ -68,7 +75,7 @@ pub enum Service {
         visitors: Visitors,
     },
     /// `tl server`.
-    Server { config: PathBuf, listen: Option<SocketAddr> },
+    Server { setup: ServerSetup, listen: Option<SocketAddr> },
     /// `tl node`: a worker that joins the server of a credential.
     Node { join: Endpoint },
     /// Change the node that runs on this machine.
@@ -80,6 +87,9 @@ pub enum Service {
 pub trait LocalHost: Send + Sync {
     /// Open the store, and create it if it is not there.
     async fn open(&self, project: &LocalProject) -> Result<Opened>;
+    /// Open the store at the address of a directory or a bucket for the project at `root`. Fails if there is none.
+    /// Transfers with a server use exactly `login`, if it is given.
+    async fn open_existing(&self, root: &Path, address: &str, login: Option<&Endpoint>) -> Result<Opened>;
     /// Values of these secrets, as far as they are set.
     async fn grants(&self, project: &LocalProject, names: Set<String>) -> Result<SecretGrants>;
     /// Change or list secrets. The answer has the names afterwards.

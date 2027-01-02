@@ -172,7 +172,7 @@ fn needs(operation: &Operation) -> Needs<'_> {
         // The run it repeats or stops decides the target, which the owner knows.
         Op::Retry(request) => any(Run).on(&request.branch),
         Op::CancelRun(_) => any(Run),
-        Op::StageSource(_) => any(Code).commit(true),
+        Op::StageSource(_) => any(Run).code(true).commit(true),
         // The name may be a short one, so the owner checks the actor that it means.
         Op::OpenActor(request) => any(Call).maybe_on(vec![request.branch.as_deref()]).source(&request.source),
         Op::ChangeBranch { branch, change } => any(Permission::Branches).maybe_on(match change {
@@ -261,6 +261,7 @@ impl Access {
             branches: self.branches.clone(),
             code: self.allow.contains_key(&Code),
             limits: self.limits,
+            committed: Default::default(),
             granted: Some(self.allow.keys().map(|permission| permission.name()).collect()),
         }
     }

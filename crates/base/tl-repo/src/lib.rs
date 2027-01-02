@@ -72,6 +72,7 @@ mod init;
 mod mounts;
 pub use init::init;
 mod objects;
+pub use objects::TreeFile;
 mod output;
 mod preview;
 mod project;

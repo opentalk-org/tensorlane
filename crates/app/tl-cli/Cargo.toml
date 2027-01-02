@@ -10,6 +10,7 @@ arrow-csv = "59"
 arrow-ipc = "59"
 arrow-json = "59"
 async-trait.workspace = true
+bytes.workspace = true
 clap = { version = "4.6", features = ["derive"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 rustix = { version = "1", features = ["fs", "process"] }
@@ -37,7 +38,6 @@ url = "2"
 uuid = { version = "1", features = ["v4", "v7"] }
 
 [dev-dependencies]
-bytes.workspace = true
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-native-roots"] }
 tl-objects.workspace = true

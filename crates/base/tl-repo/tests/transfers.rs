@@ -239,9 +239,19 @@ fn only_the_sources_that_were_staged_last_stay() {
         names.push(format!("refs/tl/staged/{sha}"));
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
+    let used = git(source.path(), &["rev-parse", "HEAD~2"]);
+    let used = GitRevision::parse(&used).unwrap();
+    service.retain_source(&used).unwrap();
+    service.retain_source(&used).unwrap();
     service.prune_staged(2).unwrap();
     let left = git(host.path(), &["for-each-ref", "--format=%(refname)", "refs/tl/staged"]);
     let left: std::collections::BTreeSet<_> = left.lines().map(str::to_owned).collect();
     assert_eq!(left, names[1..].iter().cloned().collect());
-    assert!(GitRepository::open(source.path()).unwrap().prune_staged(0).is_err());
+    service.prune_staged(0).unwrap();
+    assert!(git(host.path(), &["for-each-ref", "refs/tl/staged"]).is_empty());
+    // Only what somebody uses is still there, and nothing else can be kept any more.
+    let last = git(source.path(), &["rev-parse", "HEAD"]);
+    git(host.path(), &["gc", "--quiet", "--prune=now"]);
+    assert_eq!(git(host.path(), &["show", &format!("{}:a", used.as_str())]), "one");
+    assert!(service.retain_source(&GitRevision::parse(&last).unwrap()).is_err());
 }

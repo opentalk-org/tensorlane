@@ -11,7 +11,7 @@ use tl_api::CollectionMode;
 
 use crate::{
     auth::{Auth, Token},
-    commands::{Secret, Store},
+    commands::{ProjectCommand, Secret, Store},
     output::{Detail, Format},
     screen::ScreenCommand,
 };
@@ -22,7 +22,7 @@ mod hidden;
 mod tests;
 
 pub(crate) use flags::{
-    AppCommand, EditKind, FetchArgs, GatewayArgs, MigrateArgs, RunFlags, SchemaArgs, SelectionArgs,
+    AppCommand, CodeArgs, EditKind, FetchArgs, GatewayArgs, MigrateArgs, RunFlags, SchemaArgs, SelectionArgs,
     ShareArgs, VisitorArgs, WatchArgs, WatchFormat,
 };
 use flags::{collection_mode, duration};
@@ -211,11 +211,18 @@ pub(crate) enum Command {
     },
     /// Serve configured projects on an authenticated listener.
     Server {
-        #[arg(long, default_value = "server.toml")]
-        config: PathBuf,
+        /// The configuration, `server.toml` unless named.
+        #[arg(long, conflicts_with = "root")]
+        config: Option<PathBuf>,
+        /// Serve the projects below this directory of this machine, without a configuration.
+        #[arg(long, value_name = "DIR")]
+        root: Option<PathBuf>,
         #[arg(long)]
         listen: Option<SocketAddr>,
     },
+    /// List and make projects on a server.
+    #[command(subcommand)]
+    Project(ProjectCommand),
     /// Join a server as a worker using a token file or stdin.
     #[command(visible_alias = "worker")]
     Node {
@@ -246,6 +253,8 @@ pub(crate) enum Command {
         #[arg(short = 'n', default_value_t = 20)]
         limit: u32,
     },
+    /// List, print or extract the archived code of a version, without any checkout.
+    Code(CodeArgs),
     /// Stream a read-only SQL query.
     Sql {
         statement: String,

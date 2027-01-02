@@ -14,6 +14,7 @@ use tl_types::{OriginId, OriginStore, ReadSet, RunStatus};
 use crate::rig::{Rig, caller, compile, editable, submission, target};
 use crate::stores::{Stores, request};
 
+mod existing;
 mod ids;
 
 const REMOTE: &str = "remote:up/main";

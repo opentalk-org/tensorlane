@@ -1,6 +1,6 @@
 //! The peers of a project store. The server certifies them, and from then on they talk to each other directly.
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -62,13 +62,22 @@ pub struct Cluster {
 
 /// The projects of a server that nodes can join.
 pub struct Clusters {
-    pub projects: Map<String, Cluster>,
-    pub labels: Map<String, Vec<String>>,
+    projects: RwLock<Map<String, Arc<Cluster>>>,
+    labels: Map<String, Vec<String>>,
 }
 
 impl Clusters {
+    pub fn new(labels: Map<String, Vec<String>>) -> Arc<Self> {
+        Arc::new(Self { projects: RwLock::default(), labels })
+    }
+
+    pub fn add(&self, project: &str, cluster: Cluster) {
+        let mut projects = self.projects.write().unwrap_or_else(PoisonError::into_inner);
+        projects.insert(project.to_owned(), cluster.into());
+    }
+
     fn admit(&self, project: &str, peer: Option<&str>) -> Result<Welcome> {
-        let cluster = self.projects.get(project);
+        let cluster = self.projects.read().unwrap_or_else(PoisonError::into_inner).get(project).cloned();
         let cluster = cluster.ok_or_else(|| Error::NotFound(format!("there is no project {project}")))?;
         let peer = match peer {
             None => peer_id(NODE),

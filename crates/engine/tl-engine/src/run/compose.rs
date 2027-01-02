@@ -68,10 +68,17 @@ impl Run {
         let (start, mut meta) = self.prepared.start();
         let known = self.engine.stored_views(&start).await?;
         let had = start.sys_tables.get(VIEWS).cloned();
+        // Its parent does not tell where the tables of a seed are from.
+        let mut git = self.request.git.clone();
+        git.dirty_worktree |= head.dirty;
+        git.deps_overridden |= head.overridden;
+        if head.untracked {
+            git.git_sha.clear();
+        }
         let mut commit = Commit {
             parent: head.latest().id.clone().or_else(|| head.id.clone()),
             compacted_from: None,
-            git: self.request.git.clone(),
+            git,
             keep_map: plan.keep_map().clone(),
             op_answers: plan.answers().clone(),
             created_ms: now_ms(),

@@ -2,14 +2,13 @@
 use std::sync::Arc;
 
 use tl_api::{Access, Visitors};
-use tl_core::{Map, Result, Set};
+use tl_core::{Result, Set};
 
 use crate::auth::Meters;
-use crate::counts::Counts;
+use crate::catalog::{ProjectCatalog, Projects};
 use crate::http::Repeats;
-use crate::lifecycle::Lifecycle;
 use crate::listen::Visits;
-use crate::neighbours::{Listed, Looks, Slot, slots};
+use crate::neighbours::{Listed, Looks};
 use crate::ops::{Continuous, Feeds};
 use crate::projects::Codes;
 use crate::registry::Registry;
@@ -26,6 +25,8 @@ pub struct ServerConfig {
     pub projects: Vec<Project>,
     /// Projects of this machine that stay closed until somebody asks.
     pub listed: Vec<Listed>,
+    /// Finds and makes more projects while the server runs. `None` if these are all.
+    pub catalog: Option<Arc<dyn ProjectCatalog>>,
     /// Lets workers in, if the projects have clusters.
     pub admission: Option<Arc<dyn Admission>>,
     /// Who may enter from this machine without a token. `None` on a server that others can reach.
@@ -40,12 +41,11 @@ pub struct ServerConfig {
 pub struct Server {
     pub(crate) kek: Kek,
     pub(crate) registry: Registry,
-    pub(crate) projects: Map<String, Slot>,
+    pub(crate) projects: Projects,
+    pub(crate) catalog: Option<Arc<dyn ProjectCatalog>>,
     pub(crate) looks: Looks,
     /// Code that searches read lately.
     pub(crate) codes: Codes,
-    /// By project. Whether it takes work, also from those who only want its owner.
-    pub(crate) lives: Map<String, Arc<Lifecycle>>,
     pub(crate) admission: Option<Arc<dyn Admission>>,
     pub(crate) visits: Visits,
     pub(crate) visitors: Option<(Arc<Access>, Set<String>)>,
@@ -54,30 +54,23 @@ pub struct Server {
     pub(crate) meters: Meters,
     pub(crate) repeats: Repeats,
     pub(crate) screen: Screen,
-    /// By project.
-    pub(crate) counts: Map<String, Arc<Counts>>,
     pub(crate) continuous: Arc<Continuous>,
     pub(crate) feeds: Feeds,
-    /// By project. Collections of one project run one after another here.
-    pub(crate) collections: Map<String, tokio::sync::Mutex<()>>,
 }
 
 impl Server {
     pub fn new(config: ServerConfig) -> Result<Arc<Self>> {
-        let ServerConfig { kek, registry, projects, listed, admission, visitors, assets, url } = config;
-        let named = slots(projects, listed)?;
-        let counts = named.keys().map(|name| (name.clone(), Arc::default())).collect();
-        let collections = named.keys().map(|name| (name.clone(), Default::default())).collect();
-        let lives = named.keys().map(|name| (name.clone(), Arc::default())).collect();
+        let ServerConfig { kek, registry, projects, listed, catalog, admission, visitors, assets, url } =
+            config;
         let visitors =
             visitors.map(|given| Ok::<_, tl_core::Error>((Arc::new(given.access()?), given.hosts)));
         Ok(Arc::new(Self {
             kek,
             registry,
-            projects: named,
+            projects: Projects::new(projects, listed)?,
+            catalog,
             looks: Looks::default(),
             codes: Codes::default(),
-            lives,
             admission,
             visits: Visits::default(),
             visitors: visitors.transpose()?,
@@ -86,10 +79,8 @@ impl Server {
             meters: Meters::default(),
             repeats: Repeats::default(),
             screen: Screen::default(),
-            counts,
             continuous: Arc::default(),
             feeds: Feeds::new()?,
-            collections,
         }))
     }
 

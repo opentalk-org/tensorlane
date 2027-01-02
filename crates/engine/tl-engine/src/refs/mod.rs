@@ -11,14 +11,15 @@ mod tags;
 pub(crate) use runs::Trace;
 
 use bytes::Bytes;
+use futures_util::future::try_join;
 use tl_api::{BranchChange, Permission};
-use tl_core::{Error, Result, invalid};
+use tl_core::{Error, Map, Result, Set, invalid};
 use tl_refs::{RefKeys, RefState, Refs};
-use tl_run::{Caller, CommitId};
+use tl_run::{Caller, CommitId, GitRun};
 use tl_tables::{HeadRef, TableStore, Tables, decode_cbor, encode_cbor};
 use tl_types::OriginId;
 
-use crate::access;
+use crate::access::{self, Demand};
 use crate::engine::LocalEngine;
 use crate::plan::REMOTE;
 
@@ -89,9 +90,7 @@ impl LocalEngine {
             if !matches!(relation(&ours, &to, &ours, &head).await?, Relation::Ahead) {
                 return Err(invalid(format!("{branch} has commits that {to} does not have")));
             }
-            if rules.protected {
-                clean(&ours, &to, Some(&head), branch, &rules).await?;
-            }
+            clean(&ours, &to, Some(&head), branch, self.demand(Some(caller), branch, &rules)).await?;
         }
         match move_head(&ours.tables, branch, &state, &to).await? {
             true => Ok(Some(to)),
@@ -148,25 +147,69 @@ pub(crate) async fn relation(
     )))
 }
 
-/// Check every commit that a protected branch would get.
+/// Check every commit that a branch would get, if it demands anything of them.
 pub(crate) async fn clean(
     source: &Side<'_>,
     from: &CommitId,
     to: Option<&CommitId>,
     branch: &str,
-    rules: &HeadRef,
+    demand: Demand,
 ) -> Result<()> {
-    let mut next = Some(from.clone());
-    for _ in 0..MAX_HISTORY {
-        let Some(id) = next.filter(|id| Some(id) != to) else { return Ok(()) };
-        // Nobody can tell where a commit came from that is gone.
-        let commit = source.tables.read_commit(0, &id).await?;
-        let commit =
-            commit.ok_or_else(|| Error::VersionGone(format!("commit {id}, which {branch} needs")))?;
-        access::provenance(branch, rules, &commit.git)?;
-        next = commit.parent;
+    if demand == Demand::Nothing {
+        return Ok(());
     }
-    Err(invalid(format!("{branch} is more than {MAX_HISTORY} commits behind")))
+    vetted(&doubtful(source, from, to).await?, branch, demand)
+}
+
+/// Refuse what `doubtful` found, if the branch does not take it.
+pub(crate) fn vetted(found: &[(CommitId, Option<GitRun>)], branch: &str, demand: Demand) -> Result<()> {
+    found.iter().try_for_each(|(id, git)| match git {
+        Some(git) => access::provenance(branch, demand, git),
+        None if demand == Demand::Nothing => Ok(()),
+        None => Err(Error::VersionGone(format!(
+            "commit {id}, without which nobody can tell whether {branch} takes what came after it"
+        ))),
+    })
+}
+
+/// The commits of `from` that `to` does not have and that are not simply those of committed code, newest first. One
+/// that is gone, or too far back to look at, has no source. Both histories are in `source`, and are read only until
+/// they meet.
+pub(crate) async fn doubtful(
+    source: &Side<'_>,
+    from: &CommitId,
+    to: Option<&CommitId>,
+) -> Result<Vec<(CommitId, Option<GitRun>)>> {
+    let read = |id: Option<CommitId>| async move {
+        match id {
+            Some(id) => source.tables.read_commit(0, &id).await,
+            None => Ok(None),
+        }
+    };
+    let (mut next, mut theirs) = (Some(from.clone()), to.cloned());
+    // Commits on both sides so far. Until the histories meet, those of `from` may still turn out to be shared.
+    let (mut places, mut had, mut found) = (Map::new(), Set::new(), Vec::new());
+    for place in 0..MAX_HISTORY {
+        places.extend(next.clone().map(|id| (id, place)));
+        had.extend(theirs.clone());
+        let met = theirs.as_ref().and_then(|id| places.get(id)).copied();
+        let met = met.or_else(|| next.as_ref().filter(|id| had.contains(*id)).map(|_| place));
+        let over = next.is_none() && (found.is_empty() || theirs.is_none());
+        if let Some(met) = met.or(over.then_some(place)) {
+            found.retain(|(at, _)| *at < met);
+            return Ok(found.into_iter().map(|(_, known)| known).collect());
+        }
+        let (commit, other) = try_join(read(next.clone()), read(theirs)).await?;
+        let (git, parent) = commit.map(|commit| (commit.git, commit.parent)).unzip();
+        let plain = |git: &GitRun| !git.dirty_worktree && !git.deps_overridden && !git.git_sha.is_empty();
+        if let Some(id) = next.filter(|_| !git.as_ref().is_some_and(plain)) {
+            found.push((place, (id, git)));
+        }
+        next = parent.flatten();
+        theirs = other.and_then(|commit| commit.parent);
+    }
+    found.extend(next.map(|id| (MAX_HISTORY, (id, None))));
+    Ok(found.into_iter().map(|(_, known)| known).collect())
 }
 
 /// Point a branch at a commit that is there already.

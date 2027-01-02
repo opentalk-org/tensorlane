@@ -15,12 +15,13 @@ use tl_storage::{KernelStorage, SlabConfig, StorageConfig};
 use tl_tables::{CommitOutcome, HeadRef, TableStore, Tables, decode_cbor, encode_cbor};
 use tl_types::{Commit, OriginId, OriginStore, ReadSet};
 
+use crate::access::{self, Demand};
 use crate::engine::LocalEngine;
 use crate::meter::Metered;
 use crate::plan::{REMOTE, origin_of, self_contained, writable};
-use crate::refs::{Relation, Side, clean, move_head, names, relation};
+use crate::refs::{Relation, Side, clean, move_head, names, relation, rules};
 use crate::run::{same_data, update_ref};
-use crate::{TransferOutcome, TransferRequest, access};
+use crate::{TransferOutcome, TransferRequest};
 
 /// A store that this engine opened next to its own.
 struct Remote {
@@ -73,9 +74,9 @@ impl LocalEngine {
     }
 
     /// Selected rows would replace the very table that they are from, under whatever address the store has.
-    fn apart(&self, remote: &Remote, doing: &str) -> Result<()> {
+    fn apart(&self, remote: &Remote) -> Result<()> {
         match remote.store_id.as_ref() == Some(&self.config().store_id) {
-            true => Err(invalid(format!("cannot use --slice when {doing} within the same store"))),
+            true => Err(invalid("cannot use --slice within the same store")),
             false => Ok(()),
         }
     }
@@ -162,11 +163,11 @@ impl LocalEngine {
         let refs = self.stores().refs().clone();
         let ours = Side { origin: 0, tables: self.stores().tables(), refs: &*refs, name: "this store" };
         if let Some(sql) = &req.slice_sql {
-            self.apart(&remote, "pulling")?;
+            self.apart(&remote)?;
             let (id, theirs) = upstream(&remote, &req).await?;
             let theirs = imported(theirs, remote.origin, &req.remote_url);
             let tally = Arc::new(Tally::default());
-            let commit = tally.count(self.slice(sql, (id, theirs), &ours, &req.branch)).await?;
+            let commit = tally.count(self.slice(caller, sql, (id, theirs), &ours, &req.branch)).await?;
             let objects_copied = tally.puts();
             return Ok(TransferOutcome { origin: remote.origin, commit, git: String::new(), objects_copied });
         }
@@ -176,7 +177,7 @@ impl LocalEngine {
             refs: &*remote.refs,
             name: &req.remote,
         };
-        let (commit, objects_copied) = self.forward(&source, &ours, &req.branch).await?;
+        let (commit, objects_copied) = self.forward(caller, &source, &ours, &req.branch).await?;
         Ok(TransferOutcome { origin: remote.origin, commit, git: String::new(), objects_copied })
     }
 
@@ -190,7 +191,7 @@ impl LocalEngine {
             name: &req.remote,
         };
         if req.slice_sql.is_some() {
-            self.apart(&remote, "pushing")?;
+            self.apart(&remote)?;
         }
         // A tag or a commit would become a branch over there.
         let id = self.stores().tables().resolve_head(&req.branch).await?.0;
@@ -199,18 +200,34 @@ impl LocalEngine {
         writable(&req.branch, &commit)?;
         if let Some(sql) = &req.slice_sql {
             let tally = Arc::new(Tally::default());
-            let commit = tally.count(self.slice(sql, (id, commit), &sink, &req.branch)).await?;
+            let commit = tally.count(self.slice(caller, sql, (id, commit), &sink, &req.branch)).await?;
             let objects_copied = tally.puts();
             return Ok(TransferOutcome { origin: remote.origin, commit, git: String::new(), objects_copied });
         }
         let refs = self.stores().refs().clone();
         let ours = Side { origin: 0, tables: self.stores().tables(), refs: &*refs, name: "this store" };
-        let (commit, objects_copied) = self.forward(&ours, &sink, &req.branch).await?;
+        let (commit, objects_copied) = self.forward(caller, &ours, &sink, &req.branch).await?;
         Ok(TransferOutcome { origin: remote.origin, commit, git: String::new(), objects_copied })
     }
 
+    /// What a branch of `sink` demands.
+    fn demands(&self, caller: &Caller, sink: &Side<'_>, branch: &str, head: &HeadRef) -> Demand {
+        match sink.origin {
+            0 => self.demand(Some(caller), branch, head),
+            // The own branches of this server say nothing about those of another store.
+            _ if head.protected => Demand::Known,
+            _ => Demand::Nothing,
+        }
+    }
+
     /// Move a branch of `sink` forward to where it is in `source`.
-    async fn forward(&self, source: &Side<'_>, sink: &Side<'_>, branch: &str) -> Result<(CommitId, u64)> {
+    async fn forward(
+        &self,
+        caller: &Caller,
+        source: &Side<'_>,
+        sink: &Side<'_>,
+        branch: &str,
+    ) -> Result<(CommitId, u64)> {
         let missing = || Error::NotFound(format!("{} has no branch {branch}", source.name));
         let from = source.tables.resolve_head(branch).await?.0.ok_or_else(missing)?;
         let (to, state) = sink.tables.resolve_head(branch).await?;
@@ -220,10 +237,8 @@ impl LocalEngine {
                 Relation::Ahead => {}
             }
         }
-        let rules = state.body.as_ref().map(|body| decode_cbor::<HeadRef>(body)).transpose()?;
-        if let Some(rules) = rules.filter(|rules| rules.protected) {
-            clean(source, &from, to.as_ref(), branch, &rules).await?;
-        }
+        let demand = self.demands(caller, sink, branch, &rules(&state)?);
+        clean(source, &from, to.as_ref(), branch, demand).await?;
         // Of another store, this takes no commit that reads further ones, however old it is and whoever has it.
         let vet = |commit: &Commit| match sink.origin {
             0 => self_contained(source.name, commit),

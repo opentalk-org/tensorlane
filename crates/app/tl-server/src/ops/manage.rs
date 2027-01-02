@@ -48,8 +48,8 @@ fn policy(text: &str) -> Result<GcPolicy> {
 async fn collect(server: &Server, project: &Project, caller: &Caller, gc: Gc) -> Result<Vec<Reply>> {
     gc.check()?;
     let own = gc.policy.as_deref().map(policy).transpose()?;
-    let turn = server.collections.get(&project.name).ok_or_else(|| runtime("a project without a turn"))?;
-    let _turn = turn.lock().await;
+    let kept = server.projects.get(&project.name).ok_or_else(|| runtime("an unknown project"))?;
+    let _turn = kept.collecting.lock().await;
     // Everything else is read after this, so a change in between makes the stamp look old and never too new.
     let state = project.engine.gc_stamp(caller).await?;
     let policy = match own {
@@ -84,8 +84,8 @@ async fn collect(server: &Server, project: &Project, caller: &Caller, gc: Gc) ->
         })]);
     }
     let done = project.engine.gc_with(caller, gc_mode(gc.mode), gc.dry_run, policy, gc.stamp).await?;
-    if let Some(counts) = server.counts.get(&project.name).filter(|_| !gc.dry_run) {
-        counts.free(done.deleted_bytes);
+    if !gc.dry_run {
+        kept.counts.free(done.deleted_bytes);
     }
     let bytes = |when: bool| if when { done.deleted_bytes } else { 0 };
     let mut changes = vec![change(Change::Collection {

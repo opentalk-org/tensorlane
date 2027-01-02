@@ -137,7 +137,7 @@ pub(crate) async fn serve(
         Action::Read => read(&*objects, &key, admitted, request).await,
         Action::Delete => delete(&*objects, &key, admitted, request).await,
         write => {
-            let _upload = server.counts.get(project).map(|counts| counts.upload());
+            let _upload = server.counts(project).map(|counts| counts.upload());
             store(&*objects, &key, write, admitted, request).await
         }
     }
@@ -159,13 +159,12 @@ async fn enter<T>(
 ) -> std::result::Result<(Entered, T), Refusal> {
     let (way, checked) = (Way::of(request), Instant::now());
     let credential = server.identify(request.headers(), way).await?.ok_or(Refusal::Unknown)?;
-    let project = server.projects.get(project).filter(|slot| credential.covers(slot.store().as_ref()));
-    let project = project.ok_or(Refusal::Unknown)?;
     server.admit(&credential)?;
+    let project = server.reach(project, &credential).await?.ok_or(Refusal::Unknown)?;
     let reach = Reach::of(server, &credential, way)?;
     let asked = allows(&reach)?;
     let missing = || Error::NotFound("this project has no object proxy".into());
-    let objects = match project {
+    let objects = match &project.slot {
         Slot::Open(project) => project.objects.clone(),
         Slot::Listed(_) => None,
     };

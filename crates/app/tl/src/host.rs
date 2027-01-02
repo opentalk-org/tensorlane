@@ -1,4 +1,5 @@
 //! The local side of the command line: stores of checkouts, their secrets and tokens, and the services.
+use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -26,6 +27,11 @@ pub struct Host;
 
 pub async fn project(local: &LocalProject) -> Result<Project> {
     Project::open(&local.root, store::of(local).await?, Setup::local(&local.root)?)
+}
+
+async fn opened(project: Project) -> Result<Opened> {
+    let (store, retention) = (project.store.id.clone(), project.store.retention().await?);
+    Ok(Opened { engine: Arc::new(project.engine), store, retention })
 }
 
 /// A share of the slots of a node, of which each has one CPU. A small node has one too.
@@ -126,9 +132,15 @@ pub async fn resources(project: &Arc<Project>, caller: &Caller) -> Result<Resour
 #[async_trait]
 impl LocalHost for Host {
     async fn open(&self, local: &LocalProject) -> Result<Opened> {
-        let project = project(local).await?;
-        let (store, retention) = (project.store.id.clone(), project.store.retention().await?);
-        Ok(Opened { engine: Arc::new(project.engine), store, retention })
+        opened(project(local).await?).await
+    }
+
+    async fn open_existing(&self, root: &Path, address: &str, login: Option<&Endpoint>) -> Result<Opened> {
+        let store = store::existing(root, address).await?;
+        let remotes = store::Remotes::Local { root: root.to_owned(), login: login.cloned() };
+        // Nothing runs there, so the inputs of pipelines have no say in it.
+        let setup = Setup { inputs: Vec::new(), compute: false, member: None, remotes };
+        opened(Project::open(root, store, setup)?).await
     }
 
     async fn grants(&self, local: &LocalProject, names: Set<String>) -> Result<SecretGrants> {
@@ -215,7 +227,7 @@ impl LocalHost for Host {
                 let window = workbench::Window { projects, scan, listen, view, visitors };
                 workbench::serve(window, json).await?;
             }
-            Service::Server { config, listen } => hosted::serve(&config, listen, json).await?,
+            Service::Server { setup, listen } => hosted::serve(&setup, listen, json).await?,
             Service::Node { join } => node::serve(join, json).await?,
             Service::Tune { scale, drain } => node::tune(scale, drain, json).await?,
         }

@@ -4,11 +4,11 @@ use crate::{
     Project,
     connect::{client, env, trimmed},
     error::{Error, Kind, Result},
-    wire::{Place, READ, Wire, missing},
+    wire::{How, Place, READ, Wire, missing},
 };
 use futures::future::BoxFuture;
 use reqwest::Client;
-use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -110,6 +110,13 @@ impl Server {
         }
         Ok(with(last))
     }
+    /// Make a project on a hosted server, in this bucket of its configuration or where its new projects go. The first
+    /// token has to be for the whole server.
+    pub async fn create_project(&self, name: &str, bucket: Option<&str>) -> Result<CreatedProject> {
+        let wire = self.wires.first().ok_or_else(|| missing("a token"))?;
+        let body = json!({ "name": name, "bucket": bucket }).to_string();
+        wire.send("create", body, How::default()).await?.whole().await
+    }
     /// Tables, columns and operations by name. `pending` projects are not indexed yet: ask again.
     pub async fn search(&self, query: &str) -> Result<Value> {
         let mut all = self.each("search", json!({ "query": query })).await?;
@@ -167,6 +174,24 @@ impl Server {
     }
 }
 
+/// What `Server::create_project` made.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatedProject {
+    pub name: String,
+    /// The ID of its store.
+    pub store: String,
+    /// The bucket in the configuration of the server, or `None` for the disk there.
+    pub bucket: Option<String>,
+}
+
+/// What a server lists.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Listing {
+    pub projects: Vec<Value>,
+    /// Whether one of the tokens may make projects here.
+    pub creates: bool,
+}
+
 /// `Server::projects` before it is asked.
 #[must_use = "nothing is asked before it is awaited"]
 pub struct Projects<'a> {
@@ -180,10 +205,12 @@ impl<'a> Projects<'a> {
         self.fingerprints = projects.into_iter().map(Into::into).collect();
         self
     }
-    async fn ask(self) -> Result<Vec<Value>> {
-        let mut all = Vec::new();
+    /// The projects, and with them what the tokens may do about those of the server.
+    pub async fn listing(self) -> Result<Listing> {
+        let mut all = Listing::default();
         for mut answer in self.server.each("", json!({ "fingerprints": self.fingerprints })).await? {
-            all.extend(serde_json::from_value::<Vec<Value>>(answer["projects"].take())?);
+            all.projects.extend(serde_json::from_value::<Vec<Value>>(answer["projects"].take())?);
+            all.creates |= answer["create"] == true;
         }
         Ok(all)
     }
@@ -193,7 +220,7 @@ impl<'a> IntoFuture for Projects<'a> {
     type Output = Result<Vec<Value>>;
     type IntoFuture = BoxFuture<'a, Self::Output>;
     fn into_future(self) -> Self::IntoFuture {
-        Box::pin(self.ask())
+        Box::pin(async { Ok(self.listing().await?.projects) })
     }
 }
 

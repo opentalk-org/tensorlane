@@ -4,6 +4,7 @@
 
 mod app;
 mod auth;
+mod catalog;
 mod control;
 mod counts;
 mod engine;
@@ -23,6 +24,7 @@ mod server;
 mod source;
 mod workbench;
 
+pub use catalog::ProjectCatalog;
 pub use control::{ControlStore, Stored};
 pub use counts::Ongoing;
 pub use engine::ProjectEngine;

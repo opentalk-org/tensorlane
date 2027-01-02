@@ -25,6 +25,13 @@ pub(crate) struct Head {
     pub meta: CommitMeta,
     /// What that branch has, if this is another version, from which a run starts.
     pub tip: Option<Box<Head>>,
+    /// The code behind that other version has uncommitted changes, or nobody can tell, and the history of the branch
+    /// will not show it.
+    pub dirty: bool,
+    /// The same for replaced dependencies.
+    pub overridden: bool,
+    /// That other version has commits with no Git source, which a protected branch would refuse.
+    pub untracked: bool,
 }
 
 /// What a reference names.
@@ -142,7 +149,7 @@ impl LocalEngine {
         let Some(id) = id else { return Ok(Head { state, ..Head::default() }) };
         let commit = self.commit(&id).await?;
         let meta = self.meta(&commit).await?;
-        Ok(Head { id: Some(id), commit, state, meta, tip: None })
+        Ok(Head { id: Some(id), commit, state, meta, ..Head::default() })
     }
 
     /// A commit of this store, with the stores that it refers to mounted.
@@ -237,19 +244,23 @@ impl LocalEngine {
 
     /// The commit behind a branch, a tag or a commit ID.
     pub(crate) async fn resolve(&self, reference: &str) -> Result<Resolved> {
+        let (id, branch) = self.identify(reference).await?;
+        Ok(Resolved { commit: self.commit(&id).await?, id, branch })
+    }
+
+    /// Its ID, and the branch if it is one. This reads nothing of the commit.
+    pub(crate) async fn identify(&self, reference: &str) -> Result<(CommitId, Option<String>)> {
         // A branch cannot shadow a commit, whose ID never changes its meaning.
         if is_commit_id(reference) {
-            let commit = self.commit(reference).await?;
-            return Ok(Resolved { id: reference.to_owned(), commit, branch: None });
+            return Ok((reference.to_owned(), None));
         }
-        let mut id = self.stores().tables().resolve_head(reference).await?.0;
-        let branch = id.is_some().then(|| reference.to_owned());
-        if id.is_none() {
-            let tag = self.stores().refs().get(&RefKeys::tag(reference)).await?;
-            id = tag.body.map(|body| decode_cbor::<CommitRef>(&body)).transpose()?.map(|tag| tag.commit);
+        if let Some(id) = self.stores().tables().resolve_head(reference).await?.0 {
+            return Ok((id, Some(reference.to_owned())));
         }
-        let id = id.ok_or_else(|| Error::NotFound(format!("no branch, tag or commit {reference}")))?;
-        Ok(Resolved { commit: self.commit(&id).await?, id, branch })
+        let tag = self.stores().refs().get(&RefKeys::tag(reference)).await?;
+        let tag = tag.body.map(|body| decode_cbor::<CommitRef>(&body)).transpose()?;
+        let tag = tag.ok_or_else(|| Error::NotFound(format!("no branch, tag or commit {reference}")))?;
+        Ok((tag.commit, None))
     }
 }
 

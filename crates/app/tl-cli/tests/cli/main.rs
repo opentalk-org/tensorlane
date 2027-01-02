@@ -7,6 +7,8 @@ mod host;
 mod hosted;
 mod local;
 mod locks;
+#[path = "../../../tl-server/tests/server/memory.rs"]
+mod memory;
 mod project;
 mod remote;
 mod repo;

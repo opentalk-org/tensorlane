@@ -128,12 +128,12 @@ impl Extension for HostOperations {
         if matches!(source, Preview::Tree(_)) {
             return Err(uncommitted());
         }
-        let root = self.project.root.clone();
+        let (root, hosted) = (self.project.root.clone(), self.hosted);
         blocking(move || {
             let repo = repository(&root)?;
             // A checkout belongs to whoever works in it. Their own changes reach a run without this.
-            if !repo.bare() {
-                return Err(invalid("only a server with a bare repository takes source from others"));
+            if !hosted && !repo.bare() {
+                return Err(invalid("only a server takes source from others"));
             }
             let sent = pack.is_some();
             let file = pack.map(|pack| {

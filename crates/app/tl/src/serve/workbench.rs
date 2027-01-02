@@ -135,6 +135,7 @@ pub async fn serve(window: Window, json: bool) -> Result<()> {
         registry: registry(&control, Some(&token))?,
         projects: offered,
         listed,
+        catalog: None,
         admission: None,
         visitors: Some(visitors),
         assets: Some(assets),

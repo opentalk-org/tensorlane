@@ -58,6 +58,19 @@ impl Sources for Committed {
         self.sources.freeze(branch, &out, overrides).await
     }
 
+    async fn protects(&self, branch: &str) -> Result<bool> {
+        let committed = match self.out().await {
+            Ok(None) => self.sources.current(branch).await,
+            out => out,
+        };
+        match committed {
+            Ok(Some(sha)) => self.sources.keeps_clean(sha, branch).await,
+            // Nobody has committed any rules yet.
+            Ok(None) | Err(Error::NotFound(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     async fn dependencies(&self, branch: &str, visible: &Set<String>) -> Result<Vec<Dependency>> {
         match self.out().await? {
             None => self.sources.dependencies(branch, visible).await,

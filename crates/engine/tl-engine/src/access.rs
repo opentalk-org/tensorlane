@@ -1,15 +1,16 @@
 //! What a caller may do. Every public operation asks here first, and anything unclear is refused.
 use tl_api::Permission;
 use tl_core::{Error, Result, Set};
-use tl_run::{Caller, GitRun, StoreId};
+use tl_run::{Caller, GitRun, StoreId, covers};
 use tl_tables::HeadRef;
 
+use crate::LocalEngine;
 use crate::refs::names;
 
 /// A caller that holds `permission`. What it is limited to depends on that: a token for edits needs no right to
 /// read, and what it may not do otherwise says nothing about them.
 pub(crate) struct Access<'a> {
-    caller: &'a Caller,
+    pub caller: &'a Caller,
     permission: Permission,
 }
 
@@ -30,21 +31,48 @@ pub(crate) fn follow<'a>(store: &StoreId, caller: &'a Caller) -> Result<Access<'
     enter(store, caller, if reads { Permission::Read } else { Permission::Run })
 }
 
-/// Refuse results of unknown code on a protected branch.
-pub(crate) fn provenance(branch: &str, head: &HeadRef, git: &GitRun) -> Result<()> {
-    let reason = if git.git_sha.is_empty() {
-        "code without a Git commit"
+/// Branches of a server that take only what somebody committed, whoever sends it.
+const COMMITTED: [&str; 2] = ["main", "v*"];
+
+/// What a branch demands of the code behind its commits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Demand {
+    Nothing,
+    /// No uncommitted changes. Commits without any code, such as those of rows, are fine.
+    Committed,
+    /// A Git commit that has all of it.
+    Known,
+}
+
+impl LocalEngine {
+    /// What a branch with this head demands, also by what the project of the caller says about it.
+    pub(crate) fn demand(&self, caller: Option<&Caller>, branch: &str, head: &HeadRef) -> Demand {
+        let fixed = || self.services().hosted && COMMITTED.iter().any(|name| covers(name, branch));
+        match head.protected {
+            true => Demand::Known,
+            false if caller.is_some_and(|by| by.scope.committed.contains(branch)) || fixed() => {
+                Demand::Committed
+            }
+            false => Demand::Nothing,
+        }
+    }
+}
+
+/// Refuse results of code that the branch does not take.
+pub(crate) fn provenance(branch: &str, demand: Demand, git: &GitRun) -> Result<()> {
+    let reason = if git.deps_overridden {
+        "dependency overrides"
     } else if git.dirty_worktree {
         "uncommitted changes"
-    } else if git.deps_overridden {
-        "dependency overrides"
+    } else if git.git_sha.is_empty() && demand == Demand::Known {
+        "code without a Git commit"
     } else {
         return Ok(());
     };
-    if head.protected {
-        return Err(Error::PermissionDenied(format!("branch {branch} is protected and takes no {reason}")));
+    if demand == Demand::Nothing {
+        return Ok(());
     }
-    Ok(())
+    Err(Error::PermissionDenied(format!("branch {branch} is protected and takes no {reason}")))
 }
 
 fn denied<T>(message: &str) -> Result<T> {

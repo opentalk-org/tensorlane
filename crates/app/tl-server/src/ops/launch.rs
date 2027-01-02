@@ -8,7 +8,7 @@ use tl_core::{Error, Map, Result, Set, invalid, runtime};
 use tl_engine::{
     RetryRequest, RunDetails, RunOptions, RunOutcome, RunSubmission, SecretGrants, resolve_target,
 };
-use tl_graph::{Compilation, DesiredGraph, InputSpec, NodeId, OpKind, OpNode, SourceMap};
+use tl_graph::{Compilation, InputSpec, OpKind, OpNode, SourceMap};
 use tl_run::{Caller, GitRevision, GitRun, RunId, Scope};
 use tl_types::{RunStatus, TargetKey};
 
@@ -18,17 +18,6 @@ use crate::source::{Frozen, Preset};
 
 /// Most units of a retry at once. No cluster has as many places for them.
 const WORKERS: u32 = 1 << 16;
-
-/// Operations that `targets` need, with their own.
-fn needed<'a>(graph: &'a DesiredGraph, targets: &'a [TargetKey]) -> Set<&'a NodeId> {
-    let (mut used, mut left) = (Set::new(), targets.iter().map(|target| &target.node).collect::<Vec<_>>());
-    while let Some(id) = left.pop() {
-        if let Some(node) = graph.nodes.get(id).filter(|_| used.insert(id)) {
-            left.extend(node.inputs.values().map(|input| &input.node));
-        }
-    }
-    used
-}
 
 /// A request bound to one version of the code.
 pub(super) struct Order {
@@ -42,7 +31,7 @@ pub(super) struct Order {
     cache: Option<String>,
     /// The version with the data to start from, if that is not the head of the branch.
     pub from: Option<String>,
-    frozen: Frozen,
+    pub frozen: Frozen,
     /// The request replaced dependencies.
     overridden: bool,
 }
@@ -51,7 +40,7 @@ impl Order {
     /// The dependencies whose code the targets use, by the names that the project has for them.
     pub fn dependencies(&self) -> Vec<String> {
         let Compilation { graph, names } = &*self.frozen.compilation;
-        let used = needed(graph, &self.targets);
+        let used = graph.needed(self.targets.iter().map(|target| &target.node));
         let made = names.sources.iter().filter(|(_, made)| made.iter().any(|node| used.contains(node)));
         let mut files: Set<&str> = made.map(|(file, _)| file.as_str()).collect();
         used.iter().filter_map(|id| graph.nodes.get(*id)).for_each(|node| reads(node, names, &mut files));
@@ -174,11 +163,30 @@ impl Task {
 
     /// What a run of the order would do now.
     pub(super) async fn outlook(&self, order: &Order) -> Result<PlanSummary> {
-        let Order { caller, branch, targets, cache, from, frozen, .. } = order;
+        let Order { branch, targets, cache, from, frozen, .. } = order;
+        let (caller, refused) = self.vetted(order, branch, from.is_some()).await?;
         let (engine, from) = (&self.entry.project.engine, from.as_deref());
         let planned =
-            engine.plan_with_from(caller, &frozen.compilation, branch, targets, cache.as_deref(), from);
-        Ok(planned.await?.summary)
+            engine.plan_with_from(&caller, &frozen.compilation, branch, targets, cache.as_deref(), from);
+        let summary = planned.await?.summary;
+        Ok(PlanSummary { refused: summary.refused.or(refused), ..summary })
+    }
+
+    /// The caller as the engine has to take it for results that go to `into`, and why this code may not go there.
+    /// Code that is committed may still start from data that is not, if it is `seeded`. On their own machine people
+    /// do as they like.
+    async fn vetted(&self, order: &Order, into: &str, seeded: bool) -> Result<(Caller, Option<String>)> {
+        let (changed, project) = (order.overridden || order.frozen.edited, &self.entry.project);
+        let strict = project.hosted
+            && (changed || seeded)
+            && ((order.frozen.protects)(into) || project.sources.protects(into).await?);
+        if !strict {
+            return Ok((order.caller.clone(), None));
+        }
+        let refused = changed.then(|| {
+            format!("branch {into} is protected and takes no uncommitted changes, commit them first")
+        });
+        Ok((order.caller.committing(into), refused))
     }
 
     /// Values of the secrets that the code declares, as far as they are there and this caller may use them.
@@ -210,10 +218,16 @@ impl Task {
         expected_plan_hash: Option<String>,
         trial: Option<Trial>,
     ) -> Result<RunInfo> {
-        let Order { caller, branch, targets, cache, from, frozen, overridden, .. } = order;
         // Where the results go, which for a try is never the branch that it tries.
-        let into = trial.as_ref().map(|trial| trial.into.clone().unwrap_or_else(|| Trial::branch(&branch)));
-        let into = into.unwrap_or_else(|| branch.clone());
+        let tried = |trial: &Trial| trial.into.clone().unwrap_or_else(|| Trial::branch(&order.branch));
+        let into = trial.as_ref().map_or_else(|| order.branch.clone(), tried);
+        // A try starts from the branch that it tries.
+        let seeded = order.from.is_some() || trial.is_some();
+        let (caller, refused) = self.vetted(&order, &into, seeded).await?;
+        if let Some(refused) = refused {
+            return Err(Error::PermissionDenied(refused));
+        }
+        let Order { branch, targets, cache, from, frozen, overridden, .. } = order;
         let options = RunOptions { from, trial };
         let secrets = self.secrets_of(&caller, &frozen).await?;
         let kept = frozen.held.keep().await?;
@@ -225,7 +239,7 @@ impl Task {
             ..kept
         };
         let project = self.entry.project.clone();
-        let counts = self.server.counts.get(&project.name).cloned().unwrap_or_default();
+        let counts = self.server.counts(&project.name).unwrap_or_default();
         let work = async move {
             let (git_sha, run_message) = (git.git_sha.clone(), git.run_message.clone());
             let plan_hash = expected_plan_hash.clone().unwrap_or_default();
@@ -253,7 +267,13 @@ impl Task {
                 counts.watch(project.clone(), caller.clone(), into.clone(), run_id.clone());
             } else {
                 // Without a record everything was there, which is what a record says of such operations too.
-                let all = || (needed(&frozen.compilation.graph, &wanted).len() as u64, dispatched_units);
+                let all = || {
+                    (
+                        frozen.compilation.graph.needed(wanted.iter().map(|target| &target.node)).len()
+                            as u64,
+                        dispatched_units,
+                    )
+                };
                 let of = |known: &RunDetails| (known.info.cached as u64, known.info.leases);
                 let (hits, misses) = known.as_ref().map_or_else(all, of);
                 counts.ran(&run_id, hits, misses);
@@ -297,8 +317,9 @@ impl Task {
         let frozen = project.sources.freeze(&branch, &source, &Map::new()).await?;
         let secrets = self.secrets_of(&caller, &frozen).await?;
         frozen.held.keep().await?;
+        let caller = self.bound(&caller, &branch).await?;
         let by = caller.clone();
-        let counts = self.server.counts.get(&project.name).cloned().unwrap_or_default();
+        let counts = self.server.counts(&project.name).unwrap_or_default();
         let work = async move {
             let (on, run_id) = (branch.clone(), of.clone());
             let request = RetryRequest {

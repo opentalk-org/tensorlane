@@ -223,6 +223,8 @@ impl Task {
             if let Some(refused) = planned.refused {
                 return Err(invalid(refused));
             }
+            // Each repetition names this source again, however many others were staged since.
+            order.frozen.held.keep().await?;
             let details = RunDetails::new(goal.run.clone(), &order.branch, RunStatus::Active, None);
             let run_message = goal.message.clone();
             let first = RunInfo { run_message, plan_hash: planned.plan_hash, ..details.info };

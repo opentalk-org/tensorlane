@@ -79,11 +79,20 @@ fn replay(root: &Path, request: &Capture, sha: &GitRevision) -> Result<GitRun> {
     Ok(run)
 }
 
-pub(super) fn commit(root: &Path, snapshot: &GitVfs, message: &str) -> Result<GitRevision> {
+/// Without a `date`, it is made now.
+pub(super) fn commit(
+    root: &Path,
+    snapshot: &GitVfs,
+    message: &str,
+    date: Option<&str>,
+) -> Result<GitRevision> {
     let mut cmd = command(root);
     for role in ["AUTHOR", "COMMITTER"] {
         cmd.env(format!("GIT_{role}_NAME"), "Tensorlane")
             .env(format!("GIT_{role}_EMAIL"), "tensorlane@localhost");
+        if let Some(date) = date {
+            cmd.env(format!("GIT_{role}_DATE"), date);
+        }
     }
     cmd.args(["-c", "i18n.commitEncoding=UTF-8", "commit-tree", snapshot.tree.as_str()]);
     if let Some(base) = &snapshot.base {
@@ -122,7 +131,7 @@ impl RunHistory for GitRepository {
             "{}{TRAILER}{}\nTensorlane-Dirty: {}\nTensorlane-Overrides: {}\n",
             request.message, request.run, dirty, request.deps_overridden,
         );
-        let sha = commit(&self.root, snapshot, &message)?;
+        let sha = commit(&self.root, snapshot, &message, None)?;
         // Create-only CAS. Concurrent callers may have built different
         // candidate commits. Only the winner is ever visible to a reader.
         if let Err(e) = update(&self.root, &reference, None, Some(&sha)) {
@@ -166,7 +175,7 @@ fn protection(watermark: &str, sha: &GitRevision) -> Result<String> {
 }
 
 impl GitRepository {
-    fn retention_lock(&self) -> Result<File> {
+    pub(crate) fn retention_lock(&self) -> Result<File> {
         let file = File::options()
             .create(true)
             .truncate(false)
@@ -199,7 +208,10 @@ impl GitRepository {
             if let Some(run) = text.rsplit_once(TRAILER).and_then(|(_, footer)| footer.lines().next()) {
                 return self.run_source(run, git_sha);
             }
-            let changed = text.contains(crate::edit::TRAILER);
+            // Its whole message says so. Other commits may quote one.
+            let changed = text
+                .split_once("\n\n")
+                .is_some_and(|(_, body)| body.starts_with(crate::edit::TRAILER.trim_start()));
             return Ok(if changed {
                 tl_run::Preview::Tree(tree_id(&self.root, &sha)?)
             } else {
@@ -216,6 +228,14 @@ impl GitRepository {
             return Ok(tl_run::Preview::Commit(GitRevision::parse(&base)?));
         }
         Ok(tl_run::Preview::Tree(tree_id(&self.root, &GitRevision::parse(git_sha)?)?))
+    }
+
+    /// The commit that has all of `source` but its uncommitted changes, which are the commit `sha`.
+    pub fn base(&self, sha: &GitRevision, source: &tl_run::Preview) -> Result<Option<GitRevision>> {
+        match source {
+            tl_run::Preview::Commit(base) => Ok(Some(base.clone())),
+            tl_run::Preview::Tree(_) => crate::git::resolve(&self.root, &format!("{}^", sha.as_str())),
+        }
     }
 
     /// One backup may retain many revisions and one revision many backups.

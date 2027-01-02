@@ -69,7 +69,7 @@ impl LocalEngine {
             return Ok(told);
         }
         let bound = self.bound(&access, compilation, branch, files).await?;
-        let head = self.seeded(branch, None, false).await?;
+        let head = self.seeded(&access, branch, None, false).await?;
         let base = head.base();
         let snapshot = head.snapshot(&base);
         let mut spec = ProbeSpec::default();

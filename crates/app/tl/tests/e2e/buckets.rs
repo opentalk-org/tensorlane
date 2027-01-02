@@ -127,7 +127,7 @@ fn a_slice_never_replaces_its_own_table_under_another_name() {
     let before = accounts.a.keys();
     let slice = "SELECT * FROM \"q.tlane:raw\" WHERE n > 3";
     let refused = accounts.here("push bucket:a/exp/a --to bucket:a_alias --slice", &[slice]).failed();
-    assert!(refused.contains("cannot use --slice when pushing within the same store"), "{refused}");
+    assert!(refused.contains("cannot use --slice within the same store"), "{refused}");
     assert_eq!(accounts.a.keys(), before);
     assert_eq!(accounts.rows("bucket:a", RAW), json!([{ "id": 1, "n": 2 }, { "id": 2, "n": 5 }]));
 }
@@ -150,7 +150,7 @@ fn a_bucket_that_was_emptied_and_used_again_has_its_new_store() {
     accounts.here("push exp/a --to bucket:a", &[]).ok();
     let slice = "SELECT * FROM \"q.tlane:raw\" WHERE n > 3";
     let refused = accounts.here("push bucket:a/exp/a --to bucket:a_alias --slice", &[slice]).failed();
-    assert!(refused.contains("cannot use --slice when pushing within the same store"), "{refused}");
+    assert!(refused.contains("cannot use --slice within the same store"), "{refused}");
     assert_eq!(a.header(), b.header(), "the store that is there stays");
     assert_eq!(accounts.rows("bucket:a", RAW), json!([{ "id": 1, "n": 2 }, { "id": 2, "n": 5 }]));
 }

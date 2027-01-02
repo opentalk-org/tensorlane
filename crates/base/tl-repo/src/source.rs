@@ -1,8 +1,8 @@
 //! A project receives only the verified closure of a named immutable revision.
 mod dependencies;
 use crate::{
-    GitRepository, GitVfs, Preview,
-    git::{command, direct, git, utf8, verify_objects, verify_type},
+    GitRepository, GitVfs, Preview, Repository,
+    git::{command, direct, git, output, utf8, verify_objects, verify_type},
 };
 use std::{
     fs::{self, File},
@@ -98,47 +98,61 @@ impl GitRepository {
         Ok(file)
     }
 
+    /// Whether all of a source is here and a ref keeps it.
+    fn holds(&self, source: &Preview, staged: &str) -> Result<bool> {
+        let sha = object(source).0;
+        // Git fails for an object that it lacks, and for a tree, which no branch names.
+        let named = || {
+            let containing = ["for-each-ref", "--count=1", "--contains", sha.as_str()];
+            output(command(&self.root).args(containing)).map(|found| !found.stdout.is_empty())
+        };
+        Ok((direct(&self.root, staged)?.is_some() || named()?)
+            && verify_objects(&self.root, sha, false).is_ok()
+            && self.checked_pins(source).is_ok())
+    }
+
+    /// Take the pack of a source under a ref of its own, or without one ask for it unless the source is here. Neither
+    /// changes a branch or the files of a checkout.
     pub fn stage_source(&self, source: &Preview, file: Option<File>) -> Result<Option<File>> {
-        if self.index.is_some() {
-            return Err(invalid("source transfers require a bare repository"));
-        }
         let (sha, kind) = object(source);
         let reference = format!("refs/tl/staged/{}", sha.as_str());
-        if let Some(file) = file {
-            let tmp = tempfile::tempdir().map_err(runtime)?;
-            let dir = tmp.path();
-            Self::init_sources(dir)?;
-            unpack(dir, file)?;
-            verify_type(dir, sha, kind)?;
-            verify_objects(dir, sha, true)?;
-            let (_, mut pins) = Self::open(dir)?.closure(source)?;
-            pins.insert(reference.clone(), sha.clone());
-            let mut specs = Vec::new();
-            for (name, id) in pins {
-                if direct(&self.root, &name)?.is_some_and(|existing| existing != id) {
-                    return Err(invalid("conflicting staged source reference"));
-                }
-                crate::git::update(dir, &name, None, Some(&id))?;
-                specs.push(format!("{name}:{name}"));
+        let Some(file) = file else {
+            return match self.holds(source, &reference)? {
+                true => Ok(None),
+                false => tempfile::tempfile().map(Some).map_err(runtime),
+            };
+        };
+        let tmp = tempfile::tempdir().map_err(runtime)?;
+        let dir = tmp.path();
+        Self::init_sources(dir)?;
+        unpack(dir, file)?;
+        verify_type(dir, sha, kind)?;
+        verify_objects(dir, sha, true)?;
+        let (_, mut pins) = Self::open(dir)?.closure(source)?;
+        pins.insert(reference.clone(), sha.clone());
+        let mut specs = Vec::new();
+        for (name, id) in pins {
+            if direct(&self.root, &name)?.is_some_and(|existing| existing != id) {
+                return Err(invalid("conflicting staged source reference"));
             }
-            // Only transfer the exact closure selected by the quarantined
-            // lock files. All refs become visible in the same transaction.
-            let mut args = vec![
-                "fetch",
-                "--atomic",
-                "--no-tags",
-                "--no-write-fetch-head",
-                "--no-auto-maintenance",
-                "--no-recurse-submodules",
-                "--refmap=",
-                "--",
-                dir.to_str().ok_or_else(|| invalid("invalid temporary directory"))?,
-            ];
-            args.extend(specs.iter().map(String::as_str));
-            git(&self.root, &args)?;
-        } else if direct(&self.root, &reference)?.is_none() {
-            return tempfile::tempfile().map(Some).map_err(runtime);
+            crate::git::update(dir, &name, None, Some(&id))?;
+            specs.push(format!("{name}:{name}"));
         }
+        // Only transfer the exact closure selected by the quarantined
+        // lock files. All refs become visible in the same transaction.
+        let mut args = vec![
+            "fetch",
+            "--atomic",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--no-auto-maintenance",
+            "--no-recurse-submodules",
+            "--refmap=",
+            "--",
+            dir.to_str().ok_or_else(|| invalid("invalid temporary directory"))?,
+        ];
+        args.extend(specs.iter().map(String::as_str));
+        git(&self.root, &args)?;
         if direct(&self.root, &reference)?.as_ref() != Some(sha) {
             return Err(invalid("unexpected staged revision"));
         }
@@ -150,22 +164,41 @@ impl GitRepository {
 }
 
 impl GitRepository {
-    /// Forget all but the `keep` sources that were staged last, and let Git delete what only they had.
+    /// Forget all but the `keep` sources that were staged last. Git deletes what only they had, in a checkout whenever
+    /// somebody works there.
     pub fn prune_staged(&self, keep: usize) -> Result<()> {
-        if !self.bare() {
-            return Err(invalid("expected a bare repository"));
-        }
+        let _lock = self.retention_lock()?;
         let listed =
             git(&self.root, &["for-each-ref", "--format=%(refname) %(objectname)", "refs/tl/staged/"])?;
         // A packed ref has no file, and is older than those that have one.
-        let time = |name: &str| fs::metadata(self.root.join(name)).and_then(|file| file.modified()).ok();
+        let time = |name: &str| fs::metadata(self.common.join(name)).and_then(|file| file.modified()).ok();
         let entries = utf8(&listed)?.lines().filter_map(|line| line.split_once(' '));
         let mut staged: Vec<_> = entries.map(|(name, sha)| (time(name), name, sha)).collect();
         staged.sort_unstable_by(|a, b| b.cmp(a));
         for (_, name, sha) in staged.into_iter().skip(keep) {
-            crate::git::update(&self.root, name, Some(&GitRevision::parse(sha)?), None)?;
+            let gone = crate::git::update(&self.root, name, Some(&GitRevision::parse(sha)?), None);
+            if gone.is_err() && direct(&self.root, name)?.is_some() {
+                return gone;
+            }
         }
-        git(&self.root, &["gc", "--auto", "--quiet"]).map(drop)
+        match self.bare() {
+            // Packing the refs would also lose the times that order them.
+            true => git(&self.root, &["-c", "gc.packRefs=false", "gc", "--auto", "--quiet"]).map(drop),
+            false => Ok(()),
+        }
+    }
+
+    /// Keep exactly this commit for its runs, however many sources are staged after it.
+    pub fn retain_source(&self, sha: &GitRevision) -> Result<()> {
+        let name = format!("refs/tl/sources/{}", sha.as_str());
+        let kept = || Ok::<_, tl_core::Error>(direct(&self.root, &name)?.as_ref() == Some(sha));
+        if kept()? {
+            return Ok(());
+        }
+        verify_objects(&self.root, sha, false)?;
+        // Somebody else may have been faster.
+        crate::git::update(&self.root, &name, None, Some(sha))
+            .or_else(|error| if kept()? { Ok(()) } else { Err(error) })
     }
 }
 
@@ -249,6 +282,13 @@ impl GitRepository {
         let repo = Self::open(dir)?;
         repo.stage_source(&source, Some(file))?;
         repo.pinned_source(&source)
+    }
+
+    /// The files of the archived commit `sha`, in a new repository at `dir`. Nothing looks at its dependencies.
+    pub fn unpack_commit(dir: &Path, sha: &str, file: File) -> Result<GitVfs> {
+        Self::init_sources(dir)?;
+        unpack(dir, file)?;
+        Self::open(dir)?.at_commit(&GitRevision::parse(sha)?, &tl_core::Map::new())
     }
 
     pub fn bare(&self) -> bool {

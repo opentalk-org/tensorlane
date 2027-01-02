@@ -4,14 +4,15 @@ use tl_api::Query;
 use tl_core::{Error, Result, digest, invalid};
 use tl_graph::{LineageId, Schema};
 use tl_refs::RefState;
-use tl_run::CommitId;
+use tl_run::{Caller, CommitId, GitRun};
 use tl_sql::PreparedQuery;
-use tl_tables::{BlobRefs, CommitOutcome, HeadRef, Tables, decode_cbor};
+use tl_tables::{BlobRefs, CommitOutcome, Tables};
 use tl_types::{Commit, ReadSet, TableRoot, TargetKey};
 
+use crate::access::Demand;
 use crate::engine::{LocalEngine, now_ms};
 use crate::plan::{SCOPE, writable};
-use crate::refs::Side;
+use crate::refs::{Side, rules};
 use crate::rows::TableWriter;
 use crate::sql::VIEWS;
 
@@ -19,6 +20,7 @@ impl LocalEngine {
     /// Store the result of a query over `source` as a commit of `sink`.
     pub(super) async fn slice(
         &self,
+        caller: &Caller,
         sql: &str,
         (id, source): (CommitId, Commit),
         sink: &Side<'_>,
@@ -37,7 +39,7 @@ impl LocalEngine {
         };
         drop(inputs);
         // Before anything is written there. The branch can still change until the slice is in its place.
-        destination(sink, branch).await?;
+        self.destination(caller, sink, branch).await?;
         let known = source.names[&name].clone();
         let places = self.blob_columns(&query, &source).await?;
         let (fields, mut rows) = self.rows_of(query, (id.clone(), source.clone())).await?;
@@ -65,7 +67,7 @@ impl LocalEngine {
             writer.push(page).await?;
         }
         let root = writer.finish().await?.root;
-        self.place(sink, branch, (name, target, fields, root), computed).await
+        self.place(caller, sink, branch, (name, target, fields, root), computed).await
     }
 
     /// Every stored column with blobs that a query can take them from.
@@ -79,12 +81,13 @@ impl LocalEngine {
     /// Add a table to a branch of `sink`.
     async fn place(
         &self,
+        caller: &Caller,
         sink: &Side<'_>,
         branch: &str,
         (name, target, schema, root): (String, TargetKey, Schema, TableRoot),
         computed: bool,
     ) -> Result<CommitId> {
-        let (head, state, base) = destination(sink, branch).await?;
+        let (head, state, base) = self.destination(caller, sink, branch).await?;
         // What an operation computed stays so, and what nobody computed can be edited.
         let known = sink.tables.commit_meta(&base).await?;
         let mut meta = known.as_deref().cloned().unwrap_or_default();
@@ -93,7 +96,9 @@ impl LocalEngine {
         } else {
             meta.computed.remove(&target.node);
         }
-        let mut commit = Commit { parent: head.clone(), compacted_from: None, created_ms: now_ms(), ..base };
+        // No run made these rows, so they never count as clean committed code on a protected branch.
+        let (git, created_ms) = (GitRun { dirty_worktree: true, ..GitRun::default() }, now_ms());
+        let mut commit = Commit { parent: head.clone(), compacted_from: None, git, created_ms, ..base };
         commit.sys_tables.retain(|table, _| table == VIEWS);
         commit.names.insert(name, target.clone());
         commit.schemas.insert(target.clone(), schema);
@@ -107,23 +112,28 @@ impl LocalEngine {
             CommitOutcome::Conflict { .. } => Err(Error::PlanStale),
         }
     }
-}
 
-/// The head of a branch of `sink`, its ref and its commit, if the branch takes selected rows.
-async fn destination(sink: &Side<'_>, branch: &str) -> Result<(Option<CommitId>, RefState, Commit)> {
-    let (head, state) = sink.tables.resolve_head(branch).await?;
-    let base = match &head {
-        Some(id) => {
-            let known = sink.tables.read_commit(0, id).await?;
-            known.ok_or_else(|| Error::VersionGone(format!("commit {id}")))?
+    /// The head of a branch of `sink`, its ref and its commit, if the branch takes selected rows.
+    async fn destination(
+        &self,
+        caller: &Caller,
+        sink: &Side<'_>,
+        branch: &str,
+    ) -> Result<(Option<CommitId>, RefState, Commit)> {
+        let (head, state) = sink.tables.resolve_head(branch).await?;
+        let base = match &head {
+            Some(id) => {
+                let known = sink.tables.read_commit(0, id).await?;
+                known.ok_or_else(|| Error::VersionGone(format!("commit {id}")))?
+            }
+            None => Commit::default(),
+        };
+        writable(branch, &base)?;
+        // Nobody can tell from rows which code they are from.
+        if self.demands(caller, sink, branch, &rules(&state)?) != Demand::Nothing {
+            let refused = format!("branch {branch} is protected and takes no selected rows");
+            return Err(Error::PermissionDenied(refused));
         }
-        None => Commit::default(),
-    };
-    writable(branch, &base)?;
-    let rules = state.body.as_ref().map(|body| decode_cbor::<HeadRef>(body)).transpose()?;
-    if rules.is_some_and(|rules| rules.protected) {
-        let refused = format!("branch {branch} is protected and takes no selected rows");
-        return Err(Error::PermissionDenied(refused));
+        Ok((head, state, base))
     }
-    Ok((head, state, base))
 }

@@ -27,7 +27,11 @@ pub struct Config {
     pub relay_addr: Option<String>,
     #[serde(default)]
     pub refs: Refs,
+    /// Projects with settings of their own. They win over those that the server finds in its storage.
+    #[serde(default)]
     pub project: Map<String, ProjectConfig>,
+    /// Where new projects go, if not to this machine's disk. It holds projects without saying so.
+    pub default_bucket: Option<String>,
     /// Whether code of the projects runs in the server itself, where it could read the keys of the server.
     /// Without it, only workers compute.
     #[serde(default)]
@@ -79,7 +83,7 @@ impl From<Backend> for RefsBackend {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectConfig {
     org: Option<String>,
@@ -101,6 +105,13 @@ pub struct WorkerConfig {
     pub labels: Vec<String>,
 }
 
+impl ProjectConfig {
+    /// One that the configuration does not name.
+    pub fn unnamed(bucket: Option<&str>) -> Self {
+        Self { bucket: bucket.map(str::to_owned), ..Self::default() }
+    }
+}
+
 impl Config {
     pub fn read(path: &Path) -> Result<Self> {
         let text =
@@ -117,13 +128,24 @@ impl Config {
         Ok(config)
     }
 
+    /// A server of this machine for the projects below `root`, which needs no file.
+    pub fn at(root: &Path) -> Result<Self> {
+        let config = Self::parse("root = \".\"\nlisten = \"127.0.0.1:8443\"\ncompute = true\n")?;
+        Ok(Self { root: std::path::absolute(root).map_err(tl_core::runtime)?, ..config })
+    }
+
     fn parse(text: &str) -> Result<Self> {
-        let config: Self = toml::from_str(text).map_err(|error| invalid(error.to_string()))?;
+        let mut config: Self = toml::from_str(text).map_err(|error| invalid(error.to_string()))?;
         if config.backup.is_some() {
             return Err(invalid("[backup] is not available, copy the store or its bucket instead"));
         }
-        if config.project.is_empty() {
-            return Err(invalid("expected at least one [project.<name>]"));
+        if let Some(name) = &config.default_bucket {
+            let bucket = config.bucket.get_mut(name);
+            let bucket =
+                bucket.ok_or_else(|| invalid(format!("default_bucket: there is no [bucket.{name}]")))?;
+            if !*bucket.projects.get_or_insert(true) {
+                return Err(invalid(format!("default_bucket: [bucket.{name}] says projects = false")));
+            }
         }
         if config.certificate_hours == 0 {
             return Err(invalid("certificate_hours has to be at least 1"));
@@ -133,31 +155,77 @@ impl Config {
         }
         let fixed =
             config.relay_listen.is_some_and(|address| address.port() != 0) || config.relay_addr.is_some();
-        if fixed && config.project.len() > 1 {
+        if fixed && config.several() {
             return Err(invalid(
                 "every project has a relay of its own, which cannot share an address: leave relay_addr out and give \
                  relay_listen the port 0, or run a server for each project",
             ));
         }
         for (name, project) in &config.project {
-            let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
-            if name.starts_with('.') || !name.chars().all(plain) || name == CONTROL {
-                return Err(invalid(format!("{name:?} cannot name a project")));
-            }
+            check_name(name)?;
             if project.org.as_deref().is_some_and(|org| org != "default") {
                 return Err(invalid(format!("project {name}: \"default\" is the only org")));
             }
         }
+        config.check_inputs()?;
         Ok(config)
+    }
+
+    /// Fail if a pipeline could read the stores of other projects as its input. A bucket that is neither for stores nor
+    /// for tokens is for inputs.
+    fn check_inputs(&self) -> Result<()> {
+        let control = self.control.as_ref().and_then(|control| control.bucket.as_ref());
+        let stores =
+            |name| control == Some(name) || self.project.values().any(|it| it.bucket.as_ref() == Some(name));
+        let reads = |name| self.project.values().any(|it| it.inputs.contains(name));
+        for (name, input) in &self.bucket {
+            if !reads(name) && (input.projects == Some(true) || stores(name)) {
+                continue;
+            }
+            for other in self.project_buckets() {
+                if self.bucket[other].overlaps(input)? {
+                    return Err(invalid(format!(
+                        "[bucket.{name}] is for inputs, but overlaps with the projects in [bucket.{other}]: give them \
+                         prefixes of their own"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether projects come and go while the server runs. One that only names its projects has no others.
+    pub fn discovers(&self) -> bool {
+        self.project.is_empty() || self.project_buckets().next().is_some()
+    }
+
+    /// Whether there may be more than one project.
+    pub fn several(&self) -> bool {
+        self.project.len() > 1 || self.discovers()
+    }
+
+    /// The buckets in which the server finds and makes projects.
+    pub fn project_buckets(&self) -> impl Iterator<Item = &str> {
+        self.bucket.iter().filter(|(_, bucket)| bucket.projects == Some(true)).map(|(name, _)| name.as_str())
+    }
+
+    /// The directory with the stores on this machine, and with what it remembers of the others.
+    pub fn stores(&self) -> PathBuf {
+        self.root.join("stores")
+    }
+
+    /// The repository with the code of a project that names no other one.
+    pub fn repository(&self, name: &str) -> PathBuf {
+        self.root.join("repositories").join(name)
     }
 
     /// Where the store of a project is.
     pub fn place(&self, name: &str, project: &ProjectConfig) -> Result<Place> {
         let bucket = project.bucket.as_ref().map(|bucket| self.bucket(bucket)).transpose()?;
-        Place::of(&self.root.join("stores").join(name), bucket, name)
+        Place::of(&self.stores().join(name), bucket, name)
     }
 
-    fn bucket(&self, name: &str) -> Result<Bucket> {
+    pub fn bucket(&self, name: &str) -> Result<Bucket> {
         let config = self.bucket.get(name).ok_or_else(|| invalid(format!("there is no [bucket.{name}]")))?;
         config.open().map_err(|error| invalid(format!("[bucket.{name}]: {error}")))
     }
@@ -171,17 +239,35 @@ impl Config {
         Ok(inputs)
     }
 
+    /// Fail if the environment names the stores of projects as an input of all pipelines.
+    pub fn check_environment(&self) -> Result<()> {
+        for input in crate::store::inputs()? {
+            let InputPlace::Bucket(input) = input else { continue };
+            for name in self.project_buckets() {
+                if self.bucket(name)?.overlaps(&input) {
+                    let place = input.location();
+                    return Err(invalid(format!(
+                        "TL_INPUT_ORIGINS overlaps with the projects in [bucket.{name}]: {place}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn certificate_lifetime(&self) -> Duration {
         Duration::from_secs(u64::from(self.certificate_hours) * 3600)
     }
 
     /// The bucket with the tokens of the server, or `None` for this machine's disk. Replicas share what is in a
     /// bucket.
-    fn control_bucket(&self) -> Result<Option<&String>> {
+    fn control_bucket(&self) -> Result<Option<&str>> {
         if let Some(control) = &self.control {
-            return Ok(control.bucket.as_ref());
+            return Ok(control.bucket.as_deref());
         }
-        let mut buckets = self.project.values().map(|project| project.bucket.as_ref());
+        let new = self.discovers().then_some(self.default_bucket.as_deref());
+        let buckets = self.project.values().map(|project| project.bucket.as_deref()).chain(new);
+        let mut buckets = buckets.chain(self.project_buckets().map(Some));
         let first = buckets.next().flatten();
         if buckets.all(|bucket| bucket == first) {
             return Ok(first);
@@ -225,6 +311,18 @@ impl Config {
 }
 
 const CONTROL: &str = "control";
+/// Bytes in the name of a project, which becomes that of a file.
+const MAX_NAME: usize = 128;
+
+/// Fail unless this can name a project, and with it a directory and a part of an address.
+pub fn check_name(name: &str) -> Result<()> {
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    let taken = matches!(name, "" | CONTROL | "projects");
+    if taken || name.len() > MAX_NAME || name.starts_with('.') || !name.chars().all(plain) {
+        return Err(invalid(format!("{name:?} cannot name a project")));
+    }
+    Ok(())
+}
 
 /// Fail unless `address` is `<host>:<port>`, with brackets around an IPv6 address. One that stands for all addresses of
 /// a machine leads nowhere.
@@ -251,119 +349,4 @@ fn check_relay(address: &str) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const DOCUMENTED: &str = r#"
-        root = "./tl-state"
-        listen = "127.0.0.1:7750"
-        [project.audio]
-        org = "default"
-        refs = "object"
-        [worker.preview]
-        labels = ["cpu"]
-    "#;
-
-    #[test]
-    fn the_documented_example_is_valid() {
-        let config = Config::parse(DOCUMENTED).unwrap();
-        assert_eq!(config.worker["preview"].labels, ["cpu"]);
-        assert!(matches!(config.project["audio"].refs, Some(Backend::Object)));
-        config.check_address("127.0.0.1:0".parse().unwrap()).unwrap();
-        assert!(config.check_address("0.0.0.0:7750".parse().unwrap()).is_err());
-        assert!(config.tls().unwrap().is_none());
-    }
-
-    #[test]
-    fn what_would_be_ignored_is_an_error() {
-        for extra in [
-            "[backup]\n",
-            "[project.\"a/b\"]\n",
-            "[project.control]\n",
-            "[project.x]\norg = \"y\"\n",
-            "[other]\n",
-            "[control]\nplace = \"here\"\n",
-        ] {
-            assert!(Config::parse(&format!("{DOCUMENTED}\n{extra}")).is_err(), "{extra}");
-        }
-    }
-
-    #[test]
-    fn the_address_of_a_relay_is_a_host_and_a_port() {
-        let with = |line: &str| Config::parse(&format!("{line}\n{DOCUMENTED}"));
-        for address in ["relay.example.com:7751", "203.0.113.7:1", "[2001:db8::1]:65535"] {
-            let config = with(&format!("relay_addr = {address:?}")).unwrap();
-            assert_eq!(config.relay_addr.as_deref(), Some(address));
-        }
-        for address in [
-            "",
-            "host",
-            ":1",
-            "host:",
-            "host:0",
-            "host:65536",
-            "host:+1",
-            "a@host:1",
-            "ho st:1",
-            "host:1\n",
-            "h\0:1",
-            "2001:db8::1:7751",
-            "[host]:1",
-            "https://host:1",
-            "host:1/x",
-            "0.0.0.0:7751",
-            "[::]:7751",
-        ] {
-            let text = toml::Value::String(address.into());
-            assert!(with(&format!("relay_addr = {text}")).is_err(), "{address:?}");
-        }
-        assert_eq!(with("relay_listen = \"0.0.0.0:7751\"").unwrap().relay_listen.unwrap().port(), 7751);
-        assert!(with("relay_listen = \"host:7751\"").is_err());
-    }
-
-    #[test]
-    fn projects_cannot_share_the_address_of_a_relay() {
-        let with = |line: &str| Config::parse(&format!("{line}\n{DOCUMENTED}\n[project.x]\n"));
-        assert!(with("relay_listen = \"0.0.0.0:0\"").is_ok());
-        for line in ["relay_listen = \"0.0.0.0:7751\"", "relay_addr = \"host:7751\""] {
-            assert!(with(line).err().unwrap().to_string().contains("relay of its own"), "{line}");
-        }
-    }
-
-    #[test]
-    fn the_server_runs_no_code_of_projects_unless_told() {
-        let config = Config::parse(DOCUMENTED).unwrap();
-        assert!(!config.compute);
-        assert_eq!(config.certificate_lifetime(), Duration::from_secs(7 * 24 * 3600));
-        let config = Config::parse(&format!("compute = true\ncertificate_hours = 24\n{DOCUMENTED}")).unwrap();
-        assert!(config.compute);
-        assert_eq!(config.certificate_lifetime(), Duration::from_secs(24 * 3600));
-        assert!(Config::parse(&format!("certificate_hours = 0\n{DOCUMENTED}")).is_err());
-    }
-
-    #[test]
-    fn tokens_of_projects_in_different_places_need_a_place_of_their_own() {
-        let of = |projects: &[Option<&str>], control: &str| {
-            let mut text = "root = \".\"\nlisten = \"127.0.0.1:0\"\n".to_owned();
-            for (index, bucket) in projects.iter().enumerate() {
-                let bucket = bucket.map(|bucket| format!("bucket = {bucket:?}\n")).unwrap_or_default();
-                text += &format!("[project.p{index}]\n{bucket}");
-            }
-            Config::parse(&(text + control)).unwrap().control_bucket().map(|bucket| bucket.cloned())
-        };
-        assert_eq!(of(&[None, None], "").unwrap(), None);
-        assert_eq!(of(&[Some("a"), Some("a")], "").unwrap().as_deref(), Some("a"));
-        for mixed in [[Some("a"), Some("b")], [Some("a"), None], [None, Some("a")]] {
-            assert!(of(&mixed, "").unwrap_err().to_string().contains("[control]"));
-            assert_eq!(of(&mixed, "[control]\nbucket = \"c\"\n").unwrap().as_deref(), Some("c"));
-            assert_eq!(of(&mixed, "[control]\n").unwrap(), None);
-        }
-    }
-
-    #[test]
-    fn inputs_are_buckets_of_the_configuration() {
-        let config = Config::parse(&format!("{DOCUMENTED}\n[project.x]\ninputs = [\"raw\"]\n")).unwrap();
-        let missing = config.inputs(&config.project["x"]).unwrap_err().to_string();
-        assert!(missing.contains("[bucket.raw]"), "{missing}");
-    }
-}
+mod tests;

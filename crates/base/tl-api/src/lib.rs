@@ -94,6 +94,9 @@ pub use framing::{
 mod edit;
 pub use edit::{EditAction, EditBody, EditRequest};
 
+/// The largest request with rows, a file or a source pack.
+pub const MAX_UPLOAD: usize = 64 << 20;
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct BranchHead {
     pub name: String,

@@ -12,7 +12,7 @@ use hyper::body::Incoming;
 use hyper::{Method, Request, Response};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde_json::json;
+use serde_json::{Value, json};
 use tl_api::Permission;
 use tl_core::{Error, Result, invalid};
 
@@ -24,6 +24,11 @@ use crate::server::Server;
 
 pub(crate) use search::Codes;
 
+const LIST: &str = "/v1/projects";
+const CREATE: &str = "/v1/projects/create";
+const SEARCH: &str = "/v1/projects/search";
+const DEPENDENCIES: &str = "/v1/projects/dependencies";
+const IMPACT: &str = "/v1/projects/impact";
 const MAX_BODY: usize = 64 << 10;
 const PARALLEL: usize = 4;
 /// Projects of one request whose checkouts are looked at for changes.
@@ -55,6 +60,10 @@ struct Impact {
     project: String,
 }
 
+fn missing(path: &str) -> Error {
+    Error::NotFound(format!("no such route: {path}"))
+}
+
 fn parse<T: DeserializeOwned>(body: &Bytes) -> Result<T> {
     let body: &[u8] = if body.is_empty() { b"{}" } else { body };
     serde_json::from_slice(body).map_err(|error| invalid(error.to_string()))
@@ -67,6 +76,10 @@ pub(crate) async fn serve(
 ) -> std::result::Result<Response<Body>, Refusal> {
     let way = Way::of(&request);
     let (parts, body) = request.into_parts();
+    if ![LIST, CREATE, SEARCH, DEPENDENCIES, IMPACT].contains(&path) {
+        drain(body).await;
+        return Err(missing(path).into());
+    }
     let known = match server.identify(&parts.headers, way).await {
         Ok(Some(credential)) => server.admit(&credential).map(|()| Some(credential)),
         other => other,
@@ -76,7 +89,26 @@ pub(crate) async fn serve(
         Err(error) => Some(error),
         Ok(Some(credential)) => {
             let body = read(body, MAX_BODY).await?;
-            return answer(server, &server.seen(&credential, Permission::Read), path, &body).await;
+            if path == CREATE {
+                return server.create(&credential, &body).await;
+            }
+            // An empty search finds nothing, wherever it looks.
+            let looks = path != SEARCH || !parse::<Search>(&body)?.query.trim().is_empty();
+            let failed = if looks { server.discover(&credential).await? } else { Vec::new() };
+            let mut found = answer(server, &server.seen(&credential, Permission::Read), path, &body).await?;
+            if path == LIST {
+                if let Some(list) = found["projects"].as_array_mut() {
+                    list.extend(failed);
+                }
+                if server.creates(&credential) {
+                    found["create"] = true.into();
+                }
+            }
+            return said(&found).await;
+        }
+        Ok(None) if path == CREATE => {
+            drain(body).await;
+            return Err(Refusal::Unknown);
         }
         Ok(None) => None,
     };
@@ -84,34 +116,32 @@ pub(crate) async fn serve(
     drain(body).await;
     match refused {
         Some(error) => Err(error.into()),
-        None => answer(server, &[], path, &Bytes::new()).await,
+        None => said(&answer(server, &[], path, &Bytes::new()).await?).await,
     }
 }
 
-async fn answer(
-    server: &Server,
-    entries: &[Seen],
-    path: &str,
-    body: &Bytes,
-) -> std::result::Result<Response<Body>, Refusal> {
-    let found = match path {
-        "/v1/projects" => {
+async fn answer(server: &Server, entries: &[Seen], path: &str, body: &Bytes) -> Result<Value> {
+    Ok(match path {
+        LIST => {
             let asked = parse::<Listing>(body)?.fingerprints;
             if asked.len() > FINGERPRINTS {
-                return Err(invalid(format!("up to {FINGERPRINTS} fingerprints at once")).into());
+                return Err(invalid(format!("up to {FINGERPRINTS} fingerprints at once")));
             }
             let list = each(entries, PARALLEL, |seen| listing::item(server, seen, &asked)).await;
             json!({ "projects": list })
         }
-        "/v1/projects/search" => search::search(server, entries, &parse::<Search>(body)?.query).await,
-        "/v1/projects/dependencies" => {
+        SEARCH => search::search(server, entries, &parse::<Search>(body)?.query).await,
+        DEPENDENCIES => {
             parse::<Dependencies>(body)?;
             depends::dependencies(server, entries).await
         }
-        "/v1/projects/impact" => depends::impact(server, entries, &parse::<Impact>(body)?.project).await?,
-        _ => return Err(Error::NotFound(format!("no such route: {path}")).into()),
-    };
-    Ok(finish(Answer::complete(line(&found)?)).await?)
+        IMPACT => depends::impact(server, entries, &parse::<Impact>(body)?.project).await?,
+        _ => return Err(missing(path)),
+    })
+}
+
+async fn said(found: &Value) -> std::result::Result<Response<Body>, Refusal> {
+    Ok(finish(Answer::complete(line(found)?)).await?)
 }
 
 /// Why something of a project failed. On a server for others it may name files of that.

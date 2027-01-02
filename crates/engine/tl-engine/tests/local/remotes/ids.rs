@@ -1,9 +1,10 @@
 //! Which store an address stands for, and what a slice may read and replace.
 use std::sync::Arc;
 
-use tl_api::TagChange;
+use tl_api::{BranchChange, TagChange};
 use tl_core::{Error, Map};
-use tl_engine::{Engine, TransferRequest};
+use tl_engine::{Engine, RunSubmission, TransferRequest};
+use tl_refs::RefKeys;
 use tl_run::CommitId;
 use tl_tables::Tables;
 use tl_types::OriginStore;
@@ -94,18 +95,70 @@ async fn a_protected_branch_refuses_a_slice_before_anything_is_written() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_slice_is_never_taken_for_the_clean_code_that_it_is_on() {
+    let (up, source, here) = pair().await;
+    // Everything in this history is from a commit of Git.
+    let run = crate::access::by(caller(), Vec::new(), crate::access::clean("c0de"));
+    up.engine.run(RunSubmission { branch: "proven".into(), ..run }, &source).await.unwrap();
+    let on = |slice| TransferRequest { branch: "proven".into(), ..request(slice) };
+    here.engine.pull(&caller(), on(None)).await.unwrap();
+    crate::access::protect(&up, "proven").await;
+    here.engine.push(&caller(), on(None)).await.unwrap();
+
+    let refs = here.engine.stores().refs();
+    let whole = refs.get(&RefKeys::head("proven")).await.unwrap().body;
+    assert!(refs.cas(&RefKeys::head("kept"), None, whole).await.unwrap());
+    crate::access::protect(&here, "kept").await;
+
+    here.engine.pull(&caller(), on(Some(SLICE))).await.unwrap();
+    let before = objects(&up);
+    let refused = here.engine.push(&caller(), on(None)).await;
+    assert!(matches!(refused, Err(Error::PermissionDenied(_))), "{refused:?}");
+    assert_eq!(objects(&up), before);
+
+    let sliced = here.engine.stores().tables().resolve_head("proven").await.unwrap().0.unwrap();
+    let forward =
+        here.engine.change_branch(&caller(), "kept", &BranchChange::FastForward(sliced.clone())).await;
+    assert!(matches!(forward, Err(Error::PermissionDenied(_))), "{forward:?}");
+    let committed = here
+        .engine
+        .change_branch(&caller().committing("kept"), "kept", &BranchChange::FastForward(sliced))
+        .await;
+    assert!(matches!(committed, Err(Error::PermissionDenied(_))), "{committed:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_branch_for_committed_code_takes_no_slice() {
+    let (up, _, here) = pair().await;
+    here.engine.pull(&caller(), request(None)).await.unwrap();
+    let (head, before) = (here.head().await, objects(&here));
+    // One that the project protects, and one that every server does.
+    let refused = here.engine.pull(&caller().committing("main"), request(Some(SLICE))).await;
+    assert!(matches!(refused, Err(Error::PermissionDenied(_))), "{refused:?}");
+    let known = Stores(Map::from([("store://up".to_owned(), up.dir.path().to_owned())]));
+    let server = Rig::reopen(here.dir.clone(), Calls::usual(), |builder| {
+        builder.remotes(Arc::new(known)).hosted(true)
+    });
+    let refused = server.engine.pull(&caller(), request(Some(SLICE))).await;
+    assert!(matches!(refused, Err(Error::PermissionDenied(_))), "{refused:?}");
+    assert_eq!((here.head().await, objects(&here)), (head, before));
+    // Its own branches say nothing about those of another store.
+    server.engine.push(&caller().committing("main"), request(Some(SLICE))).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_slice_never_replaces_the_table_that_it_is_from() {
     let (up, _, _) = pair().await;
     // The address leads to the store itself, whose engine calls it this.
     named(&up, "store");
     let here = with_up(&up, &up);
     let head = here.head().await;
-    for (refused, doing) in [
-        (here.engine.push(&caller(), request(Some(SLICE))).await, "pushing"),
-        (here.engine.pull(&caller(), request(Some(SLICE))).await, "pulling"),
+    for refused in [
+        here.engine.push(&caller(), request(Some(SLICE))).await,
+        here.engine.pull(&caller(), request(Some(SLICE))).await,
     ] {
-        let said = format!("cannot use --slice when {doing} within the same store");
-        assert!(refused.unwrap_err().to_string().contains(&said));
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("cannot use --slice within the same store"), "{refused}");
     }
     assert_eq!(here.head().await, head);
 }

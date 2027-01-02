@@ -8,7 +8,9 @@ use tl_api::{
     ActorPeer, AppAccess, AppRequest, Health, OpenActor, RemovalPreview, Reply, Resources, Secrets, Source,
     Tokens,
 };
-use tl_cli::{CheckoutArchive, Endpoint, Invocation, LocalHost, LocalProject, Opened, Service, exit};
+use tl_cli::{
+    CheckoutArchive, Endpoint, Invocation, LocalHost, LocalProject, Opened, ServerSetup, Service, exit,
+};
 use tl_core::{Error, Map, Result, Set, runtime};
 use tl_engine::{LocalEngine, RemoteOpener, RemoteStore, SecretGrant, SecretGrants};
 use tl_objects::Objects;
@@ -79,6 +81,13 @@ impl LocalHost for Rig {
             .build()?;
         let retention = read::<Option<GcPolicy>>(project, "retention.json")?.unwrap_or_default();
         Ok(Opened { engine: Arc::new(engine), store: StoreId("store".into()), retention })
+    }
+
+    async fn open_existing(&self, root: &Path, address: &str, _: Option<&Endpoint>) -> Result<Opened> {
+        let store = address.strip_prefix("file://").map(|dir| Path::new(dir).join(".tensorlane"));
+        let missing = || Error::NotFound(format!("there is no store at {address}"));
+        let store = store.filter(|dir| dir.is_dir()).ok_or_else(missing)?;
+        self.open(&LocalProject::new(root, store, "main".into())).await
     }
 
     async fn grants(&self, project: &LocalProject, names: Set<String>) -> Result<SecretGrants> {
@@ -191,7 +200,12 @@ impl LocalHost for Rig {
                     let names: Vec<_> = projects.into_iter().map(|project| project.name).collect();
                     format!("workbench {names:?} scan={} {listen} view={view:?}", scan.is_some())
                 }
-                Service::Server { config, listen } => format!("server {} {listen:?}", config.display()),
+                Service::Server { setup: ServerSetup::Config(path), listen } => {
+                    format!("server {} {listen:?}", path.display())
+                }
+                Service::Server { setup: ServerSetup::Root(root), listen } => {
+                    format!("server root={} {listen:?}", root.display())
+                }
                 Service::Node { join } => format!("node {join:?} {}", join.token.is_some()),
                 Service::Tune { scale, drain } => format!("tune {scale:?} {drain}"),
             }

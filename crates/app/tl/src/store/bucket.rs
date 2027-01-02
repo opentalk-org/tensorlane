@@ -40,6 +40,8 @@ pub struct BucketConfig {
     pub prefix: Option<String>,
     /// A private TOML file with `access_key_id`, `secret_access_key` and perhaps `session_token`.
     pub credentials: PathBuf,
+    /// Whether the server finds and makes projects below the prefix. Without it, pipelines may only read there.
+    pub projects: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -213,6 +215,16 @@ pub(super) fn of_variables(env: Env<'_>) -> Result<Option<Bucket>> {
 
 impl BucketConfig {
     pub fn open(&self) -> Result<Bucket> {
+        Ok(Bucket { keys: key_file(&self.credentials)?, ..self.place()? })
+    }
+
+    /// Whether one of the two is inside the other. This reads no credentials.
+    pub fn overlaps(&self, other: &Self) -> Result<bool> {
+        Ok(self.place()?.overlaps(&other.place()?))
+    }
+
+    /// The bucket without its keys.
+    fn place(&self) -> Result<Bucket> {
         let service = service(&self.provider)?;
         let endpoint = match &self.endpoint {
             None if service == BucketService::R2 => ambient(&process, service)?.0,
@@ -220,7 +232,8 @@ impl BucketConfig {
         };
         let (endpoint, region) = place(service, endpoint, self.region.clone())?;
         let (name, prefix) = (self.name.clone(), self.prefix.clone().unwrap_or_default());
-        Ok(Bucket { service, endpoint, region, name, prefix, keys: key_file(&self.credentials)? })
+        let keys = BucketKeys { id: String::new(), secret: String::new(), session: None };
+        Ok(Bucket { service, endpoint, region, name, prefix, keys })
     }
 }
 

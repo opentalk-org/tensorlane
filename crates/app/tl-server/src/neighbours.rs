@@ -11,10 +11,11 @@ use hyper::header::{ACCEPT, AUTHORIZATION, CONNECTION, CONTENT_TYPE, HOST, RANGE
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use tl_api::{About, Access, Operation, Permission, Reply};
-use tl_core::{Error, Map, Result, Set, invalid, runtime};
+use tl_core::{Error, Result, Set, invalid, runtime};
 use tl_run::{Caller, StoreId};
 
 use crate::auth::{Entry, Refusal};
+use crate::catalog::Kept;
 use crate::http::{Answer, Body, drain, encode, finish, lines};
 use crate::lifecycle::{Admitted, Lifecycle};
 use crate::listen::{check_peer, dial};
@@ -164,8 +165,9 @@ impl std::ops::Deref for Look {
 }
 
 impl Server {
-    pub(crate) fn life(&self, project: &str) -> Result<&Arc<Lifecycle>> {
-        self.lives.get(project).ok_or_else(|| Error::NotFound(format!("no project {project}")))
+    pub(crate) fn life(&self, project: &str) -> Result<Arc<Lifecycle>> {
+        let kept = self.projects.get(project);
+        Ok(kept.ok_or_else(|| Error::NotFound(format!("no project {project}")))?.life.clone())
     }
 
     /// Let a request to a project in, open or not, unless somebody removes its data.
@@ -176,18 +178,18 @@ impl Server {
     /// The projects that a sender may see with this permission.
     pub(crate) fn seen(&self, credential: &Credential, permission: Permission) -> Vec<Seen> {
         let allowed = credential.access.allow.contains_key(&permission) && credential.objects.is_none();
-        let slots = self.projects.values().filter(|slot| allowed && credential.covers(slot.store().as_ref()));
-        let seen = |slot: &Slot| Seen {
-            slot: slot.clone(),
+        let all = self.projects.all().into_iter();
+        let seen = |kept: Arc<Kept>| Seen {
+            slot: kept.slot.clone(),
             principal: credential.principal.clone(),
             access: credential.access.clone(),
         };
-        slots.map(seen).collect()
+        all.filter(|kept| allowed && credential.covers(kept.slot.store().as_ref())).map(seen).collect()
     }
 
     /// Whether the data of an open project was removed.
     pub(crate) fn removed(&self, project: &str) -> bool {
-        self.lives.get(project).is_some_and(|life| life.removed())
+        self.projects.get(project).is_some_and(|kept| kept.life.removed())
     }
 
     pub(crate) async fn look(&self, seen: &Seen) -> Result<Look> {
@@ -215,7 +217,7 @@ pub(crate) async fn own(
         let removes = matches!(&operation, Operation::Remove(asked) if asked.confirmed()?.is_some());
         // Until this is over, nobody opens the store or starts its owner again.
         let (_closed, _admitted) = if removes {
-            let closed = server.life(&listed.name)?.clone().close(&listed.name).await?;
+            let closed = server.life(&listed.name)?.close(&listed.name).await?;
             server.looks.forget(&listed.name);
             (Some(closed), None)
         } else {
@@ -292,24 +294,4 @@ pub(crate) async fn forward(
         frame
     });
     Ok(Response::from_parts(parts, body.map_err(std::io::Error::other).boxed_unsync()))
-}
-
-/// All projects by name. No two may share a name, or a store, whose tokens they would then share as well.
-pub(crate) fn slots(projects: Vec<Project>, listed: Vec<Listed>) -> Result<Map<String, Slot>> {
-    let open = projects.into_iter().map(|project| Slot::Open(Arc::new(project)));
-    let (mut named, mut stores) = (Map::new(), Set::new());
-    for slot in open.chain(listed.into_iter().map(|listed| Slot::Listed(Arc::new(listed)))) {
-        let name = slot.name().to_owned();
-        // The list of projects has one of these routes, and clients resolve the others to something else.
-        if name.is_empty() || matches!(name.as_str(), "projects" | "." | "..") {
-            return Err(invalid(format!("{name:?} cannot name a project")));
-        }
-        if slot.store().is_some_and(|store| !stores.insert(store)) {
-            return Err(invalid(format!("{name} has the store of another project")));
-        }
-        if named.insert(name.clone(), slot).is_some() {
-            return Err(invalid(format!("two projects have the name {name}")));
-        }
-    }
-    Ok(named)
 }

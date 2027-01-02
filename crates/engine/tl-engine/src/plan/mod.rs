@@ -84,7 +84,7 @@ impl LocalEngine {
         if !keys.is_empty() {
             order.access.unnamed()?;
         }
-        let head = self.seeded(order.branch, order.from, order.replaces).await?;
+        let head = self.seeded(order.access, order.branch, order.from, order.replaces).await?;
         let base = head.base();
         let snapshot = head.snapshot(&base);
         let earlier = match (targets::compares(order.cache)?, &head.id) {

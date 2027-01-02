@@ -1,5 +1,6 @@
 //! What limited callers and protected branches refuse.
 mod scopes;
+mod seeds;
 
 use std::sync::Arc;
 
@@ -29,7 +30,7 @@ fn names(names: &[&str]) -> Option<Set<String>> {
     Some(names.iter().map(|name| (*name).to_owned()).collect())
 }
 
-fn by(caller: Caller, targets: Vec<TargetKey>, git: GitRun) -> RunSubmission {
+pub fn by(caller: Caller, targets: Vec<TargetKey>, git: GitRun) -> RunSubmission {
     RunSubmission { caller, targets, git, ..submission(None) }
 }
 
@@ -37,7 +38,7 @@ fn denied<T: std::fmt::Debug>(result: Result<T>) {
     assert!(matches!(result, Err(Error::PermissionDenied(_))), "{result:?}");
 }
 
-fn clean(sha: &str) -> GitRun {
+pub fn clean(sha: &str) -> GitRun {
     GitRun { git_sha: sha.into(), ..GitRun::default() }
 }
 
@@ -140,6 +141,34 @@ async fn a_protected_branch_takes_known_code_only() {
     assert_eq!(rig.head().await, head);
     let run = rig.engine.run(by(caller(), vec![], clean("c0de")), &source).await.unwrap();
     assert_eq!(rig.head().await, run.commit);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_keeps_uncommitted_code_off_its_main_branches() {
+    let rig = Rig::with(|builder| builder.hosted(true));
+    let (source, _) = sources(&rig);
+    let run = async |branch: &str, git: GitRun| {
+        let order = RunSubmission { branch: branch.into(), ..by(caller(), vec![], git) };
+        rig.engine.run(order, &source).await
+    };
+    rig.append(&target(&source, "numbers"), [1]).await;
+    run("main", clean("c0de")).await.unwrap();
+    rig.append(&target(&source, "numbers"), [2]).await;
+    let head = rig.head().await;
+    let [_, dirty, overridden] = unclean();
+    for git in [&dirty, &overridden] {
+        denied(run("main", git.clone()).await);
+        denied(run("v1", git.clone()).await);
+    }
+    // Neither does it get there from another branch.
+    let options = RunOptions { from: Some("main".into()), trial: None };
+    let order = RunSubmission { branch: "exp/a".into(), ..by(caller(), vec![], dirty) };
+    rig.engine.run_with(order, options, &source).await.unwrap();
+    let change = BranchChange::FastForward("exp/a".into());
+    denied(rig.engine.change_branch(&caller(), "main", &change).await);
+    assert_eq!(rig.head().await, head);
+    run("main", clean("c0de")).await.unwrap();
+    assert_ne!(rig.head().await, head);
 }
 
 #[tokio::test(flavor = "multi_thread")]

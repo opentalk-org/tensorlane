@@ -74,6 +74,7 @@ impl Cluster {
             registry: Registry::new(tokens, &Kek::new(&KEY), Some(OPERATOR)).unwrap(),
             projects: vec![project],
             listed: Vec::new(),
+            catalog: None,
             admission: Some(Arc::new(Open)),
             visitors: None,
             assets: None,

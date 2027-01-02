@@ -3,10 +3,12 @@ use crate::{
     Project,
     error::{Error, Kind, Result},
     project::is_commit,
-    wire::{READ, once},
+    wire::{READ, missing, once, split},
 };
+use bytes::Bytes;
 use serde_json::Value;
-use tl_api::{EditorRequest, Operation, Program, ProgramChange, ProgramState, Revision};
+use tl_api::{EditorRequest, MAX_UPLOAD, Operation, Program, ProgramChange, ProgramState, Revision};
+use tl_run::Preview;
 
 /// The most requests that a server takes for one version at once.
 const EDITOR_REQUESTS: usize = 512;
@@ -35,6 +37,32 @@ impl From<&str> for Version {
 impl From<Revision> for Version {
     fn from(revision: Revision) -> Self {
         Version::Exact(revision)
+    }
+}
+
+impl Project {
+    /// Give the server a commit that no branch there has, as the Git pack of it, for later plans and runs to name.
+    /// Without a pack this only asks. The answer is whether the server still needs the pack.
+    pub async fn stage_source(&self, source: Preview, pack: Option<Bytes>) -> Result<bool> {
+        #[derive(serde::Deserialize)]
+        struct Staged {
+            needed: bool,
+        }
+        let (name, mut body) = split(&Operation::StageSource(source))?;
+        if let Some(pack) = pack {
+            if body.len() + 1 + pack.len() > MAX_UPLOAD {
+                let limit = MAX_UPLOAD >> 20;
+                return Err(Error::new(
+                    Kind::Schema,
+                    format!("a server takes source packs of up to {limit} MiB"),
+                ));
+            }
+            body.push(b'\n');
+            body.extend_from_slice(&pack);
+        }
+        let answer = self.wire.send(&name, body, once()).await?;
+        let staged = answer.collect::<Staged>("Source").await?.pop().ok_or_else(|| missing("Source"))?;
+        Ok(staged.needed)
     }
 }
 

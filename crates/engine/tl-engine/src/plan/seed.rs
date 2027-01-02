@@ -3,27 +3,51 @@ use tl_core::{Error, Result, Set};
 use tl_types::{Commit, CommitMeta};
 
 use super::{Given, Head, Prepared, key, writable};
+use crate::access::{Access, Demand};
 use crate::engine::LocalEngine;
 use crate::publish::continues;
-use crate::refs::forbid;
+use crate::refs::{Side, doubtful, forbid, vetted};
 
 impl LocalEngine {
     /// The head of a branch, or the commit `from` with the ref of that branch. A run that `replaces` the branch finds
-    /// nothing else there.
-    pub(super) async fn seeded(&self, branch: &str, from: Option<&str>, replaces: bool) -> Result<Head> {
+    /// nothing else there. The branch gets data of the seed, so it has to take every commit behind that.
+    pub(super) async fn seeded(
+        &self,
+        access: &Access<'_>,
+        branch: &str,
+        from: Option<&str>,
+        replaces: bool,
+    ) -> Result<Head> {
         let mut tip = self.head(branch).await?;
         if replaces {
             forbid(branch, &tip.rules()?)?;
         }
         let Some(from) = from.filter(|from| tip.id.as_deref() != Some(*from)) else { return Ok(tip) };
         writable(branch, &tip.commit)?;
+        let refs = self.stores().refs();
+        let ours = Side { origin: 0, tables: self.stores().tables(), refs: &**refs, name: "this store" };
+        let demand = self.demand(Some(access.caller), branch, &tip.rules()?);
+        // A new branch goes on from the seed, which says enough. Others only get its tables.
+        let unseen = !replaces && tip.id.is_some();
+        let found = match unseen || demand != Demand::Nothing {
+            true => doubtful(&ours, &from.to_owned(), tip.id.as_ref()).await?,
+            false => Vec::new(),
+        };
+        vetted(&found, branch, demand)?;
+        let gits = || found.iter().filter(|_| unseen).map(|(_, git)| git.as_ref());
+        let overridden = gits().flatten().any(|git| git.deps_overridden);
+        let dirty = gits().any(|git| {
+            git.is_none_or(|git| git.dirty_worktree || (demand == Demand::Nothing && git.git_sha.is_empty()))
+        });
+        let untracked =
+            demand != Demand::Nothing && gits().any(|git| git.is_none_or(|git| git.git_sha.is_empty()));
         if replaces {
             tip = Head { state: tip.state, ..Head::default() };
         }
         let commit = self.commit(from).await?;
         let meta = self.meta(&commit).await?;
         let (state, tip) = (tip.state.clone(), Some(Box::new(tip)));
-        Ok(Head { id: Some(from.to_owned()), commit, state, meta, tip })
+        Ok(Head { id: Some(from.to_owned()), commit, state, meta, tip, dirty, overridden, untracked })
     }
 }
 

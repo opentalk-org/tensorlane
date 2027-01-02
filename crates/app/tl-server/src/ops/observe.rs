@@ -116,7 +116,7 @@ impl Task {
     /// A sample now, and with `watch` whenever it differs from the one before.
     fn samples(&self, caller: &Caller, watch: bool) -> BoxStream<'static, Result<Health>> {
         let (project, caller) = (self.entry.project.clone(), caller.clone());
-        let counts = self.server.counts.get(&project.name).cloned().unwrap_or_default();
+        let counts = self.server.counts(&project.name).unwrap_or_default();
         let next = move |seen: Option<(u32, u32)>| {
             let (project, caller, counts) = (project.clone(), caller.clone(), counts.clone());
             async move {

@@ -2,6 +2,7 @@
 use std::{
     net::{IpAddr, SocketAddr},
     num::NonZeroU64,
+    path::PathBuf,
     time::Duration,
 };
 
@@ -144,6 +145,18 @@ pub struct GatewayArgs {
     /// Send metrics to this OpenTelemetry collector (`TL_OTLP_ENDPOINT`).
     #[arg(long, value_name = "URL")]
     pub otlp: Option<String>,
+}
+
+#[derive(Args)]
+pub struct CodeArgs {
+    /// A branch, tag, commit or run, the selected branch by default.
+    #[arg(value_name = "REF")]
+    pub reference: Option<String>,
+    /// Print this file of it.
+    pub path: Option<String>,
+    /// Write all of its files into this new or empty directory.
+    #[arg(long, value_name = "DIR", conflicts_with = "path")]
+    pub out: Option<PathBuf>,
 }
 
 /// Who may use a `tl ui` address without a token.

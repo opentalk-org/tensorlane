@@ -132,16 +132,22 @@ fn column(key: &str, generation: u64) -> Result<i64> {
 impl PostgresRefs {
     /// Connect and create missing tables. `objects` keeps a copy of every commit.
     pub async fn connect(config: &PostgresRefsConfig, objects: Arc<dyn Objects>) -> Result<Self> {
-        if config.max_conns == 0 {
-            return Err(invalid("Postgres refs need at least one connection"));
-        }
-        let options = PgPoolOptions::new().max_connections(config.max_conns);
-        let pool = options.connect(&config.url).await.map_err(runtime)?;
+        let Self { pool, objects } = Self::existing(config, objects).await?;
         let mut tx = pool.begin().await.map_err(runtime)?;
         for statement in [SCHEMA_LOCK].into_iter().chain(TABLES).chain([FENCE_ROW]) {
             sqlx::query(statement).execute(&mut *tx).await.map_err(runtime)?;
         }
         tx.commit().await.map_err(runtime)?;
+        Ok(Self { pool, objects })
+    }
+
+    /// Connect to a database that has the tables already. This never makes them.
+    pub async fn existing(config: &PostgresRefsConfig, objects: Arc<dyn Objects>) -> Result<Self> {
+        if config.max_conns == 0 {
+            return Err(invalid("Postgres refs need at least one connection"));
+        }
+        let options = PgPoolOptions::new().max_connections(config.max_conns);
+        let pool = options.connect(&config.url).await.map_err(runtime)?;
         Ok(Self { pool, objects })
     }
 

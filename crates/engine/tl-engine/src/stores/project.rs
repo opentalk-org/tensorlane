@@ -66,13 +66,25 @@ impl StoreHost {
         self.cache.join("slab")
     }
 
-    /// Connect to the database of a store. One database holds the refs of one store.
-    async fn database(&self, objects: &Arc<dyn Objects>, id: &StoreId, claim: bool) -> Result<PostgresRefs> {
+    fn postgres(&self) -> Result<PostgresRefsConfig> {
         let url = self.postgres.clone().ok_or_else(|| {
             invalid("the refs of this store are in PostgreSQL, so TL_POSTGRES_URL has to name it")
         })?;
-        let config = PostgresRefsConfig { url, max_conns: CONNECTIONS };
-        let refs = PostgresRefs::connect(&config, objects.clone()).await?;
+        Ok(PostgresRefsConfig { url, max_conns: CONNECTIONS })
+    }
+
+    /// Connect to the database that holds the refs of a store already.
+    async fn claimed(&self, objects: &Arc<dyn Objects>, id: &StoreId) -> Result<PostgresRefs> {
+        let refs = PostgresRefs::existing(&self.postgres()?, objects.clone()).await?;
+        match refs.get(&RefKeys::control("store")).await?.body {
+            Some(body) if body == id.0.as_bytes() => Ok(refs),
+            _ => Err(invalid("the database at TL_POSTGRES_URL does not hold the refs of this store")),
+        }
+    }
+
+    /// Connect to the database of a store. One database holds the refs of one store.
+    async fn database(&self, objects: &Arc<dyn Objects>, id: &StoreId, claim: bool) -> Result<PostgresRefs> {
+        let refs = PostgresRefs::connect(&self.postgres()?, objects.clone()).await?;
         let key = RefKeys::control("store");
         let mut state = refs.get(&key).await?;
         if state.body.is_none() && claim {
@@ -131,8 +143,8 @@ impl Attached {
         })
     }
 
-    /// The store with its refs where they are now.
-    async fn settle(self) -> Result<ProjectStore> {
+    /// The store with its refs where they are now. Only with `claim` it may take a database that has no store yet.
+    async fn settle(self, claim: bool) -> Result<ProjectStore> {
         let Self { store, moved } = self;
         if moved.as_deref() == Some(REMOVED.as_bytes()) {
             return Err(invalid("this store is deleted in part, finish that with tl store rm"));
@@ -140,8 +152,11 @@ impl Attached {
         match home(moved.as_deref()) {
             Some(RefsBackend::Object) => Ok(store),
             Some(RefsBackend::Postgres) => {
-                let refs = Arc::new(store.host.database(&store.objects, &store.id, true).await?);
-                Ok(ProjectStore { refs, backend: RefsBackend::Postgres, ..store })
+                let refs = match claim {
+                    true => store.host.database(&store.objects, &store.id, true).await?,
+                    false => store.host.claimed(&store.objects, &store.id).await?,
+                };
+                Ok(ProjectStore { refs: Arc::new(refs), backend: RefsBackend::Postgres, ..store })
             }
             None => Err(invalid("the refs of this store are in a place that this version does not know")),
         }
@@ -151,7 +166,14 @@ impl Attached {
 impl ProjectStore {
     /// Open the store, and create it if there is none.
     pub async fn open(place: Place, host: &StoreHost) -> Result<Self> {
-        Self::attach(place, host).await?.settle().await
+        Self::attach(place, host).await?.settle(true).await
+    }
+
+    /// Open the store that is there now, whatever this machine remembers of the place. Unlike `open` this never makes
+    /// one, also not if it disappears meanwhile.
+    pub async fn existing(place: Place, host: &StoreHost) -> Result<Self> {
+        let (objects, id) = place.existing(host).await?;
+        Attached::new(id, place, objects, host).await?.settle(false).await
     }
 
     /// The store behind `objects`, which a server hands out. This machine keeps what belongs to it in `dir`, and
@@ -162,13 +184,13 @@ impl ProjectStore {
         let id = StoreId(Header::parse(&header)?.store_id);
         let mut attached = Attached::new(id, Place::Disk(dir.to_owned()), objects, host).await?;
         attached.store.served = true;
-        attached.settle().await
+        attached.settle(true).await
     }
 
     pub(super) async fn attach(place: Place, host: &StoreHost) -> Result<Attached> {
         let header = match place.header()? {
             Some(header) => header,
-            None => place.create().await?,
+            None => place.create(Header::fresh()).await?,
         };
         let id = StoreId(header.store_id);
         let objects = place.objects(host, &id)?;

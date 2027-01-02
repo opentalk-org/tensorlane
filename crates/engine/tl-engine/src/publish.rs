@@ -159,7 +159,7 @@ impl LocalEngine {
         if !unchanged(&read_set, &ours, &head.commit)? {
             return Err(Error::PlanStale);
         }
-        access::provenance(&branch, &head.rules()?, &ours.git)?;
+        access::provenance(&branch, self.demand(None, &branch, &head.rules()?), &ours.git)?;
         read_set.expected_head.clone_from(&head.id);
         if ours.parent == head.id {
             return Ok(Candidate { branch, commit: ours, read_set, pulse });

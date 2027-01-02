@@ -140,6 +140,9 @@ impl Task {
             _ => {
                 let (ask, command) = (parse::<Transfer>(command, body)?, command.to_owned());
                 reachable(project.hosted, &ask.url)?;
+                if command == "pull" {
+                    caller = self.bound(&caller, &ask.branch).await?;
+                }
                 let work = async move {
                     let moved = transfer(&*project.engine, &caller, &command, ask).await?;
                     let value = json!({"origin": moved.origin, "commit": moved.commit, "git": moved.git,

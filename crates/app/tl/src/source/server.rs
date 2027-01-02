@@ -4,20 +4,20 @@ use std::process::Stdio;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use tempfile::TempDir;
 use tl_api::{SchemaApp, Source};
 use tl_core::{Error, Map, Result, Set, invalid, runtime};
 use tl_engine::{Engine, LocalEngine, ProjectStore};
 use tl_graph::Compilation;
 use tl_leaf::ActorMethod;
-use tl_repo::{GitRepository, GitVfs, Repository};
+use tl_repo::GitVfs;
 use tl_run::{Caller, GitRevision, GitRun, Preview, StoreId};
 use tl_server::{Dependency, Frozen, Held, Method, Preset, Sources};
 use tokio::sync::OnceCell;
 
 use super::compiled::Key;
+use super::read::{Read, archive, checkout, commit};
 use super::shared::publish;
-use super::{Catalog, Compiled, Siblings, Tree, Version, blocking, mount, overrides, repository};
+use super::{Catalog, Compiled, Siblings, Tree, Version, blocking, repository};
 use crate::build::rust;
 
 /// Sources that a bare repository keeps for requests which name them later.
@@ -65,9 +65,20 @@ impl ProjectSources {
     }
 
     /// The newest commit of a bare repository. A checkout has files of its own instead.
-    async fn current(&self, branch: &str) -> Result<Option<GitRevision>> {
+    pub async fn current(&self, branch: &str) -> Result<Option<GitRevision>> {
         let (root, branch) = (self.root.clone(), branch.to_owned());
         blocking(move || repository(&root)?.bare().then(|| pushed(&root, &branch)).transpose()).await
+    }
+
+    /// Whether the settings of a commit keep uncommitted changes off a branch.
+    pub async fn keeps_clean(&self, sha: GitRevision, branch: &str) -> Result<bool> {
+        let (root, branch) = (self.root.clone(), branch.to_owned());
+        blocking(move || {
+            let repo = repository(&root)?;
+            let view = repo.at_preview(&repo.run_source("", sha.as_str())?)?;
+            Ok(tl_lang::project_manifest(&view, None)?.project.protected(&branch))
+        })
+        .await
     }
 
     /// The dependencies of a commit, or without one those of a checkout as it is.
@@ -92,7 +103,7 @@ impl ProjectSources {
         project: &str,
         new: &Preview,
     ) -> Result<Frozen> {
-        let other = self.siblings.root(project).cloned();
+        let other = self.siblings.root(project);
         let other = other.ok_or_else(|| Error::NotFound(format!("no project {project}")))?;
         let checkouts: Map<_, _> = aliases.iter().map(|alias| (alias.clone(), other.clone())).collect();
         let replaced = aliases.iter().map(|alias| (alias.clone(), new.clone())).collect();
@@ -134,71 +145,6 @@ fn pushed(root: &Path, branch: &str) -> Result<GitRevision> {
     Err(Error::NotFound(format!("the server has no code yet, push it to {}", root.display())))
 }
 
-/// A directory in which `mount` finds a commit of a bare repository. It only links to that repository, and nothing
-/// needs it once the code is mounted.
-fn archive(upstream: &GitRepository, new: &Preview) -> Result<TempDir> {
-    let Preview::Commit(_) = new else {
-        return Err(invalid("a repository without a checkout has no uncommitted code"));
-    };
-    // As if somebody had sent it, which has to happen once for each commit.
-    if upstream.stage_source(new, None)?.is_some() {
-        upstream.stage_source(new, Some(upstream.pack_source(new)?))?;
-        upstream.prune_staged(STAGED)?;
-    }
-    let dir = tempfile::tempdir().map_err(runtime)?;
-    std::os::unix::fs::symlink(upstream.root(), dir.path().join("overrides")).map_err(runtime)?;
-    Ok(dir)
-}
-
-/// Code that was read, before anybody keeps it.
-struct Read {
-    view: GitVfs,
-    preview: Preview,
-    edited: bool,
-    git: GitRun,
-    /// Changes of a checkout that no commit has.
-    edit: Option<Arc<GitVfs>>,
-}
-
-/// Read a checkout as it is, but with the dependencies `replaced`, which `archive` has if they are in no checkout.
-fn checkout(repo: &GitRepository, replaced: &Map<String, Preview>, archive: Option<&Path>) -> Result<Read> {
-    let view = repo.working_tree(&Map::new())?;
-    let (preview, mut replacing) = (view.preview(), overrides(repo, &view)?);
-    // All that replaces something is either in checkouts or in the archive.
-    if archive.is_some() && replacing.keys().any(|alias| !replaced.contains_key(alias)) {
-        return Err(invalid("tl.local.toml replaces other dependencies, so this needs a checkout of each"));
-    }
-    replacing.extend(replaced.clone());
-    let edited = matches!(preview, Preview::Tree(_)) || !replacing.is_empty();
-    if !replacing.is_empty() {
-        // No commit could name these dependencies, so the run has no source that anybody could compile again.
-        let git = GitRun { dirty_worktree: true, deps_overridden: true, ..GitRun::default() };
-        return Ok(Read { view: mount(repo, view, &replacing, archive)?, preview, edited, git, edit: None });
-    }
-    let edit = repo.assign_edit(repo.root(), &preview)?;
-    let view = mount(repo, repo.at_preview(&preview)?, &Map::new(), None)?;
-    Ok(Read { view, preview, edited, git: GitRun::default(), edit: Some(Arc::new(edit)) })
-}
-
-/// A commit as it was, perhaps with other dependencies.
-fn commit(
-    repo: &GitRepository,
-    sha: &str,
-    replaced: &Map<String, Preview>,
-    archive: Option<&Path>,
-) -> Result<Read> {
-    let source = repo.run_source("", sha)?;
-    let view = mount(repo, repo.at_preview(&source)?, replaced, archive)?;
-    let git = GitRun {
-        git_sha: if replaced.is_empty() { sha.to_owned() } else { String::new() },
-        dirty_worktree: matches!(source, Preview::Tree(_)),
-        deps_overridden: !replaced.is_empty(),
-        ..GitRun::default()
-    };
-    let edited = git.dirty_worktree || git.deps_overridden;
-    Ok(Read { view, preview: Preview::Commit(GitRevision::parse(sha)?), edited, git, edit: None })
-}
-
 /// Keeps code for a run: changes that no commit has under a ref of their own, and all of it in the store if other
 /// peers compute.
 struct Keeper {
@@ -218,7 +164,17 @@ impl Held for Keeper {
     async fn keep(&self) -> Result<GitRun> {
         let keep = || async {
             let git = match self.edit.clone() {
-                None => self.git.clone(),
+                None => {
+                    let (root, git) = (self.root.clone(), self.git.clone());
+                    blocking(move || {
+                        // Without a commit nothing names it, and so nobody sent it either.
+                        if !git.git_sha.is_empty() {
+                            repository(&root)?.retain_source(&GitRevision::parse(&git.git_sha)?)?;
+                        }
+                        Ok(git)
+                    })
+                    .await?
+                }
                 Some(edit) => {
                     let root = self.root.clone();
                     let kept = blocking(move || repository(&root)?.capture_edit(&edit)).await?;
@@ -296,7 +252,7 @@ fn compile(
     shared: Option<ProjectStore>,
     compute: bool,
 ) -> Result<Frozen> {
-    let Read { view, preview, edited, git, edit } = read;
+    let Read { view, preview, edited, git, edit, base } = read;
     let version = Version::compile(view)?;
     catalog.learn(&version);
     let Version { view, manifest, compilation } = version;
@@ -310,6 +266,10 @@ fn compile(
         view: view.clone(),
         compilation: compilation.clone(),
         compute,
+    });
+    let own = manifest.project;
+    let protects = Arc::new(move |branch: &str| {
+        own.protected(branch) || base.as_ref().is_some_and(|base| base.protected(branch))
     });
     let presets = manifest.run.into_iter().map(|(name, preset)| {
         (name, Preset { targets: preset.targets, cache: preset.cache, branch: preset.branch })
@@ -326,7 +286,7 @@ fn compile(
     let dependencies = dependencies(&view)?;
     let (presets, apps) = (presets.collect(), apps.collect());
     let file = Arc::new(move |path: &str| tl_source::Vfs::text(&*view, path));
-    Ok(Frozen { compilation, preview, edited, held, presets, apps, actors, dependencies, file })
+    Ok(Frozen { compilation, preview, edited, held, presets, apps, actors, dependencies, protects, file })
 }
 
 #[async_trait]

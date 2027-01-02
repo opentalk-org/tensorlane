@@ -101,6 +101,8 @@ pub struct Frozen {
     /// Methods of each actor by its name in the source.
     pub actors: Map<String, Map<String, Method>>,
     pub dependencies: Vec<Dependency>,
+    /// Whether a branch takes no uncommitted changes, as the project says it.
+    pub protects: Arc<dyn Fn(&str) -> bool + Send + Sync>,
     /// Reads a file of it. That blocks.
     pub file: ReadFile,
 }
@@ -112,6 +114,11 @@ pub trait Sources: Send + Sync {
     /// refuses a commit that the project does not have.
     async fn freeze(&self, branch: &str, source: &Source, overrides: &Map<String, Preview>)
     -> Result<Frozen>;
+
+    /// Whether the code that the project has committed keeps uncommitted changes off a branch.
+    async fn protects(&self, branch: &str) -> Result<bool> {
+        Ok((self.freeze(branch, &Source::Current, &Map::new()).await?.protects)(branch))
+    }
 
     /// What the current code depends on. Hosts that know it without compiling say so faster. Of projects that are not
     /// among `visible` they read nothing.

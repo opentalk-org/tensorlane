@@ -83,6 +83,41 @@ fn clean_source_reuses_head_and_staged_only_changes_bind_dirty_provenance() {
 }
 
 #[test]
+fn the_same_changes_are_the_same_commit_in_every_clone() {
+    let dir = checkout();
+    write(dir.path(), "a", "base");
+    commit(dir.path());
+    let other = tempfile::tempdir().unwrap();
+    git(other.path(), &["clone", "-q", dir.path().to_str().unwrap(), "."]);
+    let edit = |root: &Path| {
+        write(root, "a", "changed");
+        let repo = GitRepository::open(root).unwrap();
+        repo.capture_edit(&assign(&repo)).unwrap().revision
+    };
+    let first = edit(dir.path());
+    // Commits have the time in seconds.
+    thread::sleep(std::time::Duration::from_millis(1100));
+    assert_eq!(edit(other.path()), first);
+}
+
+#[test]
+fn a_commit_that_quotes_an_edit_is_still_a_commit() {
+    let dir = checkout();
+    let root = dir.path();
+    write(root, "a", "base");
+    commit(root);
+    write(root, "a", "changed");
+    let repo = GitRepository::open(root).unwrap();
+    let edit = repo.capture_edit(&assign(&repo)).unwrap().revision;
+    assert!(matches!(repo.run_source("", edit.as_str()).unwrap(), Preview::Tree(_)));
+    let message = git(root, &["log", "-1", "--format=%B", edit.as_str()]);
+    git(root, &["commit", "-qam", &format!("Revert this:\n\n{message}")]);
+    let head = git(root, &["rev-parse", "HEAD"]);
+    let quoted = repo.run_source("", &head).unwrap();
+    assert_eq!(quoted, Preview::Commit(GitRevision::parse(&head).unwrap()));
+}
+
+#[test]
 fn same_tree_on_a_different_base_preserves_both_parents() {
     let dir = checkout();
     let root = dir.path();

@@ -48,6 +48,10 @@ async fn only_whoever_may_send_code_stages_it() {
     let viewer = host.token(may(&[Permission::Read])).await;
     let source = json!({ "Commit": "0".repeat(40) });
     assert_eq!(ask(&host, &viewer, "StageSource", source.clone()).await.0, 403);
+    // Code is sent to run it, so a token that may not run anything sends none either.
+    let reader = host.token(may(&[Permission::Read, Permission::Code])).await;
+    let (status, answer) = host.post(Some(&reader), "/v1/demo/StageSource", format!("{source}\nPACK")).await;
+    assert!(status == 403 && answer.contains("does not allow run"), "{answer}");
     let (status, answer) = ask(&host, OPERATOR, "StageSource", source).await;
     assert_eq!(status, 400, "this host keeps no source: {answer}");
 }

@@ -96,7 +96,7 @@ fn the_address_of_a_server_stands_for_one_store() {
     let behind = desk.folder().join("state/stores/audio");
     let pull = format!("--store {} pull c:audio main --slice", behind.display());
     let refused = ask(desk.root(), &pull, "SELECT * FROM \"q.tlane:raw\" WHERE n > 3").failed();
-    assert!(refused.contains("cannot use --slice when pulling within the same store"), "{refused}");
+    assert!(refused.contains("cannot use --slice within the same store"), "{refused}");
     let rows = desk.sql("SELECT n FROM \"q.tlane:raw\" ORDER BY n", &["--store", "c:audio"]);
     assert_eq!(rows, json!([{ "n": 2 }, { "n": 5 }]));
 

@@ -52,14 +52,25 @@ struct Disk {
 impl LocalObjects {
     /// Open or create the store directory and drop writes abandoned by crashed processes.
     pub fn open(config: LocalObjectsConfig) -> Result<Self> {
+        Self::at(config, true)
+    }
+
+    /// The same for a store directory that is there. This never makes one.
+    pub fn existing(config: LocalObjectsConfig) -> Result<Self> {
+        Self::at(config, false)
+    }
+
+    fn at(config: LocalObjectsConfig, create: bool) -> Result<Self> {
         let root = resolve(&config.root).map_err(|e| io_error("store root", e))?;
         let lock_dir = resolve(&config.lock_dir).map_err(|e| io_error("lock directory", e))?;
         if lock_dir.starts_with(&root) {
             return Err(invalid("lock directory lies inside the store"));
         }
-        fs::create_dir_all(&root).map_err(|e| io_error("store root", e))?;
-        fs::create_dir_all(&lock_dir).map_err(|e| io_error("lock directory", e))?;
+        if create {
+            fs::create_dir_all(&root).map_err(|e| io_error("store root", e))?;
+        }
         let root = Root::open(&root).map_err(|e| io_error("store root", e))?;
+        fs::create_dir_all(&lock_dir).map_err(|e| io_error("lock directory", e))?;
         let staging = root.create_dir(STAGING).map_err(|e| io_error(STAGING, e))?;
         let staging = Some(staging);
         let disk = Disk { root, staging, lock_dir, unsynced: Mutex::default(), syncing: Mutex::default() };

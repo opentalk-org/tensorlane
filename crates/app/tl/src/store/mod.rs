@@ -6,7 +6,7 @@ pub mod removal;
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
-use tl_cli::{LocalProject, bucket_profile};
+use tl_cli::{Endpoint, LocalProject, bucket_profile};
 use tl_core::{Error, Result, digest, invalid, runtime};
 use tl_engine::{Bucket, InputPlace, Place, ProjectStore, RemoteOpener, RemoteStore, StoreHost};
 
@@ -59,7 +59,10 @@ fn pointer(bucket: &Bucket) -> Result<PathBuf> {
 /// Where the store of a project is. This makes nothing. That of a profile is the same for every project, exactly as in a transfer.
 pub fn place(project: &LocalProject) -> Result<Place> {
     let Some(name) = &project.bucket else { return local(&project.store, &project.name) };
-    let bucket = profile(name, &project.root)?;
+    in_bucket(profile(name, &project.root)?)
+}
+
+fn in_bucket(bucket: Bucket) -> Result<Place> {
     Ok(Place::Bucket { pointer: pointer(&bucket)?, bucket })
 }
 
@@ -95,6 +98,18 @@ pub async fn of(project: &LocalProject) -> Result<ProjectStore> {
     open(place).await
 }
 
+/// The store at the address of a directory or a bucket, as a transfer from the project at `root` names it. This never
+/// makes one.
+pub async fn existing(root: &Path, url: &str) -> Result<ProjectStore> {
+    let (parsed, url) = address(url)?;
+    let place = match parsed.scheme() {
+        "file" => Place::on_disk(&file_path(&parsed)?)?,
+        "bucket" => in_bucket(profile(profile_at(&url)?, root)?)?,
+        _ => in_bucket(bucket_at(&url)?)?,
+    };
+    ProjectStore::existing(place, &host()?).await
+}
+
 /// Input files beside those of a project: the directory `TL_INPUT_ROOT`, and the buckets in `TL_INPUT_ORIGINS`.
 pub fn inputs() -> Result<Vec<InputPlace>> {
     let mut found = Vec::new();
@@ -115,8 +130,8 @@ pub fn inputs() -> Result<Vec<InputPlace>> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Remotes {
     /// Whoever runs this process also asks for the transfers, so the logins of this user apply, and the bucket profiles
-    /// of this user and of the checkout here.
-    Local(PathBuf),
+    /// of this user and of the checkout at `root`. With a `login` only that one applies.
+    Local { root: PathBuf, login: Option<Endpoint> },
     /// Others name the addresses. The logins, bucket keys and files of this process are not theirs, and could open a
     /// project that they may not read, so no address is opened.
     Hosted,
@@ -138,23 +153,28 @@ fn address(url: &str) -> Result<(url::Url, String)> {
     Ok((parsed, text))
 }
 
+fn file_path(url: &url::Url) -> Result<PathBuf> {
+    url.to_file_path().map_err(|()| invalid(format!("invalid address {url}")))
+}
+
 #[async_trait]
 impl RemoteOpener for Remotes {
     async fn open(&self, url: &str) -> Result<RemoteStore> {
         let (parsed, url) = address(url)?;
-        let Self::Local(root) = self else {
+        let Self::Local { root, login } = self else {
             return Err(Error::PermissionDenied(format!(
                 "a hosted project has no login for other stores, fetch into a local store instead: {url}"
             )));
         };
         match parsed.scheme() {
-            "file" => {
-                let path = parsed.to_file_path().map_err(|()| invalid(format!("invalid address {url}")))?;
-                RemoteStore::on_disk(&path, &host()?).await
-            }
+            "file" => RemoteStore::on_disk(&file_path(&parsed)?, &host()?).await,
             "http" | "https" => {
                 let unknown = || Error::PermissionDenied(format!("there is no saved login for {url}"));
-                let login = tl_cli::credential(&url)?.ok_or_else(unknown)?;
+                let login = match login {
+                    Some(login) => login.serves(&url)?.then(|| login.clone()),
+                    None => tl_cli::credential(&url)?,
+                };
+                let login = login.ok_or_else(unknown)?;
                 let (Some(project), Some(token)) = (&login.project, &login.token) else {
                     return Err(unknown());
                 };
@@ -188,7 +208,7 @@ mod tests {
             assert_eq!(profile_at(&address(url).unwrap().1).unwrap(), name);
         }
         let dir = tempfile::tempdir().unwrap();
-        let here = Remotes::Local(dir.path().to_owned());
+        let here = Remotes::Local { root: dir.path().to_owned(), login: None };
         for wrong in ["", "/", "a/", "a/b", "a:1", "me@a", "a?x=hidden", "a#x", "..", "a..b", "%61", "region"]
         {
             let refused = here.open(&format!("bucket://{wrong}")).await.err();
