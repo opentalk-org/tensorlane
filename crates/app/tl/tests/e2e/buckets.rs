@@ -7,6 +7,8 @@ use serde_json::{Value, json};
 use crate::desk::{Desk, SQL, Said, finish};
 use crate::s3::S3;
 
+mod tables;
+
 const BIG: &str = "SELECT id, m FROM \"q.tlane:big\"";
 const RAW: &str = "SELECT id, n FROM \"q.tlane:raw\" ORDER BY id";
 

@@ -53,6 +53,8 @@ fn every_documented_command_parses() {
         "tl push default:demo/exp/hosted --to default:demo --branch staging",
         "tl push exp/v1 --to bucket:company --slice SELECT",
         "tl push bucket:personal/exp/v1 --to bucket:company",
+        "tl push exp/v1 --to bucket:company train.tlane:metrics train.tlane:evals",
+        "tl push --to bucket:company train.tlane",
         "tl share a.tlane:t --ref main --where x --columns a,b",
         "tl share revoke s-1",
         "tl revoke-share s-1",
@@ -155,6 +157,17 @@ fn a_push_may_take_a_slice() {
     assert_eq!(slice.as_deref(), Some("SELECT"));
     let Command::Push { slice, .. } = command("tl push --to bucket:a") else { panic!() };
     assert_eq!(slice, None);
+}
+
+#[test]
+fn a_push_may_name_tables() {
+    let Command::Push { source, targets, .. } = command("tl push exp/v1 --to bucket:a q.tlane:a q.tlane")
+    else {
+        panic!()
+    };
+    assert_eq!(source.as_deref(), Some("exp/v1"));
+    assert_eq!(targets, ["q.tlane:a", "q.tlane"]);
+    assert!(parse("tl push exp/v1 --to bucket:a q.tlane:a --slice SELECT").is_err());
 }
 
 #[test]

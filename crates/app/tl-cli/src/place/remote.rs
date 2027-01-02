@@ -326,8 +326,9 @@ impl Place for Remote {
         peer: &Peer,
         branch: &str,
         slice: Option<&str>,
+        tables: &[String],
     ) -> Result<Transferred> {
-        self.project.transfer(transfer, &peer.name, &peer.url, branch, slice).await.map_err(fault)
+        self.project.transfer(transfer, &peer.name, &peer.url, branch, slice, tables).await.map_err(fault)
     }
 
     async fn migrate_refs(&self, to: &str) -> Result<Migrated> {

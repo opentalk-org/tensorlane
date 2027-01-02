@@ -72,35 +72,48 @@ impl LocalEngine {
         while let Some(id) = next.filter(|id| Some(id) != to) {
             let Some(commit) = source.tables.read_commit(0, &id).await? else { break };
             next = commit.parent;
-            let (run, sha) = (commit.git.run_id, commit.git.git_sha);
-            if run.is_empty() || sha.is_empty() || !seen.insert((run.clone(), sha.clone())) {
-                continue;
+            if seen.insert((commit.git.run_id.clone(), commit.git.git_sha.clone())) {
+                copied += self.copy_source(source, sink, &commit.git).await?;
             }
-            let key = RefKeys::git(&run);
-            let (ours, theirs) = futures_util::try_join!(source.refs.get(&key), sink.refs.get(&key))?;
-            // The source that a store has of the run, which has to be the one that the commit names.
-            let checked = |side: &Side<'_>, body: &Bytes| {
-                let known: GitRef = decode_cbor(body)?;
-                match known.git_sha == sha {
-                    true => Ok(known),
-                    false => {
-                        Err(invalid(format!("{} already has another source of the run {run}", side.name)))
-                    }
-                }
+        }
+        Ok(copied)
+    }
+
+    /// The same for one run, whose packs `sink` then has for certain. There is nothing to copy for rows that no run
+    /// made, or if both stores have lost the code.
+    pub(super) async fn copy_source(&self, source: &Side<'_>, sink: &Side<'_>, git: &GitRun) -> Result<u64> {
+        let (run, sha) = (&git.run_id, &git.git_sha);
+        if run.is_empty() || sha.is_empty() {
+            return Ok(0);
+        }
+        let key = RefKeys::git(run);
+        let (ours, theirs) = futures_util::try_join!(source.refs.get(&key), sink.refs.get(&key))?;
+        // The source that a store has of the run, which has to be the one that the commit names.
+        let checked = |side: &Side<'_>, body: &Bytes| {
+            let known: GitRef = decode_cbor(body)?;
+            if known.git_sha != *sha {
+                return Err(invalid(format!("{} already has another source of the run {run}", side.name)));
+            }
+            // Whoever reads the source later expects that as well.
+            let [hash] = known.pack_hashes.as_slice() else {
+                return Err(invalid(format!(
+                    "{} has the source of the run {run} not in one pack",
+                    side.name
+                )));
             };
-            let known = ours.body.as_ref().map(|body| checked(source, body)).transpose()?;
-            if let Some(found) = &theirs.body {
-                checked(sink, found)?;
-            }
-            let (Some(body), Some(known), None) = (ours.body, known, theirs.body) else { continue };
-            // Both stores can have packed the same source in their own way, and then each keeps its pack.
+            raw_hash_of(hash).map(|_| hash.clone())
+        };
+        let known = ours.body.as_ref().map(|body| checked(source, body)).transpose()?;
+        // Both stores can have packed the same source in their own way, and then each keeps its pack.
+        let kept = theirs.body.as_ref().map(|body| checked(sink, body)).transpose()?;
+        let missing = kept.is_none();
+        let Some(hash) = kept.or(known) else { return Ok(0) };
+        let copied = self.copy_pack(source, sink, &hash).await?;
+        if let Some(body) = ours.body.filter(|_| missing) {
             let keep = |found: Option<&Bytes>| match found {
                 None => Ok(Some(body.clone())),
                 Some(found) => checked(sink, found).map(|_| Some(found.clone())),
             };
-            for hash in &known.pack_hashes {
-                copied += self.copy_pack(source, sink, hash).await?;
-            }
             update_ref(sink.refs, &key, keep).await?;
         }
         Ok(copied)
@@ -115,7 +128,11 @@ impl LocalEngine {
             if theirs.head(key).await?.is_some() {
                 continue;
             }
-            let len = ours.head(key).await?.ok_or_else(|| runtime(format!("{key} is missing")))?.len;
+            let len = ours
+                .head(key)
+                .await?
+                .ok_or_else(|| runtime(format!("{key} is missing in {} and {}", source.name, sink.name)))?
+                .len;
             let stream = if *key == pack {
                 // This fails after its last piece if the content is wrong, which discards the upload.
                 let whole = Extent {

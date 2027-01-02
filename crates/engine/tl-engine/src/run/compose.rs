@@ -199,17 +199,7 @@ impl Run {
                 }
                 continue;
             }
-            commit.names.insert(path.clone(), view.row.clone());
-            for (field, target, _) in view.columns.iter().filter(|(_, target, _)| *target != view.row) {
-                commit.names.insert(format!("{path}.{}", field.name), target.clone());
-            }
-            let plain =
-                commit.schemas.get(&view.row).is_some_and(|schema| View::plain(&view.row, schema) == view);
-            if plain {
-                views.remove(path);
-            } else {
-                views.insert(path.clone(), view);
-            }
+            view.bind(path, commit, &mut views);
         }
         views
     }

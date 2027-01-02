@@ -17,7 +17,7 @@ use crate::worker::Calls;
 const SLICE: &str = "SELECT * FROM \"a.tlane:numbers\" WHERE x > 2";
 
 /// Every object of a store.
-fn objects(rig: &Rig) -> Vec<std::path::PathBuf> {
+pub(super) fn objects(rig: &Rig) -> Vec<std::path::PathBuf> {
     let (mut dirs, mut found) = (vec![rig.dir.path().join("store")], Vec::new());
     while let Some(dir) = dirs.pop() {
         for entry in std::fs::read_dir(dir).unwrap() {
@@ -29,12 +29,12 @@ fn objects(rig: &Rig) -> Vec<std::path::PathBuf> {
     found
 }
 
-fn named(rig: &Rig, id: &str) {
+pub(super) fn named(rig: &Rig, id: &str) {
     std::fs::write(rig.dir.path().join("id"), id).unwrap();
 }
 
 /// A process over the store of `rig`, for which the address `store://up` is at `up`.
-fn with_up(rig: &Rig, up: &Rig) -> Rig {
+pub(super) fn with_up(rig: &Rig, up: &Rig) -> Rig {
     let known = Stores(Map::from([("store://up".to_owned(), up.dir.path().to_owned())]));
     Rig::reopen(rig.dir.clone(), Calls::usual(), |builder| builder.remotes(Arc::new(known)))
 }

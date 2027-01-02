@@ -8,6 +8,8 @@ use crate::desk::{Desk, SQL, Said, Service, finish};
 use crate::s3::S3;
 use crate::server::{CONFIG, hosted};
 
+mod tables;
+
 const BIG: &str = "SELECT id, m FROM \"q.tlane:big\"";
 const RAW: &str = "SELECT id, n FROM \"q.tlane:raw\" ORDER BY id";
 const SLICE: &str = "SELECT * FROM \"q.tlane:raw\" WHERE n > 3";

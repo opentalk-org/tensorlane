@@ -3,6 +3,7 @@ mod adopt;
 mod blobs;
 mod commits;
 mod edits;
+mod extract;
 mod gc;
 mod gc_expired;
 mod gc_prices;

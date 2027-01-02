@@ -139,6 +139,17 @@ pub fn read_pack_trailer(bytes: &[u8]) -> Result<Vec<PackTrailerEntry>> {
     parse_trailer(bytes).ok_or_else(|| runtime("pack trailer is missing or corrupt"))
 }
 
+/// Whether a `.pk` file has nothing but the chunks of its trailer, with zeros to align them.
+pub fn pack_has_only(bytes: &[u8], chunks: &[PackTrailerEntry]) -> bool {
+    let mut end = 0;
+    let dense = chunks.iter().all(|chunk| {
+        let padding = bytes.get(end..chunk.offset as usize);
+        end = (chunk.offset + chunk.len) as usize;
+        padding.is_some_and(|zeros| zeros.len() < ALIGNMENT && zeros.iter().all(|byte| *byte == 0))
+    });
+    dense && bytes.len().checked_sub(end) == Some(HEADER + ENTRY * chunks.len() + FOOTER)
+}
+
 fn parse_trailer(bytes: &[u8]) -> Option<Vec<PackTrailerEntry>> {
     let (rest, crc) = bytes.split_last_chunk::<4>()?;
     let (rest, body) = rest.split_last_chunk::<4>()?;

@@ -88,8 +88,8 @@ impl Invocation {
                 commands::hand_over(json).await
             }
             // Which store this opens depends on both ends.
-            Command::Push { source, to, slice } => {
-                commands::push(&host, (store, branch), source, &to, slice.as_deref(), json).await
+            Command::Push { source, targets, to, slice } => {
+                commands::push(&host, (store, branch), source, &to, slice.as_deref(), targets, json).await
             }
             command => Self { command, json, locked, store, branch }.on_project(host).await,
         }

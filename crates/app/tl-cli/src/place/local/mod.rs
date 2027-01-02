@@ -44,19 +44,21 @@ const TAGS: usize = 1000;
 const FAILURES: usize = 100;
 
 impl Opened {
-    /// Exchange a branch, or the rows that `slice` selects from it, with another store.
+    /// Exchange a branch with another store, or only the rows that `slice` selects or some tables of it.
     pub(crate) async fn transfer(
         &self,
         transfer: Transfer,
         peer: &Peer,
         branch: &str,
         slice: Option<&str>,
+        tables: &[String],
     ) -> Result<Transferred> {
         let request = TransferRequest {
             remote: peer.name.clone(),
             remote_url: peer.url.clone(),
             branch: branch.to_owned(),
             slice_sql: slice.map(str::to_owned),
+            tables: tables.to_vec(),
         };
         let engine: &dyn Engine = &*self.engine;
         let caller = Caller::unlimited("local", self.store.clone());
@@ -334,8 +336,9 @@ impl Place for Local {
         peer: &Peer,
         branch: &str,
         slice: Option<&str>,
+        tables: &[String],
     ) -> Result<Transferred> {
-        self.opened.transfer(transfer, peer, branch, slice).await
+        self.opened.transfer(transfer, peer, branch, slice, tables).await
     }
 
     async fn migrate_refs(&self, to: &str) -> Result<Migrated> {

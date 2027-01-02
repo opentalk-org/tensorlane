@@ -16,7 +16,7 @@ use super::{MAX_HISTORY, names, once};
 use crate::access::{self, Access};
 use crate::engine::{Active, LocalEngine, now_ms};
 use crate::run::{CACHED, CALL, FAILED_NODE, PLAN_HASH, update_ref};
-use crate::sql::{JobRecord, decode, made, status_of};
+use crate::sql::{JobRecord, JobRow, SystemRow, decode, made, status_of};
 use crate::{ActiveRun, RunDetails};
 
 /// Diagnostics of one run.
@@ -203,8 +203,8 @@ impl LocalEngine {
             .map(|(id, _)| Trace::Ended(id, None)))
     }
 
-    /// The version that a run of the branch made: the oldest one with its ID, since later edits keep that. The
-    /// first run counts of which `wanted` accepts a version.
+    /// The version that a run of the branch made: the oldest one with its ID and its job, since later edits
+    /// and copied parts only keep the ID. The first run counts of which `wanted` accepts a version.
     async fn own_version(
         &self,
         branch: &str,
@@ -217,6 +217,7 @@ impl LocalEngine {
         while let Some((id, commit)) = history.try_next().await? {
             match &found {
                 Some((_, own)) if own.git.run_id != commit.git.run_id => break,
+                _ if !commit.sys_tables.contains_key(JobRow::TABLE) => {}
                 None if !wanted(&commit) => {}
                 _ => found = Some((id, commit)),
             }

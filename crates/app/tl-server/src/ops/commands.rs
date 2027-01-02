@@ -54,6 +54,9 @@ struct Transfer {
     branch: String,
     #[serde(default)]
     slice: Option<String>,
+    /// All, if empty.
+    #[serde(default)]
+    tables: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -83,8 +86,13 @@ async fn transfer(
     command: &str,
     ask: Transfer,
 ) -> Result<TransferOutcome> {
-    let request =
-        TransferRequest { remote: ask.remote, remote_url: ask.url, branch: ask.branch, slice_sql: ask.slice };
+    let request = TransferRequest {
+        remote: ask.remote,
+        remote_url: ask.url,
+        branch: ask.branch,
+        slice_sql: ask.slice,
+        tables: ask.tables,
+    };
     match command {
         "fetch" => engine.fetch(caller, request).await,
         "pull" => engine.pull(caller, request).await,

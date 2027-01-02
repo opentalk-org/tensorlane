@@ -16,6 +16,8 @@ use crate::stores::{Stores, request};
 
 mod existing;
 mod ids;
+mod parts;
+mod tables;
 
 const REMOTE: &str = "remote:up/main";
 const SOURCE: &str = "external numbers: { x: int }\nlet a = double(numbers.x)\n";

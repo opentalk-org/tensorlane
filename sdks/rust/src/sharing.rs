@@ -71,7 +71,8 @@ impl Project {
         self.command("revoke_share", json!({ "share_id": share_id }), "Revoked").await
     }
     /// `url` is where the server reaches the other store, and `remote` is what this project calls it. `slice` is
-    /// a query over one table that selects rows.
+    /// a query over one table that selects rows. `tables` are the only ones to copy, as `file.tlane:table` or a
+    /// whole `file.tlane`, and all if there are none.
     pub async fn transfer(
         &self,
         transfer: Transfer,
@@ -79,13 +80,14 @@ impl Project {
         url: &str,
         branch: &str,
         slice: Option<&str>,
+        tables: &[String],
     ) -> Result<Transferred> {
         let route = match transfer {
             Transfer::Fetch => "fetch",
             Transfer::Pull => "pull",
             Transfer::Push => "push",
         };
-        let ask = json!({ "remote": remote, "url": url, "branch": branch, "slice": slice });
+        let ask = json!({ "remote": remote, "url": url, "branch": branch, "slice": slice, "tables": tables });
         self.command(route, ask, "Transferred").await
     }
     /// `to` is `object` or `postgres`.

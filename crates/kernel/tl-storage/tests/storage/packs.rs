@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use tl_storage::{PackTrailerEntry, Storage, read_pack_trailer};
+use tl_storage::{PackTrailerEntry, Storage, pack_has_only, read_pack_trailer};
 
 use super::*;
 
@@ -108,5 +108,24 @@ fn rejects_impossible_trailers_with_a_valid_checksum() {
         ("overflowing", file(200, &[(64, u64::MAX)])),
     ] {
         assert!(read_pack_trailer(&bad).is_err(), "{what}");
+    }
+}
+
+#[test]
+fn a_pack_with_bytes_that_no_chunk_has_is_told_apart() {
+    let only = |file: &[u8]| pack_has_only(file, &read_pack_trailer(file).unwrap());
+    let chunks = [(0, 60), (64, 0), (64, 5), (128, 72)];
+    assert!(only(&file(200, &chunks)));
+    for (at, listed) in [(59, true), (60, false), (63, false), (64, true), (69, false), (127, false)] {
+        let mut file = file(200, &chunks);
+        file[at] = 1;
+        assert_eq!(only(&file), listed, "byte {at}");
+    }
+    for (what, file) in [
+        ("before the first chunk", file(69, &[(64, 5)])),
+        ("between chunks", file(133, &[(0, 5), (128, 5)])),
+        ("before the trailer", file(6, &[(0, 5)])),
+    ] {
+        assert!(!only(&file), "{what}");
     }
 }

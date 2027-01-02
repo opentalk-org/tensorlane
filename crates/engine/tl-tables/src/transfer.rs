@@ -6,14 +6,14 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 use tl_core::{Map, Result, invalid, raw_hash, runtime};
 use tl_objects::{Objects, Payload};
 use tl_storage::{Storage, read_pack_trailer};
-use tl_types::{Commit, OriginId, PackId};
+use tl_types::{Commit, OriginId};
 
 use crate::store::TableStore;
 use crate::walk::{Reach, commit_key, missing_commit};
 
 const CHECKS: usize = 64;
 /// Packs are held whole while they are checked.
-const COPIES: usize = 4;
+pub(crate) const COPIES: usize = 4;
 
 impl TableStore {
     /// Copy a commit, its history and all their objects that `dst` lacks. Data that a commit reads from
@@ -62,13 +62,7 @@ impl TableStore {
             }
             commit = parent;
         }
-        let mut copied = 0;
-        let missing = absent(&to, payloads(&reach)).await?;
-        let copies: Vec<_> = missing.into_iter().map(|key| self.copy(&reach, &from, &to, key)).collect();
-        let mut copies = stream::iter(copies).buffer_unordered(COPIES);
-        while copies.try_next().await?.is_some() {
-            copied += 1;
-        }
+        let mut copied = self.copy_missing(&reach, &from, &to).await?;
         for id in commits.iter().rev() {
             let key = commit_key(id);
             // The others are known to be absent.
@@ -81,7 +75,20 @@ impl TableStore {
         Ok(copied)
     }
 
-    async fn copy(
+    /// Copy everything found but the commits. Returns the number of objects that `to` did not have.
+    async fn copy_missing(
+        &self,
+        reach: &Reach,
+        from: &Arc<dyn Objects>,
+        to: &Arc<dyn Objects>,
+    ) -> Result<u64> {
+        let missing = absent(to, payloads(reach)).await?;
+        let copies: Vec<_> = missing.into_iter().map(|key| self.copy(reach, from, to, key)).collect();
+        let copies = stream::iter(copies).buffer_unordered(COPIES);
+        copies.try_fold(0, |copied, ()| std::future::ready(Ok(copied + 1))).await
+    }
+
+    pub(crate) async fn copy(
         &self,
         reach: &Reach,
         from: &Arc<dyn Objects>,
@@ -93,29 +100,32 @@ impl TableStore {
             Some(blob) => {
                 Payload::Stream { len: blob.len, stream: self.storage.read_stream(blob, None).await? }
             }
-            None => {
-                let (data, _) = from.get(&key).await?.ok_or_else(|| runtime(format!("{key} is missing")))?;
-                if key.starts_with("packs/") {
-                    check_pack(reach, &key, &data)?;
-                } else {
-                    check_pages(reach, &key, &data)?;
-                }
-                Payload::Bytes(data)
-            }
+            None => Payload::Bytes(self.checked(reach, from, &key).await?),
         };
         to.put(&key, data).await.map(drop)
+    }
+
+    /// A pack or a file of index pages, if all that was found in it has the right content.
+    pub(crate) async fn checked(&self, reach: &Reach, from: &Arc<dyn Objects>, key: &str) -> Result<Bytes> {
+        let (data, _) = from.get(key).await?.ok_or_else(|| runtime(format!("{key} is missing")))?;
+        if key.starts_with("packs/") {
+            check_pack(reach, key, &data)?;
+        } else {
+            check_pages(reach, key, &data)?;
+        }
+        Ok(data)
     }
 }
 
 /// Everything that was found but the commits, in order.
-fn payloads(reach: &Reach) -> Vec<String> {
+pub(crate) fn payloads(reach: &Reach) -> Vec<String> {
     let mut keys: Vec<_> = reach.objects.iter().filter(|key| !key.starts_with("commits/")).cloned().collect();
     keys.sort_unstable();
     keys
 }
 
 /// Keys that `store` does not have.
-async fn absent(store: &Arc<dyn Objects>, keys: Vec<String>) -> Result<Vec<String>> {
+pub(crate) async fn absent(store: &Arc<dyn Objects>, keys: Vec<String>) -> Result<Vec<String>> {
     let checks = stream::iter(keys).map(|key| async move {
         let absent = store.head(&key).await?.is_none();
         Ok::<_, tl_core::Error>(absent.then_some(key))
@@ -127,7 +137,7 @@ fn mismatch(key: &str, offset: u64) -> tl_core::Error {
     runtime(format!("{key}: the content at byte {offset} does not match its BLAKE3 hash"))
 }
 
-fn slice(data: &[u8], offset: u64, len: u64) -> Option<&[u8]> {
+pub(crate) fn slice(data: &[u8], offset: u64, len: u64) -> Option<&[u8]> {
     data.get(usize::try_from(offset).ok()?..usize::try_from(offset.checked_add(len)?).ok()?)
 }
 
@@ -151,10 +161,9 @@ fn check_pack(reach: &Reach, key: &str, data: &Bytes) -> Result<()> {
 
 /// Compare every used page with the hash in the pointer to it.
 fn check_pages(reach: &Reach, key: &str, data: &Bytes) -> Result<()> {
-    let id = key.strip_prefix("manifests/").and_then(|key| key.strip_suffix(".mpk"));
-    let id = id.and_then(|id| PackId::from_str_radix(id, 16).ok());
-    let pages = id.and_then(|id| reach.pages.get(&id));
-    for (&offset, &(len, hash)) in pages.ok_or_else(|| runtime(format!("unexpected object {key}")))? {
+    for (&offset, &(len, hash)) in
+        reach.pages_of(key).ok_or_else(|| runtime(format!("unexpected object {key}")))?
+    {
         let page = slice(data, offset.into(), len.into()).map(raw_hash);
         if page.as_ref().and_then(|hash| hash.first_chunk()).map(|low| u64::from_le_bytes(*low)) != Some(hash)
         {

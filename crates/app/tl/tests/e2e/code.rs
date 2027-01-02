@@ -9,12 +9,12 @@ use crate::desk::{Desk, SQL, Said, finish, mode};
 use crate::s3::S3;
 use crate::server::{CONFIG, hosted};
 
-type Files = BTreeMap<String, Vec<u8>>;
+pub type Files = BTreeMap<String, Vec<u8>>;
 
 const OPS: &str = "def double(x: int) -> int:\n    return x * 3  # not committed\n";
 
 /// Every file below a directory, hidden ones too.
-fn files(root: &Path) -> Files {
+pub fn files(root: &Path) -> Files {
     let (mut found, mut open) = (Files::new(), vec![root.to_owned()]);
     while let Some(dir) = open.pop() {
         for entry in std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap()) {

@@ -50,6 +50,20 @@ impl View {
     pub fn sources(&self) -> impl Iterator<Item = &TargetKey> {
         std::iter::once(&self.row).chain(self.columns.iter().map(|(_, target, _)| target))
     }
+
+    /// Let `path` name this view in a commit that has its tables. `views` gets it if names and schemas do not
+    /// say all of it.
+    pub fn bind(self, path: &str, commit: &mut Commit, views: &mut Map<String, Self>) {
+        commit.names.insert(path.to_owned(), self.row.clone());
+        for (field, target, _) in self.columns.iter().filter(|(_, target, _)| *target != self.row) {
+            commit.names.insert(format!("{path}.{}", field.name), target.clone());
+        }
+        if commit.schemas.get(&self.row).is_some_and(|schema| Self::plain(&self.row, schema) == self) {
+            views.remove(path);
+        } else {
+            views.insert(path.to_owned(), self);
+        }
+    }
 }
 
 /// Whether a name with a dot is that of a column, and not that of one result of a loop or a function.
@@ -58,23 +72,33 @@ pub(crate) fn names_column(commit: &Commit, name: &str) -> bool {
     name[file..].rfind('.').is_some_and(|dot| commit.names.contains_key(&name[..file + dot]))
 }
 
+/// The views that a commit of the store behind `tables` has to describe.
+pub(crate) async fn described(tables: &TableStore, commit: &Commit) -> Result<Map<String, View>> {
+    match commit.sys_tables.get(VIEWS) {
+        Some(root) => decode_cbor(&read_bytes(tables, root).await?),
+        None => Ok(Map::new()),
+    }
+}
+
+/// All named tables of a commit, also those without data. `views` are those that it describes.
+pub(crate) fn with_plain(commit: &Commit, mut views: Map<String, View>) -> Map<String, View> {
+    for (name, target) in commit.names.iter().filter(|(name, _)| !names_column(commit, name)) {
+        if let Some(schema) = commit.schemas.get(target) {
+            views.entry(name.clone()).or_insert_with(|| View::plain(target, schema));
+        }
+    }
+    views
+}
+
 impl LocalEngine {
     /// The views that a commit has to describe.
     pub(crate) async fn stored_views(&self, commit: &Commit) -> Result<Map<String, View>> {
-        match commit.sys_tables.get(VIEWS) {
-            Some(root) => decode_cbor(&read_bytes(&self.tables_of(commit), root).await?),
-            None => Ok(Map::new()),
-        }
+        described(&self.tables_of(commit), commit).await
     }
 
     /// All named tables of a commit that can be read.
     pub(crate) async fn views(&self, commit: &Commit) -> Result<Map<String, View>> {
-        let mut views = self.stored_views(commit).await?;
-        for (name, target) in commit.names.iter().filter(|(name, _)| !names_column(commit, name)) {
-            if let Some(schema) = commit.schemas.get(target) {
-                views.entry(name.clone()).or_insert_with(|| View::plain(target, schema));
-            }
-        }
+        let mut views = with_plain(commit, self.stored_views(commit).await?);
         views.retain(|_, view| view.sources().all(|target| commit.tables.contains_key(target)));
         Ok(views)
     }

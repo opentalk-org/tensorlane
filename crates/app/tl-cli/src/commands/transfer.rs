@@ -14,6 +14,9 @@ use crate::{
     settings::{Location, Selected, selected},
 };
 
+#[cfg(test)]
+mod tests;
+
 /// Longest readable part of a remote's name, which goes into a ref together with a branch.
 const MAX_READABLE: usize = 100;
 
@@ -98,7 +101,7 @@ fn moved(branch: &str, done: &Transferred, json: bool) -> Result<u8> {
 
 pub(crate) async fn fetch(place: &dyn Place, from: &FetchArgs, json: bool) -> Result<u8> {
     let peer = peer(&from.remote)?;
-    let done = place.transfer(Transfer::Fetch, &peer, &from.source, None).await?;
+    let done = place.transfer(Transfer::Fetch, &peer, &from.source, None, &[]).await?;
     let reference = format!("remote:{}/{}", peer.name, from.source);
     let value = json!({
         "branch": from.source,
@@ -112,7 +115,7 @@ pub(crate) async fn fetch(place: &dyn Place, from: &FetchArgs, json: bool) -> Re
 
 pub(crate) async fn pull(place: &dyn Place, from: &FetchArgs, slice: Option<&str>, json: bool) -> Result<u8> {
     let peer = peer(&from.remote)?;
-    let done = place.transfer(Transfer::Pull, &peer, &from.source, slice).await?;
+    let done = place.transfer(Transfer::Pull, &peer, &from.source, slice, &[]).await?;
     moved(&from.source, &done, json)
 }
 
@@ -150,6 +153,8 @@ struct Route<'a> {
     within: bool,
     /// The query whose rows go there instead of the whole branch.
     slice: Option<&'a str>,
+    /// The only tables that go there, unless there are none.
+    tables: &'a [String],
 }
 
 impl<'a> Route<'a> {
@@ -160,6 +165,7 @@ impl<'a> Route<'a> {
         named: Option<&'a str>,
         to: &str,
         slice: Option<&'a str>,
+        tables: &'a [String],
     ) -> Result<Self> {
         let (target, there) = (named.unwrap_or(branch), peer(to)?);
         let login = match from {
@@ -175,6 +181,9 @@ impl<'a> Route<'a> {
         if within && slice.is_some() {
             return Err(invalid("cannot use --slice within the same store"));
         }
+        if within && !tables.is_empty() {
+            return Err(invalid("cannot select specific tables when pushing within the same store"));
+        }
         if within && target == branch {
             return Err(invalid(format!(
                 "the store has {branch} already: name another branch with --branch"
@@ -185,19 +194,20 @@ impl<'a> Route<'a> {
                 "a branch keeps its name when it is pushed to another store: {branch} cannot become {target} there"
             )));
         }
-        Ok(Self { branch, target, from, login, there, within, slice })
+        Ok(Self { branch, target, from, login, there, within, slice, tables })
     }
 
     async fn send(self, selected: &Selected, host: &Arc<dyn LocalHost>, json: bool) -> Result<u8> {
-        let Self { branch, target, from, login, there, within, slice } = self;
+        let Self { branch, target, from, login, there, within, slice, tables } = self;
         if let (Some(from), Some(login), false) = (from, &login, within || there.served()) {
             // The server must not have the credentials of the other store, so that one takes the branch from here.
             let sink = host.open_existing(&selected.root, &there.url, Some(login)).await?;
-            return moved(branch, &sink.transfer(Transfer::Pull, &from, branch, slice).await?, json);
+            let done = sink.transfer(Transfer::Pull, &from, branch, slice, tables).await?;
+            return moved(branch, &done, json);
         }
         let place = crate::place::open(selected, host).await?;
         if !within {
-            let done = place.transfer(Transfer::Push, &there, branch, slice).await?;
+            let done = place.transfer(Transfer::Push, &there, branch, slice, tables).await?;
             return moved(branch, &done, json);
         }
         // There is nothing to copy.
@@ -208,16 +218,30 @@ impl<'a> Route<'a> {
     }
 }
 
-/// Push a branch of the selected store, or the rows that `slice` selects from it. A source `alias:project/branch` or
-/// `bucket:<name>/branch` selects its own store.
+/// Whether the first argument of a push is a table or a file, which then are of the selected branch.
+fn is_target(source: &str) -> bool {
+    let named = source.ends_with(".tlane") || source.contains(".tlane:");
+    named && !source.starts_with("remote:") && qualified(source).is_err()
+}
+
+/// Push a branch of the selected store, or only the rows that `slice` selects or the tables `targets` of it. A source
+/// `alias:project/branch` or `bucket:<name>/branch` selects its own store.
 pub(crate) async fn push(
     host: &Arc<dyn LocalHost>,
     (store, named): (Option<String>, Option<String>),
-    source: Option<String>,
+    mut source: Option<String>,
     to: &str,
     slice: Option<&str>,
+    mut targets: Vec<String>,
     json: bool,
 ) -> Result<u8> {
+    targets.splice(0..0, source.take_if(|source| is_target(source)));
+    for target in &mut targets {
+        *target = target.trim_start_matches("./").to_owned();
+    }
+    if slice.is_some() && !targets.is_empty() {
+        return Err(invalid("cannot combine --slice with table targets"));
+    }
     let (store, source) = match source.as_deref().filter(|source| source.contains(':')) {
         Some(source) => {
             let (own, branch) = qualified(source)?;
@@ -232,7 +256,7 @@ pub(crate) async fn push(
     };
     let selected = selected(store, named.clone())?;
     let branch = source.unwrap_or_else(|| selected.branch());
-    let route = Route::new(&selected.location, &branch, named.as_deref(), to, slice)?;
+    let route = Route::new(&selected.location, &branch, named.as_deref(), to, slice, &targets)?;
     route.send(&selected, host, json).await
 }
 
@@ -262,120 +286,4 @@ pub(crate) async fn migrate(place: &dyn Place, to: &str, json: bool) -> Result<u
     let done = place.migrate_refs(to).await?;
     let text = format!("{} -> {}  {} refs", done.from, done.to, done.refs_copied);
     either(json, &done, text)
-}
-
-#[test]
-fn an_address_names_its_store() {
-    let found = peer("https://tl.example.com/audio/").unwrap();
-    assert_eq!(
-        (found.name.as_str(), found.url.as_str()),
-        ("tl.example.com-audio", "https://tl.example.com/audio")
-    );
-    let name = |address: &str| peer(address).unwrap().name;
-    assert_eq!(name("s3://bucket/a/b"), "s3-bucket-a-b");
-    assert_eq!(name("https://tl.example.com:8443/audio"), "tl.example.com-8443-audio");
-    assert_eq!(name("http://127.0.0.1:7750/audio"), "http-127.0.0.1-7750-audio");
-    assert_eq!(peer("HTTPS://TL.example.com:443/audio/").unwrap(), found);
-    assert_eq!(peer("file:///srv/stores/a").unwrap().url, "file:///srv/stores/a");
-    for wrong in [
-        "https://user:pass@host/x",
-        "https://me@host/x",
-        "https://host",
-        "https://host/",
-        "https://host/a/b",
-        "https://host/a//",
-        "https://host/a/../b",
-        "https://host/a?token=x",
-        "s3://bucket/a#b",
-        "audio",
-        "://",
-        "a:b:c",
-        "bucket:",
-        "bucket:a/b",
-        "bucket:..",
-        "bucket://",
-        "bucket://a/",
-        "bucket://a/b",
-        "bucket://me@a",
-        "bucket://a:1",
-        "bucket://a?x=1",
-        "bucket://a#x",
-        "bucket://bucket://a",
-        "bucket://bucket:a",
-        "bucket://https://example.com/p",
-        "BUCKET://a/b",
-        "",
-    ] {
-        assert!(peer(wrong).is_err(), "{wrong}");
-    }
-}
-
-#[test]
-fn a_bucket_profile_keeps_its_exact_name() {
-    for text in ["bucket:MyR2", "bucket://MyR2", "BUCKET://MyR2"] {
-        let found = peer(text).unwrap();
-        assert_eq!((found.name.as_str(), found.url.as_str()), ("bucket-MyR2", "bucket://MyR2"));
-    }
-    assert_ne!(peer("bucket:a-b").unwrap().name, peer("bucket:a_b").unwrap().name);
-}
-
-#[test]
-fn a_push_within_one_store_moves_a_branch_and_takes_no_slice() {
-    let from = Location::Bucket("a".into());
-    let route = |to: &str, named, slice| Route::new(&from, "main", named, to, slice);
-    let refused = |to: &str, named, slice| route(to, named, slice).err().unwrap().to_string();
-    for to in ["bucket:a", "bucket://a", "Bucket://a"] {
-        assert!(route(to, Some("stage"), None).unwrap().within);
-        for named in [None, Some("stage")] {
-            assert!(refused(to, named, Some("SELECT 1")).contains("--slice"));
-        }
-        assert!(refused(to, None, None).contains("has main already"));
-    }
-    let other = route("bucket:b", None, Some("SELECT 1")).unwrap();
-    assert_eq!((other.within, other.slice), (false, Some("SELECT 1")));
-}
-
-#[test]
-fn different_stores_have_different_names() {
-    let long = format!("file:///{}/", "x".repeat(300));
-    let addresses = [
-        "https://tl.example.com/audio",
-        "https://tl.example.com:8443/audio",
-        "http://localhost:1/audio",
-        "http://localhost:2/audio",
-        "http://localhost/audio",
-        "https://localhost/audio",
-        "s3://bucket/a/b",
-        "s3://bucket/c/b",
-        "s3://bucket/a-b",
-        "s3://bucket/a//b",
-        "s3://bucket-a/b",
-        "s3://bucket/a%2Fb",
-        "s3://bucket/a..b",
-        "file:///bucket/a/b",
-        &format!("{long}a"),
-        &format!("{long}b"),
-    ];
-    let mut names: Vec<_> = addresses.iter().map(|address| peer(address).unwrap().name).collect();
-    // Two pairs of a login and a project that look alike.
-    names.extend([(["a-b", "c"], "a-b:c"), (["a", "b-c"], "a:b-c")].map(|(parts, at)| name_of(&parts, at)));
-    for name in &names {
-        assert!(name.len() < 120 && !name.contains([':', '/']) && !name.contains(".."), "{name}");
-    }
-    let different: std::collections::BTreeSet<_> = names.iter().collect();
-    assert_eq!(different.len(), names.len(), "{names:?}");
-}
-
-#[test]
-fn the_source_of_a_push_may_name_its_store() {
-    assert_eq!(qualified("default:demo/exp/hosted").unwrap(), ("default:demo", "exp/hosted"));
-    assert_eq!(qualified("bucket:personal/exp/a").unwrap(), ("bucket:personal", "exp/a"));
-    for wrong in ["bucket:personal", "bucket:personal/", "bucket:/main", "bucket:../main", "bucket:a/../x"] {
-        assert!(qualified(wrong).is_err(), "{wrong}");
-    }
-    for wrong in
-        ["remote:default-demo/main", "default:demo", "default:demo/", "default:/main", "a:b:c/x", "a:b/../x"]
-    {
-        assert!(qualified(wrong).is_err(), "{wrong}");
-    }
 }

@@ -148,10 +148,13 @@ pub(crate) enum Command {
         #[arg(long, value_name = "QUERY")]
         slice: Option<String>,
     },
-    /// Publish a branch to another store.
+    /// Publish a branch, or only some of its tables, to another store.
     Push {
-        /// The selected branch by default.
+        /// The selected branch by default, also if this is a table or a file.
         source: Option<String>,
+        /// Only these tables, each `file.tlane:table` or all of a `file.tlane`.
+        #[arg(conflicts_with = "slice")]
+        targets: Vec<String>,
         /// alias:project of a saved login, bucket:<name> of the settings, or the address of a store.
         #[arg(long)]
         to: String,

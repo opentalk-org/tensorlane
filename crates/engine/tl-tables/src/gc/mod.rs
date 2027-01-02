@@ -1,7 +1,7 @@
 //! Collection of unreachable objects of the local store. Ages come from the store's own clock, and nothing
 //! younger than the grace period is touched, so a run in progress never loses what it has uploaded.
 mod cache;
-mod compact;
+pub(crate) mod compact;
 mod evicted;
 mod lease;
 mod pages;

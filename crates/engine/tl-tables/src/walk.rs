@@ -104,6 +104,24 @@ impl Reach {
         }
         self.objects.insert(extent.key);
     }
+
+    /// Take in what another walk over the same store found.
+    pub fn absorb(&mut self, other: Self) {
+        self.objects.extend(other.objects);
+        self.blobs.extend(other.blobs);
+        for (pack, chunks) in other.chunks.into_iter().flatten() {
+            self.chunks.get_or_insert_default().entry(pack).or_default().extend(chunks);
+        }
+        for (file, pages) in other.pages {
+            self.pages.entry(file).or_default().extend(pages);
+        }
+    }
+
+    /// The pages that were read of a file of them.
+    pub fn pages_of(&self, key: &str) -> Option<&Map<u32, (u32, u64)>> {
+        let id = key.strip_prefix("manifests/")?.strip_suffix(".mpk")?;
+        self.pages.get(&PackId::from_str_radix(id, 16).ok()?)
+    }
 }
 
 pub(crate) fn commit_key(id: &str) -> String {

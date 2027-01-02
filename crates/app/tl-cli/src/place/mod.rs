@@ -156,6 +156,7 @@ pub(crate) trait Place: Send + Sync {
         peer: &Peer,
         branch: &str,
         slice: Option<&str>,
+        tables: &[String],
     ) -> Result<Transferred>;
     async fn migrate_refs(&self, to: &str) -> Result<Migrated>;
 

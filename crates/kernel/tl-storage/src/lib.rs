@@ -21,7 +21,7 @@ use tl_run::StoreId;
 use tl_types::{BlobGen, CasToken, Extent, OriginId, PackId, PagePtr, RawHash};
 
 pub use btree::TreeScans;
-pub use pack::{PackTrailerEntry, read_pack_trailer};
+pub use pack::{PackTrailerEntry, pack_has_only, read_pack_trailer};
 pub use storage::KernelStorage;
 
 /// Ordered stream of `(key, value)` pairs from `Storage::tree_scan`.

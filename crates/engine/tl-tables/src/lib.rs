@@ -8,6 +8,7 @@ mod bundle;
 mod cache_parts;
 mod commit;
 mod edit;
+mod extract;
 mod filter;
 mod gc;
 mod layers;

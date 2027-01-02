@@ -33,6 +33,7 @@ pub fn request(slice: Option<&str>) -> TransferRequest {
         remote_url: "store://up".into(),
         branch: "main".into(),
         slice_sql: slice.map(str::to_owned),
+        tables: Vec::new(),
     }
 }
 

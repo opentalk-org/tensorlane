@@ -138,7 +138,10 @@ pub struct TransferRequest {
     pub remote: String,
     pub remote_url: String,
     pub branch: String,
+    /// Copy only the rows of this query over one table.
     pub slice_sql: Option<String>,
+    /// Copy only these tables, each `file.tlane:table` or all of a `file.tlane`. Everything, if empty.
+    pub tables: Vec<String>,
 }
 
 /// Result of a `fetch`, `pull`, or `push` transfer.

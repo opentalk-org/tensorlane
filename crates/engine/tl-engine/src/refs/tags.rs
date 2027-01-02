@@ -11,7 +11,7 @@ use super::{PARALLEL, names, once};
 use crate::access;
 use crate::engine::LocalEngine;
 use crate::plan::Resolved;
-use crate::sql::decode;
+use crate::sql::{JobRow, SystemRow, decode};
 
 /// Tags as they are now. `version` changes whenever any of them does.
 struct Listing {
@@ -110,7 +110,8 @@ impl LocalEngine {
         let (commit, record, failed) =
             tokio::try_join!(self.commit(id), once::ended(&**refs, run), refs.get(&failed))?;
         let own = match &commit.parent {
-            _ if commit.git.run_id != run => false,
+            // An edit or a part of a version has the ID of a run, but not what it wrote down about itself.
+            _ if commit.git.run_id != run || !commit.sys_tables.contains_key(JobRow::TABLE) => false,
             Some(parent) => self.find_commit(parent).await?.is_none_or(|parent| parent.git.run_id != run),
             None => true,
         };

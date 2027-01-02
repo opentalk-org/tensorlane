@@ -1,6 +1,8 @@
 //! `fetch`, `pull` and `push`: branches of other stores.
+mod place;
 mod slice;
 mod sources;
+mod subset;
 
 use std::sync::Arc;
 
@@ -34,6 +36,21 @@ struct Remote {
     _scratch: TempDir,
 }
 
+impl Remote {
+    fn side<'a>(&'a self, name: &'a str) -> Side<'a> {
+        Side { origin: self.origin, tables: self.tables.clone(), refs: &*self.refs, name }
+    }
+
+    fn outcome(&self, (commit, objects_copied): (CommitId, u64)) -> TransferOutcome {
+        TransferOutcome { origin: self.origin, commit, git: String::new(), objects_copied }
+    }
+}
+
+/// Whether a transfer is about a part of a branch.
+fn selects(req: &TransferRequest) -> bool {
+    req.slice_sql.is_some() || !req.tables.is_empty()
+}
+
 /// The ref that says which store the name of a remote stands for. The name keeps that meaning for good, also without any
 /// fetched branch.
 fn claim_key(remote: &str) -> String {
@@ -53,13 +70,16 @@ impl LocalEngine {
         let access = access::enter(&self.config().store_id, caller, Permission::Branches)?;
         names::id("remote", &req.remote)?;
         access.writes(&req.branch)?.reads_all()?;
+        if req.slice_sql.is_some() && !req.tables.is_empty() {
+            return Err(invalid("cannot combine --slice with table targets"));
+        }
         let opener = self.services().remotes.as_ref();
         let opener = opener.ok_or_else(|| invalid("this engine cannot open other stores"))?;
         let store = opener.open(&req.remote_url).await?;
         let origin = origin_of(&req.remote_url, store.store_id.as_ref());
         self.stores().register(origin, store.objects.clone())?;
         let router = ObjectRouter::new(Arc::new(Metered::new(store.objects, None)));
-        // Only what a slice writes goes through this kernel, so it needs no cache of its own.
+        // Only what a part of a branch adds goes through this kernel, so it needs no cache of its own.
         let scratch = tempfile::tempdir().map_err(runtime)?;
         let slab = SlabConfig {
             dir: scratch.path().to_owned(),
@@ -73,10 +93,11 @@ impl LocalEngine {
         Ok(Remote { origin, store_id: store.store_id, tables, refs: store.refs, _scratch: scratch })
     }
 
-    /// Selected rows would replace the very table that they are from, under whatever address the store has.
-    fn apart(&self, remote: &Remote) -> Result<()> {
+    /// A part of a branch would replace that very branch, under whatever address the store has.
+    fn apart(&self, remote: &Remote, req: &TransferRequest) -> Result<()> {
         match remote.store_id.as_ref() == Some(&self.config().store_id) {
-            true => Err(invalid("cannot use --slice within the same store")),
+            true if req.slice_sql.is_some() => Err(invalid("cannot use --slice within the same store")),
+            true => Err(invalid("cannot select specific tables within the same store")),
             false => Ok(()),
         }
     }
@@ -86,6 +107,9 @@ impl LocalEngine {
         let remote = self.remote(caller, &req).await?;
         if req.slice_sql.is_some() {
             return Err(invalid("fetch copies nothing, so it cannot take a slice"));
+        }
+        if !req.tables.is_empty() {
+            return Err(invalid("fetch tracks whole branches"));
         }
         let branch = format!("{REMOTE}{}/{}", req.remote, req.branch);
         names::reference(&branch)?;
@@ -157,57 +181,69 @@ impl LocalEngine {
         known.map(Some).ok_or_else(|| Error::VersionGone(format!("commit {id}")))
     }
 
-    /// Copy a branch of another store, or the rows that a query selects from it.
+    /// Copy a branch of another store, or a part of it.
     pub(crate) async fn pull(&self, caller: &Caller, req: TransferRequest) -> Result<TransferOutcome> {
         let remote = self.remote(caller, &req).await?;
         let refs = self.stores().refs().clone();
         let ours = Side { origin: 0, tables: self.stores().tables(), refs: &*refs, name: "this store" };
-        if let Some(sql) = &req.slice_sql {
-            self.apart(&remote)?;
+        let source = remote.side(&req.remote);
+        let copied = if selects(&req) {
+            self.apart(&remote, &req)?;
             let (id, theirs) = upstream(&remote, &req).await?;
             let theirs = imported(theirs, remote.origin, &req.remote_url);
-            let tally = Arc::new(Tally::default());
-            let commit = tally.count(self.slice(caller, sql, (id, theirs), &ours, &req.branch)).await?;
-            let objects_copied = tally.puts();
-            return Ok(TransferOutcome { origin: remote.origin, commit, git: String::new(), objects_copied });
-        }
-        let source = Side {
-            origin: remote.origin,
-            tables: remote.tables.clone(),
-            refs: &*remote.refs,
-            name: &req.remote,
+            self.copy_part(caller, &req, (&source, &id, &theirs), &ours).await?
+        } else {
+            self.forward(caller, &source, &ours, &req.branch).await?
         };
-        let (commit, objects_copied) = self.forward(caller, &source, &ours, &req.branch).await?;
-        Ok(TransferOutcome { origin: remote.origin, commit, git: String::new(), objects_copied })
+        Ok(remote.outcome(copied))
     }
 
-    /// Copy a branch, or the rows that a query selects from it, to another store.
+    /// Copy a branch, or a part of it, to another store.
     pub(crate) async fn push(&self, caller: &Caller, req: TransferRequest) -> Result<TransferOutcome> {
         let remote = self.remote(caller, &req).await?;
-        let sink = Side {
-            origin: remote.origin,
-            tables: remote.tables.clone(),
-            refs: &*remote.refs,
-            name: &req.remote,
-        };
-        if req.slice_sql.is_some() {
-            self.apart(&remote)?;
+        if selects(&req) {
+            self.apart(&remote, &req)?;
         }
         // A tag or a commit would become a branch over there.
         let id = self.stores().tables().resolve_head(&req.branch).await?.0;
         let id = id.ok_or_else(|| Error::NotFound(format!("this store has no branch {}", req.branch)))?;
         let commit = self.commit(&id).await?;
         writable(&req.branch, &commit)?;
-        if let Some(sql) = &req.slice_sql {
-            let tally = Arc::new(Tally::default());
-            let commit = tally.count(self.slice(caller, sql, (id, commit), &sink, &req.branch)).await?;
-            let objects_copied = tally.puts();
-            return Ok(TransferOutcome { origin: remote.origin, commit, git: String::new(), objects_copied });
-        }
         let refs = self.stores().refs().clone();
         let ours = Side { origin: 0, tables: self.stores().tables(), refs: &*refs, name: "this store" };
-        let (commit, objects_copied) = self.forward(caller, &ours, &sink, &req.branch).await?;
-        Ok(TransferOutcome { origin: remote.origin, commit, git: String::new(), objects_copied })
+        let sink = remote.side(&req.remote);
+        let copied = if selects(&req) {
+            self.copy_part(caller, &req, (&ours, &id, &commit), &sink).await?
+        } else {
+            self.forward(caller, &ours, &sink, &req.branch).await?
+        };
+        Ok(remote.outcome(copied))
+    }
+
+    /// Copy the rows or the tables that were asked for, with the code of the run behind them, into a commit of their
+    /// own. Returns that and the number of new objects.
+    async fn copy_part(
+        &self,
+        caller: &Caller,
+        req: &TransferRequest,
+        (source, id, commit): (&Side<'_>, &CommitId, &Commit),
+        sink: &Side<'_>,
+    ) -> Result<(CommitId, u64)> {
+        let (tally, branch) = (Arc::new(Tally::default()), &req.branch);
+        // Before anything is written there. Should the branch change from here on, it does not get the part.
+        let to = self.destination(caller, sink, branch).await?;
+        let (selection, copied) = if let Some(sql) = &req.slice_sql {
+            (tally.count(self.slice(sql, (id, commit), (sink, &to))).await?, 0)
+        } else {
+            // Tables that are not rewritten still name further stores by their place in a list of this commit.
+            if source.origin == 0 {
+                self_contained(source.name, commit)?;
+            }
+            self.subset(&req.tables, (source, commit), (sink, &to), branch).await?
+        };
+        let copied = copied + self.copy_source(source, sink, &commit.git).await?;
+        let made = tally.count(self.place(sink, branch, to, selection, &commit.git)).await?;
+        Ok((made, copied + tally.puts()))
     }
 
     /// What a branch of `sink` demands.

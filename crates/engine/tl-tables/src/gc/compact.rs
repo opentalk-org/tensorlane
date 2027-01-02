@@ -18,7 +18,7 @@ use crate::walk::{missing_commit, tables};
 const GROUP_BYTES: u64 = 64 << 20;
 
 /// New places of chunks by their old pack and offset.
-type Moves = Map<(String, u64), (PackId, Extent)>;
+pub(crate) type Moves = Map<(String, u64), (PackId, Extent)>;
 
 /// One chunk to move.
 struct Live {
@@ -184,7 +184,7 @@ impl TableStore {
 }
 
 /// Replacement for an entry whose data moved.
-fn moved(index: Index, key: &[u8], value: &[u8], moves: &Moves) -> Result<Option<TreeEdit>> {
+pub(crate) fn moved(index: Index, key: &[u8], value: &[u8], moves: &Moves) -> Result<Option<TreeEdit>> {
     let find = |scope: &str, pack, offset| moves.get(&(pack_key(scope, pack), offset));
     match index {
         Index::Column(_) => {
